@@ -1,0 +1,23 @@
+# Rust build outputs
+target/
+
+# Node / Bun dependencies & staged native binaries
+node_modules/
+packages/tracera-*/bin/*
+*.tgz
+
+# Generated PCB fab, KiCad, assembly, and render outputs
+out/
+dist/
+*.zip
+*.png
+*.svg
+*.kicad_pcb
+*.kicad_pro
+*.kicad_prl
+*.drc.rpt
+*.csv
+
+# OS junk
+.DS_Store
+Thumbs.db

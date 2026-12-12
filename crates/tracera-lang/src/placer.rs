@@ -1,0 +1,595 @@
+//! Constraint DAG cycle detection, topological placement solver, post-net
+//! passive auto-orientation, and damped layer/keepout/overhang-aware legalizer (§5.2).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use tracera_core::{
+    BoardState, CardinalDir, Component, CoreError, KeepoutLayers, KeepoutShape, Layer,
+    PlacementConstraint, Pt, RectNm, MAX_LEGALIZE_ITERS,
+};
+
+/// Detect any cycle in `state.placement_dag` via deterministic 3-color DFS.
+pub fn check_placement_cycles(dag: &BTreeMap<String, PlacementConstraint>) -> Result<(), CoreError> {
+    // 0 = unvisited, 1 = visiting, 2 = visited
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+
+    fn dfs<'a>(
+        node: &'a str,
+        dag: &'a BTreeMap<String, PlacementConstraint>,
+        color: &mut BTreeMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<(), CoreError> {
+        color.insert(node, 1);
+        stack.push(node);
+        if let Some(c) = dag.get(node) {
+            for dep in c.dependencies() {
+                if dep == node {
+                    return Err(CoreError::new(format!(
+                        "circular placement dependency: {} -> {}",
+                        node, node
+                    )));
+                }
+                match color.get(dep).copied().unwrap_or(0) {
+                    1 => {
+                        let start = stack.iter().position(|&s| s == dep).unwrap_or(0);
+                        let mut cycle: Vec<&str> = stack[start..].to_vec();
+                        cycle.push(dep);
+                        return Err(CoreError::new(format!(
+                            "circular placement dependency: {}",
+                            cycle.join(" -> ")
+                        )));
+                    }
+                    0
+                        if dag.contains_key(dep) => {
+                            dfs(dep, dag, color, stack)?;
+                        }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        color.insert(node, 2);
+        Ok(())
+    }
+
+    for k in dag.keys() {
+        if color.get(k.as_str()).copied().unwrap_or(0) == 0 {
+            dfs(k.as_str(), dag, &mut color, &mut stack)?;
+        }
+    }
+    Ok(())
+}
+
+/// Topological order of all nodes in `dag` (dependencies first).
+fn topo_order(dag: &BTreeMap<String, PlacementConstraint>) -> Result<Vec<String>, CoreError> {
+    check_placement_cycles(dag)?;
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut order: Vec<String> = Vec::with_capacity(dag.len());
+
+    fn visit(
+        node: &str,
+        dag: &BTreeMap<String, PlacementConstraint>,
+        visited: &mut BTreeSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if visited.contains(node) {
+            return;
+        }
+        visited.insert(node.to_string());
+        if let Some(c) = dag.get(node) {
+            for dep in c.dependencies() {
+                if dag.contains_key(dep) {
+                    visit(dep, dag, visited, order);
+                }
+            }
+        }
+        order.push(node.to_string());
+    }
+
+    for k in dag.keys() {
+        visit(k, dag, &mut visited, &mut order);
+    }
+    Ok(order)
+}
+
+/// Compute all DAG nodes that depend (transitively) on any dirty node.
+fn dirty_closure(
+    dag: &BTreeMap<String, PlacementConstraint>,
+    dirty: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = dirty.clone();
+    loop {
+        let mut added = false;
+        for (k, c) in dag {
+            if !out.contains(k) && c.dependencies().iter().any(|d| out.contains(*d)) {
+                out.insert(k.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    out
+}
+
+/// Resolve dirty placement constraints (or all constraints if `force_all`).
+pub fn resolve_placement(state: &mut BoardState, force_all: bool) -> Result<(), CoreError> {
+    let outline = state
+        .outline
+        .as_ref()
+        .ok_or_else(|| CoreError::new("board(...) must be declared before placement"))?
+        .clone();
+    let dag = state.placement_dag.as_ref().clone();
+    let order = topo_order(&dag)?;
+    let to_solve = if force_all {
+        dag.keys().cloned().collect::<BTreeSet<_>>()
+    } else {
+        dirty_closure(&dag, &state.placement_dirty)
+    };
+    if to_solve.is_empty() {
+        return Ok(());
+    }
+
+    let bbox = outline.bbox();
+    let nets_snapshot = state.nets.clone();
+    let comps = Arc::make_mut(&mut state.components);
+
+    for refdes in order {
+        if !to_solve.contains(&refdes) {
+            continue;
+        }
+        let Some(constraint) = dag.get(&refdes) else {
+            continue;
+        };
+        if !comps.contains_key(&refdes) {
+            continue;
+        }
+        let new_pos = solve_single(&refdes, constraint, comps, bbox, &nets_snapshot)?;
+        if let Some(comp) = comps.get_mut(&refdes) {
+            comp.pos = new_pos;
+        }
+    }
+    Arc::make_mut(&mut state.placement_dirty).clear();
+    state.pours_dirty = true;
+    Ok(())
+}
+
+fn solve_single(
+    refdes: &str,
+    constraint: &PlacementConstraint,
+    comps: &mut BTreeMap<String, Component>,
+    board_bbox: RectNm,
+    nets: &BTreeMap<String, tracera_core::Net>,
+) -> Result<Pt, CoreError> {
+    match constraint {
+        PlacementConstraint::Fixed(pt) => Ok(*pt),
+        PlacementConstraint::Center => Ok(board_bbox.center()),
+        PlacementConstraint::Edge {
+            side,
+            inset_nm,
+            offset_nm,
+        } => {
+            let comp = comps.get_mut(refdes).unwrap();
+            // Auto-orient overhanging edge connectors (mouth local -Y faces the chosen edge)
+            if comp.allow_edge_overhang {
+                comp.rot_mdeg = match side {
+                    CardinalDir::South => 0,
+                    CardinalDir::East => 90_000,
+                    CardinalDir::North => 180_000,
+                    CardinalDir::West => 270_000,
+                };
+            }
+            let cx = (board_bbox.min_x + board_bbox.max_x) / 2;
+            let cy = (board_bbox.min_y + board_bbox.max_y) / 2;
+            let datum_target = match side {
+                CardinalDir::South => Pt::new(cx + *offset_nm, board_bbox.min_y + *inset_nm),
+                CardinalDir::North => Pt::new(cx + *offset_nm, board_bbox.max_y - *inset_nm),
+                CardinalDir::West => Pt::new(board_bbox.min_x + *inset_nm, cy + *offset_nm),
+                CardinalDir::East => Pt::new(board_bbox.max_x - *inset_nm, cy + *offset_nm),
+            };
+            // Shift so local edge_datum_local maps to datum_target
+            let datum_off = tracera_core::local_to_board(
+                comp.edge_datum_local,
+                Pt::new(0, 0),
+                comp.rot_mdeg,
+                comp.is_bottom(),
+            );
+            Ok(datum_target.sub(datum_off))
+        }
+        PlacementConstraint::Near {
+            target_ref,
+            target_pad,
+            gap_nm,
+            side,
+        } => {
+            let target = comps.get(target_ref).ok_or_else(|| {
+                CoreError::new(format!("near() target component '{}' not found", target_ref))
+            })?;
+            let t_box = target.world_courtyard_bbox();
+            let t_anchor = if let Some(pad_key) = target_pad {
+                let idxs = target.resolve_pad_indices(pad_key);
+                if let Some(&idx) = idxs.first() {
+                    target.pad_world_pos(&target.pads[idx])
+                } else {
+                    target.pos
+                }
+            } else {
+                target.pos
+            };
+            let chosen_side = side.unwrap_or_else(|| {
+                let dx = t_anchor.x - target.pos.x;
+                let dy = t_anchor.y - target.pos.y;
+                if dx.abs() >= dy.abs() {
+                    if dx >= 0 {
+                        CardinalDir::East
+                    } else {
+                        CardinalDir::West
+                    }
+                } else if dy >= 0 {
+                    CardinalDir::North
+                } else {
+                    CardinalDir::South
+                }
+            });
+
+            // Auto-orient 2-pin SMD passives to minimize airwire length to target pad
+            auto_orient_passive(refdes, target_ref, target_pad.as_deref(), t_anchor, chosen_side, comps, nets);
+
+            let self_comp = comps.get(refdes).unwrap();
+            let self_box_at_origin = {
+                let mut tmp = self_comp.clone();
+                tmp.pos = Pt::new(0, 0);
+                tmp.world_courtyard_bbox()
+            };
+            let pos = match chosen_side {
+                CardinalDir::West => {
+                    let x = t_box.min_x - *gap_nm - self_box_at_origin.max_x;
+                    Pt::new(x, t_anchor.y)
+                }
+                CardinalDir::East => {
+                    let x = t_box.max_x + *gap_nm - self_box_at_origin.min_x;
+                    Pt::new(x, t_anchor.y)
+                }
+                CardinalDir::North => {
+                    let y = t_box.max_y + *gap_nm - self_box_at_origin.min_y;
+                    Pt::new(t_anchor.x, y)
+                }
+                CardinalDir::South => {
+                    let y = t_box.min_y - *gap_nm - self_box_at_origin.max_y;
+                    Pt::new(t_anchor.x, y)
+                }
+            };
+            Ok(pos)
+        }
+        PlacementConstraint::Beside {
+            target_ref,
+            gap_nm,
+            dir,
+        } => {
+            let target = comps.get(target_ref).ok_or_else(|| {
+                CoreError::new(format!(
+                    "beside() target component '{}' not found",
+                    target_ref
+                ))
+            })?;
+            let t_box = target.world_courtyard_bbox();
+            let t_pos = target.pos;
+            let self_comp = comps.get(refdes).unwrap();
+            let self_box = {
+                let mut tmp = self_comp.clone();
+                tmp.pos = Pt::new(0, 0);
+                tmp.world_courtyard_bbox()
+            };
+            let pos = match dir {
+                CardinalDir::East => Pt::new(t_box.max_x + *gap_nm - self_box.min_x, t_pos.y),
+                CardinalDir::West => Pt::new(t_box.min_x - *gap_nm - self_box.max_x, t_pos.y),
+                CardinalDir::North => Pt::new(t_pos.x, t_box.max_y + *gap_nm - self_box.min_y),
+                CardinalDir::South => Pt::new(t_pos.x, t_box.min_y - *gap_nm - self_box.max_y),
+            };
+            Ok(pos)
+        }
+        PlacementConstraint::Align {
+            axis_x,
+            target_ref,
+            base,
+        } => {
+            let mut pos = solve_single(refdes, base, comps, board_bbox, nets)?;
+            let target = comps.get(target_ref).ok_or_else(|| {
+                CoreError::new(format!(
+                    "align() target component '{}' not found",
+                    target_ref
+                ))
+            })?;
+            if *axis_x {
+                pos.x = target.pos.x;
+            } else {
+                pos.y = target.pos.y;
+            }
+            Ok(pos)
+        }
+    }
+}
+
+/// If `refdes` is a 2-pin SMD passive whose rotation hasn't been explicitly locked,
+/// pick a 90 deg rotation placing the pad that shares `target_pad`'s net closest to `t_anchor`.
+fn auto_orient_passive(
+    refdes: &str,
+    target_ref: &str,
+    target_pad: Option<&str>,
+    t_anchor: Pt,
+    side: CardinalDir,
+    comps: &mut BTreeMap<String, Component>,
+    nets: &BTreeMap<String, tracera_core::Net>,
+) {
+    let Some(comp) = comps.get(refdes) else {
+        return;
+    };
+    if comp.pads.len() != 2 || comp.locked || comp.rot_mdeg != 0 {
+        return;
+    }
+    // Find which pad of `refdes` shares a net with `(target_ref, target_pad)`
+    let target_pad_ids: Vec<String> = match (comps.get(target_ref), target_pad) {
+        (Some(tc), Some(pk)) => tc
+            .resolve_pad_indices(pk)
+            .into_iter()
+            .map(|i| tc.pads[i].id.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut matching_pad_idx: Option<usize> = None;
+    for net in nets.values() {
+        let touches_target = if target_pad_ids.is_empty() {
+            net.pads.iter().any(|p| p.refdes == target_ref)
+        } else {
+            net.pads
+                .iter()
+                .any(|p| p.refdes == target_ref && target_pad_ids.contains(&p.pad_id))
+        };
+        if touches_target {
+            if let Some(pr) = net.pads.iter().find(|p| p.refdes == refdes) {
+                if let Some(idx) = comp.pads.iter().position(|p| p.id == pr.pad_id) {
+                    matching_pad_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(pidx) = matching_pad_idx else {
+        return;
+    };
+    // Default orientation points the matching pad toward t_anchor
+    let preferred_rot = match (side, pidx) {
+        (CardinalDir::West, 0) => 180_000, // pad 0 at -X -> rotate 180 so it faces +X (east toward target)
+        (CardinalDir::West, 1) => 0,       // pad 1 at +X already faces east toward target
+        (CardinalDir::East, 0) => 0,       // pad 0 at -X already faces west toward target
+        (CardinalDir::East, 1) => 180_000,
+        (CardinalDir::North, 0) => 90_000, // pad 0 at -X -> rotate 90 -> -Y (south toward target)
+        (CardinalDir::North, 1) => 270_000,
+        (CardinalDir::South, 0) => 270_000, // pad 0 at -X -> rotate 270 -> +Y (north toward target)
+        (CardinalDir::South, 1) => 90_000,
+        _ => 0,
+    };
+    let _ = t_anchor;
+    if let Some(c) = comps.get_mut(refdes) {
+        c.rot_mdeg = preferred_rot;
+    }
+}
+
+fn layers_collide(a: &Component, b: &Component) -> bool {
+    a.occupies_both_sides() || b.occupies_both_sides() || a.side == b.side
+}
+
+fn keepout_applies_to_comp(k: &tracera_core::Keepout, c: &Component) -> bool {
+    if !k.block_components {
+        return false;
+    }
+    match k.layers {
+        KeepoutLayers::Both => true,
+        KeepoutLayers::Top => c.side == Layer::Top || c.occupies_both_sides(),
+        KeepoutLayers::Bottom => c.side == Layer::Bottom || c.occupies_both_sides(),
+    }
+}
+
+/// Damped iterative courtyard/keepout/outline legalizer (§5.2).
+/// Returns `(refdes, displacement_nm)` for every component moved > 10 um.
+pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError> {
+    // 1. Resolve any dirty placement DAG subtrees first
+    resolve_placement(state, false)?;
+
+    let outline = state
+        .outline
+        .as_ref()
+        .ok_or_else(|| CoreError::new("board(...) must be declared before legalize()"))?
+        .clone();
+    let board_bbox = outline.bbox();
+    let edge_margin = 250_000_i64; // 0.25 mm courtyard edge margin
+
+    // Identify pinned components (locked OR attached to Manual/locked traces)
+    let names: Vec<String> = state.components.keys().cloned().collect();
+    let mut pinned: BTreeSet<String> = BTreeSet::new();
+    let mut edge_lock: BTreeMap<String, CardinalDir> = BTreeMap::new();
+    for name in &names {
+        let comp = &state.components[name];
+        if comp.locked || state.has_locked_route(name) {
+            pinned.insert(name.clone());
+        }
+        if let Some(c) = state.placement_dag.get(name) {
+            if let Some(dir) = c.locks_edge_axis() {
+                edge_lock.insert(name.clone(), dir);
+            }
+        }
+    }
+
+    let initial_pos: BTreeMap<String, Pt> = state
+        .components
+        .iter()
+        .map(|(k, c)| (k.clone(), c.pos))
+        .collect();
+    let keepouts = state.keepouts.clone();
+    let comps = Arc::make_mut(&mut state.components);
+
+    // 2. Damped projection loop (damping = 0.6, max 30 iterations)
+    for _iter in 0..MAX_LEGALIZE_ITERS {
+        let mut deltas: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let mut max_overlap = 0_i64;
+
+        // 2a. Pairwise component courtyard overlap
+        for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                let ni = &names[i];
+                let nj = &names[j];
+                let ci = &comps[ni];
+                let cj = &comps[nj];
+                if !layers_collide(ci, cj) {
+                    continue;
+                }
+                let bi = ci.world_courtyard_bbox();
+                let bj = cj.world_courtyard_bbox();
+                let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x);
+                let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y);
+                if ox <= 0 || oy <= 0 {
+                    continue;
+                }
+                // Separate along shortest escape axis (+ 0.10 mm breathing room)
+                let (mut sx, mut sy) = if ox <= oy {
+                    let dir = if ci.pos.x <= cj.pos.x { -1 } else { 1 };
+                    (dir * (ox + 100_000), 0)
+                } else {
+                    let dir = if ci.pos.y <= cj.pos.y { -1 } else { 1 };
+                    (0, dir * (oy + 100_000))
+                };
+                max_overlap = max_overlap.max(ox.min(oy));
+
+                let pi = pinned.contains(ni);
+                let pj = pinned.contains(nj);
+                if pi && pj {
+                    continue;
+                } else if pi {
+                    sx = -sx;
+                    sy = -sy;
+                    let e = deltas.entry(nj.clone()).or_default();
+                    e.0 += sx;
+                    e.1 += sy;
+                } else if pj {
+                    let e = deltas.entry(ni.clone()).or_default();
+                    e.0 += sx;
+                    e.1 += sy;
+                } else {
+                    let ei = deltas.entry(ni.clone()).or_default();
+                    ei.0 += sx / 2;
+                    ei.1 += sy / 2;
+                    let ej = deltas.entry(nj.clone()).or_default();
+                    ej.0 -= sx / 2;
+                    ej.1 -= sy / 2;
+                }
+            }
+        }
+
+        // 2b. Keepout obstacles (screw-head keepouts, antenna zones)
+        for name in &names {
+            if pinned.contains(name) {
+                continue;
+            }
+            let ci = &comps[name];
+            let bi = ci.world_courtyard_bbox();
+            for k in keepouts.iter() {
+                if !keepout_applies_to_comp(k, ci) {
+                    continue;
+                }
+                let kb = k.shape.bbox();
+                let ox = bi.max_x.min(kb.max_x) - bi.min_x.max(kb.min_x);
+                let oy = bi.max_y.min(kb.max_y) - bi.min_y.max(kb.min_y);
+                if ox <= 0 || oy <= 0 {
+                    continue;
+                }
+                // Circle keepout exact distance check
+                if let KeepoutShape::Circle { center, radius_nm } = k.shape {
+                    let cx = center.x.clamp(bi.min_x, bi.max_x);
+                    let cy = center.y.clamp(bi.min_y, bi.max_y);
+                    let dx = (center.x - cx) as f64;
+                    let dy = (center.y - cy) as f64;
+                    if dx * dx + dy * dy >= (radius_nm as f64) * (radius_nm as f64) {
+                        continue;
+                    }
+                }
+                let kcenter = kb.center();
+                let (sx, sy) = if ox <= oy {
+                    let dir = if ci.pos.x < kcenter.x { -1 } else { 1 };
+                    (dir * (ox + 100_000), 0)
+                } else {
+                    let dir = if ci.pos.y < kcenter.y { -1 } else { 1 };
+                    (0, dir * (oy + 100_000))
+                };
+                max_overlap = max_overlap.max(ox.min(oy));
+                let e = deltas.entry(name.clone()).or_default();
+                e.0 += sx;
+                e.1 += sy;
+            }
+        }
+
+        // 2c. Apply damped displacements + edge-normal lock + board outline clamping
+        for name in &names {
+            if pinned.contains(name) {
+                continue;
+            }
+            let (mut dx, mut dy) = deltas.get(name).copied().unwrap_or((0, 0));
+            // Damp by 0.6
+            dx = (dx * 3) / 5;
+            dy = (dy * 3) / 5;
+            // Enforce edge-normal axis lock (edge() components never shove inward!)
+            if let Some(edir) = edge_lock.get(name) {
+                match edir {
+                    CardinalDir::North | CardinalDir::South => dy = 0,
+                    CardinalDir::East | CardinalDir::West => dx = 0,
+                }
+            }
+            let comp = comps.get_mut(name).unwrap();
+            comp.pos.x += dx;
+            comp.pos.y += dy;
+
+            // Clamp inside board outline (skipping overhang side if allow_edge_overhang)
+            let b = comp.world_courtyard_bbox();
+            let overhang_dir = if comp.allow_edge_overhang {
+                edge_lock.get(name).copied()
+            } else {
+                None
+            };
+            if overhang_dir != Some(CardinalDir::West) && b.min_x < board_bbox.min_x + edge_margin {
+                comp.pos.x += (board_bbox.min_x + edge_margin) - b.min_x;
+            }
+            if overhang_dir != Some(CardinalDir::East) && b.max_x > board_bbox.max_x - edge_margin {
+                comp.pos.x -= b.max_x - (board_bbox.max_x - edge_margin);
+            }
+            if overhang_dir != Some(CardinalDir::South) && b.min_y < board_bbox.min_y + edge_margin
+            {
+                comp.pos.y += (board_bbox.min_y + edge_margin) - b.min_y;
+            }
+            if overhang_dir != Some(CardinalDir::North) && b.max_y > board_bbox.max_y - edge_margin
+            {
+                comp.pos.y -= b.max_y - (board_bbox.max_y - edge_margin);
+            }
+        }
+
+        if max_overlap <= 1_000 {
+            break;
+        }
+    }
+
+    // Clear dirty flags & report displacements > 10 um
+    Arc::make_mut(&mut state.placement_dirty).clear();
+    let mut moved = Vec::new();
+    for (name, old_p) in initial_pos {
+        let new_p = state.components[&name].pos;
+        let d = (((new_p.x - old_p.x) as f64).hypot((new_p.y - old_p.y) as f64)).round() as i64;
+        if d > 10_000 {
+            moved.push((name, d));
+        }
+    }
+    if !moved.is_empty() {
+        state.pours_dirty = true;
+    }
+    Ok(moved)
+}

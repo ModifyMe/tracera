@@ -1,0 +1,34 @@
+# Exercise 1 (Easy — "Getting to Blinky" Starter): Dual LED Indicator & Decoupled Header
+board(24, 18, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
+  | corner_radius(1.5)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne"])
+
+# 3-pin breadboard header (5V, SIG, GND)
+J1 = header(1, 3, pitch=2.54)
+  | pins(1="5V", 2="SIG", 3="GND")
+  | dnp()
+  | edge("south", inset=2.5)
+
+# Decoupling capacitor near 5V power entry
+C1 = cap("0603", "100nF") | lcsc("C14663") | at(6.5, 9.5) | rot(90)
+
+# Power LED (green) + 1k current-limiting resistor
+R1 = res("0603", "1k") | lcsc("C21190") | at(12.0, 11.5)
+D1 = led("0603", "green") | beside(R1, gap=1.0, dir="east")
+
+# Signal LED (red) + 1k current-limiting resistor
+R2 = res("0603", "1k") | lcsc("C21190") | at(12.0, 8.0)
+D2 = led("0603", "red") | beside(R2, gap=1.0, dir="east")
+
+# Nets
+net("5V",    [J1["5V"], C1.1, R1.1]) | class(width=0.40) | power_source()
+net("SIG",   [J1.SIG, R2.1])
+net("PWR_A", [R1.2, D1.A])
+net("SIG_A", [R2.2, D2.A])
+net("GND",   [J1.GND, C1.2, D1.K, D2.K])
+
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+
+legalize()
+autoroute(ripup=25, via_cost=8)
+label("BLINKY EX01", at=(12.0, 15.6), size=1.0)

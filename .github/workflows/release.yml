@@ -1,0 +1,219 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            pkg_dir: tracera-linux-x64
+            bin: tracera
+            archive: tar.gz
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            pkg_dir: tracera-linux-arm64
+            bin: tracera
+            archive: tar.gz
+            cross: true
+          - target: aarch64-apple-darwin
+            os: macos-14
+            pkg_dir: tracera-darwin-arm64
+            bin: tracera
+            archive: tar.gz
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-14
+            pkg_dir: tracera-darwin-x64
+            bin: tracera
+            archive: tar.gz
+            cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            pkg_dir: tracera-win32-x64
+            bin: tracera.exe
+            archive: zip
+            cross: false
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install aarch64-linux-gnu cross linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Build release binary (${{ matrix.target }})
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Smoke-test native build & stage via stage-binary.mjs
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "target/release/${{ matrix.bin }}"
+          if [ "${{ matrix.bin }}" != "tracera.exe" ]; then
+            chmod +x "target/release/${{ matrix.bin }}"
+          fi
+          SPEC_BYTES=$("./target/release/${{ matrix.bin }}" spec | wc -c | tr -d ' ')
+          echo "Native smoke-test OK: spec=${SPEC_BYTES} B"
+          test "$SPEC_BYTES" -lt 2200
+          bun packages/scripts/stage-binary.mjs
+
+      - name: Package standalone release archive (Unix tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-v0.1.0}"
+          mkdir -p dist
+          chmod +x "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          tar -czf "dist/tracera-${TAG}-${{ matrix.target }}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" \
+            "${{ matrix.bin }}"
+          ls -lh "dist/tracera-${TAG}-${{ matrix.target }}.tar.gz"
+
+      - name: Package standalone release archive (Windows zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.1.0" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $Dest = "dist/tracera-$Tag-${{ matrix.target }}.zip"
+          Compress-Archive -Force -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath $Dest
+          Get-Item $Dest | Format-Table Name, Length
+
+      - name: Upload raw platform binary for npm staging
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.pkg_dir }}
+          path: target/${{ matrix.target }}/release/${{ matrix.bin }}
+          retention-days: 7
+
+      - name: Upload standalone release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-archive-${{ matrix.target }}
+          path: dist/tracera-*
+          retention-days: 7
+
+  release:
+    name: Stage npm Packages, Pack Tarballs & Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js (for npm pack)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download standalone release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-archive-*
+          merge-multiple: true
+          path: dist/release
+
+      - name: Download platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: dist/bins
+
+      - name: Stage all 5 @tracera/<os>-<arch> packages via stage-binary.mjs
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          cp dist/bins/bin-tracera-linux-x64/tracera target/release/tracera
+          chmod +x target/release/tracera
+
+          # Generates all 5 packages/tracera-<os>-<arch>/package.json manifests and stages linux-x64
+          bun packages/scripts/stage-binary.mjs
+
+          # Place the remaining 4 platform binaries into their staged packages
+          cp dist/bins/bin-tracera-linux-arm64/tracera   packages/tracera-linux-arm64/bin/tracera
+          cp dist/bins/bin-tracera-darwin-arm64/tracera  packages/tracera-darwin-arm64/bin/tracera
+          cp dist/bins/bin-tracera-darwin-x64/tracera    packages/tracera-darwin-x64/bin/tracera
+          cp dist/bins/bin-tracera-win32-x64/tracera.exe packages/tracera-win32-x64/bin/tracera.exe
+
+          chmod +x \
+            packages/tracera-linux-x64/bin/tracera \
+            packages/tracera-linux-arm64/bin/tracera \
+            packages/tracera-darwin-arm64/bin/tracera \
+            packages/tracera-darwin-x64/bin/tracera
+
+      - name: Verify staged package with Bun test suite
+        run: cd packages/tracera && bun test
+
+      - name: Pack ready-to-publish npm tarballs (npm pack)
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          for pkg in \
+            packages/tracera \
+            packages/tracera-linux-x64 \
+            packages/tracera-linux-arm64 \
+            packages/tracera-darwin-arm64 \
+            packages/tracera-darwin-x64 \
+            packages/tracera-win32-x64; do
+            npm pack "./$pkg" --pack-destination dist/release
+          done
+
+      - name: Generate deterministic SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist/release
+          LC_ALL=C sha256sum $(LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$') > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundles
+          path: dist/release/
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/release/*

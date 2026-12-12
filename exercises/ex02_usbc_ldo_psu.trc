@@ -1,0 +1,47 @@
+# Exercise 2 (Easy-Medium — Power & Copper Balance): USB-C 5V -> 3.3V Regulated PSU
+# Demonstrates: IPC-2152 power trace widths (0.65mm VBUS, 0.40mm 3V3), MLCC orientation
+# perpendicular to board edges, dual-layer balanced GND pours + stitching vias.
+board(36, 22, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
+  | corner_radius(2.0)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne", "sw", "se"])
+
+# USB-C 16-pin receptacle flush on west edge (C165948)
+J1 = usb_c("16p_m12")
+  | nc(["SBU1", "SBU2", "DP", "DN"])
+  | edge("west", inset=0.0)
+
+# Two separate 5.1k CC pulldown resistors for USB-C 5V sink negotiation
+R1 = res("0603", "5.1k") | lcsc("C23186") | at(11.0, 13.0)
+R2 = res("0603", "5.1k") | lcsc("C23186") | at(11.0, 9.0)
+
+# AMS1117-3.3 LDO + 10uF MLCCs (rot 90 deg -> perpendicular to north/south board edges!)
+U1 = ams1117() | at(18.5, 11.5)
+C1 = cap("0805", "10uF") | lcsc("C15850") | at(12.5, 15.8) | rot(90)
+C2 = cap("0805", "10uF") | lcsc("C15850") | at(24.5, 15.5) | rot(90)
+
+# 3V3 Power indicator LED + 1k resistor
+R3 = res("0603", "1k") | lcsc("C21190") | at(24.5, 9.0)
+D1 = led("0603", "green") | at(24.5, 6.0)
+
+# 2x3 power output header on east edge (5V, 3V3, GND pairs)
+J2 = header(3, 2, pitch=2.54)
+  | pins(1="5V", 2="5V", 3="3V3", 4="3V3", 5="GND", 6="GND")
+  | dnp()
+  | edge("east", inset=4.2)
+
+# Power rails sized per IPC-2152 (0.65mm ~2A VBUS, 0.40mm >1A 3V3)
+net("VBUS", [J1.VBUS, U1.VIN, C1.1, J2["5V"]]) | class(width=0.65) | power_source()
+net("3V3",  [U1.VOUT, C2.1, R3.1, J2["3V3"]])  | class(width=0.40) | power_source()
+net("GND",  [J1.GND, J1.SHIELD, R1.2, R2.2, U1.GND, C1.2, C2.2, D1.K, J2.GND])
+net("CC1",  [J1.CC1, R1.1])
+net("CC2",  [J1.CC2, R2.1])
+net("LED_A", [R3.2, D1.A])
+
+# Dual-layer balanced GND pours (prevents 2L reflow warpage!) + via stitching
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+pour("GND", layer="top",    clearance=0.25, thermal=true)
+
+legalize()
+autoroute(ripup=25, via_cost=8)
+stitch_vias("GND", pitch=5.0)
+label("USB-C 3V3 PSU", at=(18.5, 19.6), size=1.0)

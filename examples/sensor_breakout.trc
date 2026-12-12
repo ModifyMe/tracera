@@ -1,0 +1,36 @@
+# Reference Board #1 — I2C QFN-16 Sensor Breakout (25 x 20 mm, 2-Layer)
+board(25, 20, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
+  | corner_radius(1.5)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne"])
+
+# Header (dnp for SMD-only PCBA, feeds 3V3 power_source)
+J1 = header(1, 4, pitch=2.54)
+  | pins(1="3V3", 2="GND", 3="SDA", 4="SCL")
+  | dnp()
+  | edge("south", inset=2.5)
+
+# QFN-16 rotated 90 deg CCW so Pins 1-4 face south directly toward J1
+# 1x1 center thermal via keeps 2x2 corner paste windows solder-wicking-free!
+U1 = qfn(16, pitch=0.5, body=3.0, epad=1.6, unused="nc")
+  | value("I2C_SENSOR")
+  | pins(1="GND", 2="VDD", 3="SDA", 4="SCL", epad="GND")
+  | thermal_vias(grid=(1, 1), drill=0.3, net="GND")
+  | at("center") | rot(90)
+
+# Verified JLCPCB Basic passives placed directly adjacent to their target pins
+C1 = cap("0603", "100nF") | lcsc("C14663") | near(U1.VDD, gap=0.8, side="west")
+R1 = res("0603", "4.7k")  | lcsc("C23162") | near(U1.SDA, gap=1.0, side="east")
+R2 = res("0603", "4.7k")  | lcsc("C23162") | beside(R1, gap=0.8, dir="north")
+
+# Connectivity (J1["3V3"] indexing, U1.GND multi-pad expansion, power_source for ERC)
+net("3V3", [J1["3V3"], U1.VDD, C1.1, R1.1, R2.1]) | class(width=0.35) | power_source()
+net("GND", [J1.GND, U1.GND, C1.2])                # U1.GND -> [U1.1, U1.epad]
+net("SDA", [J1.SDA, U1.SDA, R1.2])
+net("SCL", [J1.SCL, U1.SCL, R2.2])
+
+# Declare bottom GND plane BEFORE routing so router preserves unbroken B.Cu GND
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+
+legalize()
+autoroute(ripup=25, via_cost=8)
+label("I2C SENSOR v1", at=(12.5, 17.8), size=1.0)

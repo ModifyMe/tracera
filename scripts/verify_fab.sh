@@ -1,0 +1,393 @@
+#!/usr/bin/env bash
+# End-to-end fab, determinism, Gerber X2, Excellon, and KiCad 8.0 verification suite
+# for all reference examples/ and exercises/ boards in Tracera.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TRACERA_BIN="${TRACERA_BIN:-$REPO_ROOT/target/release/tracera}"
+EXPORT_KICAD_DIR=""
+USER_BOARDS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --export-kicad-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --export-kicad-dir requires a directory argument" >&2
+        exit 2
+      fi
+      EXPORT_KICAD_DIR="$2"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--export-kicad-dir <dir>] [board.trc ...]"
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: unknown argument: $1" >&2
+      exit 2
+      ;;
+    *)
+      USER_BOARDS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "ERROR: python3 is required for verify_fab.sh" >&2
+  exit 1
+fi
+
+if [[ ! -x "$TRACERA_BIN" ]]; then
+  echo "[verify_fab] Release binary missing at $TRACERA_BIN — building with cargo build --release..."
+  (cd "$REPO_ROOT" && cargo build --release)
+fi
+
+if [[ -n "$EXPORT_KICAD_DIR" ]]; then
+  mkdir -p "$EXPORT_KICAD_DIR"
+fi
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+HAS_KICAD_CLI=0
+if command -v kicad-cli >/dev/null 2>&1; then
+  HAS_KICAD_CLI=1
+fi
+
+HAS_GERBV=0
+if command -v gerbv >/dev/null 2>&1; then
+  HAS_GERBV=1
+fi
+
+echo "[verify_fab] Binary:    $TRACERA_BIN"
+echo "[verify_fab] kicad-cli: $([[ $HAS_KICAD_CLI -eq 1 ]] && echo "enabled ($(kicad-cli --version 2>/dev/null || echo detected))" || echo "not installed (skipped)")"
+echo "[verify_fab] gerbv:     $([[ $HAS_GERBV -eq 1 ]] && echo "enabled" || echo "not installed (skipped)")"
+
+# Collect .trc boards (explicit positional args or all examples/ and exercises/ sorted deterministically).
+BOARDS=()
+if [[ ${#USER_BOARDS[@]} -gt 0 ]]; then
+  for b in "${USER_BOARDS[@]}"; do
+    if [[ "$b" = /* ]]; then
+      BOARDS+=("$b")
+    else
+      BOARDS+=("$REPO_ROOT/$b")
+    fi
+  done
+else
+  while IFS= read -r f; do
+    BOARDS+=("$f")
+  done < <(LC_ALL=C find "$REPO_ROOT/examples" "$REPO_ROOT/exercises" -maxdepth 1 -type f -name '*.trc' | LC_ALL=C sort)
+fi
+
+if [[ ${#BOARDS[@]} -eq 0 ]]; then
+  echo "ERROR: no .trc boards found in examples/ or exercises/" >&2
+  exit 1
+fi
+
+echo "[verify_fab] Verifying ${#BOARDS[@]} board(s)..."
+
+for trc in "${BOARDS[@]}"; do
+  rel="${trc#"$REPO_ROOT"/}"
+  name="$(basename "$trc" .trc)"
+  run1="$TMPDIR/${name}_run1"
+  run2="$TMPDIR/${name}_run2"
+  mkdir -p "$run1" "$run2"
+
+  # Run 1: strict eval + full fab/KiCad/assembly exports
+  set +e
+  out1="$("$TRACERA_BIN" eval --strict \
+    --out "$run1/${name}.zip" \
+    --kicad "$run1/${name}.kicad_pcb" \
+    --bom "$run1/bom.csv" \
+    --cpl "$run1/cpl.csv" \
+    "$trc" 2>&1)"
+  rc1=$?
+  set -e
+
+  if [[ $rc1 -ne 0 ]] || [[ "$out1" != *"OK |"* ]] || [[ "$out1" != *"ERC=0 DRC=0 UNROUTED=0"* ]]; then
+    echo "FAIL [$rel]: strict eval failed (exit=$rc1)" >&2
+    echo "  output: $out1" >&2
+    exit 1
+  fi
+
+  # Run 2: independent second invocation for byte-for-byte determinism check
+  set +e
+  out2="$("$TRACERA_BIN" eval --strict \
+    --out "$run2/${name}.zip" \
+    --kicad "$run2/${name}.kicad_pcb" \
+    --bom "$run2/bom.csv" \
+    --cpl "$run2/cpl.csv" \
+    "$trc" 2>&1)"
+  rc2=$?
+  set -e
+
+  if [[ $rc2 -ne 0 ]] || [[ "$out2" != *"OK |"* ]] || [[ "$out2" != *"ERC=0 DRC=0 UNROUTED=0"* ]]; then
+    echo "FAIL [$rel]: second strict eval run failed (exit=$rc2)" >&2
+    echo "  output: $out2" >&2
+    exit 1
+  fi
+
+  # Embedded Python auditor: determinism, Gerber X2, Excellon, KiCad 8.0 (.kicad_pcb + .kicad_pro)
+  python3 - "$name" "$rel" "$run1" "$run2" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+import zipfile
+
+name, rel, run1, run2 = sys.argv[1:5]
+errors = []
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+# 1. Byte-for-byte determinism across all 5 exported artifacts
+det_files = [
+    f"{name}.zip",
+    f"{name}.kicad_pcb",
+    f"{name}.kicad_pro",
+    "bom.csv",
+    "cpl.csv",
+]
+zip_hash = ""
+for fname in det_files:
+    p1 = os.path.join(run1, fname)
+    p2 = os.path.join(run2, fname)
+    if not os.path.isfile(p1):
+        errors.append(f"missing artifact in run1: {fname}")
+        continue
+    if not os.path.isfile(p2):
+        errors.append(f"missing artifact in run2: {fname}")
+        continue
+    h1 = sha256_file(p1)
+    h2 = sha256_file(p2)
+    if h1 != h2:
+        errors.append(f"non-deterministic {fname}: run1={h1} != run2={h2}")
+    if fname == f"{name}.zip":
+        zip_hash = h1[:12]
+
+# 2. Gerber X2 + Excellon audit inside .zip
+zip_path = os.path.join(run1, f"{name}.zip")
+if os.path.isfile(zip_path):
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+        expected_gerber_exts = (".GTL", ".GBL", ".GTS", ".GBS", ".GTO", ".GBO", ".GTP", ".GBP", ".GKO")
+        for ext in expected_gerber_exts:
+            if not any(n.endswith(ext) for n in names):
+                errors.append(f"zip missing required Gerber layer {ext}")
+        if not any(n.endswith("-PTH.drl") for n in names):
+            errors.append("zip missing required -PTH.drl")
+
+        gerber_files = [n for n in names if not n.endswith(".drl")]
+        drl_files = [n for n in names if n.endswith(".drl")]
+
+        aper_func_seen = False
+        for gname in gerber_files:
+            txt = zf.read(gname).decode("utf-8")
+            lines = [ln.strip() for ln in txt.splitlines()]
+
+            # Mandatory G01* linear interpolation mode & M02* EOF
+            if "G01*" not in lines:
+                errors.append(f"{gname}: missing mandatory G01*")
+            if "M02*" not in lines:
+                errors.append(f"{gname}: missing mandatory M02*")
+
+            # Soldermask negative polarity
+            if gname.endswith(".GTS") or gname.endswith(".GBS"):
+                if "%TF.FilePolarity,Negative*%" not in txt:
+                    errors.append(f"{gname}: missing %TF.FilePolarity,Negative*%")
+
+            # Profile (.GKO) must omit FilePolarity
+            if gname.endswith(".GKO"):
+                if "%TF.FilePolarity" in txt:
+                    errors.append(f"{gname}: forbidden %TF.FilePolarity present on outline/profile layer")
+
+            # %TA.AperFunction presence
+            if "%TA.AperFunction" in txt:
+                aper_func_seen = True
+            if gname.endswith((".GTL", ".GBL", ".GTS", ".GBS", ".GKO")):
+                if "%TA.AperFunction" not in txt:
+                    errors.append(f"{gname}: missing %TA.AperFunction")
+
+            # Audit all %AM...% aperture macro blocks
+            for am_match in re.finditer(r"%AM([^%]+)%", txt, flags=re.S):
+                am_body = am_match.group(1)
+                if "-$" in am_body:
+                    errors.append(f"{gname}: forbidden legacy unary minus '-$' in %AM macro")
+                if re.search(r"\$\d+", am_body):
+                    errors.append(f"{gname}: forbidden legacy '$' macro variable in %AM macro")
+                # Check primitive statements (split by '*')
+                stmts = [s.strip() for s in am_body.split("*") if s.strip()]
+                # stmts[0] is macro name; remaining are primitives
+                for stmt in stmts[1:]:
+                    if stmt.startswith("0 "):
+                        continue  # comment primitive
+                    parts = [p.strip() for p in stmt.split(",")]
+                    if parts and parts[0] == "1":
+                        # Circle primitive 1: 4 params = 5 comma-separated tokens (1,exp,dia,cx,cy)
+                        # 5 params = 6 tokens (rotated Circle Prim 1 — broken in gerbv < 2.12!)
+                        if len(parts) != 5:
+                            errors.append(
+                                f"{gname}: Circle Prim 1 has {len(parts)-1} params (expected 4, never 5-param rotated): {stmt}"
+                            )
+
+        if not aper_func_seen:
+            errors.append("no %TA.AperFunction found in Gerber set")
+
+        # Excellon audit
+        for dname in drl_files:
+            txt = zf.read(dname).decode("utf-8")
+            lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+            if ";FILE_FORMAT=3:3" not in lines:
+                errors.append(f"{dname}: missing ;FILE_FORMAT=3:3")
+            if "M30" not in lines:
+                errors.append(f"{dname}: missing M30")
+
+            # Every G85 slot line must be immediately followed by G05
+            for idx, ln in enumerate(lines):
+                if "G85" in ln:
+                    if idx + 1 >= len(lines) or lines[idx + 1] != "G05":
+                        nxt = lines[idx + 1] if idx + 1 < len(lines) else "<EOF>"
+                        errors.append(f"{dname}: G85 at line {idx+1} not followed by G05 (got {nxt!r})")
+
+            # If -NPTH.drl is present, it must NOT be empty (must define a tool & at least one hit)
+            if dname.endswith("-NPTH.drl"):
+                has_tool = any(re.match(r"^T\d+C", ln) for ln in lines)
+                has_hit = any(re.match(r"^X[-0-9.]+Y[-0-9.]+", ln) for ln in lines)
+                if not (has_tool and has_hit):
+                    errors.append(f"{dname}: empty -NPTH.drl must be omitted when no NPTH drills exist")
+
+# 3. KiCad 8.0 (.kicad_pcb + .kicad_pro) audit
+pcb_path = os.path.join(run1, f"{name}.kicad_pcb")
+pro_path = os.path.join(run1, f"{name}.kicad_pro")
+
+if os.path.isfile(pcb_path):
+    pcb = open(pcb_path, "r", encoding="utf-8").read()
+    if "(version 20240108)" not in pcb:
+        errors.append(".kicad_pcb missing KiCad 8.0 (version 20240108)")
+
+    # String-aware balanced S-expression parentheses check
+    depth = 0
+    in_str = False
+    esc = False
+    for pos, ch in enumerate(pcb):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    errors.append(f".kicad_pcb unbalanced ')' at byte offset {pos}")
+                    break
+    if in_str:
+        errors.append(".kicad_pcb has unclosed string literal")
+    if depth != 0:
+        errors.append(f".kicad_pcb unbalanced parentheses (final depth={depth})")
+
+    if "(island_removal_mode 1)" in pcb:
+        errors.append(".kicad_pcb contains forbidden (island_removal_mode 1)")
+    if "(zone" in pcb and "(island_removal_mode 0)" not in pcb:
+        errors.append(".kicad_pcb has zones but is missing (island_removal_mode 0)")
+    if "(curved_edges" in pcb:
+        errors.append(".kicad_pcb contains forbidden KiCad 8 parse-error token (curved_edges ...)")
+    if "(tenting" in pcb:
+        errors.append(".kicad_pcb contains forbidden KiCad 9 token (tenting ...)")
+    if "F.CrtYd" not in pcb:
+        errors.append(".kicad_pcb missing F.CrtYd courtyard layer")
+
+if os.path.isfile(pro_path):
+    try:
+        pro = json.loads(open(pro_path, "r", encoding="utf-8").read())
+        meta_ver = pro.get("net_settings", {}).get("meta", {}).get("version")
+        if meta_ver != 3:
+            errors.append(f".kicad_pro net_settings.meta.version == {meta_ver!r} (expected 3)")
+    except Exception as exc:
+        errors.append(f".kicad_pro invalid JSON: {exc}")
+
+if errors:
+    print(f"FAIL [{rel}]:", file=sys.stderr)
+    for e in errors:
+        print(f"  - {e}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"  PASS [{rel}] sha256(zip)={zip_hash} | det=OK gerberX2=OK excellon=OK kicad8=OK")
+PY
+
+  # Optional: export verified KiCad files for downstream CI jobs (e.g. kicad/kicad:8.0 container)
+  if [[ -n "$EXPORT_KICAD_DIR" ]]; then
+    cp "$run1/${name}.kicad_pcb" "$EXPORT_KICAD_DIR/${name}.kicad_pcb"
+    cp "$run1/${name}.kicad_pro" "$EXPORT_KICAD_DIR/${name}.kicad_pro"
+  fi
+
+  # Optional external tool 1: kicad-cli DRC with zone refill
+  if [[ $HAS_KICAD_CLI -eq 1 ]]; then
+    drc_rpt="$TMPDIR/${name}.drc.rpt"
+    if ! kicad-cli pcb drc --refill-zones --severity-error --exit-code-violations --output "$drc_rpt" "$run1/${name}.kicad_pcb"; then
+      echo "FAIL [$rel]: kicad-cli pcb drc --refill-zones reported errors:" >&2
+      [[ -f "$drc_rpt" ]] && cat "$drc_rpt" >&2
+      exit 1
+    fi
+    echo "    kicad-cli DRC: PASS"
+  fi
+
+  # Optional external tool 2: gerbv parse & SVG export check
+  if [[ $HAS_GERBV -eq 1 ]]; then
+    gdir="$TMPDIR/gerbv_${name}"
+    mkdir -p "$gdir"
+    python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$run1/${name}.zip" "$gdir"
+    gsvg="$TMPDIR/${name}.gerbv.svg"
+    if ! gerbv --export=svg --output="$gsvg" "$gdir"/* >/dev/null 2>"$TMPDIR/${name}.gerbv.err"; then
+      echo "FAIL [$rel]: gerbv parse check failed:" >&2
+      cat "$TMPDIR/${name}.gerbv.err" >&2
+      exit 1
+    fi
+    if [[ ! -s "$gsvg" ]]; then
+      echo "FAIL [$rel]: gerbv produced empty SVG output" >&2
+      exit 1
+    fi
+    echo "    gerbv parse:   PASS"
+  fi
+done
+
+# 4. Dedicated Excellon probe: verify empty -NPTH.drl is omitted when no NPTH drills exist
+NO_NPTH_TRC="$TMPDIR/no_npth_probe.trc"
+cat > "$NO_NPTH_TRC" <<'TRC'
+board(18, 12) | corner_radius(1.0)
+R1 = res("0603", "10k") | lcsc("C25804") | at(6.0, 6.0)
+R2 = res("0603", "10k") | lcsc("C25804") | at(12.0, 6.0)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+pour("GND", layer="bottom")
+autoroute()
+TRC
+
+"$TRACERA_BIN" eval --strict --out "$TMPDIR/no_npth_probe.zip" "$NO_NPTH_TRC" >/dev/null
+python3 - "$TMPDIR/no_npth_probe.zip" <<'PY'
+import sys, zipfile
+names = zipfile.ZipFile(sys.argv[1], "r").namelist()
+if any(n.endswith("-NPTH.drl") for n in names):
+    print(f"FAIL [no_npth_probe]: empty -NPTH.drl was NOT omitted: {names}", file=sys.stderr)
+    sys.exit(1)
+if not any(n.endswith("-PTH.drl") for n in names):
+    print(f"FAIL [no_npth_probe]: -PTH.drl missing: {names}", file=sys.stderr)
+    sys.exit(1)
+print("  PASS [no_npth_probe] empty -NPTH.drl omitted cleanly when zero NPTH drills exist")
+PY
+
+echo "[verify_fab] ALL ${#BOARDS[@]} boards + no-NPTH probe PASSED 100%."

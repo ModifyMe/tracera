@@ -1,0 +1,775 @@
+//! Exact 4-step pure-integer i_overlay copper pour pipeline (§5.3.4):
+//! 1. P_raw = (Outline - edge_clear - 1um) \ Foreign(pour_clear + 1um) \ ThermalRings
+//! 2. P_clean = dilate(erode(P_raw, r + 1um), r) ∩ P_raw  (zero slivers, zero DRC overshoot)
+//! 3. Unclipped constant-width penetrating thermal spokes (pad -> P_clean, >= min_pour_w/2 penetration)
+//! 4. Dead-island pruning + descending-area deterministic shape sort for %LPD/%LPC Gerber emission.
+
+use std::sync::Arc;
+
+use i_overlay::core::fill_rule::FillRule;
+use i_overlay::core::overlay::{Overlay, ShapeType};
+use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::i_float::int::point::IntPoint;
+use i_overlay::i_shape::int::shape::{IntContour, IntShapes};
+use i_overlay::mesh::int::outline::offset::IntOutlineOffset;
+use i_overlay::mesh::int::style::{IntLineJoin, IntOutlineStyle};
+use i_overlay::mesh::math::MathMode;
+
+use tracera_core::{
+    dist_sq128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
+    point_to_segment_dist_sq, polygon_area_2x, polygon_bbox, segment_to_oriented_roundrect_dist,
+    segment_to_segment_dist_sq, BoardOutline, BoardState, CopperOrigin, CopperPour, CoreError,
+    HoleType, KeepoutLayers, KeepoutShape, Layer, OrientedRoundRect, PlaneIntent, PourShape, Pt,
+    StitchConfig, ThermalSpoke, Via, MAX_STITCH_VIAS, POUR_GUARD_BAND_NM,
+};
+
+/// Scale factor: 1 i_overlay unit = 10 nm (safe i32 range = +/- 10.7 m >> +/- 1 m board limit).
+const POUR_UNIT_NM: i64 = 10;
+
+#[inline]
+fn to_ip(p: Pt) -> IntPoint<i32> {
+    IntPoint::new((p.x / POUR_UNIT_NM) as i32, (p.y / POUR_UNIT_NM) as i32)
+}
+
+#[inline]
+fn from_ip(p: IntPoint<i32>) -> Pt {
+    Pt::new((p.x as i64) * POUR_UNIT_NM, (p.y as i64) * POUR_UNIT_NM)
+}
+
+#[inline]
+fn nm_to_u(nm: i64) -> i32 {
+    ((nm + POUR_UNIT_NM - 1) / POUR_UNIT_NM) as i32
+}
+
+/// Circumscribed 16-gon approximating a circle of radius `r_nm` (guaranteed >= r_nm everywhere!).
+fn circumscribed_circle(center: Pt, r_nm: i64) -> IntContour<i32> {
+    // Circumscribed radius = r / cos(pi / 16) ~= r * 1.0195912
+    let r = ((r_nm as f64) * 1.020).ceil();
+    let n = 16usize;
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let ang = (i as f64) * (2.0 * core::f64::consts::PI / (n as f64));
+        let x = center.x + (r * ang.cos()).round() as i64;
+        let y = center.y + (r * ang.sin()).round() as i64;
+        pts.push(to_ip(Pt::new(x, y)));
+    }
+    pts
+}
+
+/// Circumscribed octagonal/16-gon capsule around segment (a, b) with radius `r_nm`.
+fn circumscribed_capsule(a: Pt, b: Pt, r_nm: i64) -> IntContour<i32> {
+    let dx = (b.x - a.x) as f64;
+    let dy = (b.y - a.y) as f64;
+    let len = dx.hypot(dy);
+    if len < 100.0 {
+        return circumscribed_circle(a, r_nm);
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let r = ((r_nm as f64) * 1.025).ceil();
+    let half_segs = 8usize;
+    let base_ang = uy.atan2(ux);
+    let mut pts = Vec::with_capacity(2 * (half_segs + 1));
+    // Semicircle around `b` from base_ang - pi/2 to base_ang + pi/2
+    for i in 0..=half_segs {
+        let ang = base_ang - core::f64::consts::FRAC_PI_2
+            + (i as f64) * (core::f64::consts::PI / (half_segs as f64));
+        let x = b.x + (r * ang.cos()).round() as i64;
+        let y = b.y + (r * ang.sin()).round() as i64;
+        pts.push(to_ip(Pt::new(x, y)));
+    }
+    // Semicircle around `a` from base_ang + pi/2 to base_ang + 3*pi/2
+    for i in 0..=half_segs {
+        let ang = base_ang + core::f64::consts::FRAC_PI_2
+            + (i as f64) * (core::f64::consts::PI / (half_segs as f64));
+        let x = a.x + (r * ang.cos()).round() as i64;
+        let y = a.y + (r * ang.sin()).round() as i64;
+        pts.push(to_ip(Pt::new(x, y)));
+    }
+    pts
+}
+
+/// Inflated oriented rectangle.
+fn inflated_oriented_rect(rect: &OrientedRoundRect, margin_nm: i64) -> IntContour<i32> {
+    let hw = rect.half_w + margin_nm;
+    let hh = rect.half_h + margin_nm;
+    let corners = [
+        rect.local_to_world(Pt::new(-hw, -hh)),
+        rect.local_to_world(Pt::new(hw, -hh)),
+        rect.local_to_world(Pt::new(hw, hh)),
+        rect.local_to_world(Pt::new(-hw, hh)),
+    ];
+    corners.into_iter().map(to_ip).collect()
+}
+
+fn overlay_diff(subj: &IntShapes<i32>, clip: &[IntContour<i32>]) -> IntShapes<i32> {
+    if subj.is_empty() || clip.is_empty() {
+        return subj.clone();
+    }
+    let mut ov: Overlay<i32> = Overlay::new(subj.len() * 8 + clip.len() * 8);
+    for shape in subj {
+        for contour in shape {
+            ov.add_contour(contour, ShapeType::Subject);
+        }
+    }
+    for c in clip {
+        if c.len() >= 3 {
+            ov.add_contour(c, ShapeType::Clip);
+        }
+    }
+    ov.overlay(OverlayRule::Difference, FillRule::NonZero)
+}
+
+fn overlay_intersect(a: &IntShapes<i32>, b: &IntShapes<i32>) -> IntShapes<i32> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut ov: Overlay<i32> = Overlay::new(a.len() * 8 + b.len() * 8);
+    for shape in a {
+        for contour in shape {
+            ov.add_contour(contour, ShapeType::Subject);
+        }
+    }
+    for shape in b {
+        for contour in shape {
+            ov.add_contour(contour, ShapeType::Clip);
+        }
+    }
+    ov.overlay(OverlayRule::Intersect, FillRule::NonZero)
+}
+
+fn offset_shapes(shapes: &IntShapes<i32>, delta_units: i32) -> IntShapes<i32> {
+    if shapes.is_empty() {
+        return Vec::new();
+    }
+    let mut style = IntOutlineStyle::new(delta_units);
+    style.join = IntLineJoin::Bevel;
+    style.math = MathMode::Integer;
+    shapes.outline(&style).unwrap_or_default()
+}
+
+#[derive(Clone)]
+enum ForeignObstacle {
+    Pad(OrientedRoundRect, i64),
+    Seg(Pt, Pt, i64),
+    Circle(Pt, i64),
+    Poly([Pt; 5], i64),
+}
+
+fn seg_to_poly_dist(a: Pt, b: Pt, poly: &[Pt; 5]) -> i64 {
+    if point_in_polygon(a, poly) || point_in_polygon(b, poly) {
+        return 0;
+    }
+    let mut min_d2 = i128::MAX;
+    for i in 0..5 {
+        let d2 = segment_to_segment_dist_sq(a, b, poly[i], poly[(i + 1) % 5]);
+        if d2 < min_d2 {
+            min_d2 = d2;
+            if min_d2 == 0 {
+                return 0;
+            }
+        }
+    }
+    isqrt128(min_d2)
+}
+
+fn segment_clears_foreign(a: Pt, b: Pt, half_w: i64, obstacles: &[ForeignObstacle]) -> bool {
+    for ob in obstacles {
+        match ob {
+            ForeignObstacle::Pad(rect, clear) => {
+                if segment_to_oriented_roundrect_dist(a, b, rect) < half_w + clear {
+                    return false;
+                }
+            }
+            ForeignObstacle::Seg(sa, sb, rad_plus_clear) => {
+                let d = isqrt128(segment_to_segment_dist_sq(a, b, *sa, *sb));
+                if d < half_w + rad_plus_clear {
+                    return false;
+                }
+            }
+            ForeignObstacle::Circle(c, rad_plus_clear) => {
+                let d = isqrt128(point_to_segment_dist_sq(*c, a, b));
+                if d < half_w + rad_plus_clear {
+                    return false;
+                }
+            }
+            ForeignObstacle::Poly(pts, clear) => {
+                if seg_to_poly_dist(a, b, pts) < half_w + clear {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn segment_clears_outline_and_cutouts(
+    a: Pt,
+    b: Pt,
+    req_nm: i64,
+    outline: &BoardOutline,
+) -> bool {
+    let mid = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+    if !point_in_polygon(a, &outline.outer)
+        || !point_in_polygon(b, &outline.outer)
+        || !point_in_polygon(mid, &outline.outer)
+    {
+        return false;
+    }
+    for cut in &outline.cutouts {
+        if point_in_polygon(a, cut) || point_in_polygon(b, cut) || point_in_polygon(mid, cut) {
+            return false;
+        }
+    }
+    let req2 = (req_nm as i128) * (req_nm as i128);
+    let n_edge = outline.outer.len();
+    for ei in 0..n_edge {
+        if segment_to_segment_dist_sq(a, b, outline.outer[ei], outline.outer[(ei + 1) % n_edge])
+            < req2
+        {
+            return false;
+        }
+    }
+    for cut in &outline.cutouts {
+        let cn = cut.len();
+        if cn < 3 {
+            continue;
+        }
+        for ci in 0..cn {
+            if segment_to_segment_dist_sq(a, b, cut[ci], cut[(ci + 1) % cn]) < req2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn point_in_pour_shape(p: Pt, shape: &PourShape) -> bool {
+    point_in_polygon(p, &shape.outer) && !shape.holes.iter().any(|h| point_in_polygon(p, h))
+}
+
+fn point_in_pour_with_inset(p: Pt, shape: &PourShape, inset_nm: i64) -> bool {
+    if !point_in_pour_shape(p, shape) {
+        return false;
+    }
+    let r2 = (inset_nm as i128) * (inset_nm as i128);
+    let n = shape.outer.len();
+    for i in 0..n {
+        if point_to_segment_dist_sq(p, shape.outer[i], shape.outer[(i + 1) % n]) < r2 {
+            return false;
+        }
+    }
+    for hole in &shape.holes {
+        let hn = hole.len();
+        if hn < 3 {
+            continue;
+        }
+        for i in 0..hn {
+            if point_to_segment_dist_sq(p, hole[i], hole[(i + 1) % hn]) < r2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Materialize all declared `PlaneIntent`s into exact `CopperPour` polygons & thermal spokes.
+/// Also refreshes `state.teardrops` if `state.teardrops_cfg.is_some()` so standalone pour calls stay consistent.
+pub fn materialize_pours(state: &mut BoardState) -> Result<(), CoreError> {
+    if state.teardrops_cfg.is_some() || !state.teardrops.is_empty() {
+        crate::teardrops::materialize_teardrops(state);
+    }
+
+    let Some(outline) = state.outline.as_ref().cloned() else {
+        state.pours_dirty = false;
+        return Ok(());
+    };
+    if state.plane_intents.is_empty() {
+        Arc::make_mut(&mut state.pours).clear();
+        state.pours_dirty = false;
+        return Ok(());
+    }
+
+    let intents = state.plane_intents.as_ref().clone();
+    let mut out_pours = Vec::with_capacity(intents.len());
+    for intent in &intents {
+        let pour = build_single_pour(state, &outline, intent);
+        out_pours.push(pour);
+    }
+    *Arc::make_mut(&mut state.pours) = out_pours;
+    state.pours_dirty = false;
+    Ok(())
+}
+
+fn build_single_pour(
+    state: &BoardState,
+    outline: &BoardOutline,
+    intent: &PlaneIntent,
+) -> CopperPour {
+    let rules = &state.rules;
+    let layer = intent.layer;
+    let pour_clear = intent.clearance_nm.max(rules.min_clearance_nm);
+    let edge_clear = rules.min_copper_to_edge_nm;
+
+    // 1a. Eroded board outline (outer - (edge_clear + 1um)), minus inflated cutouts
+    let outer_c: IntContour<i32> = outline.outer.iter().copied().map(to_ip).collect();
+    let base_shapes: IntShapes<i32> = vec![vec![outer_c]];
+    let mut subject = offset_shapes(&base_shapes, -nm_to_u(edge_clear + POUR_GUARD_BAND_NM));
+    if !outline.cutouts.is_empty() {
+        let cut_shapes: IntShapes<i32> = outline
+            .cutouts
+            .iter()
+            .map(|c| vec![c.iter().copied().map(to_ip).collect()])
+            .collect();
+        let inflated_cuts = offset_shapes(&cut_shapes, nm_to_u(edge_clear + POUR_GUARD_BAND_NM));
+        let cut_contours: Vec<IntContour<i32>> = inflated_cuts.into_iter().flatten().collect();
+        subject = overlay_diff(&subject, &cut_contours);
+    }
+
+    // 1b. Collect foreign obstacle subtraction polygons & exact foreign obstacle list (for spoke checks)
+    let mut clip_contours: Vec<IntContour<i32>> = Vec::new();
+    let mut foreign_obs: Vec<ForeignObstacle> = Vec::new();
+    let mut same_net_thermal_pads: Vec<(OrientedRoundRect, Pt)> = Vec::new();
+    let mut same_net_solid_pts: Vec<Pt> = Vec::new();
+
+    for comp in state.components.values() {
+        for pad in &comp.pads {
+            let pos = comp.pad_world_pos(pad);
+            let pad_net = state.pad_net(&comp.refdes, &pad.id).unwrap_or("");
+            let is_same = !pad_net.is_empty() && pad_net == intent.net;
+
+            // NPTH holes/slots (capsule from shared pad_slot_capsule)
+            if pad.hole_type == HoleType::Npth {
+                if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
+                    let clr = rules.min_npth_to_copper_nm.max(pour_clear) + POUR_GUARD_BAND_NM;
+                    let r = dia / 2 + clr;
+                    clip_contours.push(circumscribed_capsule(p0, p1, r));
+                    foreign_obs.push(ForeignObstacle::Seg(p0, p1, r));
+                }
+                continue;
+            }
+
+            // Foreign PTH drill wall clearance (min_pth_to_copper_nm from drill capsule)
+            if !is_same && pad.hole_type == HoleType::Pth {
+                if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
+                    let clr_dr = rules.min_pth_to_copper_nm.max(pour_clear) + POUR_GUARD_BAND_NM;
+                    let r_dr = dia / 2 + clr_dr;
+                    clip_contours.push(circumscribed_capsule(p0, p1, r_dr));
+                    foreign_obs.push(ForeignObstacle::Seg(p0, p1, r_dr));
+                }
+            }
+
+            if !pad.occupies_layer(layer, comp.side) {
+                continue;
+            }
+            let rect = comp.pad_world_oriented(pad);
+            if is_same {
+                if intent.thermal && pad.thermal_relief {
+                    // Punch thermal gap ring BEFORE morphological opening!
+                    clip_contours.push(inflated_oriented_rect(&rect, pour_clear + POUR_GUARD_BAND_NM));
+                    same_net_thermal_pads.push((rect, pos));
+                } else {
+                    same_net_solid_pts.push(pos);
+                }
+            } else {
+                let clr = pour_clear.max(state.net_clearance(pad_net)) + POUR_GUARD_BAND_NM;
+                clip_contours.push(inflated_oriented_rect(&rect, clr));
+                foreign_obs.push(ForeignObstacle::Pad(rect, clr));
+            }
+        }
+    }
+
+    // Tracks on this layer
+    for trk in state.tracks.iter().filter(|t| t.layer == layer) {
+        if trk.net == intent.net {
+            same_net_solid_pts.push(trk.a);
+            same_net_solid_pts.push(trk.b);
+        } else {
+            let clr = pour_clear.max(state.net_clearance(&trk.net)) + POUR_GUARD_BAND_NM;
+            let rad = trk.width_nm / 2 + clr;
+            clip_contours.push(circumscribed_capsule(trk.a, trk.b, rad));
+            foreign_obs.push(ForeignObstacle::Seg(trk.a, trk.b, rad));
+        }
+    }
+
+    // Vias (ALL vias are solid-connected to same-net pours, NEVER thermal-relieved!)
+    for v in state.all_vias() {
+        if v.net == intent.net {
+            same_net_solid_pts.push(v.pos);
+        } else {
+            let clr_cu = pour_clear.max(state.net_clearance(&v.net)) + POUR_GUARD_BAND_NM;
+            let rad_cu = v.outer_dia_nm / 2 + clr_cu;
+            let rad_dr = v.drill_nm / 2 + rules.min_pth_to_copper_nm + POUR_GUARD_BAND_NM;
+            let rad = rad_cu.max(rad_dr);
+            clip_contours.push(circumscribed_circle(v.pos, rad));
+            foreign_obs.push(ForeignObstacle::Circle(v.pos, rad));
+        }
+    }
+
+    // Foreign teardrops on this layer (exact polygon + 5 edge capsules so no bevel corner clipping)
+    for td in state.teardrops.iter().filter(|t| t.layer == layer) {
+        if td.net == intent.net {
+            same_net_solid_pts.push(td.poly[0]);
+        } else {
+            let clr = pour_clear.max(state.net_clearance(&td.net)) + POUR_GUARD_BAND_NM;
+            clip_contours.push(td.poly.iter().copied().map(to_ip).collect());
+            for i in 0..5 {
+                clip_contours.push(circumscribed_capsule(td.poly[i], td.poly[(i + 1) % 5], clr));
+            }
+            foreign_obs.push(ForeignObstacle::Poly(td.poly, clr));
+        }
+    }
+
+    // Copper keepouts (e.g., NPTH mounting screw heads)
+    for k in state.keepouts.iter() {
+        if !k.block_copper {
+            continue;
+        }
+        let applies = match k.layers {
+            KeepoutLayers::Both => true,
+            KeepoutLayers::Top => layer == Layer::Top,
+            KeepoutLayers::Bottom => layer == Layer::Bottom,
+        };
+        if !applies {
+            continue;
+        }
+        match k.shape {
+            KeepoutShape::Circle { center, radius_nm } => {
+                let r = radius_nm + POUR_GUARD_BAND_NM;
+                clip_contours.push(circumscribed_circle(center, r));
+                foreign_obs.push(ForeignObstacle::Circle(center, r));
+            }
+            KeepoutShape::Rect(r) => {
+                let rr = OrientedRoundRect::new(r.center(), r.width(), r.height(), 0, 0);
+                clip_contours.push(inflated_oriented_rect(&rr, POUR_GUARD_BAND_NM));
+                foreign_obs.push(ForeignObstacle::Pad(rr, POUR_GUARD_BAND_NM));
+            }
+        }
+    }
+
+    // Step 1: P_raw = subject \ clip_contours
+    let p_raw = overlay_diff(&subject, &clip_contours);
+
+    // Step 2: Morphological opening P_clean = dilate(erode(P_raw, r+1um), r) ∩ P_raw
+    let erode_u = nm_to_u(rules.min_pour_width_nm / 2 + POUR_GUARD_BAND_NM);
+    let dilate_u = nm_to_u(rules.min_pour_width_nm / 2);
+    let eroded = offset_shapes(&p_raw, -erode_u);
+    let dilated = offset_shapes(&eroded, dilate_u);
+    let p_clean = overlay_intersect(&dilated, &p_raw);
+
+    // Convert to PourShape list
+    let mut all_shapes: Vec<PourShape> = Vec::with_capacity(p_clean.len());
+    for shape in p_clean {
+        if shape.is_empty() || shape[0].len() < 3 {
+            continue;
+        }
+        let outer: Vec<Pt> = shape[0].iter().copied().map(from_ip).collect();
+        if polygon_area_2x(&outer).abs() < 10_000_000 {
+            continue;
+        }
+        let holes: Vec<Vec<Pt>> = shape[1..]
+            .iter()
+            .filter(|h| h.len() >= 3)
+            .map(|h| h.iter().copied().map(from_ip).collect())
+            .collect();
+        all_shapes.push(PourShape { outer, holes });
+    }
+
+    // Step 3: Unclipped constant-width penetrating thermal spokes along pad-local axes
+    let spoke_w = intent.spoke_width_nm.max(rules.min_pour_width_nm);
+    let pen = rules.min_pour_width_nm / 2 + 50_000;
+    let mut spokes: Vec<ThermalSpoke> = Vec::new();
+    let mut spoke_endpoints: Vec<Pt> = Vec::new();
+
+    for (rect, center) in &same_net_thermal_pads {
+        let mut accepted_for_pad = 0usize;
+        // 4 pad-local orthogonal axes first, then 4 pad-local diagonal (45 deg) axes as fallback
+        let diag_ext = isqrt128(
+            (rect.half_w as i128) * (rect.half_w as i128)
+                + (rect.half_h as i128) * (rect.half_h as i128),
+        );
+        let diag_len = diag_ext + pour_clear + pen;
+        let diag_comp = (diag_len * 7071) / 10_000;
+
+        let local_tips: [Pt; 8] = [
+            Pt::new(rect.half_w + pour_clear + pen, 0),
+            Pt::new(0, rect.half_h + pour_clear + pen),
+            Pt::new(-(rect.half_w + pour_clear + pen), 0),
+            Pt::new(0, -(rect.half_h + pour_clear + pen)),
+            Pt::new(diag_comp, diag_comp),
+            Pt::new(-diag_comp, diag_comp),
+            Pt::new(-diag_comp, -diag_comp),
+            Pt::new(diag_comp, -diag_comp),
+        ];
+
+        for (idx, &local_tip) in local_tips.iter().enumerate() {
+            if idx == 4 && accepted_for_pad >= 2 {
+                break; // Orthogonal spokes already suffice
+            }
+            if accepted_for_pad >= 4 {
+                break;
+            }
+            let tip = rect.local_to_world(local_tip);
+
+            // Full spoke center -> tip must stay clear of outer outline & all cutouts
+            if !segment_clears_outline_and_cutouts(*center, tip, edge_clear + spoke_w / 2, outline)
+            {
+                continue;
+            }
+            // Tip must strictly penetrate P_clean!
+            if !all_shapes.iter().any(|s| point_in_pour_shape(tip, s)) {
+                continue;
+            }
+            // Full segment center -> tip must clear all foreign obstacles (including foreign teardrops & drills!)
+            if !segment_clears_foreign(*center, tip, spoke_w / 2, &foreign_obs) {
+                continue;
+            }
+            spokes.push(ThermalSpoke {
+                layer,
+                a: *center,
+                b: tip,
+                width_nm: spoke_w,
+                net: intent.net.clone(),
+            });
+            spoke_endpoints.push(tip);
+            accepted_for_pad += 1;
+        }
+    }
+
+    // Step 4: Prune dead islands (keep shapes touching >= 1 same-net pad, via, track, or accepted spoke)
+    let mut kept_shapes: Vec<PourShape> = all_shapes
+        .into_iter()
+        .filter(|shape| {
+            same_net_solid_pts.iter().any(|&p| point_in_pour_shape(p, shape))
+                || spoke_endpoints.iter().any(|&p| point_in_pour_shape(p, shape))
+        })
+        .collect();
+
+    // Deterministic descending-area sort for %LPD/%LPC Gerber emission (§6)
+    kept_shapes.sort_by(|a, b| {
+        let aa = polygon_area_2x(&a.outer).abs();
+        let ab = polygon_area_2x(&b.outer).abs();
+        let ba = polygon_bbox(&a.outer);
+        let bb = polygon_bbox(&b.outer);
+        ab.cmp(&aa)
+            .then(ba.min_x.cmp(&bb.min_x))
+            .then(ba.min_y.cmp(&bb.min_y))
+            .then(a.outer.len().cmp(&b.outer.len()))
+    });
+
+    // Drop any spokes whose target shape got pruned
+    spokes.retain(|sp| kept_shapes.iter().any(|s| point_in_pour_shape(sp.b, s)));
+
+    CopperPour {
+        net: intent.net.clone(),
+        layer,
+        clearance_nm: pour_clear,
+        shapes: kept_shapes,
+        spokes,
+    }
+}
+
+/// Insert a deterministic grid of stitching vias connecting dual-layer pours of `cfg.net`.
+pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, CoreError> {
+    let has_top = state
+        .pours
+        .iter()
+        .any(|p| p.net == cfg.net && p.layer == Layer::Top && !p.shapes.is_empty());
+    let has_bot = state
+        .pours
+        .iter()
+        .any(|p| p.net == cfg.net && p.layer == Layer::Bottom && !p.shapes.is_empty());
+    if !(has_top && has_bot) {
+        return Err(CoreError::new(format!(
+            "stitch_vias(\"{}\") requires copper pours on BOTH top and bottom layers",
+            cfg.net
+        )));
+    }
+    let outline = state
+        .outline
+        .as_ref()
+        .ok_or_else(|| CoreError::new("board() required before stitch_vias"))?;
+    let rules = &state.rules;
+    let bb = outline.bbox();
+    let (drill, od) = state.net_via_spec(&cfg.net);
+    let net_clr = state.net_clearance(&cfg.net).max(rules.min_clearance_nm);
+    let base_clr = net_clr.max(rules.min_pth_to_copper_nm) + 100_000;
+    let margin = rules.min_copper_to_edge_nm + od / 2 + 200_000;
+
+    let top_pours: Vec<PourShape> = state
+        .pours
+        .iter()
+        .filter(|p| p.net == cfg.net && p.layer == Layer::Top)
+        .flat_map(|p| p.shapes.iter().cloned())
+        .collect();
+    let bot_pours: Vec<PourShape> = state
+        .pours
+        .iter()
+        .filter(|p| p.net == cfg.net && p.layer == Layer::Bottom)
+        .flat_map(|p| p.shapes.iter().cloned())
+        .collect();
+
+    let existing_vias = state.all_vias();
+    let edge_req = rules.min_copper_to_edge_nm + od / 2 + 50_000;
+    let edge_req2 = (edge_req as i128) * (edge_req as i128);
+    let n_edge = outline.outer.len();
+    let self_via_req = (od + net_clr).max(drill + rules.min_drill_to_drill_same_nm) + 50_000;
+    let self_via_req2 = (self_via_req as i128) * (self_via_req as i128);
+
+    let mut added: Vec<Via> = Vec::new();
+    let mut y = bb.min_y + margin;
+    while y <= bb.max_y - margin && added.len() < MAX_STITCH_VIAS {
+        let mut x = bb.min_x + margin;
+        while x <= bb.max_x - margin && added.len() < MAX_STITCH_VIAS {
+            let pt = Pt::new(x, y);
+
+            // Board outline + cutout containment and edge clearance
+            let clear_outline = point_in_polygon(pt, &outline.outer)
+                && !outline.cutouts.iter().any(|c| point_in_polygon(pt, c))
+                && (0..n_edge).all(|ei| {
+                    let ea = outline.outer[ei];
+                    let eb = outline.outer[(ei + 1) % n_edge];
+                    point_to_segment_dist_sq(pt, ea, eb) >= edge_req2
+                })
+                && outline.cutouts.iter().all(|cut| {
+                    let cn = cut.len();
+                    cn < 3
+                        || (0..cn).all(|ci| {
+                            point_to_segment_dist_sq(pt, cut[ci], cut[(ci + 1) % cn]) >= edge_req2
+                        })
+                });
+
+            // Must sit inside both pours with full od/2 inset!
+            let in_both = clear_outline
+                && top_pours
+                    .iter()
+                    .any(|s| point_in_pour_with_inset(pt, s, od / 2))
+                && bot_pours
+                    .iter()
+                    .any(|s| point_in_pour_with_inset(pt, s, od / 2));
+
+            if in_both {
+                // Keepouts (both block_copper and block_vias!)
+                let clear_keepouts = state.keepouts.iter().all(|k| {
+                    if !k.block_copper && !k.block_vias {
+                        return true;
+                    }
+                    match k.shape {
+                        KeepoutShape::Circle { center, radius_nm } => {
+                            let req = radius_nm + od / 2 + 50_000;
+                            dist_sq128(center, pt) >= (req as i128) * (req as i128)
+                        }
+                        KeepoutShape::Rect(r) => {
+                            let rr = OrientedRoundRect::new(r.center(), r.width(), r.height(), 0, 0);
+                            point_to_oriented_roundrect_dist(pt, &rr) >= od / 2 + 50_000
+                        }
+                    }
+                });
+
+                // Existing vias (copper + drill-to-drill + PTH drill wall)
+                let clear_vias = existing_vias.iter().all(|v| {
+                    let same = v.net == cfg.net;
+                    let req_cu = if same {
+                        v.outer_dia_nm / 2 + od / 2 + 100_000
+                    } else {
+                        v.outer_dia_nm / 2 + od / 2 + base_clr.max(state.net_clearance(&v.net))
+                    };
+                    let req_dr = v.drill_nm / 2
+                        + drill / 2
+                        + if same {
+                            rules.min_drill_to_drill_same_nm
+                        } else {
+                            rules.min_drill_to_drill_diff_nm
+                        }
+                        + 50_000;
+                    let req = req_cu.max(req_dr);
+                    dist_sq128(v.pos, pt) >= (req as i128).pow(2)
+                });
+
+                // Self-clearance against already-added stitch vias
+                let clear_added = added
+                    .iter()
+                    .all(|v| dist_sq128(v.pos, pt) >= self_via_req2);
+
+                // Pads + NPTH/PTH drill capsules
+                let clear_pads = state.components.values().all(|c| {
+                    c.pads.iter().all(|p| {
+                        let pnet = state.pad_net(&c.refdes, &p.id).unwrap_or("");
+                        let same = !pnet.is_empty() && pnet == cfg.net;
+                        if let Some((p0, p1, dia)) = c.pad_slot_capsule(p) {
+                            let is_npth = p.hole_type == HoleType::Npth;
+                            let wall_req = if is_npth {
+                                (dia / 2 + od / 2 + rules.min_npth_to_copper_nm + 50_000).max(
+                                    dia / 2 + drill / 2 + rules.min_drill_to_drill_diff_nm + 50_000,
+                                )
+                            } else if same {
+                                dia / 2 + drill / 2 + rules.min_drill_to_drill_same_nm + 50_000
+                            } else {
+                                (dia / 2 + od / 2 + rules.min_pth_to_copper_nm + 50_000).max(
+                                    dia / 2 + drill / 2 + rules.min_drill_to_drill_diff_nm + 50_000,
+                                )
+                            };
+                            if point_to_segment_dist_sq(pt, p0, p1)
+                                < (wall_req as i128) * (wall_req as i128)
+                            {
+                                return false;
+                            }
+                        }
+                        if !p.has_copper() {
+                            return true;
+                        }
+                        let rect = c.pad_world_oriented(p);
+                        let pad_clr = if pnet.is_empty() {
+                            base_clr
+                        } else {
+                            base_clr.max(state.net_clearance(pnet))
+                        };
+                        point_to_oriented_roundrect_dist(pt, &rect) >= od / 2 + pad_clr
+                    })
+                });
+
+                // Tracks & foreign teardrops
+                let clear_tracks = state.tracks.iter().all(|t| {
+                    let tclr = base_clr.max(state.net_clearance(&t.net));
+                    let req = t.width_nm / 2 + od / 2 + tclr;
+                    point_to_segment_dist_sq(pt, t.a, t.b) >= (req as i128).pow(2)
+                });
+                let clear_teardrops = state.teardrops.iter().all(|td| {
+                    if td.net == cfg.net {
+                        return true;
+                    }
+                    let td_clr = base_clr.max(state.net_clearance(&td.net));
+                    seg_to_poly_dist(pt, pt, &td.poly) >= od / 2 + td_clr
+                });
+
+                if clear_keepouts
+                    && clear_vias
+                    && clear_added
+                    && clear_pads
+                    && clear_tracks
+                    && clear_teardrops
+                {
+                    added.push(Via {
+                        pos: pt,
+                        drill_nm: drill,
+                        outer_dia_nm: od,
+                        net: cfg.net.clone(),
+                        origin: CopperOrigin::Stitch,
+                        tented_top: true,
+                        tented_bottom: true,
+                        locked: false,
+                    });
+                }
+            }
+            x += cfg.pitch_nm;
+        }
+        y += cfg.pitch_nm;
+    }
+
+    let count = added.len();
+    if count > 0 {
+        Arc::make_mut(&mut state.vias).extend(added);
+        state.pours_dirty = true;
+    }
+    Ok(count)
+}

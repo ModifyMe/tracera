@@ -1,0 +1,9 @@
+[package]
+name = "tracera-lang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracera-core.workspace = true
+tracera-fp.workspace = true

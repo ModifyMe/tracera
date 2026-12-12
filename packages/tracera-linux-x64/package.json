@@ -1,0 +1,15 @@
+{
+  "name": "@tracera/linux-x64",
+  "version": "0.1.0",
+  "description": "Precompiled native Tracera PCB engine binary for linux-x64",
+  "license": "MIT OR Apache-2.0",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ]
+}

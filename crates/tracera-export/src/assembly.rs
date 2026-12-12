@@ -1,0 +1,121 @@
+//! JLCPCB-compatible grouped BOM CSV & populated SMD CPL CSV (§6).
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use tracera_core::{fmt_nm_mm, local_to_board, norm_mdeg, BoardState, CoreError, Layer, MountType};
+
+fn csv_escape(s: &str) -> String {
+    let needs_quote = s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r');
+    if !needs_quote {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        if c == '"' {
+            out.push('"');
+        }
+        if c != '\r' && c != '\n' {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Natural refdes sort key (R1 < R2 < R10).
+fn natural_ref_key(s: &str) -> (String, u64, String) {
+    let split = s
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(s.len());
+    let prefix = s[..split].to_string();
+    let num: u64 = s[split..].parse().unwrap_or(0);
+    (prefix, num, s.to_string())
+}
+
+/// Export JLCPCB-compatible grouped BOM CSV (excludes Mech & DNP parts).
+pub fn export_bom_csv(state: &BoardState) -> Result<String, CoreError> {
+    // Group by (Comment, Footprint, LCSC Part #)
+    let mut groups: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    for comp in state.components.values() {
+        if comp.dnp || comp.mount_type == MountType::Mech {
+            continue;
+        }
+        let comment = if comp.value.is_empty() {
+            comp.footprint_name.clone()
+        } else {
+            comp.value.clone()
+        };
+        let lcsc = comp.lcsc.clone().unwrap_or_default();
+        groups
+            .entry((comment, comp.footprint_name.clone(), lcsc))
+            .or_default()
+            .push(comp.refdes.clone());
+    }
+
+    let mut out = String::from("Comment,Designator,Footprint,LCSC Part #,Quantity\n");
+    for ((comment, fp, lcsc), mut refs) in groups {
+        refs.sort_by_key(|r| natural_ref_key(r));
+        let qty = refs.len();
+        let des = refs.join(",");
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{}",
+            csv_escape(&comment),
+            csv_escape(&des),
+            csv_escape(&fp),
+            csv_escape(&lcsc),
+            qty
+        );
+    }
+    Ok(out)
+}
+
+/// Export JLCPCB-compatible Pick-and-Place CPL CSV (populated SMD parts only, Edge.Cuts (0,0) origin).
+pub fn export_cpl_csv(state: &BoardState) -> Result<String, CoreError> {
+    let mut rows: Vec<&tracera_core::Component> = state
+        .components
+        .values()
+        .filter(|c| !c.dnp && c.mount_type == MountType::Smd)
+        .collect();
+    rows.sort_by_key(|c| natural_ref_key(&c.refdes));
+
+    let mut out = String::from("Designator,Mid X,Mid Y,Layer,Rotation\n");
+    for comp in rows {
+        let centroid = local_to_board(
+            comp.cpl_xy_offset_nm,
+            comp.pos,
+            comp.rot_mdeg,
+            comp.is_bottom(),
+        );
+        let layer_str = match comp.side {
+            Layer::Top => "Top",
+            Layer::Bottom => "Bottom",
+        };
+        // Bottom-side JLCPCB rotation mirroring convention:
+        // local_to_board applies X-mirror M_x then R(theta); flipping the PCB L/R (M_x)
+        // for bottom PnP camera yields M_x R(theta) M_x = R(-theta).
+        let raw_rot = if comp.is_bottom() {
+            norm_mdeg(-comp.rot_mdeg + comp.cpl_rot_offset_mdeg)
+        } else {
+            norm_mdeg(comp.rot_mdeg + comp.cpl_rot_offset_mdeg)
+        };
+        let rot_deg = (raw_rot as f64) / 1000.0;
+        let rot_str = if (rot_deg - rot_deg.round()).abs() < 1e-3 {
+            format!("{}", rot_deg.round() as i32)
+        } else {
+            format!("{:.1}", rot_deg)
+        };
+        let _ = writeln!(
+            out,
+            "{},{}mm,{}mm,{},{}",
+            csv_escape(&comp.refdes),
+            fmt_nm_mm(centroid.x, 3),
+            fmt_nm_mm(centroid.y, 3),
+            layer_str,
+            rot_str
+        );
+    }
+    Ok(out)
+}

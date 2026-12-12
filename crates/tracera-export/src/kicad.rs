@@ -1,0 +1,730 @@
+//! KiCad 8 `.kicad_pcb` + `.kicad_pro` exporter (§6).
+//! - (version 20240108), (100, 100) sheet offset + Y-axis inversion (100 + x, 100 + H - y).
+//! - Board-absolute pad rotation: (frot + pad_local_rot) % 360.
+//! - Layer 31 = "B.Cu", (net 0 "") sentinel, deterministic UUIDv5, (drill oval W H) for slots.
+//! - Zone outlines emitted cleanly for `kicad-cli pcb drc --refill-zones` + synced `.kicad_pro`.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use tracera_core::{
+    fmt_nm_mm, norm_mdeg, rotate_pt, BoardState, CoreError, HoleType, KeepoutLayers, KeepoutShape,
+    Layer, MountType, PadShape, Pt, SilkLabel, SilkPrimitive, TeardropConfig, NM_PER_MM,
+};
+
+const SHEET_OFFSET_NM: i64 = 100 * NM_PER_MM; // 100.0 mm
+
+fn kicad_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn fmt_ratio_pct(pct: u16) -> String {
+    let whole = pct / 100;
+    let frac = pct % 100;
+    if frac == 0 {
+        format!("{}", whole)
+    } else if frac.is_multiple_of(10) {
+        format!("{}.{}", whole, frac / 10)
+    } else {
+        format!("{}.{:02}", whole, frac)
+    }
+}
+
+fn fmt_nm_mm_trimmed(nm: i64, decimals: u32) -> String {
+    let s = fmt_nm_mm(nm, decimals);
+    if s.contains('.') {
+        let t = s.trim_end_matches('0').trim_end_matches('.');
+        if t.is_empty() || t == "-" {
+            "0".to_string()
+        } else {
+            t.to_string()
+        }
+    } else {
+        s
+    }
+}
+
+/// Verified KiCad 8.0 (20240108) native `(teardrops ...)` S-expression block.
+/// Uses `(curve_points 0)` — NEVER `(curved_edges ...)`!
+fn fmt_teardrops_kicad8(cfg: TeardropConfig) -> String {
+    format!(
+        " (teardrops (best_length_ratio {}) (max_length {}) (best_width_ratio {}) (max_width 2) (curve_points 0) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes))",
+        fmt_ratio_pct(cfg.length_ratio_pct),
+        fmt_nm_mm_trimmed(cfg.max_len_nm, 3),
+        fmt_ratio_pct(cfg.width_ratio_pct),
+    )
+}
+
+/// Deterministic pseudo-UUIDv5 (FNV-1a 128-bit over fixed Tracera namespace + canonical element key).
+fn det_uuid(key: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0xaf63_bd4c_8601_b7df;
+    for &b in b"tracera-kicad-v1:".iter().chain(key.as_bytes()) {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= (b as u64).rotate_left(3);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    let bytes: [u8; 16] = {
+        let mut arr = [0u8; 16];
+        arr[0..8].copy_from_slice(&h1.to_be_bytes());
+        arr[8..16].copy_from_slice(&h2.to_be_bytes());
+        arr[6] = (arr[6] & 0x0f) | 0x50; // version 5
+        arr[8] = (arr[8] & 0x3f) | 0x80; // RFC 4122 variant
+        arr
+    };
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn fmt_deg_kicad(mdeg: i32) -> String {
+    let m = norm_mdeg(mdeg);
+    if m % 1000 == 0 {
+        format!("{}", m / 1000)
+    } else {
+        format!("{}.{:03}", m / 1000, m % 1000)
+    }
+}
+
+pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
+    let outline = state
+        .outline
+        .as_ref()
+        .ok_or_else(|| CoreError::new("board(...) required before .kicad_pcb export"))?;
+    let board_bb = outline.bbox();
+
+    let to_k = |p: Pt| -> (String, String) {
+        let kx = SHEET_OFFSET_NM + p.x;
+        let ky = SHEET_OFFSET_NM + (board_bb.max_y - p.y);
+        (fmt_nm_mm(kx, 4), fmt_nm_mm(ky, 4))
+    };
+
+    // Resolve hoisted auto-refdes labels (compute locally if direct export call lacks them).
+    let has_non_mech = state
+        .components
+        .values()
+        .any(|c| c.mount_type != MountType::Mech);
+    let has_auto = state.labels.iter().any(|l| l.auto_refdes.is_some());
+    let fallback_labels;
+    let labels: &[SilkLabel] = if has_non_mech && !has_auto {
+        let mut tmp = state.clone();
+        tracera_core::refresh_auto_refdes(&mut tmp);
+        fallback_labels = tmp.labels;
+        &fallback_labels
+    } else {
+        &state.labels
+    };
+    let mut auto_ref_map: BTreeMap<&str, &SilkLabel> = BTreeMap::new();
+    for lbl in labels {
+        if let Some(ref rd) = lbl.auto_refdes {
+            auto_ref_map.insert(rd.as_str(), lbl);
+        }
+    }
+
+    let mut net_ids: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, name) in state.nets.keys().enumerate() {
+        net_ids.insert(name.clone(), idx + 1);
+    }
+
+    let td_clause = state.teardrops_cfg.map(fmt_teardrops_kicad8);
+
+    let mut out = String::with_capacity(16_384);
+    let _ = writeln!(out, "(kicad_pcb");
+    let _ = writeln!(out, "  (version 20240108)");
+    let _ = writeln!(out, "  (generator \"tracera\")");
+    let _ = writeln!(out, "  (generator_version \"0.1.0\")");
+    let _ = writeln!(
+        out,
+        "  (general (thickness {}) (legacy_teardrops no))",
+        fmt_nm_mm(outline.thickness_nm, 2)
+    );
+    let _ = writeln!(out, "  (paper \"A4\")");
+    let _ = writeln!(out, "  (layers");
+    let _ = writeln!(out, "    (0 \"F.Cu\" signal)");
+    let _ = writeln!(out, "    (31 \"B.Cu\" signal)");
+    let _ = writeln!(out, "    (36 \"B.Paste\" user)");
+    let _ = writeln!(out, "    (37 \"F.Paste\" user)");
+    let _ = writeln!(out, "    (38 \"B.SilkS\" user)");
+    let _ = writeln!(out, "    (39 \"F.SilkS\" user)");
+    let _ = writeln!(out, "    (40 \"B.Mask\" user)");
+    let _ = writeln!(out, "    (41 \"F.Mask\" user)");
+    let _ = writeln!(out, "    (44 \"Edge.Cuts\" user)");
+    let _ = writeln!(out, "    (46 \"B.CrtYd\" user)");
+    let _ = writeln!(out, "    (47 \"F.CrtYd\" user)");
+    let _ = writeln!(out, "  )");
+    let _ = writeln!(
+        out,
+        "  (setup (pad_to_mask_clearance {}))",
+        fmt_nm_mm(state.rules.mask_expansion_nm, 4)
+    );
+
+    // Mandatory net-0 empty sentinel
+    let _ = writeln!(out, "  (net 0 \"\")");
+    for (name, &nid) in &net_ids {
+        let _ = writeln!(out, "  (net {} \"{}\")", nid, kicad_escape(name));
+    }
+
+    // Board outline & cutouts on Edge.Cuts
+    let mut emit_edge_poly = |poly: &[Pt], tag: &str| {
+        for i in 0..poly.len() {
+            let (x1, y1) = to_k(poly[i]);
+            let (x2, y2) = to_k(poly[(i + 1) % poly.len()]);
+            let _ = writeln!(
+                out,
+                "  (gr_line (start {} {}) (end {} {}) (stroke (width 0.1) (type default)) (layer \"Edge.Cuts\") (uuid \"{}\"))",
+                x1, y1, x2, y2, det_uuid(&format!("edge:{}:{}", tag, i))
+            );
+        }
+    };
+    emit_edge_poly(&outline.outer, "outer");
+    for (ci, cut) in outline.cutouts.iter().enumerate() {
+        emit_edge_poly(cut, &format!("cut{}", ci));
+    }
+
+    // Footprints (Y-flipped local coords, board-absolute pad rotations, pre-mirrored B.Cu)
+    for comp in state.components.values() {
+        let (fx, fy) = to_k(comp.pos);
+        let frot = norm_mdeg(comp.rot_mdeg);
+        let layer_s = comp.side.kicad_name();
+        let silk_s = if comp.is_bottom() { "B.SilkS" } else { "F.SilkS" };
+        let crtyd_s = if comp.is_bottom() { "B.CrtYd" } else { "F.CrtYd" };
+        let paste_s = if comp.is_bottom() { "B.Paste" } else { "F.Paste" };
+        let _ = writeln!(
+            out,
+            "  (footprint \"tracera:{}\" (layer \"{}\") (uuid \"{}\") (at {} {} {})",
+            kicad_escape(&comp.footprint_name),
+            layer_s,
+            det_uuid(&format!("fp:{}", comp.refdes)),
+            fx,
+            fy,
+            fmt_deg_kicad(frot)
+        );
+        let mirror_j = if comp.is_bottom() { " (justify mirror)" } else { "" };
+        if let Some(lbl) = auto_ref_map.get(comp.refdes.as_str()) {
+            let delta_world = lbl.pos.sub(comp.pos);
+            let p_unrot = rotate_pt(delta_world, -frot);
+            let rx = p_unrot.x;
+            let ry = -p_unrot.y;
+            let _ = writeln!(
+                out,
+                "    (property \"Reference\" \"{}\" (at {} {} {}) (layer \"{}\") (uuid \"{}\") (effects (font (size {} {}) (thickness {})){}))",
+                kicad_escape(&comp.refdes),
+                fmt_nm_mm(rx, 4),
+                fmt_nm_mm(ry, 4),
+                fmt_deg_kicad(lbl.rot_mdeg),
+                silk_s,
+                det_uuid(&format!("fp:{}:ref", comp.refdes)),
+                fmt_nm_mm(lbl.size_nm, 3),
+                fmt_nm_mm(lbl.size_nm, 3),
+                fmt_nm_mm(lbl.stroke_nm, 3),
+                mirror_j
+            );
+        } else {
+            let hide_s = if comp.mount_type == MountType::Mech {
+                " (hide yes)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "    (property \"Reference\" \"{}\" (at 0 -1.5 {}) (layer \"{}\"){} (uuid \"{}\") (effects (font (size 1 1) (thickness 0.15)){}))",
+                kicad_escape(&comp.refdes),
+                fmt_deg_kicad(frot),
+                silk_s,
+                hide_s,
+                det_uuid(&format!("fp:{}:ref", comp.refdes)),
+                mirror_j
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    (property \"Value\" \"{}\" (at 0 1.5 {}) (layer \"{}\") (hide yes) (uuid \"{}\") (effects (font (size 1 1) (thickness 0.15)){}))",
+            kicad_escape(&comp.value),
+            fmt_deg_kicad(frot),
+            silk_s,
+            det_uuid(&format!("fp:{}:val", comp.refdes)),
+            mirror_j
+        );
+
+        // Footprint courtyard rectangle (F.CrtYd / B.CrtYd)
+        if comp.courtyard.width() > 0 && comp.courtyard.height() > 0 {
+            let (cx1, cx2) = if comp.is_bottom() {
+                (-comp.courtyard.max_x, -comp.courtyard.min_x)
+            } else {
+                (comp.courtyard.min_x, comp.courtyard.max_x)
+            };
+            let (cy1, cy2) = (-comp.courtyard.max_y, -comp.courtyard.min_y);
+            let _ = writeln!(
+                out,
+                "    (fp_rect (start {} {}) (end {} {}) (stroke (width 0.05) (type default)) (fill none) (layer \"{}\") (uuid \"{}\"))",
+                fmt_nm_mm(cx1, 4),
+                fmt_nm_mm(cy1, 4),
+                fmt_nm_mm(cx2, 4),
+                fmt_nm_mm(cy2, 4),
+                crtyd_s,
+                det_uuid(&format!("fp:{}:crtyd", comp.refdes))
+            );
+        }
+
+        for (si, sp) in comp.silk.iter().enumerate() {
+            match *sp {
+                SilkPrimitive::Line { a, b, width_nm } => {
+                    let ax = if comp.is_bottom() { -a.x } else { a.x };
+                    let bx = if comp.is_bottom() { -b.x } else { b.x };
+                    let _ = writeln!(
+                        out,
+                        "    (fp_line (start {} {}) (end {} {}) (stroke (width {}) (type default)) (layer \"{}\") (uuid \"{}\"))",
+                        fmt_nm_mm(ax, 4),
+                        fmt_nm_mm(-a.y, 4),
+                        fmt_nm_mm(bx, 4),
+                        fmt_nm_mm(-b.y, 4),
+                        fmt_nm_mm(width_nm, 3),
+                        silk_s,
+                        det_uuid(&format!("fp:{}:silk:{}", comp.refdes, si))
+                    );
+                }
+                SilkPrimitive::Circle {
+                    center,
+                    radius_nm,
+                    width_nm,
+                    filled,
+                } => {
+                    let cx = if comp.is_bottom() { -center.x } else { center.x };
+                    let cy = -center.y;
+                    let ex = cx + radius_nm;
+                    let fill_s = if filled { "solid" } else { "none" };
+                    let sw_nm = if filled { 0 } else { width_nm.max(100_000) };
+                    let _ = writeln!(
+                        out,
+                        "    (fp_circle (center {} {}) (end {} {}) (stroke (width {}) (type default)) (fill {}) (layer \"{}\") (uuid \"{}\"))",
+                        fmt_nm_mm(cx, 4),
+                        fmt_nm_mm(cy, 4),
+                        fmt_nm_mm(ex, 4),
+                        fmt_nm_mm(cy, 4),
+                        fmt_nm_mm(sw_nm, 3),
+                        fill_s,
+                        silk_s,
+                        det_uuid(&format!("fp:{}:silk:{}", comp.refdes, si))
+                    );
+                }
+            }
+        }
+
+        for (pi, pad) in comp.pads.iter().enumerate() {
+            let px = if comp.is_bottom() { -pad.pos.x } else { pad.pos.x };
+            let py = -pad.pos.y; // KiCad local Y-down!
+            // Board-absolute pad rotation (§6)!
+            let prot = comp.pad_world_rot(pad);
+            let ptype = match pad.hole_type {
+                HoleType::None => "smd",
+                HoleType::Pth => "thru_hole",
+                HoleType::Npth => "np_thru_hole",
+            };
+            let shape_s = match pad.shape {
+                PadShape::Rect => "rect",
+                PadShape::RoundedRect { .. } => "roundrect",
+                PadShape::Circle => "circle",
+                PadShape::Obround => "oval",
+            };
+            let custom_paste = pad.hole_type == HoleType::None
+                && !pad.paste_apertures.is_empty()
+                && !(pad.paste_apertures.len() == 1
+                    && pad.paste_apertures[0].center() == Pt::new(0, 0)
+                    && (pad.paste_apertures[0].width() - pad.size.0).abs() <= 2_000
+                    && (pad.paste_apertures[0].height() - pad.size.1).abs() <= 2_000);
+            let layers_s = match pad.hole_type {
+                HoleType::Pth => "\"*.Cu\" \"*.Mask\"".to_string(),
+                HoleType::Npth => "\"*.Cu\" \"*.Mask\"".to_string(),
+                HoleType::None => {
+                    if comp.is_bottom() {
+                        if pad.paste_apertures.is_empty() || custom_paste {
+                            "\"B.Cu\" \"B.Mask\"".to_string()
+                        } else {
+                            "\"B.Cu\" \"B.Paste\" \"B.Mask\"".to_string()
+                        }
+                    } else if pad.paste_apertures.is_empty() || custom_paste {
+                        "\"F.Cu\" \"F.Mask\"".to_string()
+                    } else {
+                        "\"F.Cu\" \"F.Paste\" \"F.Mask\"".to_string()
+                    }
+                }
+            };
+            let mut extra = String::new();
+            if pad.hole_type != HoleType::None {
+                if let Some((sw, sl)) = pad.slot_nm.filter(|&(w, l)| w > 0 && l > 0) {
+                    // Mandatory `oval` keyword for KiCad 8 plated slots!
+                    let _ = write!(
+                        extra,
+                        " (drill oval {} {})",
+                        fmt_nm_mm(sw, 4),
+                        fmt_nm_mm(sl, 4)
+                    );
+                } else if pad.drill_nm > 0 {
+                    let _ = write!(extra, " (drill {})", fmt_nm_mm(pad.drill_nm, 4));
+                }
+            }
+            if let PadShape::RoundedRect { radius_nm } = pad.shape {
+                let min_d = pad.size.0.min(pad.size.1).max(1) as f64;
+                let ratio = ((radius_nm as f64) / min_d).clamp(0.0, 0.5);
+                let _ = write!(extra, " (roundrect_rratio {:.3})", ratio);
+            }
+            if let Some(mexp) = pad.mask_expansion_nm {
+                let _ = write!(extra, " (solder_mask_margin {})", fmt_nm_mm(mexp, 4));
+            }
+            if !pad.thermal_relief && pad.has_copper() {
+                let _ = write!(extra, " (zone_connect 2)");
+            }
+            if let Some(net_name) = state.pad_net(&comp.refdes, &pad.id) {
+                if let Some(&nid) = net_ids.get(net_name) {
+                    let _ = write!(extra, " (net {} \"{}\")", nid, kicad_escape(net_name));
+                }
+            }
+            if pad.hole_type == HoleType::Pth && !pad.thermal_relief && pad.has_copper() {
+                if let Some(ref td) = td_clause {
+                    extra.push_str(td);
+                }
+            }
+            let _ = writeln!(
+                out,
+                "    (pad \"{}\" {} {} (at {} {} {}) (size {} {}){} (layers {}) (uuid \"{}\"))",
+                kicad_escape(&pad.id),
+                ptype,
+                shape_s,
+                fmt_nm_mm(px, 4),
+                fmt_nm_mm(py, 4),
+                fmt_deg_kicad(prot),
+                fmt_nm_mm(pad.size.0, 4),
+                fmt_nm_mm(pad.size.1, 4),
+                extra,
+                layers_s,
+                det_uuid(&format!("fp:{}:pad:{}:{}", comp.refdes, pad.id, pi))
+            );
+            // Segmented paste-only sub-pads (e.g. QFN ePad stencil windows)
+            if custom_paste {
+                for (pai, pa) in pad.paste_apertures.iter().enumerate() {
+                    let local_c = pad.pos.add(rotate_pt(pa.center(), pad.rot_mdeg));
+                    let pax = if comp.is_bottom() { -local_c.x } else { local_c.x };
+                    let pay = -local_c.y;
+                    let _ = writeln!(
+                        out,
+                        "    (pad \"\" smd rect (at {} {} {}) (size {} {}) (layers \"{}\") (uuid \"{}\"))",
+                        fmt_nm_mm(pax, 4),
+                        fmt_nm_mm(pay, 4),
+                        fmt_deg_kicad(prot),
+                        fmt_nm_mm(pa.width(), 4),
+                        fmt_nm_mm(pa.height(), 4),
+                        paste_s,
+                        det_uuid(&format!("fp:{}:pad:{}:{}:paste:{}", comp.refdes, pad.id, pi, pai))
+                    );
+                }
+            }
+        }
+        let _ = writeln!(out, "  )");
+    }
+
+    // Tracks
+    for (ti, trk) in state.tracks.iter().enumerate() {
+        let (x1, y1) = to_k(trk.a);
+        let (x2, y2) = to_k(trk.b);
+        let nid = net_ids.get(&trk.net).copied().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "  (segment (start {} {}) (end {} {}) (width {}) (layer \"{}\") (net {}) (uuid \"{}\"))",
+            x1,
+            y1,
+            x2,
+            y2,
+            fmt_nm_mm(trk.width_nm, 4),
+            trk.layer.kicad_name(),
+            nid,
+            det_uuid(&format!("seg:{}:{}:{}", trk.net, trk.layer.as_str(), ti))
+        );
+    }
+
+    // Vias (+ KiCad 8.0 native teardrops when enabled + valid 20240108 mask circles for untented vias)
+    let td_str = td_clause.as_deref().unwrap_or("");
+    for (vi, v) in state.all_vias().into_iter().enumerate() {
+        let (vx, vy) = to_k(v.pos);
+        let nid = net_ids.get(&v.net).copied().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "  (via (at {} {}) (size {}) (drill {}) (layers \"F.Cu\" \"B.Cu\") (net {}){} (uuid \"{}\"))",
+            vx,
+            vy,
+            fmt_nm_mm(v.outer_dia_nm, 4),
+            fmt_nm_mm(v.drill_nm, 4),
+            nid,
+            td_str,
+            det_uuid(&format!("via:{}:{}", v.net, vi))
+        );
+        let mask_r = v.outer_dia_nm / 2 + state.rules.mask_expansion_nm;
+        let (ex, ey) = to_k(Pt::new(v.pos.x + mask_r, v.pos.y));
+        if !v.tented_top {
+            let _ = writeln!(
+                out,
+                "  (gr_circle (center {} {}) (end {} {}) (stroke (width 0) (type default)) (fill solid) (layer \"F.Mask\") (uuid \"{}\"))",
+                vx,
+                vy,
+                ex,
+                ey,
+                det_uuid(&format!("via:{}:{}:fmask", v.net, vi))
+            );
+        }
+        if !v.tented_bottom {
+            let _ = writeln!(
+                out,
+                "  (gr_circle (center {} {}) (end {} {}) (stroke (width 0) (type default)) (fill solid) (layer \"B.Mask\") (uuid \"{}\"))",
+                vx,
+                vy,
+                ex,
+                ey,
+                det_uuid(&format!("via:{}:{}:bmask", v.net, vi))
+            );
+        }
+    }
+
+    // Copper pour zone outlines (refilled cleanly by `kicad-cli pcb drc --refill-zones` or pressing B)
+    for (zi, intent) in state.plane_intents.iter().enumerate() {
+        let nid = net_ids.get(&intent.net).copied().unwrap_or(0);
+        let clr_s = fmt_nm_mm(intent.clearance_nm, 4);
+        let connect = if intent.thermal {
+            format!(" (connect_pads (clearance {}))", clr_s)
+        } else {
+            format!(" (connect_pads yes (clearance {}))", clr_s)
+        };
+        let _ = writeln!(
+            out,
+            "  (zone (net {}) (net_name \"{}\") (layer \"{}\") (uuid \"{}\") (hatch edge 0.5){} (min_thickness {}) (fill (thermal_gap {}) (thermal_bridge_width {}) (island_removal_mode 0))",
+            nid,
+            kicad_escape(&intent.net),
+            intent.layer.kicad_name(),
+            det_uuid(&format!("zone:{}:{}", intent.net, zi)),
+            connect,
+            fmt_nm_mm(state.rules.min_pour_width_nm, 3),
+            fmt_nm_mm(intent.clearance_nm, 3),
+            fmt_nm_mm(intent.spoke_width_nm, 3)
+        );
+        let _ = write!(out, "    (polygon (pts");
+        for &p in &outline.outer {
+            let (kx, ky) = to_k(p);
+            let _ = write!(out, " (xy {} {})", kx, ky);
+        }
+        let _ = writeln!(out, "))");
+        let _ = writeln!(out, "  )");
+    }
+
+    // Keepout rule areas
+    for (ki, ko) in state.keepouts.iter().enumerate() {
+        let layers_clause = match ko.layers {
+            KeepoutLayers::Top => "(layer \"F.Cu\")",
+            KeepoutLayers::Bottom => "(layer \"B.Cu\")",
+            KeepoutLayers::Both => "(layers \"F.Cu\" \"B.Cu\")",
+        };
+        let cu = if ko.block_copper { "not_allowed" } else { "allowed" };
+        let vi = if ko.block_vias { "not_allowed" } else { "allowed" };
+        let fp = if ko.block_components { "not_allowed" } else { "allowed" };
+        let _ = writeln!(
+            out,
+            "  (zone (net 0) (net_name \"\") {} (uuid \"{}\") (name \"{}\") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks {}) (vias {}) (pads {}) (copperpour {}) (footprints {})) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))",
+            layers_clause,
+            det_uuid(&format!("keepout:{}:{}", ko.label, ki)),
+            kicad_escape(&ko.label),
+            cu,
+            vi,
+            cu,
+            cu,
+            fp
+        );
+        let pts: Vec<Pt> = match ko.shape {
+            KeepoutShape::Rect(r) => vec![
+                Pt::new(r.min_x, r.min_y),
+                Pt::new(r.max_x, r.min_y),
+                Pt::new(r.max_x, r.max_y),
+                Pt::new(r.min_x, r.max_y),
+            ],
+            KeepoutShape::Circle { center, radius_nm } => {
+                let segs = 24usize;
+                (0..segs)
+                    .map(|i| {
+                        let a = (i as f64) * 2.0 * core::f64::consts::PI / (segs as f64);
+                        Pt::new(
+                            center.x + (radius_nm as f64 * a.cos()).round() as i64,
+                            center.y + (radius_nm as f64 * a.sin()).round() as i64,
+                        )
+                    })
+                    .collect()
+            }
+        };
+        let _ = write!(out, "    (polygon (pts");
+        for p in pts {
+            let (kx, ky) = to_k(p);
+            let _ = write!(out, " (xy {} {})", kx, ky);
+        }
+        let _ = writeln!(out, "))");
+        let _ = writeln!(out, "  )");
+    }
+
+    // User silkscreen labels only (auto_refdes already placed on footprint Reference property!)
+    for (li, lbl) in labels.iter().enumerate() {
+        if lbl.auto_refdes.is_some() {
+            continue;
+        }
+        let (lx, ly) = to_k(lbl.pos);
+        let silk_l = if lbl.layer == Layer::Top { "F.SilkS" } else { "B.SilkS" };
+        let mirror = if lbl.layer == Layer::Bottom { " (justify mirror)" } else { "" };
+        let _ = writeln!(
+            out,
+            "  (gr_text \"{}\" (at {} {} {}) (layer \"{}\") (uuid \"{}\") (effects (font (size {} {}) (thickness {})){}))",
+            kicad_escape(&lbl.text),
+            lx,
+            ly,
+            fmt_deg_kicad(lbl.rot_mdeg),
+            silk_l,
+            det_uuid(&format!("lbl:{}", li)),
+            fmt_nm_mm(lbl.size_nm, 3),
+            fmt_nm_mm(lbl.size_nm, 3),
+            fmt_nm_mm(lbl.stroke_nm, 3),
+            mirror
+        );
+    }
+
+    let _ = writeln!(out, ")");
+    Ok(out)
+}
+
+/// Matching `.kicad_pro` (KiCad 8.0 `net_settings` schema v3) syncing Tracera's exact
+/// `DesignRules` clearances and custom net classes for `kicad-cli pcb drc`.
+pub fn export_kicad_pro(state: &BoardState) -> String {
+    let r = &state.rules;
+
+    let mut classes_json = String::new();
+    let _ = write!(
+        classes_json,
+        "      {{\n        \"clearance\": {},\n        \"name\": \"Default\",\n        \"track_width\": {},\n        \"via_diameter\": {},\n        \"via_drill\": {}\n      }}",
+        fmt_nm_mm(r.min_clearance_nm, 4),
+        fmt_nm_mm(r.min_trace_nm, 4),
+        fmt_nm_mm(r.min_via_od_nm, 4),
+        fmt_nm_mm(r.min_via_drill_nm, 4),
+    );
+
+    let mut patterns_json = String::new();
+    let mut pattern_count = 0usize;
+
+    for net in state.nets.values() {
+        let nc = &net.class;
+        if nc.width_nm.is_none()
+            && nc.clearance_nm.is_none()
+            && nc.via_drill_nm.is_none()
+            && nc.via_od_nm.is_none()
+        {
+            continue;
+        }
+        let cname = format!("Tracera_{}", net.name);
+        let clr = nc.clearance_nm.unwrap_or(r.min_clearance_nm);
+        let width = nc.width_nm.unwrap_or(r.min_trace_nm);
+        let via_od = nc.via_od_nm.unwrap_or(r.min_via_od_nm);
+        let via_drill = nc.via_drill_nm.unwrap_or(r.min_via_drill_nm);
+
+        let _ = write!(
+            classes_json,
+            ",\n      {{\n        \"clearance\": {},\n        \"name\": \"{}\",\n        \"track_width\": {},\n        \"via_diameter\": {},\n        \"via_drill\": {}\n      }}",
+            fmt_nm_mm(clr, 4),
+            json_escape(&cname),
+            fmt_nm_mm(width, 4),
+            fmt_nm_mm(via_od, 4),
+            fmt_nm_mm(via_drill, 4),
+        );
+
+        if pattern_count > 0 {
+            patterns_json.push_str(",\n");
+        }
+        let _ = write!(
+            patterns_json,
+            "      {{\n        \"netclass\": \"{}\",\n        \"pattern\": \"{}\"\n      }}",
+            json_escape(&cname),
+            json_escape(&net.name),
+        );
+        pattern_count += 1;
+    }
+
+    let patterns_block = if pattern_count == 0 {
+        "[]".to_string()
+    } else {
+        format!("[\n{}\n    ]", patterns_json)
+    };
+
+    format!(
+        r#"{{
+  "board": {{
+    "design_settings": {{
+      "rules": {{
+        "min_copper_edge_clearance": {},
+        "min_hole_clearance": {},
+        "min_hole_to_hole": {},
+        "min_silk_clearance": {},
+        "min_through_hole_diameter": {},
+        "min_track_width": {},
+        "min_via_annular_width": {},
+        "min_via_diameter": {},
+        "solder_mask_min_width": {}
+      }}
+    }}
+  }},
+  "meta": {{
+    "filename": "board.kicad_pro",
+    "version": 1
+  }},
+  "net_settings": {{
+    "classes": [
+{}
+    ],
+    "meta": {{
+      "version": 3
+    }},
+    "netclass_assignments": {{}},
+    "netclass_patterns": {}
+  }}
+}}
+"#,
+        fmt_nm_mm(r.min_copper_to_edge_nm, 4),
+        fmt_nm_mm(r.min_pth_to_copper_nm, 4),
+        fmt_nm_mm(r.min_drill_to_drill_same_nm, 4),
+        fmt_nm_mm(r.min_silk_to_mask_nm, 4),
+        fmt_nm_mm(r.min_via_drill_nm, 4),
+        fmt_nm_mm(r.min_trace_nm, 4),
+        fmt_nm_mm(r.min_via_annular_nm, 4),
+        fmt_nm_mm(r.min_via_od_nm, 4),
+        fmt_nm_mm(r.min_mask_bridge_nm, 4),
+        classes_json,
+        patterns_block,
+    )
+}

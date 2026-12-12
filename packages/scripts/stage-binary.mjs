@@ -1,0 +1,52 @@
+#!/usr/bin/env bun
+// Stages the compiled Rust release binary into the matching `@tracera/<os>-<arch>` npm package
+// and writes clean platform package.json manifests for zero-install `bunx tracera` / `npx tracera`.
+
+import { chmodSync, copyFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const VERSION = "0.1.0";
+const PLATFORMS = [
+  { os: "linux", cpu: "x64", dir: "tracera-linux-x64", bin: "tracera" },
+  { os: "linux", cpu: "arm64", dir: "tracera-linux-arm64", bin: "tracera" },
+  { os: "darwin", cpu: "arm64", dir: "tracera-darwin-arm64", bin: "tracera" },
+  { os: "darwin", cpu: "x64", dir: "tracera-darwin-x64", bin: "tracera" },
+  { os: "win32", cpu: "x64", dir: "tracera-win32-x64", bin: "tracera.exe" },
+];
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const active = PLATFORMS.find((p) => p.os === process.platform && p.cpu === process.arch);
+
+for (const p of PLATFORMS) {
+  const pkgDir = resolve(root, "packages", p.dir);
+  mkdirSync(resolve(pkgDir, "bin"), { recursive: true });
+  const manifest = {
+    name: `@tracera/${p.os}-${p.cpu}`,
+    version: VERSION,
+    description: `Precompiled native Tracera PCB engine binary for ${p.os}-${p.cpu}`,
+    license: "MIT OR Apache-2.0",
+    os: [p.os],
+    cpu: [p.cpu],
+    files: ["bin/"],
+  };
+  writeFileSync(resolve(pkgDir, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
+}
+
+if (!active) {
+  throw new Error(`Unsupported host platform ${process.platform}-${process.arch}`);
+}
+
+const srcBin = resolve(root, "target", "release", active.bin);
+if (!existsSync(srcBin)) {
+  throw new Error(`Release binary not found at ${srcBin}. Run \`cargo build --release\` first.`);
+}
+
+const dstBin = resolve(root, "packages", active.dir, "bin", active.bin);
+copyFileSync(srcBin, dstBin);
+if (active.os !== "win32") {
+  chmodSync(dstBin, 0o755);
+}
+
+const sizeKb = (statSync(dstBin).size / 1024).toFixed(1);
+console.log(`Staged ${active.bin} (${sizeKb} KB) -> packages/${active.dir}/bin/${active.bin}`);

@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tracera-core",
+    "crates/tracera-fp",
+    "crates/tracera-lang",
+    "crates/tracera-route",
+    "crates/tracera-drc",
+    "crates/tracera-export",
+    "crates/tracera-render",
+    "crates/tracera-mcp",
+    "crates/tracera-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+i_overlay = "9.3"
+pico-args = "0.5"
+
+tracera-core = { path = "crates/tracera-core" }
+tracera-fp = { path = "crates/tracera-fp" }
+tracera-lang = { path = "crates/tracera-lang" }
+tracera-route = { path = "crates/tracera-route" }
+tracera-drc = { path = "crates/tracera-drc" }
+tracera-export = { path = "crates/tracera-export" }
+tracera-render = { path = "crates/tracera-render" }
+tracera-mcp = { path = "crates/tracera-mcp" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[profile.release.package.tracera-route]
+opt-level = 3
+
+[profile.release.package.tracera-drc]
+opt-level = 3
+
+[profile.release.package.tracera-render]
+opt-level = 3

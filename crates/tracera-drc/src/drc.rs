@@ -1,0 +1,3009 @@
+//! Read-only ERC, exact-nm DRC (SpatialHash + i128), and craftsmanship lint (§5.4).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use tracera_core::{
+    cross128, dist_sq128, fmt_nm_mm, isqrt128, label_ink_bbox, local_to_board,
+    oriented_roundrect_dist, point_in_polygon, point_to_oriented_roundrect_dist,
+    point_to_segment_dist_sq, polygon_bbox, segment_to_oriented_roundrect_dist,
+    segment_to_segment_dist_sq, segments_intersect, BoardState, CopperOrigin, DrcViolation,
+    HoleType, KeepoutLayers, KeepoutShape, Layer, MountType, Net, OrientedRoundRect, PadShape,
+    PinType, PourShape, Pt, RectNm, Severity, SilkPrimitive, SpatialHash, VerifyReport,
+    ViolationKind, DEFAULT_CELL_NM, MAX_DRC_COLLECTED,
+};
+
+use crate::connectivity::{compute_airwires, net_electrical_path_length_nm};
+
+#[derive(Clone)]
+struct CopperItem {
+    layer: Layer,
+    net: String,
+    label: String,
+    bbox: RectNm,
+    geom: CopperGeom,
+    is_pad: bool,
+    allow_edge_overhang: bool,
+    clearance_nm: i64,
+    owner_drill_idx: Option<usize>,
+}
+
+#[derive(Clone)]
+enum CopperGeom {
+    Pad(OrientedRoundRect),
+    Segment { a: Pt, b: Pt, half_w: i64 },
+    Circle { center: Pt, r: i64 },
+    Poly([Pt; 5]),
+}
+
+#[derive(Clone)]
+struct DrillItem {
+    p0: Pt,
+    p1: Pt,
+    dia_nm: i64,
+    net: String,
+    label: String,
+    is_npth: bool,
+    comp_ref: Option<String>,
+}
+
+fn point_to_poly_dist_nm(p: Pt, poly: &[Pt]) -> i64 {
+    if point_in_polygon(p, poly) {
+        return 0;
+    }
+    let n = poly.len();
+    let mut min_d2 = i128::MAX;
+    for i in 0..n {
+        let d2 = point_to_segment_dist_sq(p, poly[i], poly[(i + 1) % n]);
+        if d2 < min_d2 {
+            min_d2 = d2;
+            if min_d2 == 0 {
+                return 0;
+            }
+        }
+    }
+    isqrt128(min_d2)
+}
+
+fn seg_to_poly_dist_nm(a: Pt, b: Pt, poly: &[Pt]) -> i64 {
+    if point_in_polygon(a, poly) || point_in_polygon(b, poly) {
+        return 0;
+    }
+    let n = poly.len();
+    let mut min_d2 = i128::MAX;
+    for i in 0..n {
+        let d2 = segment_to_segment_dist_sq(a, b, poly[i], poly[(i + 1) % n]);
+        if d2 < min_d2 {
+            min_d2 = d2;
+            if min_d2 == 0 {
+                return 0;
+            }
+        }
+    }
+    isqrt128(min_d2)
+}
+
+fn pad_to_poly_dist_nm(rect: &OrientedRoundRect, poly: &[Pt]) -> i64 {
+    if point_in_polygon(rect.center, poly) {
+        return 0;
+    }
+    for &v in poly {
+        if point_to_oriented_roundrect_dist(v, rect) == 0 {
+            return 0;
+        }
+    }
+    let n = poly.len();
+    let mut min_d = i64::MAX;
+    for i in 0..n {
+        let d = segment_to_oriented_roundrect_dist(poly[i], poly[(i + 1) % n], rect);
+        if d < min_d {
+            min_d = d;
+            if min_d == 0 {
+                return 0;
+            }
+        }
+    }
+    min_d
+}
+
+fn poly_to_poly_dist_nm(a: &[Pt], b: &[Pt]) -> i64 {
+    if a.is_empty() || b.is_empty() {
+        return i64::MAX;
+    }
+    if point_in_polygon(a[0], b) || point_in_polygon(b[0], a) {
+        return 0;
+    }
+    let mut min_d2 = i128::MAX;
+    for i in 0..a.len() {
+        let a0 = a[i];
+        let a1 = a[(i + 1) % a.len()];
+        for j in 0..b.len() {
+            let b0 = b[j];
+            let b1 = b[(j + 1) % b.len()];
+            let d2 = segment_to_segment_dist_sq(a0, a1, b0, b1);
+            if d2 < min_d2 {
+                min_d2 = d2;
+                if min_d2 == 0 {
+                    return 0;
+                }
+            }
+        }
+    }
+    isqrt128(min_d2)
+}
+
+fn copper_dist_nm(a: &CopperGeom, b: &CopperGeom) -> i64 {
+    match (a, b) {
+        (CopperGeom::Pad(ra), CopperGeom::Pad(rb)) => oriented_roundrect_dist(ra, rb),
+        (CopperGeom::Pad(r), CopperGeom::Segment { a, b, half_w })
+        | (CopperGeom::Segment { a, b, half_w }, CopperGeom::Pad(r)) => {
+            (segment_to_oriented_roundrect_dist(*a, *b, r) - half_w).max(0)
+        }
+        (CopperGeom::Pad(rect), CopperGeom::Circle { center, r })
+        | (CopperGeom::Circle { center, r }, CopperGeom::Pad(rect)) => {
+            (point_to_oriented_roundrect_dist(*center, rect) - r).max(0)
+        }
+        (CopperGeom::Pad(rect), CopperGeom::Poly(pts))
+        | (CopperGeom::Poly(pts), CopperGeom::Pad(rect)) => pad_to_poly_dist_nm(rect, pts),
+        (
+            CopperGeom::Segment {
+                a: a1,
+                b: b1,
+                half_w: hw1,
+            },
+            CopperGeom::Segment {
+                a: a2,
+                b: b2,
+                half_w: hw2,
+            },
+        ) => {
+            let d = isqrt128(segment_to_segment_dist_sq(*a1, *b1, *a2, *b2));
+            (d - hw1 - hw2).max(0)
+        }
+        (CopperGeom::Segment { a, b, half_w }, CopperGeom::Circle { center, r })
+        | (CopperGeom::Circle { center, r }, CopperGeom::Segment { a, b, half_w }) => {
+            let d = isqrt128(point_to_segment_dist_sq(*center, *a, *b));
+            (d - half_w - r).max(0)
+        }
+        (CopperGeom::Segment { a, b, half_w }, CopperGeom::Poly(pts))
+        | (CopperGeom::Poly(pts), CopperGeom::Segment { a, b, half_w }) => {
+            (seg_to_poly_dist_nm(*a, *b, pts) - half_w).max(0)
+        }
+        (
+            CopperGeom::Circle { center: c1, r: r1 },
+            CopperGeom::Circle { center: c2, r: r2 },
+        ) => {
+            let d = isqrt128(dist_sq128(*c1, *c2));
+            (d - r1 - r2).max(0)
+        }
+        (CopperGeom::Circle { center, r }, CopperGeom::Poly(pts))
+        | (CopperGeom::Poly(pts), CopperGeom::Circle { center, r }) => {
+            (point_to_poly_dist_nm(*center, pts) - r).max(0)
+        }
+        (CopperGeom::Poly(pa), CopperGeom::Poly(pb)) => poly_to_poly_dist_nm(pa, pb),
+    }
+}
+
+fn geom_center(g: &CopperGeom) -> Pt {
+    match g {
+        CopperGeom::Pad(r) => r.center,
+        CopperGeom::Segment { a, b, .. } => Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2),
+        CopperGeom::Circle { center, .. } => *center,
+        CopperGeom::Poly(pts) => {
+            let sx: i128 = pts.iter().map(|p| p.x as i128).sum();
+            let sy: i128 = pts.iter().map(|p| p.y as i128).sum();
+            Pt::new((sx / 5) as i64, (sy / 5) as i64)
+        }
+    }
+}
+
+fn point_in_pour(p: Pt, shape: &PourShape) -> bool {
+    point_in_polygon(p, &shape.outer) && !shape.holes.iter().any(|h| point_in_polygon(p, h))
+}
+
+fn geom_to_pour_dist_nm(geom: &CopperGeom, shape: &PourShape) -> i64 {
+    // Check containment of sample points (center, endpoints, corners, vertices)
+    match geom {
+        CopperGeom::Pad(r) => {
+            if point_in_pour(r.center, shape) {
+                return 0;
+            }
+            for c in r.corners() {
+                if point_in_pour(c, shape) {
+                    return 0;
+                }
+            }
+        }
+        CopperGeom::Segment { a, b, .. } => {
+            let mid = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+            if point_in_pour(*a, shape) || point_in_pour(*b, shape) || point_in_pour(mid, shape) {
+                return 0;
+            }
+        }
+        CopperGeom::Circle { center, .. } => {
+            if point_in_pour(*center, shape) {
+                return 0;
+            }
+        }
+        CopperGeom::Poly(pts) => {
+            if point_in_pour(geom_center(geom), shape)
+                || pts.iter().any(|&p| point_in_pour(p, shape))
+            {
+                return 0;
+            }
+        }
+    }
+
+    // Check exact distance to all outer and hole boundary edges
+    let mut min_d = i64::MAX;
+    let check_ring = |ring: &[Pt], min_d: &mut i64| {
+        let n = ring.len();
+        if n < 3 {
+            return;
+        }
+        for i in 0..n {
+            let seg = CopperGeom::Segment {
+                a: ring[i],
+                b: ring[(i + 1) % n],
+                half_w: 0,
+            };
+            let d = copper_dist_nm(geom, &seg);
+            if d < *min_d {
+                *min_d = d;
+                if *min_d == 0 {
+                    return;
+                }
+            }
+        }
+    };
+    check_ring(&shape.outer, &mut min_d);
+    if min_d > 0 {
+        for hole in &shape.holes {
+            check_ring(hole, &mut min_d);
+            if min_d == 0 {
+                break;
+            }
+        }
+    }
+    min_d
+}
+
+fn pour_shapes_dist_nm(a: &PourShape, b: &PourShape) -> i64 {
+    if a.outer.iter().any(|&p| point_in_pour(p, b))
+        || b.outer.iter().any(|&p| point_in_pour(p, a))
+    {
+        return 0;
+    }
+    let mut rings_a: Vec<&[Pt]> = Vec::with_capacity(1 + a.holes.len());
+    rings_a.push(&a.outer);
+    for h in &a.holes {
+        rings_a.push(h);
+    }
+    let mut rings_b: Vec<&[Pt]> = Vec::with_capacity(1 + b.holes.len());
+    rings_b.push(&b.outer);
+    for h in &b.holes {
+        rings_b.push(h);
+    }
+    let mut min_d2 = i128::MAX;
+    for ra in &rings_a {
+        let na = ra.len();
+        if na < 3 {
+            continue;
+        }
+        for i in 0..na {
+            let a0 = ra[i];
+            let a1 = ra[(i + 1) % na];
+            for rb in &rings_b {
+                let nb = rb.len();
+                if nb < 3 {
+                    continue;
+                }
+                for j in 0..nb {
+                    let b0 = rb[j];
+                    let b1 = rb[(j + 1) % nb];
+                    let d2 = segment_to_segment_dist_sq(a0, a1, b0, b1);
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                        if min_d2 == 0 {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    isqrt128(min_d2)
+}
+
+fn keepout_to_geom_dist_nm(shape: &KeepoutShape, geom: &CopperGeom) -> i64 {
+    match shape {
+        KeepoutShape::Circle { center, radius_nm } => copper_dist_nm(
+            &CopperGeom::Circle {
+                center: *center,
+                r: *radius_nm,
+            },
+            geom,
+        ),
+        KeepoutShape::Rect(r) => {
+            let rr = OrientedRoundRect::new(r.center(), r.width(), r.height(), 0, 0);
+            copper_dist_nm(&CopperGeom::Pad(rr), geom)
+        }
+    }
+}
+
+fn keepout_applies_to_layer(layers: KeepoutLayers, layer: Layer) -> bool {
+    match layers {
+        KeepoutLayers::Both => true,
+        KeepoutLayers::Top => layer == Layer::Top,
+        KeepoutLayers::Bottom => layer == Layer::Bottom,
+    }
+}
+
+pub fn verify_board(state: &BoardState) -> VerifyReport {
+    let mut rep = VerifyReport::default();
+    if state.outline.is_none() {
+        return rep;
+    }
+
+    run_erc(state, &mut rep);
+    rep.airwires = compute_airwires(state);
+    run_drc(state, &mut rep);
+    run_lint(state, &mut rep);
+
+    // Deterministic sort & cap at MAX_DRC_COLLECTED
+    let sort_key = |v: &DrcViolation| {
+        (
+            v.severity,
+            v.kind,
+            v.layer,
+            v.pos.map(|p| (p.x, p.y)),
+            v.message.clone(),
+        )
+    };
+    rep.erc_errors.sort_by_key(sort_key);
+    rep.drc_errors.sort_by_key(sort_key);
+    rep.lint_warnings.sort_by_key(sort_key);
+    rep.drc_errors.truncate(MAX_DRC_COLLECTED);
+    rep
+}
+
+fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
+    // 1. Check pad belonging to multiple distinct nets (hard short!), power conflicts, Out-vs-Out, NC wired
+    let mut pad_to_net: BTreeMap<(String, String), String> = BTreeMap::new();
+    for net in state.nets.values() {
+        let is_gnd = BoardState::is_ground_net_name(&net.name);
+        if net.pads.len() == 1 {
+            let pr = &net.pads[0];
+            let pos = state.resolve_pad(pr).map(|(_, _, p)| p);
+            rep.erc_errors.push(DrcViolation {
+                severity: Severity::Error,
+                kind: ViolationKind::ErcSinglePinNet,
+                layer: None,
+                pos,
+                message: format!("net '{}' has only 1 pad ({}.{})", net.name, pr.refdes, pr.pad_id),
+                hint: Some("connect a second pad or remove the dangling net".into()),
+            });
+        }
+        let mut pwr_out_comps: BTreeSet<String> = BTreeSet::new();
+        let mut out_pins: BTreeSet<String> = BTreeSet::new();
+        let mut has_pwr_in = false;
+        for pr in &net.pads {
+            let key = (pr.refdes.clone(), pr.pad_id.clone());
+            if let Some(prev_net) = pad_to_net.get(&key) {
+                if prev_net != &net.name {
+                    let pos = state.resolve_pad(pr).map(|(_, _, p)| p);
+                    rep.erc_errors.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::ErcShort,
+                        layer: None,
+                        pos,
+                        message: format!(
+                            "pad {}.{} assigned to both '{}' and '{}'",
+                            pr.refdes, pr.pad_id, prev_net, net.name
+                        ),
+                        hint: Some("remove the duplicate pad from one net".into()),
+                    });
+                }
+            } else {
+                pad_to_net.insert(key, net.name.clone());
+            }
+            if let Some((comp, pad, pos)) = state.resolve_pad(pr) {
+                if pad.pin_type == PinType::Nc || comp.nc_pads.contains(&pad.id) {
+                    rep.erc_errors.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::ErcShort,
+                        layer: Some(comp.side),
+                        pos: Some(pos),
+                        message: format!(
+                            "NC pin {}.{} is wired to net '{}'",
+                            pr.refdes, pr.pad_id, net.name
+                        ),
+                        hint: Some(
+                            "disconnect the NC pin from the net or remove it from `nc([...])`"
+                                .into(),
+                        ),
+                    });
+                }
+                match pad.pin_type {
+                    PinType::PwrOut => {
+                        pwr_out_comps.insert(pr.refdes.clone());
+                    }
+                    PinType::Out => {
+                        out_pins.insert(format!("{}.{}", pr.refdes, pr.pad_id));
+                    }
+                    PinType::PwrIn => {
+                        has_pwr_in = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if pwr_out_comps.len() > 1 && !is_gnd {
+            rep.erc_errors.push(DrcViolation {
+                severity: Severity::Error,
+                kind: ViolationKind::ErcPowerConflict,
+                layer: None,
+                pos: None,
+                message: format!(
+                    "net '{}' shorts multiple power outputs: {:?}",
+                    net.name, pwr_out_comps
+                ),
+                hint: None,
+            });
+        }
+        if out_pins.len() > 1 && !is_gnd {
+            rep.erc_errors.push(DrcViolation {
+                severity: Severity::Error,
+                kind: ViolationKind::ErcPowerConflict,
+                layer: None,
+                pos: None,
+                message: format!(
+                    "net '{}' shorts multiple output pins: {:?}",
+                    net.name, out_pins
+                ),
+                hint: Some("avoid tying two logic Out pins onto the same net".into()),
+            });
+        }
+        if has_pwr_in && pwr_out_comps.is_empty() && !net.power_source && !is_gnd {
+            rep.erc_errors.push(DrcViolation {
+                severity: Severity::Error,
+                kind: ViolationKind::ErcMissingPowerSource,
+                layer: None,
+                pos: None,
+                message: format!("power net '{}' has pwr_in pins but no power_source()", net.name),
+                hint: Some(format!("add `| power_source()` on net(\"{}\", ...)", net.name)),
+            });
+        }
+    }
+
+    // 2. Unconnected non-NC copper pads
+    for comp in state.components.values() {
+        for pad in &comp.pads {
+            if !pad.has_copper() || pad.pin_type == PinType::Nc || comp.nc_pads.contains(&pad.id) {
+                continue;
+            }
+            let key = (comp.refdes.clone(), pad.id.clone());
+            if !pad_to_net.contains_key(&key) {
+                rep.erc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::ErcUnconnectedPin,
+                    layer: Some(comp.side),
+                    pos: Some(comp.pad_world_pos(pad)),
+                    message: format!("unconnected pin {}.{}", comp.refdes, pad.id),
+                    hint: Some(format!(
+                        "connect {}.{} to a net or mark it with `| nc([\"{}\"])`",
+                        comp.refdes, pad.id, pad.id
+                    )),
+                });
+            }
+        }
+    }
+}
+
+fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
+    let outline = state.outline.as_ref().unwrap();
+    let rules = &state.rules;
+    let board_bb = outline.bbox();
+
+    let mut items: Vec<CopperItem> = Vec::new();
+    let mut drills: Vec<DrillItem> = Vec::new();
+
+    // 1. Collect pads & drills (using shared pad_slot_capsule)
+    for comp in state.components.values() {
+        for pad in &comp.pads {
+            let pos = comp.pad_world_pos(pad);
+            let net = state
+                .pad_net(&comp.refdes, &pad.id)
+                .unwrap_or("")
+                .to_string();
+            let label = format!("{}.{}", comp.refdes, pad.id);
+            let clr = if net.is_empty() {
+                rules.min_clearance_nm
+            } else {
+                state.net_clearance(&net)
+            };
+
+            let mut drill_idx = None;
+            if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
+                if let Some((sx, sy)) = pad.slot_nm {
+                    let minor = sx.min(sy);
+                    if minor < rules.min_slot_width_nm {
+                        rep.drc_errors.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::DrcDrillSize,
+                            layer: None,
+                            pos: Some(pos),
+                            message: format!(
+                                "slot width {}mm on {} < min {}mm",
+                                fmt_nm_mm(minor, 3),
+                                label,
+                                fmt_nm_mm(rules.min_slot_width_nm, 3)
+                            ),
+                            hint: None,
+                        });
+                    }
+                    if pad.hole_type == HoleType::Pth {
+                        // Longitudinal + transverse slot annular ring
+                        let ann_x = (pad.size.0 - sx) / 2;
+                        let ann_y = (pad.size.1 - sy) / 2;
+                        let annular = ann_x.min(ann_y);
+                        if annular < rules.min_tht_annular_nm {
+                            rep.drc_errors.push(DrcViolation {
+                                severity: Severity::Error,
+                                kind: ViolationKind::DrcAnnularRing,
+                                layer: None,
+                                pos: Some(pos),
+                                message: format!(
+                                    "slot annular ring {}mm on {} < min {}mm",
+                                    fmt_nm_mm(annular, 3),
+                                    label,
+                                    fmt_nm_mm(rules.min_tht_annular_nm, 3)
+                                ),
+                                hint: None,
+                            });
+                        }
+                    }
+                } else if pad.hole_type == HoleType::Pth {
+                    let annular = (pad.size.0.min(pad.size.1) - pad.drill_nm) / 2;
+                    if annular < rules.min_tht_annular_nm {
+                        rep.drc_errors.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::DrcAnnularRing,
+                            layer: None,
+                            pos: Some(pos),
+                            message: format!(
+                                "THT annular ring {}mm on {} < min {}mm",
+                                fmt_nm_mm(annular, 3),
+                                label,
+                                fmt_nm_mm(rules.min_tht_annular_nm, 3)
+                            ),
+                            hint: None,
+                        });
+                    }
+                }
+                drill_idx = Some(drills.len());
+                drills.push(DrillItem {
+                    p0,
+                    p1,
+                    dia_nm: dia,
+                    net: net.clone(),
+                    label: label.clone(),
+                    is_npth: pad.hole_type == HoleType::Npth,
+                    comp_ref: Some(comp.refdes.clone()),
+                });
+            }
+
+            if pad.has_copper() {
+                let rect = comp.pad_world_oriented(pad);
+                let bbox = rect.bbox();
+                for layer in [Layer::Top, Layer::Bottom] {
+                    if pad.occupies_layer(layer, comp.side) {
+                        items.push(CopperItem {
+                            layer,
+                            net: net.clone(),
+                            label: label.clone(),
+                            bbox,
+                            geom: CopperGeom::Pad(rect),
+                            is_pad: true,
+                            allow_edge_overhang: comp.allow_edge_overhang,
+                            clearance_nm: clr,
+                            owner_drill_idx: drill_idx,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Collect tracks & check min width
+    for (ti, trk) in state.tracks.iter().enumerate() {
+        if trk.width_nm < rules.min_trace_nm {
+            rep.drc_errors.push(DrcViolation {
+                severity: Severity::Error,
+                kind: ViolationKind::DrcTraceWidth,
+                layer: Some(trk.layer),
+                pos: Some(Pt::new((trk.a.x + trk.b.x) / 2, (trk.a.y + trk.b.y) / 2)),
+                message: format!(
+                    "track width {}mm on '{}' < min {}mm",
+                    fmt_nm_mm(trk.width_nm, 3),
+                    trk.net,
+                    fmt_nm_mm(rules.min_trace_nm, 3)
+                ),
+                hint: None,
+            });
+        }
+        let hw = trk.width_nm / 2;
+        let bbox = RectNm::new(
+            trk.a.x.min(trk.b.x) - hw,
+            trk.a.y.min(trk.b.y) - hw,
+            trk.a.x.max(trk.b.x) + hw,
+            trk.a.y.max(trk.b.y) + hw,
+        );
+        items.push(CopperItem {
+            layer: trk.layer,
+            net: trk.net.clone(),
+            label: format!("trk#{}({})", ti, trk.net),
+            bbox,
+            geom: CopperGeom::Segment {
+                a: trk.a,
+                b: trk.b,
+                half_w: hw,
+            },
+            is_pad: false,
+            allow_edge_overhang: false,
+            clearance_nm: state.net_clearance(&trk.net),
+            owner_drill_idx: None,
+        });
+    }
+
+    // 3. Collect vias & check drill/annular
+    let all_vias = state.all_vias();
+    for (vi, v) in all_vias.iter().enumerate() {
+        if v.drill_nm < rules.min_via_drill_nm {
+            rep.drc_errors.push(DrcViolation {
+                severity: Severity::Error,
+                kind: ViolationKind::DrcDrillSize,
+                layer: None,
+                pos: Some(v.pos),
+                message: format!(
+                    "via drill {}mm < min {}mm",
+                    fmt_nm_mm(v.drill_nm, 3),
+                    fmt_nm_mm(rules.min_via_drill_nm, 3)
+                ),
+                hint: None,
+            });
+        }
+        let annular = (v.outer_dia_nm - v.drill_nm) / 2;
+        if annular < rules.min_via_annular_nm || v.outer_dia_nm < rules.min_via_od_nm {
+            rep.drc_errors.push(DrcViolation {
+                severity: Severity::Error,
+                kind: ViolationKind::DrcAnnularRing,
+                layer: None,
+                pos: Some(v.pos),
+                message: format!(
+                    "via OD/annular {}mm/{}mm < min {}mm/{}mm",
+                    fmt_nm_mm(v.outer_dia_nm, 3),
+                    fmt_nm_mm(annular, 3),
+                    fmt_nm_mm(rules.min_via_od_nm, 3),
+                    fmt_nm_mm(rules.min_via_annular_nm, 3)
+                ),
+                hint: None,
+            });
+        }
+        let drill_idx = drills.len();
+        drills.push(DrillItem {
+            p0: v.pos,
+            p1: v.pos,
+            dia_nm: v.drill_nm,
+            net: v.net.clone(),
+            label: format!("via#{}", vi),
+            is_npth: false,
+            comp_ref: None,
+        });
+        let r = v.outer_dia_nm / 2;
+        let bbox = RectNm::new(v.pos.x - r, v.pos.y - r, v.pos.x + r, v.pos.y + r);
+        let clr = state.net_clearance(&v.net);
+        for layer in [Layer::Top, Layer::Bottom] {
+            items.push(CopperItem {
+                layer,
+                net: v.net.clone(),
+                label: format!("via#{}({})", vi, v.net),
+                bbox,
+                geom: CopperGeom::Circle { center: v.pos, r },
+                is_pad: false,
+                allow_edge_overhang: false,
+                clearance_nm: clr,
+                owner_drill_idx: Some(drill_idx),
+            });
+        }
+    }
+
+    // 3b. Collect pour thermal spokes & materialized teardrops into `items`
+    for (pi, pour) in state.pours.iter().enumerate() {
+        for (si, sp) in pour.spokes.iter().enumerate() {
+            let hw = sp.width_nm / 2;
+            let bbox = RectNm::new(
+                sp.a.x.min(sp.b.x) - hw,
+                sp.a.y.min(sp.b.y) - hw,
+                sp.a.x.max(sp.b.x) + hw,
+                sp.a.y.max(sp.b.y) + hw,
+            );
+            items.push(CopperItem {
+                layer: sp.layer,
+                net: sp.net.clone(),
+                label: format!("spoke#{}.{}({})", pi, si, sp.net),
+                bbox,
+                geom: CopperGeom::Segment {
+                    a: sp.a,
+                    b: sp.b,
+                    half_w: hw,
+                },
+                is_pad: false,
+                allow_edge_overhang: false,
+                clearance_nm: state.net_clearance(&sp.net),
+                owner_drill_idx: None,
+            });
+        }
+    }
+    for (ti, td) in state.teardrops.iter().enumerate() {
+        let bbox = polygon_bbox(&td.poly);
+        items.push(CopperItem {
+            layer: td.layer,
+            net: td.net.clone(),
+            label: format!("teardrop#{}({})", ti, td.net),
+            bbox,
+            geom: CopperGeom::Poly(td.poly),
+            is_pad: false,
+            allow_edge_overhang: false,
+            clearance_nm: state.net_clearance(&td.net),
+            owner_drill_idx: None,
+        });
+    }
+
+    // 4. Pairwise foreign-net copper clearance via deterministic SpatialHash
+    let max_clr = items
+        .iter()
+        .map(|i| i.clearance_nm)
+        .max()
+        .unwrap_or(rules.min_clearance_nm)
+        .max(rules.min_clearance_nm);
+
+    let mut grid = SpatialHash::new(board_bb, DEFAULT_CELL_NM);
+    for (idx, it) in items.iter().enumerate() {
+        grid.insert(idx as u32, it.bbox);
+    }
+    let mut candidates = Vec::new();
+    let mut epochs = Vec::new();
+    let mut ep = 0u32;
+
+    for i in 0..items.len() {
+        let a = &items[i];
+        // Asymmetric HV clearance fix: expand by max(a.clearance_nm, max_clr) so j > i HV nets are NEVER missed!
+        let search = a.bbox.expand(a.clearance_nm.max(max_clr) + 100_000);
+        grid.query(search, &mut candidates, &mut epochs, &mut ep);
+        for &j_u32 in &candidates {
+            let j = j_u32 as usize;
+            if j <= i {
+                continue;
+            }
+            let b = &items[j];
+            if a.layer != b.layer {
+                continue;
+            }
+            if !a.net.is_empty() && a.net == b.net {
+                continue;
+            }
+            let req = a
+                .clearance_nm
+                .max(b.clearance_nm)
+                .max(rules.min_clearance_nm);
+            // Same-footprint pad-to-pad: ONLY skip when req <= rules.min_clearance_nm!
+            // When req > rules.min_clearance_nm (e.g. HV net class on adjacent IC pins), enforce DRC!
+            let mut same_fp_hv = false;
+            if a.is_pad && b.is_pad {
+                let ca = a.label.split('.').next().unwrap_or("");
+                let cb = b.label.split('.').next().unwrap_or("");
+                if ca == cb {
+                    if req <= rules.min_clearance_nm {
+                        continue;
+                    }
+                    same_fp_hv = true;
+                }
+            }
+            if !a.bbox.expand(req).intersects(&b.bbox) {
+                continue;
+            }
+            let d = copper_dist_nm(&a.geom, &b.geom);
+            if d < req {
+                let p1 = geom_center(&a.geom);
+                let p2 = geom_center(&b.geom);
+                let mid = Pt::new((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcClearance,
+                    layer: Some(a.layer),
+                    pos: Some(mid),
+                    message: format!(
+                        "clearance {}mm < {}mm between {} and {}",
+                        fmt_nm_mm(d, 3),
+                        fmt_nm_mm(req, 3),
+                        a.label,
+                        b.label
+                    ),
+                    hint: if same_fp_hv {
+                        Some(
+                            "HV net class exceeds same-footprint pad spacing; use a wider-pitch package or separate HV pins with NC pins / routed slot"
+                                .into(),
+                        )
+                    } else {
+                        None
+                    },
+                });
+                if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
+                    return;
+                }
+            }
+        }
+    }
+
+    // 5. Copper-to-board-edge, cutouts & out-of-board copper checks
+    let n_edge = outline.outer.len();
+    let is_simple_rect = outline.cutouts.is_empty()
+        && outline.corner_radius_nm == 0
+        && n_edge == 4
+        && outline.outer.iter().all(|p| {
+            (p.x == board_bb.min_x || p.x == board_bb.max_x)
+                && (p.y == board_bb.min_y || p.y == board_bb.max_y)
+        });
+    if n_edge >= 3 {
+        for it in &items {
+            if it.allow_edge_overhang {
+                continue;
+            }
+            let req = rules.min_copper_to_edge_nm;
+            if is_simple_rect
+                && it.bbox.min_x >= board_bb.min_x + req
+                && it.bbox.max_x <= board_bb.max_x - req
+                && it.bbox.min_y >= board_bb.min_y + req
+                && it.bbox.max_y <= board_bb.max_y - req
+            {
+                continue;
+            }
+            let c = geom_center(&it.geom);
+            let outside_outer = !point_in_polygon(c, &outline.outer);
+            let inside_cutout = outline.cutouts.iter().any(|cut| point_in_polygon(c, cut));
+            if outside_outer || inside_cutout {
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcEdgeClearance,
+                    layer: Some(it.layer),
+                    pos: Some(c),
+                    message: format!(
+                        "{} lies outside board outline or inside a cutout",
+                        it.label
+                    ),
+                    hint: Some("move copper inside board outline and clear of cutouts".into()),
+                });
+                continue;
+            }
+            let mut min_edge_d = i64::MAX;
+            for ei in 0..n_edge {
+                let ea = outline.outer[ei];
+                let eb = outline.outer[(ei + 1) % n_edge];
+                let seg = CopperGeom::Segment {
+                    a: ea,
+                    b: eb,
+                    half_w: 0,
+                };
+                let d = copper_dist_nm(&it.geom, &seg);
+                if d < min_edge_d {
+                    min_edge_d = d;
+                }
+            }
+            for cut in &outline.cutouts {
+                let cn = cut.len();
+                if cn < 3 {
+                    continue;
+                }
+                for ci in 0..cn {
+                    let seg = CopperGeom::Segment {
+                        a: cut[ci],
+                        b: cut[(ci + 1) % cn],
+                        half_w: 0,
+                    };
+                    let d = copper_dist_nm(&it.geom, &seg);
+                    if d < min_edge_d {
+                        min_edge_d = d;
+                    }
+                }
+            }
+            if min_edge_d < req {
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcEdgeClearance,
+                    layer: Some(it.layer),
+                    pos: Some(c),
+                    message: format!(
+                        "edge clearance {}mm < {}mm on {}",
+                        fmt_nm_mm(min_edge_d, 3),
+                        fmt_nm_mm(req, 3),
+                        it.label
+                    ),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    // 6a. Capsule drill-to-drill wall clearance (diff-net 0.50 mm / same-net 0.30 mm)
+    for i in 0..drills.len() {
+        for j in (i + 1)..drills.len() {
+            let d1 = &drills[i];
+            let d2 = &drills[j];
+            // Skip same-footprint component drills (verified by datasheet preset)
+            if d1.comp_ref.is_some() && d1.comp_ref == d2.comp_ref {
+                continue;
+            }
+            let same_net = !d1.net.is_empty() && d1.net == d2.net && !d1.is_npth && !d2.is_npth;
+            let req_wall = if same_net {
+                rules.min_drill_to_drill_same_nm
+            } else {
+                rules.min_drill_to_drill_diff_nm
+            };
+            let center_d = isqrt128(segment_to_segment_dist_sq(d1.p0, d1.p1, d2.p0, d2.p1));
+            let wall_d = (center_d - d1.dia_nm / 2 - d2.dia_nm / 2).max(0);
+            if wall_d < req_wall {
+                let c1 = Pt::new((d1.p0.x + d1.p1.x) / 2, (d1.p0.y + d1.p1.y) / 2);
+                let c2 = Pt::new((d2.p0.x + d2.p1.x) / 2, (d2.p0.y + d2.p1.y) / 2);
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcDrillToDrill,
+                    layer: None,
+                    pos: Some(Pt::new((c1.x + c2.x) / 2, (c1.y + c2.y) / 2)),
+                    message: format!(
+                        "drill-to-drill wall {}mm < {}mm between {} and {}",
+                        fmt_nm_mm(wall_d, 3),
+                        fmt_nm_mm(req_wall, 3),
+                        d1.label,
+                        d2.label
+                    ),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    // 6b. NPTH-to-all-copper (0.30 mm) and PTH-drill-wall-to-foreign-copper (0.25 mm)
+    for (di, drill) in drills.iter().enumerate() {
+        let dr = drill.dia_nm / 2;
+        let drill_geom = CopperGeom::Segment {
+            a: drill.p0,
+            b: drill.p1,
+            half_w: dr,
+        };
+        let drill_bb = RectNm::new(
+            drill.p0.x.min(drill.p1.x) - dr,
+            drill.p0.y.min(drill.p1.y) - dr,
+            drill.p0.x.max(drill.p1.x) + dr,
+            drill.p0.y.max(drill.p1.y) + dr,
+        );
+        let req = if drill.is_npth {
+            rules.min_npth_to_copper_nm
+        } else {
+            rules.min_pth_to_copper_nm
+        };
+        let search = drill_bb.expand(req + 100_000);
+        grid.query(search, &mut candidates, &mut epochs, &mut ep);
+        for &idx_u32 in &candidates {
+            let it = &items[idx_u32 as usize];
+            if !drill.is_npth {
+                if it.owner_drill_idx == Some(di) {
+                    continue;
+                }
+                if !drill.net.is_empty() && drill.net == it.net {
+                    continue;
+                }
+            }
+            if !drill_bb.expand(req).intersects(&it.bbox) {
+                continue;
+            }
+            let d = copper_dist_nm(&drill_geom, &it.geom);
+            if d < req {
+                let c = Pt::new((drill.p0.x + drill.p1.x) / 2, (drill.p0.y + drill.p1.y) / 2);
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcClearance,
+                    layer: Some(it.layer),
+                    pos: Some(c),
+                    message: format!(
+                        "{} drill wall clearance {}mm < {}mm to {}",
+                        drill.label,
+                        fmt_nm_mm(d, 3),
+                        fmt_nm_mm(req, 3),
+                        it.label
+                    ),
+                    hint: None,
+                });
+                if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
+                    return;
+                }
+            }
+        }
+        // Check drill wall against pours (NPTH vs ALL pours; PTH vs FOREIGN pours only)
+        for pour in state.pours.iter() {
+            if !drill.is_npth && !drill.net.is_empty() && drill.net == pour.net {
+                continue;
+            }
+            let mut hit_d = i64::MAX;
+            for shape in &pour.shapes {
+                if !drill_bb.expand(req).intersects(&polygon_bbox(&shape.outer)) {
+                    continue;
+                }
+                let d = geom_to_pour_dist_nm(&drill_geom, shape);
+                if d < hit_d {
+                    hit_d = d;
+                }
+            }
+            if hit_d < req {
+                let c = Pt::new((drill.p0.x + drill.p1.x) / 2, (drill.p0.y + drill.p1.y) / 2);
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcClearance,
+                    layer: Some(pour.layer),
+                    pos: Some(c),
+                    message: format!(
+                        "{} drill wall clearance {}mm < {}mm to '{}' pour",
+                        drill.label,
+                        fmt_nm_mm(hit_d, 3),
+                        fmt_nm_mm(req, 3),
+                        pour.net
+                    ),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    // 6c. Copper & via keepouts
+    for k in state.keepouts.iter() {
+        let kbb = k.shape.bbox();
+        if k.block_copper {
+            for it in &items {
+                if !keepout_applies_to_layer(k.layers, it.layer) {
+                    continue;
+                }
+                if !kbb.intersects(&it.bbox) {
+                    continue;
+                }
+                if keepout_to_geom_dist_nm(&k.shape, &it.geom) == 0 {
+                    rep.drc_errors.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::DrcClearance,
+                        layer: Some(it.layer),
+                        pos: Some(geom_center(&it.geom)),
+                        message: format!(
+                            "{} intrudes into copper keepout '{}'",
+                            it.label, k.label
+                        ),
+                        hint: Some("reroute or move copper clear of keepout".into()),
+                    });
+                }
+            }
+            for pour in state.pours.iter() {
+                if !keepout_applies_to_layer(k.layers, pour.layer) {
+                    continue;
+                }
+                let kgeom = match k.shape {
+                    KeepoutShape::Circle { center, radius_nm } => CopperGeom::Circle {
+                        center,
+                        r: radius_nm,
+                    },
+                    KeepoutShape::Rect(r) => CopperGeom::Pad(OrientedRoundRect::new(
+                        r.center(),
+                        r.width(),
+                        r.height(),
+                        0,
+                        0,
+                    )),
+                };
+                for shape in &pour.shapes {
+                    if !kbb.intersects(&polygon_bbox(&shape.outer)) {
+                        continue;
+                    }
+                    if geom_to_pour_dist_nm(&kgeom, shape) == 0 {
+                        rep.drc_errors.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::DrcClearance,
+                            layer: Some(pour.layer),
+                            pos: Some(kbb.center()),
+                            message: format!(
+                                "'{}' pour intrudes into copper keepout '{}'",
+                                pour.net, k.label
+                            ),
+                            hint: Some("rebuild pours so keepout is subtracted".into()),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        if k.block_vias {
+            for (vi, v) in all_vias.iter().enumerate() {
+                let r = v.outer_dia_nm / 2;
+                let vbb = RectNm::new(v.pos.x - r, v.pos.y - r, v.pos.x + r, v.pos.y + r);
+                if !kbb.intersects(&vbb) {
+                    continue;
+                }
+                let vgeom = CopperGeom::Circle { center: v.pos, r };
+                if keepout_to_geom_dist_nm(&k.shape, &vgeom) == 0 {
+                    rep.drc_errors.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::DrcClearance,
+                        layer: None,
+                        pos: Some(v.pos),
+                        message: format!(
+                            "via#{}({}) intrudes into via keepout '{}'",
+                            vi, v.net, k.label
+                        ),
+                        hint: Some("relocate via outside via keepout".into()),
+                    });
+                }
+            }
+        }
+    }
+
+    // 7a. Exact copper pour clearance & containment check against foreign copper items
+    for pour in state.pours.iter() {
+        let shape_bbs: Vec<RectNm> = pour
+            .shapes
+            .iter()
+            .map(|s| polygon_bbox(&s.outer))
+            .collect();
+        for it in &items {
+            if it.layer != pour.layer || (!it.net.is_empty() && it.net == pour.net) {
+                continue;
+            }
+            let req = pour
+                .clearance_nm
+                .max(it.clearance_nm)
+                .max(rules.min_clearance_nm);
+            let mut min_d = i64::MAX;
+            for (si, shape) in pour.shapes.iter().enumerate() {
+                if !it.bbox.expand(req).intersects(&shape_bbs[si]) {
+                    continue;
+                }
+                let d = geom_to_pour_dist_nm(&it.geom, shape);
+                if d < min_d {
+                    min_d = d;
+                    if min_d == 0 {
+                        break;
+                    }
+                }
+            }
+            if min_d < req {
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcClearance,
+                    layer: Some(pour.layer),
+                    pos: Some(geom_center(&it.geom)),
+                    message: format!(
+                        "pour clearance {}mm < {}mm between foreign {} and '{}' pour",
+                        fmt_nm_mm(min_d, 3),
+                        fmt_nm_mm(req, 3),
+                        it.label,
+                        pour.net
+                    ),
+                    hint: None,
+                });
+                if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
+                    return;
+                }
+            }
+        }
+    }
+
+    // 7b. Pour-vs-pour overlap/clearance check on same layer
+    for pi in 0..state.pours.len() {
+        for pj in (pi + 1)..state.pours.len() {
+            let pa = &state.pours[pi];
+            let pb = &state.pours[pj];
+            if pa.layer != pb.layer || (!pa.net.is_empty() && pa.net == pb.net) {
+                continue;
+            }
+            let req = pa
+                .clearance_nm
+                .max(pb.clearance_nm)
+                .max(rules.min_clearance_nm);
+            let mut min_d = i64::MAX;
+            'shapes: for sa in &pa.shapes {
+                let bba = polygon_bbox(&sa.outer).expand(req);
+                for sb in &pb.shapes {
+                    if !bba.intersects(&polygon_bbox(&sb.outer)) {
+                        continue;
+                    }
+                    let d = pour_shapes_dist_nm(sa, sb);
+                    if d < min_d {
+                        min_d = d;
+                        if min_d == 0 {
+                            break 'shapes;
+                        }
+                    }
+                }
+            }
+            if min_d < req {
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcClearance,
+                    layer: Some(pa.layer),
+                    pos: Some(board_bb.center()),
+                    message: format!(
+                        "pour clearance {}mm < {}mm between '{}' and '{}' pours",
+                        fmt_nm_mm(min_d, 3),
+                        fmt_nm_mm(req, 3),
+                        pa.net,
+                        pb.net
+                    ),
+                    hint: Some("do not overlap different-net pours on the same layer".into()),
+                });
+            }
+        }
+    }
+
+    // 8. Exact oriented courtyard overlap & component keepout check
+    let comps: Vec<_> = state.components.values().collect();
+    for i in 0..comps.len() {
+        for j in (i + 1)..comps.len() {
+            let a = comps[i];
+            let b = comps[j];
+            if !(a.occupies_both_sides() || b.occupies_both_sides() || a.side == b.side) {
+                continue;
+            }
+            if !a.world_courtyard_bbox().strictly_overlaps(&b.world_courtyard_bbox()) {
+                continue;
+            }
+            // Inset by 1 um to check strict interior overlap (touching edges at gap=0 do not false-fire)
+            let mut ra = a.world_courtyard_oriented();
+            let mut rb = b.world_courtyard_oriented();
+            ra.half_w = (ra.half_w - 1_000).max(0);
+            ra.half_h = (ra.half_h - 1_000).max(0);
+            rb.half_w = (rb.half_w - 1_000).max(0);
+            rb.half_h = (rb.half_h - 1_000).max(0);
+            if oriented_roundrect_dist(&ra, &rb) == 0 {
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcCourtyardOverlap,
+                    layer: Some(a.side),
+                    pos: Some(Pt::new((a.pos.x + b.pos.x) / 2, (a.pos.y + b.pos.y) / 2)),
+                    message: format!("courtyard overlap between {} and {}", a.refdes, b.refdes),
+                    hint: Some("run `legalize()` or adjust placement".into()),
+                });
+            }
+        }
+        // Component keepouts
+        let ca = comps[i];
+        let ba = ca.world_courtyard_bbox();
+        for k in state.keepouts.iter() {
+            if !k.block_components || ca.refdes.starts_with("H_") {
+                continue;
+            }
+            let applies = match k.layers {
+                KeepoutLayers::Both => true,
+                KeepoutLayers::Top => ca.side == Layer::Top || ca.occupies_both_sides(),
+                KeepoutLayers::Bottom => ca.side == Layer::Bottom || ca.occupies_both_sides(),
+            };
+            if !applies {
+                continue;
+            }
+            let hit = match k.shape {
+                KeepoutShape::Rect(r) => ba.strictly_overlaps(&r),
+                KeepoutShape::Circle { center, radius_nm } => {
+                    let cx = center.x.clamp(ba.min_x, ba.max_x);
+                    let cy = center.y.clamp(ba.min_y, ba.max_y);
+                    dist_sq128(center, Pt::new(cx, cy))
+                        < ((radius_nm - 50_000).max(0) as i128).pow(2)
+                }
+            };
+            if hit {
+                rep.drc_errors.push(DrcViolation {
+                    severity: Severity::Error,
+                    kind: ViolationKind::DrcCourtyardOverlap,
+                    layer: Some(ca.side),
+                    pos: Some(ca.pos),
+                    message: format!("component {} intrudes into keepout '{}'", ca.refdes, k.label),
+                    hint: Some("move component clear of mounting screw head / keepout".into()),
+                });
+            }
+        }
+    }
+
+    // 9. Fine-pitch solder mask bridge check (within each component)
+    for comp in &comps {
+        for i in 0..comp.pads.len() {
+            let pa = &comp.pads[i];
+            if !pa.has_copper() || pa.hole_type != HoleType::None {
+                continue;
+            }
+            let ra = comp.pad_world_oriented(pa);
+            let ea = pa.mask_expansion_nm.unwrap_or(rules.mask_expansion_nm);
+            for j in (i + 1)..comp.pads.len() {
+                let pb = &comp.pads[j];
+                if !pb.has_copper() || pb.hole_type != HoleType::None {
+                    continue;
+                }
+                let rb = comp.pad_world_oriented(pb);
+                let eb = pb.mask_expansion_nm.unwrap_or(rules.mask_expansion_nm);
+                let cu_gap = oriented_roundrect_dist(&ra, &rb);
+                let dam = cu_gap - ea - eb;
+                if dam < rules.min_mask_bridge_nm {
+                    rep.drc_errors.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::DrcMaskBridge,
+                        layer: Some(comp.side),
+                        pos: Some(Pt::new(
+                            (ra.center.x + rb.center.x) / 2,
+                            (ra.center.y + rb.center.y) / 2,
+                        )),
+                        message: format!(
+                            "solder mask dam {}mm < {}mm between {}.{} and {}.{}",
+                            fmt_nm_mm(dam, 3),
+                            fmt_nm_mm(rules.min_mask_bridge_nm, 3),
+                            comp.refdes,
+                            pa.id,
+                            comp.refdes,
+                            pb.id
+                        ),
+                        hint: None,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn is_power_rail_net(net: &Net) -> bool {
+    if BoardState::is_ground_net_name(&net.name) {
+        return false;
+    }
+    if net.power_source {
+        return true;
+    }
+    let up = net.name.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "VCC"
+            | "VDD"
+            | "AVDD"
+            | "DVDD"
+            | "PVDD"
+            | "VBUS"
+            | "VIN"
+            | "VBAT"
+            | "VSYS"
+            | "VOUT"
+            | "VREG"
+            | "3V3"
+            | "3.3V"
+            | "V3"
+            | "V3V3"
+            | "5V"
+            | "5V0"
+            | "12V"
+            | "24V"
+            | "1V8"
+            | "2V5"
+    ) || up.starts_with("VCC_")
+        || up.starts_with("VDD_")
+        || up.starts_with("3V3_")
+        || up.starts_with("5V_")
+        || up.starts_with("VBUS_")
+        || up.starts_with("VIN_")
+        || up.starts_with("V3_")
+}
+
+fn pad_mask_rect(
+    comp: &tracera_core::Component,
+    pad: &tracera_core::Pad,
+    rules: &tracera_core::DesignRules,
+) -> OrientedRoundRect {
+    let center = comp.pad_world_pos(pad);
+    let rot = comp.pad_world_rot(pad);
+    let exp = pad.mask_expansion_nm.unwrap_or(rules.mask_expansion_nm);
+    let base_r = match pad.shape {
+        PadShape::Rect => 0,
+        PadShape::RoundedRect { radius_nm } => radius_nm,
+        PadShape::Circle | PadShape::Obround => pad.size.0.min(pad.size.1) / 2,
+    };
+    OrientedRoundRect::new(
+        center,
+        pad.size.0 + 2 * exp,
+        pad.size.1 + 2 * exp,
+        base_r + exp,
+        rot,
+    )
+}
+
+fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
+    let outline = state.outline.as_ref().unwrap();
+    let rules = &state.rules;
+
+    // 1. Component-level checks: fine-pitch, fiducials, LCSC-in-MPN
+    let mut has_fine_pitch = false;
+    let mut fiducials: Vec<(String, Pt, Layer)> = Vec::new();
+
+    for comp in state.components.values() {
+        if comp.footprint_name.starts_with("Fiducial") {
+            fiducials.push((comp.refdes.clone(), comp.pos, comp.side));
+        }
+        if comp.pads.iter().any(|p| p.fine_pitch) {
+            has_fine_pitch = true;
+        }
+        if let Some(ref mpn) = comp.mpn {
+            if mpn.starts_with('C')
+                && mpn.len() >= 4
+                && mpn[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                rep.lint_warnings.push(DrcViolation {
+                    severity: Severity::Warning,
+                    kind: ViolationKind::LintLcscInMpn,
+                    layer: None,
+                    pos: Some(comp.pos),
+                    message: format!(
+                        "{}: mpn(\"{}\") looks like an LCSC code — use lcsc(\"{}\")",
+                        comp.refdes, mpn, mpn
+                    ),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    // 2. Calibrated 3-Fiducial lint (measured from fiducial CENTER >= 3.85 mm from board edge!)
+    if has_fine_pitch {
+        if fiducials.len() < 3 {
+            rep.lint_warnings.push(DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::LintMissingFiducial,
+                layer: Some(Layer::Top),
+                pos: None,
+                message: format!(
+                    "fine-pitch (<=0.5mm) IC present with {} optical fiducial(s) (recommend >= 3 asymmetric fiducials)",
+                    fiducials.len()
+                ),
+                hint: Some("add 3 asymmetric fiducial(at=(x,y)) markers >= 3.85mm from board edges".into()),
+            });
+        } else {
+            // Verify at least one triple is non-collinear (asymmetric)
+            let mut non_collinear = false;
+            'tri: for i in 0..fiducials.len() {
+                for j in (i + 1)..fiducials.len() {
+                    for k in (j + 1)..fiducials.len() {
+                        let a = fiducials[i].1;
+                        let b = fiducials[j].1;
+                        let c = fiducials[k].1;
+                        let area2 = cross128(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y).abs();
+                        // 2x area >= 2 mm^2 = 2e12 nm^2
+                        if area2 >= 2_000_000_000_000 {
+                            non_collinear = true;
+                            break 'tri;
+                        }
+                    }
+                }
+            }
+            if !non_collinear {
+                rep.lint_warnings.push(DrcViolation {
+                    severity: Severity::Warning,
+                    kind: ViolationKind::LintMissingFiducial,
+                    layer: Some(Layer::Top),
+                    pos: Some(fiducials[0].1),
+                    message: "optical fiducials are collinear — place >= 3 asymmetric fiducials".into(),
+                    hint: Some("offset one fiducial so the 3 markers form a non-degenerate triangle".into()),
+                });
+            }
+        }
+        let min_fid_edge = 3_850_000_i64;
+        let n_edge = outline.outer.len();
+        if n_edge >= 3 {
+            for (refdes, pos, side) in &fiducials {
+                let mut min_d2 = i128::MAX;
+                for ei in 0..n_edge {
+                    let d2 = point_to_segment_dist_sq(
+                        *pos,
+                        outline.outer[ei],
+                        outline.outer[(ei + 1) % n_edge],
+                    );
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                    }
+                }
+                let d = isqrt128(min_d2);
+                if d < min_fid_edge {
+                    rep.lint_warnings.push(DrcViolation {
+                        severity: Severity::Warning,
+                        kind: ViolationKind::LintMissingFiducial,
+                        layer: Some(*side),
+                        pos: Some(*pos),
+                        message: format!(
+                            "fiducial {} center is {}mm from board edge (< 3.85mm PCBA rail clearance)",
+                            refdes,
+                            fmt_nm_mm(d, 2)
+                        ),
+                        hint: Some("move fiducial center >= 3.85mm inside board edges".into()),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. LintHighVoltageCoated
+    for net in state.nets.values() {
+        if let Some(v) = net.class.voltage_coated_warn_v {
+            rep.lint_warnings.push(DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::LintHighVoltageCoated,
+                layer: None,
+                pos: None,
+                message: format!(
+                    "net '{}' uses IPC-2221B coated clearance at {}V — standard soldermask is NOT certified conformal coating",
+                    net.name, v
+                ),
+                hint: Some("use bare clearance (coated=false) or specify conformal coating in fab notes".into()),
+            });
+        }
+    }
+
+    // 4. DrcSilkscreen (hard Error for fiducial mask intrusion or < min_silk_width; Warning for pad mask overlap or < min_silk_height)
+    let mut pad_masks: [Vec<(OrientedRoundRect, RectNm, String, bool)>; 2] = [Vec::new(), Vec::new()];
+    for comp in state.components.values() {
+        let is_fid = comp.footprint_name.starts_with("Fiducial");
+        for pad in &comp.pads {
+            if !pad.has_copper() {
+                continue;
+            }
+            let mrect = pad_mask_rect(comp, pad, rules);
+            let mbb = mrect.bbox();
+            let lbl = format!("{}.{}", comp.refdes, pad.id);
+            if pad.occupies_layer(Layer::Top, comp.side) {
+                pad_masks[0].push((mrect, mbb, lbl.clone(), is_fid));
+            }
+            if pad.occupies_layer(Layer::Bottom, comp.side) {
+                pad_masks[1].push((mrect, mbb, lbl, is_fid));
+            }
+        }
+    }
+
+    let check_silk_geom = |layer: Layer,
+                           geom: &CopperGeom,
+                           gbb: RectNm,
+                           src_label: &str,
+                           rep: &mut VerifyReport| {
+        let li = if layer == Layer::Top { 0 } else { 1 };
+        let req = rules.min_silk_to_mask_nm;
+        let expanded = gbb.expand(req);
+        let mut warned_pad = false;
+        for (mrect, mbb, plbl, is_fid) in &pad_masks[li] {
+            if !expanded.intersects(mbb) {
+                continue;
+            }
+            let d = copper_dist_nm(geom, &CopperGeom::Pad(*mrect));
+            if d < req {
+                if *is_fid {
+                    rep.drc_errors.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::DrcSilkscreen,
+                        layer: Some(layer),
+                        pos: Some(geom_center(geom)),
+                        message: format!(
+                            "silkscreen {} intrudes into fiducial mask opening {} ({}mm < {}mm)",
+                            src_label,
+                            plbl,
+                            fmt_nm_mm(d, 3),
+                            fmt_nm_mm(req, 3)
+                        ),
+                        hint: Some("keep silkscreen clear of optical fiducial mask rings".into()),
+                    });
+                } else if !warned_pad {
+                    warned_pad = true;
+                    rep.lint_warnings.push(DrcViolation {
+                        severity: Severity::Warning,
+                        kind: ViolationKind::DrcSilkscreen,
+                        layer: Some(layer),
+                        pos: Some(geom_center(geom)),
+                        message: format!(
+                            "silkscreen {} overlaps/crowds solder mask on {} ({}mm < {}mm)",
+                            src_label,
+                            plbl,
+                            fmt_nm_mm(d, 3),
+                            fmt_nm_mm(req, 3)
+                        ),
+                        hint: Some("move silkscreen >= 0.15mm clear of pad mask openings".into()),
+                    });
+                }
+            }
+        }
+    };
+
+    for comp in state.components.values() {
+        for (si, sp) in comp.silk.iter().enumerate() {
+            let slbl = format!("{}.silk#{}", comp.refdes, si);
+            match sp {
+                SilkPrimitive::Line { a, b, width_nm } => {
+                    let wa = local_to_board(*a, comp.pos, comp.rot_mdeg, comp.is_bottom());
+                    let wb = local_to_board(*b, comp.pos, comp.rot_mdeg, comp.is_bottom());
+                    if *width_nm < rules.min_silk_width_nm {
+                        rep.drc_errors.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::DrcSilkscreen,
+                            layer: Some(comp.side),
+                            pos: Some(Pt::new((wa.x + wb.x) / 2, (wa.y + wb.y) / 2)),
+                            message: format!(
+                                "silkscreen width {}mm on {} < min {}mm",
+                                fmt_nm_mm(*width_nm, 3),
+                                slbl,
+                                fmt_nm_mm(rules.min_silk_width_nm, 3)
+                            ),
+                            hint: None,
+                        });
+                    }
+                    let hw = width_nm / 2;
+                    let gbb = RectNm::new(
+                        wa.x.min(wb.x) - hw,
+                        wa.y.min(wb.y) - hw,
+                        wa.x.max(wb.x) + hw,
+                        wa.y.max(wb.y) + hw,
+                    );
+                    let geom = CopperGeom::Segment {
+                        a: wa,
+                        b: wb,
+                        half_w: hw,
+                    };
+                    check_silk_geom(comp.side, &geom, gbb, &slbl, rep);
+                }
+                SilkPrimitive::Circle {
+                    center,
+                    radius_nm,
+                    width_nm,
+                    filled,
+                } => {
+                    let wc = local_to_board(*center, comp.pos, comp.rot_mdeg, comp.is_bottom());
+                    let eff_w = if *filled { radius_nm * 2 } else { *width_nm };
+                    if eff_w < rules.min_silk_width_nm {
+                        rep.drc_errors.push(DrcViolation {
+                            severity: Severity::Error,
+                            kind: ViolationKind::DrcSilkscreen,
+                            layer: Some(comp.side),
+                            pos: Some(wc),
+                            message: format!(
+                                "silkscreen stroke/dot {}mm on {} < min {}mm",
+                                fmt_nm_mm(eff_w, 3),
+                                slbl,
+                                fmt_nm_mm(rules.min_silk_width_nm, 3)
+                            ),
+                            hint: None,
+                        });
+                    }
+                    let r = if *filled {
+                        *radius_nm
+                    } else {
+                        radius_nm + width_nm / 2
+                    };
+                    let gbb = RectNm::new(wc.x - r, wc.y - r, wc.x + r, wc.y + r);
+                    let geom = CopperGeom::Circle { center: wc, r };
+                    check_silk_geom(comp.side, &geom, gbb, &slbl, rep);
+                }
+            }
+        }
+    }
+
+    for lbl in state.labels.iter() {
+        let slbl = format!("label('{}')", lbl.text);
+        if lbl.stroke_nm < rules.min_silk_width_nm {
+            rep.drc_errors.push(DrcViolation {
+                severity: Severity::Error,
+                kind: ViolationKind::DrcSilkscreen,
+                layer: Some(lbl.layer),
+                pos: Some(lbl.pos),
+                message: format!(
+                    "silkscreen stroke {}mm on {} < min {}mm",
+                    fmt_nm_mm(lbl.stroke_nm, 3),
+                    slbl,
+                    fmt_nm_mm(rules.min_silk_width_nm, 3)
+                ),
+                hint: None,
+            });
+        }
+        if lbl.size_nm < rules.min_silk_height_nm {
+            rep.lint_warnings.push(DrcViolation {
+                severity: Severity::Warning,
+                kind: ViolationKind::DrcSilkscreen,
+                layer: Some(lbl.layer),
+                pos: Some(lbl.pos),
+                message: format!(
+                    "silkscreen text height {}mm on {} < min {}mm",
+                    fmt_nm_mm(lbl.size_nm, 3),
+                    slbl,
+                    fmt_nm_mm(rules.min_silk_height_nm, 3)
+                ),
+                hint: Some("use silk text height >= 1.0mm for legibility".into()),
+            });
+        }
+        let ink_bb = label_ink_bbox(&lbl.text, lbl.pos, lbl.size_nm, lbl.stroke_nm, lbl.rot_mdeg);
+        let geom = CopperGeom::Pad(OrientedRoundRect::new(
+            ink_bb.center(),
+            ink_bb.width(),
+            ink_bb.height(),
+            0,
+            0,
+        ));
+        check_silk_geom(lbl.layer, &geom, ink_bb, &slbl, rep);
+    }
+
+    // 5. LintViaInPad: manual/stitch via inside SMD 0402/0603 passive pad (!is_tht && thermal_relief)
+    let all_vias = state.all_vias();
+    for v in &all_vias {
+        if matches!(v.origin, CopperOrigin::Thermal(_)) {
+            continue;
+        }
+        for comp in state.components.values() {
+            let is_small_passive =
+                comp.footprint_name.contains("0402") || comp.footprint_name.contains("0603");
+            if !is_small_passive {
+                continue;
+            }
+            for pad in &comp.pads {
+                if pad.is_tht() || !pad.thermal_relief || !pad.has_copper() {
+                    continue;
+                }
+                let rect = comp.pad_world_oriented(pad);
+                if point_to_oriented_roundrect_dist(v.pos, &rect) <= v.drill_nm / 2 {
+                    rep.lint_warnings.push(DrcViolation {
+                        severity: Severity::Warning,
+                        kind: ViolationKind::LintViaInPad,
+                        layer: Some(comp.side),
+                        pos: Some(v.pos),
+                        message: format!(
+                            "via-in-pad on {} SMD passive {}.{} (risk of solder wicking on 2L PCB)",
+                            comp.footprint_name, comp.refdes, pad.id
+                        ),
+                        hint: Some(
+                            "fan out via at least 0.15mm outside 0402/0603 SMD pad copper".into(),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 6. Diff-pair skew lint (true pad-to-pad electrical path length + via Z-barrels)
+    let diff_nets: BTreeSet<String> = state
+        .diff_pairs
+        .iter()
+        .flat_map(|d| [d.net_p.clone(), d.net_n.clone()])
+        .collect();
+    for dp in state.diff_pairs.iter() {
+        let lp = net_electrical_path_length_nm(state, &dp.net_p);
+        let ln = net_electrical_path_length_nm(state, &dp.net_n);
+        if lp > 0 && ln > 0 {
+            let skew = (lp - ln).abs();
+            if skew > dp.max_skew_nm {
+                rep.lint_warnings.push(DrcViolation {
+                    severity: Severity::Warning,
+                    kind: ViolationKind::LintDiffPairSkew,
+                    layer: None,
+                    pos: None,
+                    message: format!(
+                        "diff_pair({}/{}) electrical skew {}mm > max {}mm",
+                        dp.net_p,
+                        dp.net_n,
+                        fmt_nm_mm(skew, 2),
+                        fmt_nm_mm(dp.max_skew_nm, 2)
+                    ),
+                    hint: Some("match differential pair trace lengths or add meander".into()),
+                });
+            }
+        }
+    }
+
+    // 7. Calibrated LintPlaneSplit (only when B.Cu plane exists)
+    let mut bot_plane_nets: BTreeSet<String> = state
+        .plane_intents
+        .iter()
+        .filter(|p| p.layer == Layer::Bottom)
+        .map(|p| p.net.clone())
+        .collect();
+    for p in state.pours.iter().filter(|p| p.layer == Layer::Bottom) {
+        bot_plane_nets.insert(p.net.clone());
+    }
+    if !bot_plane_nets.is_empty() {
+        let foreign_bot: Vec<&tracera_core::TrackSegment> = state
+            .tracks
+            .iter()
+            .filter(|t| t.layer == Layer::Bottom && !bot_plane_nets.contains(&t.net))
+            .collect();
+        // (a) & (c): Group contiguous foreign B.Cu runs per net via connectivity
+        let mut by_net: BTreeMap<&str, Vec<&tracera_core::TrackSegment>> = BTreeMap::new();
+        for &t in &foreign_bot {
+            by_net.entry(t.net.as_str()).or_default().push(t);
+        }
+        let tol2 = 5_000_i128 * 5_000_i128;
+        for (net_name, segs) in by_net {
+            let m = segs.len();
+            let mut visited = vec![false; m];
+            let is_diff = diff_nets.contains(net_name);
+            let limit = if is_diff { 2_500_000_i64 } else { 8_000_000_i64 };
+            for start in 0..m {
+                if visited[start] {
+                    continue;
+                }
+                let mut stack = vec![start];
+                visited[start] = true;
+                let mut run_len: i64 = 0;
+                let mut anchor = segs[start].a;
+                while let Some(u) = stack.pop() {
+                    let su = segs[u];
+                    run_len += isqrt128(dist_sq128(su.a, su.b));
+                    anchor = Pt::new((su.a.x + su.b.x) / 2, (su.a.y + su.b.y) / 2);
+                    for v in 0..m {
+                        if visited[v] {
+                            continue;
+                        }
+                        let sv = segs[v];
+                        if dist_sq128(su.a, sv.a) <= tol2
+                            || dist_sq128(su.a, sv.b) <= tol2
+                            || dist_sq128(su.b, sv.a) <= tol2
+                            || dist_sq128(su.b, sv.b) <= tol2
+                        {
+                            visited[v] = true;
+                            stack.push(v);
+                        }
+                    }
+                }
+                if run_len > limit {
+                    rep.lint_warnings.push(DrcViolation {
+                        severity: Severity::Warning,
+                        kind: ViolationKind::LintPlaneSplit,
+                        layer: Some(Layer::Bottom),
+                        pos: Some(anchor),
+                        message: format!(
+                            "B.Cu foreign track run on '{}' is {}mm (> {}mm plane-split limit)",
+                            net_name,
+                            fmt_nm_mm(run_len, 2),
+                            fmt_nm_mm(limit, 1)
+                        ),
+                        hint: Some(
+                            "keep B.Cu jumpers short to preserve continuous bottom ground plane"
+                                .into(),
+                        ),
+                    });
+                }
+            }
+        }
+        // (b): Foreign B.Cu track crossing directly beneath an F.Cu diff_pair track
+        let top_diff_tracks: Vec<&tracera_core::TrackSegment> = state
+            .tracks
+            .iter()
+            .filter(|t| t.layer == Layer::Top && diff_nets.contains(&t.net))
+            .collect();
+        let mut reported_cross: BTreeSet<(String, String)> = BTreeSet::new();
+        for &tb in &foreign_bot {
+            for &tf in &top_diff_tracks {
+                if tb.net == tf.net {
+                    continue;
+                }
+                if segments_intersect(tb.a, tb.b, tf.a, tf.b) {
+                    let pair = (tb.net.clone(), tf.net.clone());
+                    if reported_cross.insert(pair) {
+                        rep.lint_warnings.push(DrcViolation {
+                            severity: Severity::Warning,
+                            kind: ViolationKind::LintPlaneSplit,
+                            layer: Some(Layer::Bottom),
+                            pos: Some(Pt::new((tb.a.x + tb.b.x) / 2, (tb.a.y + tb.b.y) / 2)),
+                            message: format!(
+                                "B.Cu track '{}' splits reference plane directly beneath F.Cu diff_pair '{}'",
+                                tb.net, tf.net
+                            ),
+                            hint: Some(
+                                "reroute B.Cu jumper away from beneath differential pair traces"
+                                    .into(),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. Calibrated LintDecouplingLoop (>= 4-pad SMD IC power pins -> nearest C* cap <= 9.0 mm)
+    let mut cap_pts_by_net: BTreeMap<String, Vec<Pt>> = BTreeMap::new();
+    for comp in state.components.values() {
+        if !comp.refdes.starts_with('C') {
+            continue;
+        }
+        for pad in &comp.pads {
+            if let Some(net_name) = state.pad_net(&comp.refdes, &pad.id) {
+                if let Some(net) = state.nets.get(net_name) {
+                    if is_power_rail_net(net) {
+                        cap_pts_by_net
+                            .entry(net_name.to_string())
+                            .or_default()
+                            .push(comp.pad_world_pos(pad));
+                    }
+                }
+            }
+        }
+    }
+    let decoup_limit_nm = 9_000_000_i64;
+    for comp in state.components.values() {
+        if comp.mount_type != MountType::Smd || comp.pads.len() < 4 {
+            continue;
+        }
+        let fp_low = comp.footprint_name.to_ascii_lowercase();
+        if fp_low.contains("usb")
+            || fp_low.contains("header")
+            || fp_low.contains("jst")
+            || fp_low.contains("conn")
+            || comp.refdes.starts_with('J')
+        {
+            continue;
+        }
+        let mut ic_pwr_nets: BTreeMap<String, Vec<Pt>> = BTreeMap::new();
+        for pad in &comp.pads {
+            if let Some(net_name) = state.pad_net(&comp.refdes, &pad.id) {
+                if let Some(net) = state.nets.get(net_name) {
+                    if is_power_rail_net(net) {
+                        ic_pwr_nets
+                            .entry(net_name.to_string())
+                            .or_default()
+                            .push(comp.pad_world_pos(pad));
+                    }
+                }
+            }
+        }
+        for (net_name, pin_pts) in ic_pwr_nets {
+            let cap_pts = cap_pts_by_net.get(&net_name);
+            let best_d = cap_pts
+                .map(|cps| {
+                    let mut md = i64::MAX;
+                    for &pp in &pin_pts {
+                        for &cp in cps {
+                            let d = isqrt128(dist_sq128(pp, cp));
+                            if d < md {
+                                md = d;
+                            }
+                        }
+                    }
+                    md
+                })
+                .unwrap_or(i64::MAX);
+            if best_d > decoup_limit_nm {
+                let msg = if best_d == i64::MAX {
+                    format!(
+                        "IC {} power net '{}' has no decoupling capacitor (C*)",
+                        comp.refdes, net_name
+                    )
+                } else {
+                    format!(
+                        "IC {} power net '{}' nearest decoupling cap is {}mm away (> 9.0mm)",
+                        comp.refdes,
+                        net_name,
+                        fmt_nm_mm(best_d, 2)
+                    )
+                };
+                rep.lint_warnings.push(DrcViolation {
+                    severity: Severity::Warning,
+                    kind: ViolationKind::LintDecouplingLoop,
+                    layer: Some(comp.side),
+                    pos: Some(pin_pts[0]),
+                    message: msg,
+                    hint: Some("place a 100nF decoupling capacitor within 5mm of IC power pin".into()),
+                });
+            }
+        }
+    }
+
+    // 9. LintStub: dead-end dangling vertices AND inter-component diff_pair T-stubs > 2.5 mm
+    check_stubs(state, &all_vias, &diff_nets, rep);
+
+    // 10. Acid-trap lint: flag acute (< 60 deg) same-net track junctions in open copper
+    //     (vertices buried strictly inside a same-net pad or via have no external acute copper notch).
+    let tracks = state.tracks.as_ref();
+    let mut pads_by_net: BTreeMap<&str, Vec<([bool; 2], OrientedRoundRect)>> = BTreeMap::new();
+    for (net_name, net) in state.nets.iter() {
+        let mut v = Vec::new();
+        for pr in &net.pads {
+            if let Some((comp, pad, _)) = state.resolve_pad(pr) {
+                if pad.has_copper() {
+                    v.push((
+                        [
+                            pad.occupies_layer(Layer::Top, comp.side),
+                            pad.occupies_layer(Layer::Bottom, comp.side),
+                        ],
+                        comp.pad_world_oriented(pad),
+                    ));
+                }
+            }
+        }
+        pads_by_net.insert(net_name.as_str(), v);
+    }
+    for i in 0..tracks.len() {
+        let a = &tracks[i];
+        let li = if a.layer == Layer::Top { 0 } else { 1 };
+        for b in &tracks[(i + 1)..] {
+            if a.layer != b.layer || a.net != b.net {
+                continue;
+            }
+            let (joint, va, vb) = if a.a == b.a {
+                (a.a, a.b.sub(a.a), b.b.sub(b.a))
+            } else if a.a == b.b {
+                (a.a, a.b.sub(a.a), b.a.sub(b.b))
+            } else if a.b == b.a {
+                (a.b, a.a.sub(a.b), b.b.sub(b.a))
+            } else if a.b == b.b {
+                (a.b, a.a.sub(a.b), b.a.sub(b.b))
+            } else {
+                continue;
+            };
+            let la = (va.x as f64).hypot(va.y as f64);
+            let lb = (vb.x as f64).hypot(vb.y as f64);
+            if la < 10_000.0 || lb < 10_000.0 {
+                continue;
+            }
+            let cos_theta = ((va.x as f64 * vb.x as f64 + va.y as f64 * vb.y as f64) / (la * lb))
+                .clamp(-1.0, 1.0);
+            // cos(60 deg) = 0.5 -> cos_theta > 0.505 means angle < ~59.6 deg (acute acid trap!)
+            if cos_theta > 0.505 {
+                let buried_in_pad = pads_by_net.get(a.net.as_str()).is_some_and(|ps| {
+                    ps.iter()
+                        .any(|(ls, rect)| ls[li] && point_to_oriented_roundrect_dist(joint, rect) == 0)
+                });
+                let buried_in_via = !buried_in_pad
+                    && all_vias.iter().any(|v| {
+                        v.net == a.net
+                            && dist_sq128(joint, v.pos)
+                                <= ((v.outer_dia_nm / 2) as i128).pow(2)
+                    });
+                if buried_in_pad || buried_in_via {
+                    continue;
+                }
+                rep.lint_warnings.push(DrcViolation {
+                    severity: Severity::Warning,
+                    kind: ViolationKind::LintAcidTrap,
+                    layer: Some(a.layer),
+                    pos: Some(joint),
+                    message: format!("acute (<60 deg) acid-trap junction on net '{}'", a.net),
+                    hint: Some("route junctions at >= 90 deg (45/90 octilinear bends)".into()),
+                });
+            }
+        }
+    }
+}
+
+fn check_stubs(
+    state: &BoardState,
+    all_vias: &[tracera_core::Via],
+    diff_nets: &BTreeSet<String>,
+    rep: &mut VerifyReport,
+) {
+    const TOL: i64 = 5_000;
+    let tol2 = (TOL as i128) * (TOL as i128);
+
+    // Group tracks by net
+    let mut tracks_by_net: BTreeMap<&str, Vec<&tracera_core::TrackSegment>> = BTreeMap::new();
+    for t in state.tracks.iter() {
+        tracks_by_net.entry(t.net.as_str()).or_default().push(t);
+    }
+
+    for (net_name, segs) in tracks_by_net {
+        // Collect same-net pads, vias, pours
+        let mut net_pads: Vec<(String, [bool; 2], OrientedRoundRect)> = Vec::new();
+        if let Some(net) = state.nets.get(net_name) {
+            for pr in &net.pads {
+                if let Some((comp, pad, _)) = state.resolve_pad(pr) {
+                    if pad.has_copper() {
+                        net_pads.push((
+                            comp.refdes.clone(),
+                            [
+                                pad.occupies_layer(Layer::Top, comp.side),
+                                pad.occupies_layer(Layer::Bottom, comp.side),
+                            ],
+                            comp.pad_world_oriented(pad),
+                        ));
+                    }
+                }
+            }
+        }
+        let net_vias: Vec<&tracera_core::Via> =
+            all_vias.iter().filter(|v| v.net == net_name).collect();
+        let net_pours: Vec<&tracera_core::CopperPour> =
+            state.pours.iter().filter(|p| p.net == net_name).collect();
+
+        // 1. Dead-end dangling track vertices
+        for (si, s) in segs.iter().enumerate() {
+            let li = if s.layer == Layer::Top { 0 } else { 1 };
+            let hw = s.width_nm / 2;
+            for pt in [s.a, s.b] {
+                // Does pt touch another same-net track on same layer (endpoint or interior)?
+                let touches_other_seg = segs.iter().enumerate().any(|(sj, o)| {
+                    if si == sj || o.layer != s.layer {
+                        return false;
+                    }
+                    let r = o.width_nm / 2 + hw + TOL;
+                    point_to_segment_dist_sq(pt, o.a, o.b) <= (r as i128) * (r as i128)
+                });
+                if touches_other_seg {
+                    continue;
+                }
+                let touches_pad = net_pads.iter().any(|(_, layers, rect)| {
+                    layers[li] && point_to_oriented_roundrect_dist(pt, rect) <= hw + TOL
+                });
+                if touches_pad {
+                    continue;
+                }
+                let touches_via = net_vias.iter().any(|v| {
+                    let r = v.outer_dia_nm / 2 + hw + TOL;
+                    dist_sq128(pt, v.pos) <= (r as i128) * (r as i128)
+                });
+                if touches_via {
+                    continue;
+                }
+                let touches_pour = net_pours.iter().any(|p| {
+                    p.layer == s.layer && p.shapes.iter().any(|sh| point_in_pour(pt, sh))
+                });
+                if touches_pour {
+                    continue;
+                }
+                rep.lint_warnings.push(DrcViolation {
+                    severity: Severity::Warning,
+                    kind: ViolationKind::LintStub,
+                    layer: Some(s.layer),
+                    pos: Some(pt),
+                    message: format!("dangling dead-end track stub on net '{}'", net_name),
+                    hint: Some("remove unattached stub segment".into()),
+                });
+            }
+        }
+
+        // 2. Inter-component diff_pair T-stubs > 2.5 mm (exempt <= 2.5 mm same-comp USB-C bridges!)
+        if diff_nets.contains(net_name) && segs.len() >= 3 {
+            // Build layer-aware vertex adjacency graph
+            let mut verts: Vec<(Layer, Pt)> = Vec::new();
+            let mut get_v = |layer: Layer, p: Pt| -> usize {
+                for (i, &(vl, vp)) in verts.iter().enumerate() {
+                    if vl == layer && dist_sq128(vp, p) <= tol2 {
+                        return i;
+                    }
+                }
+                let i = verts.len();
+                verts.push((layer, p));
+                i
+            };
+            let mut edges: Vec<(usize, usize, i64)> = Vec::new();
+            for s in &segs {
+                let u = get_v(s.layer, s.a);
+                let v = get_v(s.layer, s.b);
+                if u != v {
+                    edges.push((u, v, isqrt128(dist_sq128(s.a, s.b))));
+                }
+            }
+            // Link vias across layers
+            for v in &net_vias {
+                let vt = get_v(Layer::Top, v.pos);
+                let vb = get_v(Layer::Bottom, v.pos);
+                edges.push((vt, vb, 0));
+            }
+            let nv = verts.len();
+            let mut adj: Vec<Vec<(usize, i64)>> = vec![Vec::new(); nv];
+            for &(u, v, w) in &edges {
+                adj[u].push((v, w));
+                adj[v].push((u, w));
+            }
+            // Identify which component (if any) each vertex touches
+            let mut v_comp: Vec<Option<String>> = vec![None; nv];
+            for (vi, &(vl, vp)) in verts.iter().enumerate() {
+                let li = if vl == Layer::Top { 0 } else { 1 };
+                for (refdes, layers, rect) in &net_pads {
+                    if layers[li] && point_to_oriented_roundrect_dist(vp, rect) <= 50_000 {
+                        v_comp[vi] = Some(refdes.clone());
+                        break;
+                    }
+                }
+            }
+            // For each degree >= 3 junction, trace leaf branches ending at a degree-1 vertex
+            for u in 0..nv {
+                if adj[u].len() < 3 {
+                    continue;
+                }
+                let mut leaf_branches: Vec<(i64, usize, Option<String>)> = Vec::new();
+                for &(next, w0) in &adj[u] {
+                    let mut prev = u;
+                    let mut cur = next;
+                    let mut len = w0;
+                    let mut steps = 0usize;
+                    while adj[cur].len() == 2 && steps < nv {
+                        steps += 1;
+                        let nxt = if adj[cur][0].0 == prev {
+                            adj[cur][1]
+                        } else {
+                            adj[cur][0]
+                        };
+                        prev = cur;
+                        cur = nxt.0;
+                        len += nxt.1;
+                    }
+                    if adj[cur].len() == 1 {
+                        leaf_branches.push((len, cur, v_comp[cur].clone()));
+                    }
+                }
+                // If >= 2 branches from this T-junction end at leaves, the longest 2 are main path ends
+                // (or if 1+ branches connect to deeper subgraphs, only shorter side-leaves are stubs).
+                // Specifically: any leaf branch that is NOT one of the two longest branches from this junction
+                // (when all branches are leaves) or ANY leaf branch whose length > 2.5 mm when another longer
+                // branch exists is a T-stub!
+                let non_leaf_count = adj[u].len() - leaf_branches.len();
+                leaf_branches.sort_by_key(|a| std::cmp::Reverse(a.0));
+                let skip_main = 2usize.saturating_sub(non_leaf_count);
+                for (idx, &(blen, leaf_v, _)) in leaf_branches.iter().enumerate() {
+                    if idx < skip_main {
+                        continue;
+                    }
+                    if blen > 2_500_000 {
+                        rep.lint_warnings.push(DrcViolation {
+                            severity: Severity::Warning,
+                            kind: ViolationKind::LintStub,
+                            layer: Some(verts[leaf_v].0),
+                            pos: Some(verts[leaf_v].1),
+                            message: format!(
+                                "diff_pair '{}' has {}mm T-stub (> 2.5mm limit)",
+                                net_name,
+                                fmt_nm_mm(blen, 2)
+                            ),
+                            hint: Some("shorten or remove T-stub on high-speed differential pair".into()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tracera_core::{
+        BoardOutline, Component, CopperPour, DesignRules, DiffPair, Keepout, NetClass, Pad,
+        PadRef, PlaneIntent, SilkLabel, TrackSegment, Via, NM_PER_MM,
+    };
+
+    fn make_smd_pad(id: &str, pos: Pt, w: i64, h: i64) -> Pad {
+        Pad {
+            id: id.into(),
+            pos,
+            size: (w, h),
+            rot_mdeg: 0,
+            shape: PadShape::Rect,
+            hole_type: HoleType::None,
+            drill_nm: 0,
+            slot_nm: None,
+            mask_expansion_nm: None,
+            paste_apertures: vec![],
+            pin_type: PinType::Passive,
+            thermal_relief: true,
+            fine_pitch: false,
+        }
+    }
+
+    fn make_comp(refdes: &str, pos: Pt, pads: Vec<Pad>) -> Component {
+        Component {
+            refdes: refdes.into(),
+            footprint_name: "TEST".into(),
+            value: "1k".into(),
+            lcsc: None,
+            mpn: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos,
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            courtyard: RectNm::new(-1_000_000, -1_000_000, 1_000_000, 1_000_000),
+            body: RectNm::new(-500_000, -500_000, 500_000, 500_000),
+            pads,
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: vec![],
+            thermal_vias: vec![],
+        }
+    }
+
+    fn base_board(w_mm: i64, h_mm: i64) -> BoardState {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            w_mm * NM_PER_MM,
+            h_mm * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        st.rules = Arc::new(DesignRules::jlcpcb_2l());
+        st
+    }
+
+    #[test]
+    fn test_asymmetric_hv_clearance_both_orderings() {
+        for hv_first in [true, false] {
+            let mut st = base_board(40, 40);
+            let mut n_hv = Net {
+                name: if hv_first { "A_HV".into() } else { "Z_HV".into() },
+                pads: vec![],
+                class: NetClass {
+                    clearance_nm: Some(2_500_000),
+                    ..Default::default()
+                },
+                power_source: false,
+            };
+            let mut n_lv = Net {
+                name: if hv_first { "Z_LV".into() } else { "A_LV".into() },
+                pads: vec![],
+                class: NetClass::default(),
+                power_source: false,
+            };
+            let c1 = make_comp(
+                "R1",
+                Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 1_000_000, 1_000_000)],
+            );
+            let c2 = make_comp(
+                "R2",
+                Pt::new(10 * NM_PER_MM, 12 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 1_000_000, 1_000_000)],
+            );
+            // Distance between 1mm pads at y=10 and y=12 is 1.0 mm (< 2.5 mm HV clearance!)
+            if hv_first {
+                n_hv.pads.push(PadRef::new("R1", "1"));
+                n_lv.pads.push(PadRef::new("R2", "1"));
+            } else {
+                n_lv.pads.push(PadRef::new("R1", "1"));
+                n_hv.pads.push(PadRef::new("R2", "1"));
+            }
+            Arc::make_mut(&mut st.components).insert("R1".into(), c1);
+            Arc::make_mut(&mut st.components).insert("R2".into(), c2);
+            Arc::make_mut(&mut st.nets).insert(n_hv.name.clone(), n_hv);
+            Arc::make_mut(&mut st.nets).insert(n_lv.name.clone(), n_lv);
+
+            let rep = verify_board(&st);
+            assert!(
+                rep.drc_errors
+                    .iter()
+                    .any(|e| e.kind == ViolationKind::DrcClearance),
+                "expected DrcClearance for hv_first={}",
+                hv_first
+            );
+        }
+    }
+
+    #[test]
+    fn test_same_footprint_hv_pad_to_pad_error() {
+        let mut st = base_board(40, 40);
+        let u1 = make_comp(
+            "U1",
+            Pt::new(20 * NM_PER_MM, 20 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, 0), 600_000, 1_000_000),
+                make_smd_pad("2", Pt::new(1_270_000, 0), 600_000, 1_000_000),
+            ],
+        );
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        Arc::make_mut(&mut st.nets).insert(
+            "MAINS_L".into(),
+            Net {
+                name: "MAINS_L".into(),
+                pads: vec![PadRef::new("U1", "1")],
+                class: NetClass {
+                    clearance_nm: Some(2_500_000),
+                    ..Default::default()
+                },
+                power_source: true,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "MAINS_N".into(),
+            Net {
+                name: "MAINS_N".into(),
+                pads: vec![PadRef::new("U1", "2")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        let rep = verify_board(&st);
+        let hit = rep
+            .drc_errors
+            .iter()
+            .find(|e| e.kind == ViolationKind::DrcClearance);
+        assert!(hit.is_some(), "expected same-footprint HV pad-to-pad DrcClearance");
+        assert!(hit.unwrap().hint.is_some());
+    }
+
+    #[test]
+    fn test_npth_and_pth_drill_wall_clearance_and_same_net_qfn_pass() {
+        let mut st = base_board(40, 40);
+        // NPTH mounting hole at (10, 10) dia 3.0mm -> wall at r=1.5mm
+        let mut npth_pad = make_smd_pad("1", Pt::new(0, 0), 0, 0);
+        npth_pad.hole_type = HoleType::Npth;
+        npth_pad.drill_nm = 3_000_000;
+        let h1 = make_comp("H_M3", Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM), vec![npth_pad]);
+        Arc::make_mut(&mut st.components).insert("H_M3".into(), h1);
+
+        // Track 0.20mm wide running at x=11.75mm -> distance from wall (11.5mm) is 0.15mm (< 0.30mm NPTH!)
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(11_750_000, 8_000_000),
+            b: Pt::new(11_750_000, 12_000_000),
+            width_nm: 200_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+
+        let rep = verify_board(&st);
+        assert!(
+            rep.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcClearance && e.message.contains("H_M3.1")),
+            "expected NPTH-to-copper violation, got {:?}",
+            rep.drc_errors
+        );
+
+        // Now test PTH thermal via inside same-net QFN ePad (MUST PASS!) vs foreign track (MUST FAIL!)
+        let mut st2 = base_board(40, 40);
+        let mut epad = make_smd_pad("epad", Pt::new(0, 0), 3_000_000, 3_000_000);
+        epad.thermal_relief = false;
+        let mut u1 = make_comp("U1", Pt::new(20 * NM_PER_MM, 20 * NM_PER_MM), vec![epad]);
+        u1.thermal_vias.push(tracera_core::LocalThermalVia {
+            local_pos: Pt::new(0, 0),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "GND".into(),
+            tented_top: true,
+            tented_bottom: true,
+        });
+        Arc::make_mut(&mut st2.components).insert("U1".into(), u1);
+        Arc::make_mut(&mut st2.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("U1", "epad")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        let rep_ok = verify_board(&st2);
+        assert!(
+            rep_ok.drc_errors.is_empty(),
+            "same-net QFN thermal via must NOT false-fire: {:?}",
+            rep_ok.drc_errors
+        );
+
+        // Add foreign track on Bottom 0.18mm from via drill wall (center at 20.0, drill_r=0.15, via_od_r=0.30):
+        // With tight via or PTH pad: place foreign track on Bottom at x = 20.45mm, width=0.20mm -> dist to drill wall = 20.45 - 0.10 - 20.15 = 0.20mm (< 0.25mm!)
+        Arc::make_mut(&mut st2.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(20_450_000, 18_000_000),
+            b: Pt::new(20_450_000, 22_000_000),
+            width_nm: 200_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+        let rep_fail = verify_board(&st2);
+        assert!(
+            rep_fail
+                .drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcClearance && e.message.contains("drill wall")),
+            "expected PTH drill-wall-to-foreign-copper violation, got {:?}",
+            rep_fail.drc_errors
+        );
+    }
+
+    #[test]
+    fn test_cutout_and_out_of_board_copper_error() {
+        let mut st = base_board(40, 40);
+        let mut outline = (*st.outline.as_ref().unwrap().as_ref()).clone();
+        // Cutout box [15..25] x [15..25] mm
+        outline.cutouts.push(vec![
+            Pt::new(15 * NM_PER_MM, 15 * NM_PER_MM),
+            Pt::new(25 * NM_PER_MM, 15 * NM_PER_MM),
+            Pt::new(25 * NM_PER_MM, 25 * NM_PER_MM),
+            Pt::new(15 * NM_PER_MM, 25 * NM_PER_MM),
+        ]);
+        st.outline = Some(Arc::new(outline));
+        // Track grazing cutout edge (0.10mm away < 0.30mm)
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(14_800_000, 18 * NM_PER_MM),
+            b: Pt::new(14_800_000, 22 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "N1".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+        // Track outside board completely
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(45 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(45 * NM_PER_MM, 15 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "N2".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+        let rep = verify_board(&st);
+        let edge_errs: Vec<_> = rep
+            .drc_errors
+            .iter()
+            .filter(|e| e.kind == ViolationKind::DrcEdgeClearance)
+            .collect();
+        assert_eq!(edge_errs.len(), 2, "expected 2 edge errors, got {:?}", edge_errs);
+    }
+
+    #[test]
+    fn test_keepout_block_copper_and_block_vias() {
+        let mut st = base_board(40, 40);
+        Arc::make_mut(&mut st.keepouts).push(Keepout {
+            label: "KO_CU".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                10 * NM_PER_MM,
+                10 * NM_PER_MM,
+                15 * NM_PER_MM,
+                15 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Top,
+            block_copper: true,
+            block_vias: false,
+            block_components: false,
+        });
+        Arc::make_mut(&mut st.keepouts).push(Keepout {
+            label: "KO_VIA".into(),
+            shape: KeepoutShape::Circle {
+                center: Pt::new(25 * NM_PER_MM, 25 * NM_PER_MM),
+                radius_nm: 2 * NM_PER_MM,
+            },
+            layers: KeepoutLayers::Both,
+            block_copper: false,
+            block_vias: true,
+            block_components: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(12 * NM_PER_MM, 9 * NM_PER_MM),
+            b: Pt::new(12 * NM_PER_MM, 16 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(25 * NM_PER_MM, 25 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: true,
+            tented_bottom: true,
+            locked: false,
+        });
+        let rep = verify_board(&st);
+        assert!(rep.drc_errors.iter().any(|e| e.message.contains("KO_CU")));
+        assert!(rep.drc_errors.iter().any(|e| e.message.contains("KO_VIA")));
+    }
+
+    #[test]
+    fn test_pour_edge_clearance_and_pour_vs_pour_overlap() {
+        let mut st = base_board(40, 40);
+        let sq = |x0: i64, y0: i64, x1: i64, y1: i64| PourShape {
+            outer: vec![
+                Pt::new(x0, y0),
+                Pt::new(x1, y0),
+                Pt::new(x1, y1),
+                Pt::new(x0, y1),
+            ],
+            holes: vec![],
+        };
+        Arc::make_mut(&mut st.pours).push(CopperPour {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            shapes: vec![sq(5 * NM_PER_MM, 5 * NM_PER_MM, 20 * NM_PER_MM, 20 * NM_PER_MM)],
+            spokes: vec![],
+        });
+        // Track grazing pour edge at x=20.15mm (width 0.20 -> copper at 20.05 -> 0.05mm < 0.20mm!)
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(20_150_000, 8 * NM_PER_MM),
+            b: Pt::new(20_150_000, 12 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+        // Second overlapping pour on same layer
+        Arc::make_mut(&mut st.pours).push(CopperPour {
+            net: "VCC".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            shapes: vec![sq(18 * NM_PER_MM, 18 * NM_PER_MM, 30 * NM_PER_MM, 30 * NM_PER_MM)],
+            spokes: vec![],
+        });
+        let rep = verify_board(&st);
+        assert!(rep.drc_errors.iter().any(|e| e.message.contains("foreign trk#0")));
+        assert!(rep.drc_errors.iter().any(|e| e.message.contains("between 'GND' and 'VCC' pours")));
+    }
+
+    #[test]
+    fn test_slot_capsule_drill_to_drill_and_longitudinal_annular_ring() {
+        let mut st = base_board(40, 40);
+        // Slotted PTH pad: pad size (2.0mm, 1.0mm), slot (1.9mm, 0.65mm) -> longitudinal annular = 0.05mm (< 0.15mm!)
+        let mut slot_pad = make_smd_pad("1", Pt::new(0, 0), 2_000_000, 1_000_000);
+        slot_pad.hole_type = HoleType::Pth;
+        slot_pad.drill_nm = 650_000;
+        slot_pad.slot_nm = Some((1_900_000, 650_000));
+        let j1 = make_comp("J1", Pt::new(15 * NM_PER_MM, 15 * NM_PER_MM), vec![slot_pad]);
+        Arc::make_mut(&mut st.components).insert("J1".into(), j1);
+        // Place a via near the tip of the horizontal slot (slot center x=15, half-len=(1.9-0.65)/2=0.625, tip at 15.625, r=0.325 -> wall at 15.95mm).
+        // Via at x=16.30mm (drill_r=0.15 -> wall at 16.15mm -> gap=0.20mm < 0.50mm diff-net drill-to-drill!)
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(16_300_000, 15 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "OTHER".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: true,
+            tented_bottom: true,
+            locked: false,
+        });
+        let rep = verify_board(&st);
+        assert!(
+            rep.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcAnnularRing && e.message.contains("slot")),
+            "expected longitudinal slot annular ring error, got {:?}",
+            rep.drc_errors
+        );
+        assert!(
+            rep.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcDrillToDrill),
+            "expected capsule drill-to-drill error, got {:?}",
+            rep.drc_errors
+        );
+    }
+
+    #[test]
+    fn test_erc_ground_aliases_out_conflict_and_nc_wired() {
+        let mut st = base_board(30, 30);
+        let mut pwr1 = make_smd_pad("1", Pt::new(0, 0), 500_000, 500_000);
+        pwr1.pin_type = PinType::PwrIn;
+        let mut out1 = make_smd_pad("2", Pt::new(1_000_000, 0), 500_000, 500_000);
+        out1.pin_type = PinType::Out;
+        let mut nc1 = make_smd_pad("3", Pt::new(2_000_000, 0), 500_000, 500_000);
+        nc1.pin_type = PinType::Nc;
+
+        let mut pwr2 = make_smd_pad("1", Pt::new(0, 0), 500_000, 500_000);
+        pwr2.pin_type = PinType::PwrIn;
+        let mut out2 = make_smd_pad("2", Pt::new(1_000_000, 0), 500_000, 500_000);
+        out2.pin_type = PinType::Out;
+
+        Arc::make_mut(&mut st.components).insert(
+            "U1".into(),
+            make_comp("U1", Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM), vec![pwr1, out1, nc1]),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "U2".into(),
+            make_comp("U2", Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM), vec![pwr2, out2]),
+        );
+        // AGND & VSS with PwrIn must NOT trigger ErcMissingPowerSource!
+        Arc::make_mut(&mut st.nets).insert(
+            "AGND".into(),
+            Net {
+                name: "AGND".into(),
+                pads: vec![PadRef::new("U1", "1"), PadRef::new("U2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        // Out-vs-Out + wired NC
+        Arc::make_mut(&mut st.nets).insert(
+            "BUS".into(),
+            Net {
+                name: "BUS".into(),
+                pads: vec![
+                    PadRef::new("U1", "2"),
+                    PadRef::new("U2", "2"),
+                    PadRef::new("U1", "3"),
+                ],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        let rep = verify_board(&st);
+        assert!(
+            !rep.erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::ErcMissingPowerSource),
+            "AGND must be recognized as ground net"
+        );
+        assert!(rep
+            .erc_errors
+            .iter()
+            .any(|e| e.kind == ViolationKind::ErcPowerConflict && e.message.contains("output pins")));
+        assert!(rep
+            .erc_errors
+            .iter()
+            .any(|e| e.kind == ViolationKind::ErcShort && e.message.contains("NC pin")));
+    }
+
+    #[test]
+    fn test_lint_hv_coated_via_in_pad_and_stubs() {
+        let mut st = base_board(40, 40);
+        let mut r1 = make_comp(
+            "R1",
+            Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(-500_000, 0), 550_000, 600_000),
+                make_smd_pad("2", Pt::new(500_000, 0), 550_000, 600_000),
+            ],
+        );
+        r1.footprint_name = "R_0402".into();
+        Arc::make_mut(&mut st.components).insert("R1".into(), r1);
+
+        Arc::make_mut(&mut st.nets).insert(
+            "HV".into(),
+            Net {
+                name: "HV".into(),
+                pads: vec![PadRef::new("R1", "1"), PadRef::new("R1", "2")],
+                class: NetClass {
+                    clearance_nm: Some(800_000),
+                    voltage_coated_warn_v: Some(325),
+                    ..Default::default()
+                },
+                power_source: false,
+            },
+        );
+        // Manual via inside 0402 pad 1
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(9_500_000, 10 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "HV".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: true,
+            tented_bottom: true,
+            locked: false,
+        });
+        // Dangling stub track
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(9_500_000, 10 * NM_PER_MM),
+            b: Pt::new(9_500_000, 14 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "HV".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+        // Silk label smaller than 1.0mm -> warning
+        Arc::make_mut(&mut st.labels).push(SilkLabel {
+            text: "TINY".into(),
+            pos: Pt::new(25 * NM_PER_MM, 25 * NM_PER_MM),
+            layer: Layer::Top,
+            size_nm: 700_000,
+            stroke_nm: 150_000,
+            rot_mdeg: 0,
+            auto_refdes: None,
+        });
+        let rep = verify_board(&st);
+        assert!(rep
+            .lint_warnings
+            .iter()
+            .any(|w| w.kind == ViolationKind::LintHighVoltageCoated));
+        assert!(rep
+            .lint_warnings
+            .iter()
+            .any(|w| w.kind == ViolationKind::LintViaInPad));
+        assert!(rep
+            .lint_warnings
+            .iter()
+            .any(|w| w.kind == ViolationKind::LintStub));
+        assert!(rep
+            .lint_warnings
+            .iter()
+            .any(|w| w.kind == ViolationKind::DrcSilkscreen));
+    }
+
+    #[test]
+    fn test_diff_pair_electrical_path_length_ignores_twin_pad_bridge() {
+        let mut st = base_board(40, 40);
+        // J1 has twin pads A6 & B6 bridged by 2mm stub; U1.DP is 10mm away from A6
+        let j1 = make_comp(
+            "J1",
+            Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![
+                make_smd_pad("A6", Pt::new(0, 0), 400_000, 800_000),
+                make_smd_pad("B6", Pt::new(0, 2_000_000), 400_000, 800_000),
+            ],
+        );
+        let u1 = make_comp(
+            "U1",
+            Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![make_smd_pad("DP", Pt::new(0, 0), 400_000, 800_000)],
+        );
+        Arc::make_mut(&mut st.components).insert("J1".into(), j1);
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        Arc::make_mut(&mut st.nets).insert(
+            "USB_DP".into(),
+            Net {
+                name: "USB_DP".into(),
+                pads: vec![
+                    PadRef::new("J1", "A6"),
+                    PadRef::new("J1", "B6"),
+                    PadRef::new("U1", "DP"),
+                ],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(10 * NM_PER_MM, 12 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "USB_DP".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "USB_DP".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        // True electrical path length from J1 to U1 must be 10.0 mm, NOT 12.0 mm!
+        let len = net_electrical_path_length_nm(&st, "USB_DP");
+        assert_eq!(len, 10 * NM_PER_MM);
+
+        // And also verify DiffPair + PlaneIntent types compile cleanly
+        let _ = (DiffPair { net_p: "USB_DP".into(), net_n: "USB_DN".into(), max_skew_nm: 500_000 }, PlaneIntent { net: "GND".into(), layer: Layer::Bottom, clearance_nm: 200_000, thermal: true, spoke_width_nm: 250_000 });
+    }
+
+    #[test]
+    fn test_connectivity_hole_edge_and_perimeter_touch() {
+        let mut st = base_board(30, 30);
+        // Pour outer [2..28] x [2..28] with a small hole [9.8..10.2] x [9.8..10.2] centered right on pad/via!
+        // Pad is 2.0 x 2.0 mm centered at (10,10) -> center is in hole, perimeter is IN pour!
+        // Via is at (20,10) with small hole [19.9..20.1] x [19.9..20.1], via OD = 0.6mm (r=0.3mm) -> perimeter IN pour!
+        let hole1 = vec![
+            Pt::new(9_800_000, 9_800_000),
+            Pt::new(10_200_000, 9_800_000),
+            Pt::new(10_200_000, 10_200_000),
+            Pt::new(9_800_000, 10_200_000),
+        ];
+        let hole2 = vec![
+            Pt::new(19_900_000, 9_900_000),
+            Pt::new(20_100_000, 9_900_000),
+            Pt::new(20_100_000, 10_100_000),
+            Pt::new(19_900_000, 10_100_000),
+        ];
+        let outer = vec![
+            Pt::new(2 * NM_PER_MM, 2 * NM_PER_MM),
+            Pt::new(28 * NM_PER_MM, 2 * NM_PER_MM),
+            Pt::new(28 * NM_PER_MM, 28 * NM_PER_MM),
+            Pt::new(2 * NM_PER_MM, 28 * NM_PER_MM),
+        ];
+        Arc::make_mut(&mut st.pours).push(CopperPour {
+            net: "GND".into(),
+            layer: Layer::Top,
+            clearance_nm: 200_000,
+            shapes: vec![PourShape {
+                outer,
+                holes: vec![hole1, hole2],
+            }],
+            spokes: vec![],
+        });
+        Arc::make_mut(&mut st.components).insert(
+            "U1".into(),
+            make_comp(
+                "U1",
+                Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 2_000_000, 2_000_000)],
+            ),
+        );
+        let mut u2 = make_comp(
+            "U2",
+            Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![make_smd_pad("1", Pt::new(0, 0), 1_000_000, 1_000_000)],
+        );
+        u2.side = Layer::Bottom;
+        Arc::make_mut(&mut st.components).insert("U2".into(), u2);
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Auto,
+            tented_top: true,
+            tented_bottom: true,
+            locked: false,
+        });
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("U1", "1"), PadRef::new("U2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        let (ncomp, aws) = crate::connectivity::net_connected_components(&st, "GND");
+        assert_eq!(ncomp, 1, "expected 1 connected component via perimeter touch, airwires={:?}", aws);
+    }
+
+    #[test]
+    fn test_lint_plane_split_decoupling_and_3_fiducials() {
+        let mut st = base_board(40, 40);
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+        });
+        // 4-pad fine-pitch SMD IC with 3V3 power pin and NO nearby cap (> 9mm)
+        let mut fp_pad = make_smd_pad("1", Pt::new(-1_000_000, 0), 300_000, 600_000);
+        fp_pad.fine_pitch = true;
+        let u1 = make_comp(
+            "U1",
+            Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![
+                fp_pad,
+                make_smd_pad("2", Pt::new(0, 0), 300_000, 600_000),
+                make_smd_pad("3", Pt::new(1_000_000, 0), 300_000, 600_000),
+                make_smd_pad("4", Pt::new(2_000_000, 0), 300_000, 600_000),
+            ],
+        );
+        // Cap placed 20mm away (> 9mm)
+        let c1 = make_comp(
+            "C1",
+            Pt::new(30 * NM_PER_MM, 30 * NM_PER_MM),
+            vec![make_smd_pad("1", Pt::new(0, 0), 600_000, 600_000)],
+        );
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        Arc::make_mut(&mut st.components).insert("C1".into(), c1);
+        Arc::make_mut(&mut st.nets).insert(
+            "3V3".into(),
+            Net {
+                name: "3V3".into(),
+                pads: vec![PadRef::new("U1", "1"), PadRef::new("C1", "1")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        // 10mm foreign B.Cu track (> 8mm plane-split threshold)
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(10 * NM_PER_MM, 20 * NM_PER_MM),
+            b: Pt::new(20 * NM_PER_MM, 20 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        let rep = verify_board(&st);
+        assert!(rep.lint_warnings.iter().any(|w| w.kind == ViolationKind::LintPlaneSplit));
+        assert!(rep.lint_warnings.iter().any(|w| w.kind == ViolationKind::LintDecouplingLoop));
+        assert!(rep.lint_warnings.iter().any(|w| w.kind == ViolationKind::LintMissingFiducial));
+    }
+}

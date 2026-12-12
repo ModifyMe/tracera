@@ -1,0 +1,10 @@
+[package]
+name = "tracera-route"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracera-core.workspace = true
+tracera-drc.workspace = true
+i_overlay.workspace = true

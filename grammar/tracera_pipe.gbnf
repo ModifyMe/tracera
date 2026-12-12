@@ -1,0 +1,53 @@
+# Formal GBNF (llama.cpp / XGrammar / vLLM) Constrained-Decoding Grammar for Tracera-Pipe (v3.1)
+# Guarantees 0% syntax errors under grammar-constrained LLM generation.
+
+root           ::= ws-nl (stmt (stmt-sep stmt)* (ws ";")? ws-nl)? comment?
+stmt           ::= def-stmt | ident ws "=" ws-nl expr | expr
+def-stmt       ::= "def" [ \t]+ ident ws "(" ws-nl param-list? ws-nl ")" ws "=" ws-nl expr
+param-list     ::= param (ws-nl "," ws-nl param)* (ws-nl ",")?
+param          ::= ident (ws "=" ws-nl expr)?
+
+expr           ::= add-expr (ws-nl "|" ws-nl pipe-call)*
+pipe-call      ::= ident "(" ws-nl arg-list? ws-nl ")"
+
+add-expr       ::= mul-expr (ws ("+" | "-") ws mul-expr)*
+mul-expr       ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*
+unary-expr     ::= ("+" | "-") ws unary-expr | postfix
+
+postfix        ::= ref-atom ( "." (ident | [0-9]+) | "[" ws-nl expr ws-nl "]" )* | literal
+ref-atom       ::= call | tuple-or-paren | list-lit | ident
+literal        ::= number | string | "true" | "false"
+call           ::= ident "(" ws-nl arg-list? ws-nl ")"
+arg-list       ::= arg (ws-nl "," ws-nl arg)* (ws-nl ",")?
+arg            ::= (arg-key ws "=" ws-nl)? expr
+arg-key        ::= ident | [0-9]+
+
+tuple-or-paren ::= "(" ws-nl (expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl ")"
+list-lit       ::= "[" ws-nl (list-comp | expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl "]"
+list-comp      ::= expr ws-nl-req "for" ws-nl-req ident ws-nl-req "in" ws-nl-req expr
+
+# Pure-GBNF positive prefix trie excluding ONLY reserved keywords: def, true, false
+# (keeps `for` and `in` contextual, matching lexer.rs 1-to-1).
+id-cont        ::= [a-zA-Z0-9_]
+ident          ::= [a-ceg-su-zA-Z_] id-cont*
+                 | "d" ( [a-df-zA-Z0-9_] id-cont*
+                       | "e" ( [a-eg-zA-Z0-9_] id-cont*
+                             | "f" id-cont+ )? )?
+                 | "t" ( [a-qs-zA-Z0-9_] id-cont*
+                       | "r" ( [a-tv-zA-Z0-9_] id-cont*
+                             | "u" ( [a-df-zA-Z0-9_] id-cont*
+                                   | "e" id-cont+ )? )? )?
+                 | "f" ( [b-zA-Z0-9_] id-cont*
+                       | "a" ( [a-km-zA-Z0-9_] id-cont*
+                             | "l" ( [a-rt-zA-Z0-9_] id-cont*
+                                   | "s" ( [a-df-zA-Z0-9_] id-cont*
+                                         | "e" id-cont+ )? )? )? )?
+number         ::= [0-9]+ ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
+string         ::= "\"" ([^"\\\r\n] | "\\" [nrt"'\\])* "\""
+                 | "'"  ([^'\\\r\n] | "\\" [nrt"'\\])* "'"
+comment        ::= "#" [^\r\n]*
+eol            ::= "\r"? "\n"
+ws             ::= [ \t]*
+ws-nl          ::= ([ \t\r\n] | comment eol)*
+ws-nl-req      ::= ([ \t\r\n] | comment eol)+
+stmt-sep       ::= ws (comment? eol | ";") ws-nl

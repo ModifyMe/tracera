@@ -1,0 +1,55 @@
+# Reference Board #2 — USB-C to UART Bridge (42 x 24 mm, 2-Layer)
+# Verified JLCPCB parts: C165948 (USB-C), C84681 (CH340C), C6186 (AMS1117-3.3),
+# C23186 (5.1k), C15850 (10uF), C14663 (100nF), C21190 (1k)
+board(42, 24, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
+  | corner_radius(2.0)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne", "sw", "se"])
+
+# USB-C 16-pin receptacle anchored flush to west edge (overhangs west)
+J1 = usb_c("16p_m12")
+  | nc(["SBU1", "SBU2"])
+  | edge("west", inset=0.0)
+
+# Two separate 5.1k CC pulldown resistors (required for C-to-C cables)
+R1 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 13.5)
+R2 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 10.5)
+
+# 3.3V LDO + 10uF input/output capacitors
+U2 = ams1117() | at(16.0, 17.0)
+C1 = cap("0805", "10uF") | lcsc("C15850") | at(10.5, 17.2)
+C2 = cap("0805", "10uF") | lcsc("C15850") | at(23.5, 17.5)
+
+# CH340C USB-to-UART IC (internal oscillator, no crystal needed; 3.3V mode: VCC + V3 = 3V3)
+U1 = ch340c()
+  | nc(["XI", "OUT#", "CTS#", "DSR#", "RI#", "DCD#", "DTR#", "RTS#", "R232"])
+  | at(23.5, 8.5)
+C3 = cap("0603", "100nF") | lcsc("C14663") | at(29.8, 13.5)
+
+# Power LED + 1k current-limiting resistor
+R3 = res("0603", "1k") | lcsc("C21190") | at(29.8, 17.5)
+D1 = led("0603", "green") | beside(R3, gap=0.8, dir="east")
+
+# 4-pin UART output header on east edge (DNP for SMD-only PCBA)
+J2 = header(4, 1, pitch=2.54)
+  | pins(1="3V3", 2="TXD", 3="RXD", 4="GND")
+  | dnp()
+  | edge("east", inset=2.5)
+
+# Connectivity
+net("VBUS", [J1.VBUS, U2.VIN, C1.1]) | class(width=0.50) | power_source()
+net("3V3",  [U2.VOUT, C2.1, U1.VCC, U1.V3, C3.1, R3.1, J2["3V3"]]) | class(width=0.35) | power_source()
+net("GND",  [J1.GND, J1.SHIELD, R1.2, R2.2, U2.GND, C1.2, C2.2, U1.GND, C3.2, D1.K, J2.GND])
+net("CC1",  [J1.CC1, R1.1])
+net("CC2",  [J1.CC2, R2.1])
+net("USB_DP", [J1.DP, U1["UD+"]])
+net("USB_DN", [J1.DN, U1["UD-"]])
+net("TXD",  [U1.TXD, J2.TXD])
+net("RXD",  [U1.RXD, J2.RXD])
+net("LED_A", [R3.2, D1.A])
+
+diff_pair("USB_DP", "USB_DN", max_skew=2.0)
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+
+legalize()
+autoroute(ripup=25, via_cost=8)
+label("USB-C UART v1", at=(28.5, 21.6), size=1.0)

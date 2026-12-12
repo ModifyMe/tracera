@@ -1,0 +1,103 @@
+# Exercise 5 (Flagship Production 2L PCB): USB-C Pro Controller
+# QFN-24 MCU (2x2 thermal vias) + DFN-8 SPI NOR Flash (1x1 thermal via) + USB-C + AMS1117 LDO
+# + Qwiic I2C (JST-SH) + SWD Debug Header (DNP) + Power/Status LEDs + IPC-2152/2221 + Dual-Layer GND Pour + Teardrops + Fiducials
+board(50, 30, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
+  | corner_radius(2.5)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne", "sw", "se"])
+  | teardrops()
+
+# USB-C 16-pin receptacle flush to west edge + 5.1k CC1/CC2 pulldowns (central USB_DP/DN corridor clear)
+J1 = usb_c("16p_m12") | nc(["SBU1", "SBU2"]) | edge("west", inset=0.0)
+R1 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 17.8)
+R2 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 11.5)
+
+# 3.3V LDO (rot 270: VIN west-south facing USB-C, VOUT tab east facing MCU/Flash) + 10uF bulk caps < 4mm
+U2 = ams1117() | at(15.5, 23.425) | rot(270)
+C1 = cap("0805", "10uF") | lcsc("C15850") | at(9.875, 21.6) | rot(90)
+C2 = cap("0805", "10uF") | lcsc("C15850") | at(22.25, 23.475) | rot(90)
+
+# QFN-24 MCU with 2x2 staggered thermal vias inside 2.4mm ePad
+# Pin order matches physical floorplan (West=USB, North=SPI Flash, East=Qwiic I2C + User LED, South=SWD)
+U1 = qfn(24, pitch=0.5, body=4.0, epad=2.4, unused="nc")
+  | value("MCU_QFN24")
+  | pins(
+      1="VDD1", 2="USB_DN", 3="USB_DP", 4="GND1",
+      8="SWDIO", 9="SWCLK",
+      13="LED_USER", 15="SDA", 16="SCL",
+      19="SPI_CLK", 20="SPI_MOSI", 21="SPI_MISO", 22="SPI_CS", 23="GND2", 24="VDD2",
+      epad="GND"
+    )
+  | thermal_vias(grid=(2, 2), drill=0.3, net="GND")
+  | at(23.5, 14.5)
+
+# Local 100nF decoupling caps < 4.5mm from U1.VDD1 (west) & U1.VDD2 (north)
+C3 = cap("0603", "100nF") | lcsc("C14663") | at(18.5, 17.5)
+C4 = cap("0603", "100nF") | lcsc("C14663") | at(21.2, 19.5) | rot(270)
+
+# 2-sided DFN-8 SPI NOR Flash (W25Q32) with 1x1 thermal via inside 1.6mm ePad + local 100nF cap < 4mm
+U3 = dfn(8, pitch=0.5, body=3.0, epad=1.6, unused="nc")
+  | value("W25Q32")
+  | lcsc("C179173")
+  | pins(
+      1="SPI_CS", 2="SPI_MISO", 4="GND",
+      5="SPI_MOSI", 6="SPI_CLK", 8="VCC",
+      epad="GND"
+    )
+  | thermal_vias(grid=(1, 1), drill=0.3, net="GND")
+  | at(32.5, 22.0)
+C5 = cap("0603", "100nF") | lcsc("C14663") | at(37.2, 23.0)
+
+# Qwiic / STEMMA QT 4-pin JST-SH I2C connector on east edge + 4.7k I2C pull-ups (clean routing channel)
+J2 = jst_sh(4) | at(45.8, 14.0) | rot(90) | lock()
+R3 = res("0603", "4.7k") | lcsc("C23162") | at(39.0, 11.05) | rot(90)
+R4 = res("0603", "4.7k") | lcsc("C23162") | at(36.0, 17.8) | rot(270)
+
+# 4-pin SWD/UART debug header along south edge (DNP for SMD-only PCBA)
+J3 = header(1, 4, pitch=2.54)
+  | pins(1="SWDIO", 2="SWCLK", 3="GND", 4="3V3")
+  | dnp()
+  | edge("south", inset=2.75)
+
+# Power LED (green) & User Status LED (blue) with 1k current-limiting resistors
+R5 = res("0603", "1k") | lcsc("C21190") | at(41.25, 21.8) | rot(90)
+D1 = led("0603", "green") | lcsc("C72043") | at(44.0, 21.8) | rot(90)
+R6 = res("0603", "1k") | lcsc("C21190") | at(30.05, 10.0)
+D2 = led("0603", "blue") | lcsc("C72041") | at(33.55, 10.0)
+
+# 3 Asymmetric global optical fiducials (>= 4.5mm from all board edges)
+F1 = fiducial(at=(10.5, 5.5))
+F2 = fiducial(at=(43.5, 5.5))
+F3 = fiducial(at=(8.0, 25.5))
+
+# Nets & IPC-2152/2221 Net Classes
+net("VBUS",     [J1.VBUS, U2.VIN, C1.1]) | class(current=2.0, voltage=24) | power_source()
+net("3V3",      [U2.VOUT, C2.1, U1.VDD1, U1.VDD2, C3.1, C4.1, U3.VCC, C5.1, J2["3V3"], R3.1, R4.1, R5.1, J3["3V3"]]) | class(current=1.0) | power_source()
+net("GND",      [J1.GND, J1.SHIELD, R1.2, R2.2, U2.GND, C1.2, C2.2, U1.GND, U1.GND1, U1.GND2, C3.2, C4.2, U3.GND, C5.2, J2.GND, J3.GND, D1.K, D2.K])
+net("CC1",      [J1.CC1, R1.1])
+net("CC2",      [J1.CC2, R2.1])
+net("USB_DP",   [J1.DP, U1.USB_DP])
+net("USB_DN",   [J1.DN, U1.USB_DN])
+net("SPI_CS",   [U1.SPI_CS, U3.SPI_CS])
+net("SPI_MISO", [U1.SPI_MISO, U3.SPI_MISO])
+net("SPI_CLK",  [U1.SPI_CLK, U3.SPI_CLK])
+net("SPI_MOSI", [U1.SPI_MOSI, U3.SPI_MOSI])
+net("SDA",      [U1.SDA, J2.SDA, R3.2])
+net("SCL",      [U1.SCL, J2.SCL, R4.2])
+net("SWDIO",    [U1.SWDIO, J3.SWDIO])
+net("SWCLK",    [U1.SWCLK, J3.SWCLK])
+net("LED_PWR",  [R5.2, D1.A])
+net("LED_USER", [U1.LED_USER, R6.1])
+net("LED_USR_A",[R6.2, D2.A])
+
+diff_pair("USB_DP", "USB_DN", max_skew=2.0)
+
+# Bottom solid GND reference plane declared before autoroute (drops dedicated low-inductance GND vias from every SMD pad)
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+
+legalize()
+autoroute(ripup=45, via_cost=8)
+
+# Top-side GND pour for copper balance & EMI shielding + stitched perimeter/grid vias
+pour("GND", layer="top", clearance=0.25, thermal=true)
+stitch_vias("GND", pitch=6.0)
+label("USBC PRO CTRL v2.1", at=(32.0, 27.6), size=1.0)

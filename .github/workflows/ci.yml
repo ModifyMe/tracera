@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-and-bun:
+    name: Rust, Bun SDK & Fab Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run Rust workspace tests (release)
+        run: cargo test --workspace --release
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Check release binary size (< 2.0 MB)
+        run: |
+          BIN_BYTES=$(stat -c%s ./target/release/tracera)
+          MAX_BYTES=$((2 * 1024 * 1024))
+          echo "Release binary size: ${BIN_BYTES} bytes (budget < ${MAX_BYTES} bytes / 2.0 MiB)"
+          if [ "$BIN_BYTES" -ge "$MAX_BYTES" ]; then
+            echo "::error::Release binary (${BIN_BYTES} B) exceeds 2.0 MiB budget (${MAX_BYTES} B)"
+            exit 1
+          fi
+
+      - name: Check core spec token/byte budget (< 2200 B)
+        run: |
+          SPEC_BYTES=$(./target/release/tracera spec | wc -c | tr -d ' ')
+          echo "Core spec size: ${SPEC_BYTES} bytes (budget < 2200 B)"
+          if [ "$SPEC_BYTES" -ge 2200 ]; then
+            echo "::error::Core spec (${SPEC_BYTES} B) exceeds 2200 B budget"
+            exit 1
+          fi
+
+      - name: Stage native binary & run Bun SDK tests
+        run: |
+          bun packages/scripts/stage-binary.mjs
+          cd packages/tracera && bun test
+
+      - name: Run fab, determinism, Gerber X2, Excellon & KiCad 8 verification
+        run: bash scripts/verify_fab.sh --export-kicad-dir ci-kicad-artifacts
+
+      - name: Upload exported KiCad 8 boards for KiCad DRC job
+        uses: actions/upload-artifact@v4
+        with:
+          name: kicad8-boards
+          path: ci-kicad-artifacts/
+          retention-days: 7
+
+  kicad8-drc:
+    name: KiCad 8.0 Container DRC (--refill-zones)
+    needs: rust-and-bun
+    runs-on: ubuntu-latest
+    container:
+      image: kicad/kicad:8.0
+      options: --user root
+    steps:
+      - name: Download exported KiCad 8 boards
+        uses: actions/download-artifact@v4
+        with:
+          name: kicad8-boards
+          path: ci-kicad-artifacts
+
+      - name: Run kicad-cli pcb drc --refill-zones --exit-code-violations
+        run: |
+          set -euo pipefail
+          kicad-cli --version
+          shopt -s nullglob
+          pcbs=(ci-kicad-artifacts/*.kicad_pcb)
+          if [ ${#pcbs[@]} -eq 0 ]; then
+            echo "::error::No .kicad_pcb files found in ci-kicad-artifacts/"
+            exit 1
+          fi
+          mkdir -p drc-reports
+          for pcb in "${pcbs[@]}"; do
+            base="$(basename "$pcb" .kicad_pcb)"
+            pro="${pcb%.kicad_pcb}.kicad_pro"
+            if [ ! -f "$pro" ]; then
+              echo "::error::Missing companion .kicad_pro for $pcb"
+              exit 1
+            fi
+            rpt="drc-reports/${base}.drc.rpt"
+            echo "=== KiCad 8 DRC: ${base} ==="
+            if ! kicad-cli pcb drc --refill-zones --severity-error --exit-code-violations --output "$rpt" "$pcb"; then
+              echo "::error::KiCad 8 DRC failed for ${base}:"
+              cat "$rpt"
+              exit 1
+            fi
+            echo "PASS: ${base}"
+          done
+
+      - name: Upload KiCad DRC reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kicad8-drc-reports
+          path: drc-reports/
+          retention-days: 7

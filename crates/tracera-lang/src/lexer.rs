@@ -1,0 +1,309 @@
+//! Lexer for Tracera-Pipe (v3.1).
+//! - Reserved keywords: `def`, `true`, `false`.
+//! - Contextual identifiers: `for`, `in` (so `U1.in` works!).
+//! - No leading-dot floats (`0.5` required), so `C1.1` always lexes as `[Ident("C1"), Dot, Num(1)]`.
+
+use tracera_core::{CoreError, MAX_PAYLOAD_BYTES};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    Def,
+    Bool(bool),
+    Ident(String),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Dot,
+    Pipe,
+    Eq,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Semi,
+    Newline,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub line: usize,
+    pub col: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
+    if src.len() > MAX_PAYLOAD_BYTES {
+        return Err(CoreError::new(format!(
+            "script size {} bytes exceeds 1 MiB limit",
+            src.len()
+        )));
+    }
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut out = Vec::with_capacity(src.len() / 4 + 16);
+
+    while i < n {
+        let b = bytes[i];
+        // Horizontal whitespace
+        if b == b' ' || b == b'\t' {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        // Comments
+        if b == b'#' {
+            while i < n && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+        // Newlines
+        if b == b'\r' || b == b'\n' {
+            let nl_start = i;
+            let nl_line = line;
+            let nl_col = col;
+            if b == b'\r' && i + 1 < n && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line += 1;
+            col = 1;
+            if !matches!(out.last().map(|t: &Token| &t.kind), Some(TokenKind::Newline)) {
+                out.push(Token {
+                    kind: TokenKind::Newline,
+                    line: nl_line,
+                    col: nl_col,
+                    start: nl_start,
+                    end: i,
+                });
+            }
+            continue;
+        }
+        // Single-char punctuation
+        let single = match b {
+            b'(' => Some(TokenKind::LParen),
+            b')' => Some(TokenKind::RParen),
+            b'[' => Some(TokenKind::LBracket),
+            b']' => Some(TokenKind::RBracket),
+            b',' => Some(TokenKind::Comma),
+            b'.' => Some(TokenKind::Dot),
+            b'|' => Some(TokenKind::Pipe),
+            b'=' => Some(TokenKind::Eq),
+            b'+' => Some(TokenKind::Plus),
+            b'-' => Some(TokenKind::Minus),
+            b'*' => Some(TokenKind::Star),
+            b'/' => Some(TokenKind::Slash),
+            b'%' => Some(TokenKind::Percent),
+            b';' => Some(TokenKind::Semi),
+            _ => None,
+        };
+        if let Some(kind) = single {
+            out.push(Token {
+                kind,
+                line,
+                col,
+                start: i,
+                end: i + 1,
+            });
+            i += 1;
+            col += 1;
+            continue;
+        }
+        // String literal
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start_byte = i;
+            let start_line = line;
+            let start_col = col;
+            i += 1;
+            col += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < n {
+                let c = bytes[i];
+                if c == b'\n' || c == b'\r' {
+                    return Err(CoreError::new(format!(
+                        "line {}: unterminated string literal",
+                        start_line
+                    )));
+                }
+                if c == quote {
+                    i += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if c == b'\\' {
+                    i += 1;
+                    col += 1;
+                    if i >= n {
+                        return Err(CoreError::new(format!(
+                            "line {}: unterminated escape sequence",
+                            start_line
+                        )));
+                    }
+                    let esc = match bytes[i] {
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'"' => '"',
+                        b'\'' => '\'',
+                        b'\\' => '\\',
+                        other => {
+                            return Err(CoreError::new(format!(
+                                "line {}: invalid escape '\\{}'",
+                                start_line, other as char
+                            )))
+                        }
+                    };
+                    s.push(esc);
+                    i += 1;
+                    col += 1;
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    s.push(ch);
+                    let clen = ch.len_utf8();
+                    i += clen;
+                    col += 1;
+                }
+            }
+            if !closed {
+                return Err(CoreError::new(format!(
+                    "line {}: unterminated string literal",
+                    start_line
+                )));
+            }
+            out.push(Token {
+                kind: TokenKind::Str(s),
+                line: start_line,
+                col: start_col,
+                start: start_byte,
+                end: i,
+            });
+            continue;
+        }
+        // Numbers: [0-9]+ ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
+        if b.is_ascii_digit() {
+            let start = i;
+            let start_col = col;
+            let mut is_float = false;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
+                col += 1;
+            }
+            if i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                is_float = true;
+                i += 1;
+                col += 1;
+                while i < n && bytes[i].is_ascii_digit() {
+                    i += 1;
+                    col += 1;
+                }
+            }
+            if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+                is_float = true;
+                let exp_start = i;
+                i += 1;
+                col += 1;
+                if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                    col += 1;
+                }
+                let digits_start = i;
+                while i < n && bytes[i].is_ascii_digit() {
+                    i += 1;
+                    col += 1;
+                }
+                if i == digits_start {
+                    return Err(CoreError::new(format!(
+                        "line {}: malformed exponent near '{}'",
+                        line,
+                        &src[exp_start..i]
+                    )));
+                }
+            }
+            let text = &src[start..i];
+            if is_float {
+                let v: f64 = text.parse().map_err(|_| {
+                    CoreError::new(format!("line {}: invalid float '{}'", line, text))
+                })?;
+                if !v.is_finite() {
+                    return Err(CoreError::new(format!(
+                        "line {}: non-finite float literal '{}'",
+                        line, text
+                    )));
+                }
+                out.push(Token {
+                    kind: TokenKind::Float(v),
+                    line,
+                    col: start_col,
+                    start,
+                    end: i,
+                });
+            } else {
+                let v: i64 = text.parse().map_err(|_| {
+                    CoreError::new(format!("line {}: integer overflow '{}'", line, text))
+                })?;
+                out.push(Token {
+                    kind: TokenKind::Int(v),
+                    line,
+                    col: start_col,
+                    start,
+                    end: i,
+                });
+            }
+            continue;
+        }
+        // Identifiers & reserved keywords
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            let start_col = col;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+                col += 1;
+            }
+            let word = &src[start..i];
+            let kind = match word {
+                "def" => TokenKind::Def,
+                "true" => TokenKind::Bool(true),
+                "false" => TokenKind::Bool(false),
+                _ => TokenKind::Ident(word.to_string()),
+            };
+            out.push(Token {
+                kind,
+                line,
+                col: start_col,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        return Err(CoreError::new(format!(
+            "line {}:{}: unexpected character '{}'",
+            line, col, b as char
+        )));
+    }
+
+    out.push(Token {
+        kind: TokenKind::Eof,
+        line,
+        col,
+        start: n,
+        end: n,
+    });
+    Ok(out)
+}

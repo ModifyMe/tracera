@@ -1,0 +1,17 @@
+[package]
+name = "tracera-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["native"]
+native = []
+
+[dependencies]
+tracera-core.workspace = true
+tracera-lang.workspace = true
+tracera-route.workspace = true
+tracera-drc.workspace = true
+tracera-export.workspace = true
+tracera-render.workspace = true

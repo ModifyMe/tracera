@@ -1,0 +1,75 @@
+# Exercise 4 (Medium-Hard — MCU Dev Board): QFN-24 (2x2 Thermal Vias) + USB-C + LDO + Dual Headers + Fiducials
+board(46, 26, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
+  | corner_radius(2.0)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne", "sw", "se"])
+
+# USB-C 16-pin on west edge + 5.1k CC pulldowns
+J1 = usb_c("16p_m12") | nc(["SBU1", "SBU2"]) | edge("west", inset=0.0)
+R1 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 14.5)
+R2 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 11.5)
+
+# 3.3V LDO + 10uF input/output caps
+U2 = ams1117() | at(16.5, 19.0)
+C1 = cap("0805", "10uF") | lcsc("C15850") | at(10.5, 19.0) | rot(90)
+C2 = cap("0805", "10uF") | lcsc("C15850") | at(23.5, 19.5) | rot(90)
+
+# QFN-24 MCU with 2x2 staggered thermal vias inside 2.4mm ePad
+U1 = qfn(24, pitch=0.5, body=4.0, epad=2.4, unused="nc")
+  | value("MCU_QFN24")
+  | pins(
+      1="VDD1", 2="USB_DP", 3="USB_DN", 4="GND1",
+      7="SDA", 8="SCL", 9="TX", 10="RX",
+      13="GPIO0", 14="GPIO1", 15="GPIO2", 16="GPIO3",
+      19="VDD2", 20="GND2", epad="GND"
+    )
+  | thermal_vias(grid=(2, 2), drill=0.3, net="GND")
+  | at(25.0, 12.0)
+
+# Local 100nF decoupling caps right beside VDD1 (west) & VDD2 (north)
+C3 = cap("0603", "100nF") | lcsc("C14663") | at(19.0, 13.0)
+C4 = cap("0603", "100nF") | lcsc("C14663") | at(29.5, 17.5)
+
+# Power LED + 1k resistor
+R3 = res("0603", "1k") | lcsc("C21190") | at(34.5, 19.5)
+D1 = led("0603", "green") | beside(R3, gap=0.8, dir="east")
+
+# South 6-pin I2C/UART/Power header & East 4-pin GPIO header (DNP)
+J2 = header(1, 6, pitch=2.54)
+  | pins(1="3V3", 2="GND", 3="SDA", 4="SCL", 5="TX", 6="RX")
+  | dnp()
+  | edge("south", inset=2.5)
+
+J3 = header(4, 1, pitch=2.54)
+  | pins(1="GPIO3", 2="GPIO2", 3="GPIO1", 4="GPIO0")
+  | dnp()
+  | edge("east", inset=2.5)
+
+# 3 Asymmetric optical fiducials (zero fine-pitch fiducial lint warnings!)
+F1 = fiducial(at=(11.0, 6.0))
+F2 = fiducial(at=(38.5, 6.0))
+F3 = fiducial(at=(35.0, 15.0))
+
+# Nets
+net("VBUS",   [J1.VBUS, U2.VIN, C1.1]) | class(width=0.50) | power_source()
+net("3V3",    [U2.VOUT, C2.1, U1.VDD1, U1.VDD2, C3.1, C4.1, R3.1, J2["3V3"]]) | class(width=0.35) | power_source()
+net("GND",    [J1.GND, J1.SHIELD, R1.2, R2.2, U2.GND, C1.2, C2.2, U1.GND, U1.GND1, U1.GND2, C3.2, C4.2, D1.K, J2.GND])
+net("CC1",    [J1.CC1, R1.1])
+net("CC2",    [J1.CC2, R2.1])
+net("USB_DP", [J1.DP, U1.USB_DP])
+net("USB_DN", [J1.DN, U1.USB_DN])
+net("SDA",    [U1.SDA, J2.SDA])
+net("SCL",    [U1.SCL, J2.SCL])
+net("TX",     [U1.TX, J2.TX])
+net("RX",     [U1.RX, J2.RX])
+net("GPIO0",  [U1.GPIO0, J3.GPIO0])
+net("GPIO1",  [U1.GPIO1, J3.GPIO1])
+net("GPIO2",  [U1.GPIO2, J3.GPIO2])
+net("GPIO3",  [U1.GPIO3, J3.GPIO3])
+net("LED_A",  [R3.2, D1.A])
+
+diff_pair("USB_DP", "USB_DN", max_skew=2.0)
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+
+legalize()
+autoroute(ripup=35, via_cost=8)
+label("QFN24 MCU MINI", at=(32.0, 23.6), size=1.0)

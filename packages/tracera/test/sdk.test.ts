@@ -1,0 +1,90 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  evalBoard,
+  getSpec,
+  lintBoard,
+  resolveTraceraBinary,
+  TraceraSession,
+} from "../src/index.ts";
+
+const SIMPLE_BOARD = `
+board(25, 20) | corner_radius(1.5) | teardrops()
+J1 = header(1, 3) | pins(1="3V3", 2="GND", 3="SIG") | dnp() | edge("west", inset=3.0)
+R1 = res("0603", "10k") | lcsc("C25804") | near(J1.SIG, gap=1.5, side="east")
+C1 = cap("0603", "100nF") | lcsc("C14663") | near(J1["3V3"], gap=1.5, side="east")
+net("3V3", [J1["3V3"], C1.1]) | class(current=1.0) | power_source()
+net("SIG", [J1.SIG, R1.1])
+net("GND", [J1.GND, C1.2, R1.2])
+pour("GND", layer="bottom")
+legalize()
+autoroute()
+`;
+
+describe("tracera precompiled Bun/npm package", () => {
+  test("resolves staged precompiled binary", () => {
+    const bin = resolveTraceraBinary();
+    expect(bin).toContain("tracera");
+  });
+
+  test("spec & gbnf retrieval stay within budget", () => {
+    const core = getSpec("core");
+    expect(core.length).toBeLessThan(2200);
+    const gbnf = getSpec("gbnf");
+    expect(gbnf).toContain('"true" | "false"');
+  });
+
+  test("one-shot evalBoard + lintBoard --json", () => {
+    const res = evalBoard(SIMPLE_BOARD, { strict: true, critique: true });
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain("ERC=0 DRC=0 UNROUTED=0");
+
+    const rep = lintBoard(SIMPLE_BOARD);
+    expect(rep.clean).toBe(true);
+    expect(rep.erc_count).toBe(0);
+    expect(rep.drc_count).toBe(0);
+    expect(rep.unrouted_count).toBe(0);
+  });
+
+  test("persistent TraceraSession: Turn-1 -> export -> Turn-2 delta + sync:stale + rollback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tracera-bun-"));
+    try {
+      await using session = await TraceraSession.open({ root: dir });
+      const t1 = await session.eval(SIMPLE_BOARD, {
+        strict: true,
+        out: ["board.zip", "board.png"],
+        view: "both",
+      });
+      expect(t1.isError).toBe(false);
+      expect(t1.text).toContain("OK |");
+      expect(t1.text).toContain("wrote: board.zip, board.png");
+
+      // Turn 2 edit should emit delta AND sync: stale(board.png, board.zip)
+      const t2 = await session.eval(`R2 = res("0603", "1k") | beside(R1, gap=1.2, dir="east"); net_add("SIG", [R2.1]); net_add("GND", [R2.2]); legalize(); autoroute()`);
+      expect(t2.isError).toBe(false);
+      expect(t2.text).toContain("delta:");
+      expect(t2.text).toContain("parts+1");
+      expect(t2.text).toContain("sync: stale(");
+
+      // Export error must genuinely roll back state (parts stays 4, NOT 5!)
+      const bad = await session.eval(`R3 = res("0603", "1k") | at(20, 15)`, {
+        out: ["../escape.zip"],
+      });
+      expect(bad.isError).toBe(true);
+      expect(bad.text).toContain("rolled back");
+
+      const parts = await session.inspect({ view: "parts" });
+      expect(parts.text).not.toContain("R3");
+
+      // Typed BOM/CPL verify
+      const exp = await session.export(["bom.csv", "cpl.csv"], { strict: true });
+      expect(exp.isError).toBe(false);
+      expect(readFileSync(join(dir, "bom.csv"), "utf8")).toContain("Designator");
+      expect(readFileSync(join(dir, "cpl.csv"), "utf8")).toContain("Mid X");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

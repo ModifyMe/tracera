@@ -1,0 +1,42 @@
+# Exercise 3 (Medium — Dual-Port Qwiic Daisy-Chain): I2C EEPROM Breakout + 3 Optical Fiducials
+board(32, 20, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
+  | corner_radius(1.5)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne"])
+
+# Dual Qwiic / STEMMA QT 4-pin JST-SH connectors on west & east edges (daisy-chainable!)
+J1 = jst_sh(4) | at(4.5, 10.0) | rot(270) | lock()
+J2 = jst_sh(4) | at(27.5, 10.0) | rot(90) | lock()
+
+# 24C256-style SOIC-8 I2C EEPROM (A0=A1=A2=WP=GND -> addr 0x50, writable)
+U1 = soic(8)
+  | value("AT24C256")
+  | pins(1="A0", 2="A1", 3="A2", 4="GND", 5="SDA", 6="SCL", 7="WP", 8="VCC")
+  | at(16.0, 11.5)
+
+# Decoupling cap & 4.7k I2C pull-up resistors
+C1 = cap("0603", "100nF") | lcsc("C14663") | at(21.5, 14.5)
+R1 = res("0603", "4.7k")  | lcsc("C23162") | at(21.5, 11.0)
+R2 = res("0603", "4.7k")  | lcsc("C23162") | at(21.5, 8.0)
+
+# Breadboard header along south edge
+J3 = header(1, 4, pitch=2.54)
+  | pins(1="3V3", 2="GND", 3="SDA", 4="SCL")
+  | dnp()
+  | edge("south", inset=2.5)
+
+# 3 Asymmetric global optical fiducials (>= 4mm from edges, L-pattern per IPC-7351)
+F1 = fiducial(at=(6.0, 4.5))
+F2 = fiducial(at=(26.0, 4.5))
+F3 = fiducial(at=(10.0, 16.0))
+
+# Nets
+net("3V3", [J1["3V3"], J2["3V3"], J3["3V3"], U1.VCC, C1.1, R1.1, R2.1]) | class(width=0.35) | power_source()
+net("GND", [J1.GND, J2.GND, J3.GND, U1.GND, U1.A0, U1.A1, U1.A2, U1.WP, C1.2])
+net("SDA", [J1.SDA, J2.SDA, J3.SDA, U1.SDA, R1.2])
+net("SCL", [J1.SCL, J2.SCL, J3.SCL, U1.SCL, R2.2])
+
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+
+legalize()
+autoroute(ripup=25, via_cost=8)
+label("QWIIC EEPROM", at=(16.5, 17.8), size=1.0)

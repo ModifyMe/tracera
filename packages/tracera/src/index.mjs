@@ -1,0 +1,144 @@
+// Node/ESM compatible entry mirroring src/index.ts without TypeScript syntax.
+import { spawn, spawnSync } from "node:child_process";
+import { resolveTraceraBinary } from "../bin/tracera.mjs";
+
+export { resolveTraceraBinary };
+
+export function runCli(args, stdin) {
+  const bin = resolveTraceraBinary();
+  const res = spawnSync(bin, args, {
+    input: stdin,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (res.error) throw res.error;
+  return { exitCode: res.status ?? 1, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+}
+
+export function getSpec(topic) {
+  const args =
+    topic === "gbnf"
+      ? ["spec", "--gbnf"]
+      : topic && topic !== "core"
+        ? ["spec", "--topic", topic]
+        : ["spec"];
+  const r = runCli(args);
+  if (r.exitCode !== 0) throw new Error(r.stderr || r.stdout);
+  return r.stdout;
+}
+
+export function evalBoard(code, opts = {}) {
+  const args = ["eval"];
+  if (opts.strict) args.push("--strict");
+  if (opts.critique) args.push("--critique");
+  if (opts.out) args.push("--out", opts.out);
+  if (opts.kicad) args.push("--kicad", opts.kicad);
+  if (opts.bom) args.push("--bom", opts.bom);
+  if (opts.cpl) args.push("--cpl", opts.cpl);
+  if (opts.render) args.push("--render", opts.render);
+  if (opts.draw) args.push("--draw", opts.draw);
+  if (opts.view) args.push("--view", opts.view);
+  return runCli(args, code);
+}
+
+export function lintBoard(code) {
+  const r = runCli(["lint", "--json"], code);
+  if (!r.stdout.trim()) throw new Error(r.stderr || `tracera lint failed (${r.exitCode})`);
+  return JSON.parse(r.stdout);
+}
+
+export class TraceraSession {
+  constructor(root, logPath) {
+    const bin = resolveTraceraBinary();
+    const args = ["mcp"];
+    if (root) args.push("--root", root);
+    if (logPath) args.push("--log", logPath);
+    this.proc = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    this.nextId = 1;
+    this.buf = "";
+    this.pending = new Map();
+    this.closed = false;
+    this.proc.stdout?.setEncoding("utf8");
+    this.proc.stdout?.on("data", (c) => this._onData(c));
+    this.proc.on("exit", (code) => {
+      this.closed = true;
+      const err = new Error(`tracera mcp exited unexpectedly (code=${code})`);
+      for (const p of this.pending.values()) p.reject(err);
+      this.pending.clear();
+    });
+  }
+
+  static async open(opts) {
+    const s = new TraceraSession(opts?.root, opts?.logPath);
+    await s._rpc("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "tracera-js-sdk", version: "0.1.0" },
+    });
+    return s;
+  }
+
+  _onData(chunk) {
+    this.buf += chunk;
+    let idx;
+    while ((idx = this.buf.indexOf("\n")) !== -1) {
+      const line = this.buf.slice(0, idx).trim();
+      this.buf = this.buf.slice(idx + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (typeof msg.id === "number" && this.pending.has(msg.id)) {
+        const p = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(msg.error.message));
+        else p.resolve(msg.result);
+      }
+    }
+  }
+
+  _rpc(method, params) {
+    if (this.closed || !this.proc.stdin) return Promise.reject(new Error("TraceraSession is closed"));
+    const id = this.nextId++;
+    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} }) + "\n";
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.proc.stdin.write(payload, (err) => {
+        if (err) {
+          this.pending.delete(id);
+          reject(err);
+        }
+      });
+    });
+  }
+
+  async _call(name, args) {
+    const res = await this._rpc("tools/call", { name, arguments: args });
+    return { text: res?.content?.[0]?.text ?? "", isError: Boolean(res?.isError) };
+  }
+
+  eval(code, opts = {}) {
+    return this._call("eval", { code, ...opts });
+  }
+  inspect(opts = {}) {
+    return this._call("inspect", opts);
+  }
+  tx(action, tag) {
+    return this._call("tx", tag ? { action, tag } : { action });
+  }
+  export(paths, opts = {}) {
+    return this._call("export", { paths, ...opts });
+  }
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.proc.stdin?.end();
+    this.proc.kill();
+  }
+  async [Symbol.asyncDispose]() {
+    await this.close();
+  }
+}

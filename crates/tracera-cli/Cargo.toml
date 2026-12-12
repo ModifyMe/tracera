@@ -1,0 +1,14 @@
+[package]
+name = "tracera-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tracera"
+path = "src/main.rs"
+
+[dependencies]
+tracera-core.workspace = true
+tracera-mcp.workspace = true
+pico-args.workspace = true

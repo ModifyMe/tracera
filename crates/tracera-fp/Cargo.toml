@@ -1,0 +1,8 @@
+[package]
+name = "tracera-fp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracera-core.workspace = true

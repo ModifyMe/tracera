@@ -1,0 +1,672 @@
+//! Union-Find physical copper connectivity verifier over final pads, tracks,
+//! vias, materialized i_overlay pour polygons, and accepted penetrating thermal spokes (§5.4).
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+
+use tracera_core::{
+    dist_sq128, dot128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
+    point_to_segment_dist_sq, segment_to_oriented_roundrect_dist, segment_to_segment_dist_sq,
+    Airwire, BoardState, Layer, OrientedRoundRect, PourShape, Pt,
+};
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CopperNode {
+    Pad {
+        layers: [bool; 2],
+        rect: OrientedRoundRect,
+        pos: Pt,
+    },
+    Track {
+        layer: Layer,
+        a: Pt,
+        b: Pt,
+        half_w: i64,
+    },
+    Via {
+        pos: Pt,
+        r: i64,
+    },
+    Pour {
+        layer: Layer,
+        shape: PourShape,
+        bbox: tracera_core::RectNm,
+    },
+}
+
+#[inline]
+fn layer_idx(l: Layer) -> usize {
+    match l {
+        Layer::Top => 0,
+        Layer::Bottom => 1,
+    }
+}
+
+fn point_in_pour(p: Pt, shape: &PourShape) -> bool {
+    if !point_in_polygon(p, &shape.outer) {
+        return false;
+    }
+    for hole in &shape.holes {
+        if point_in_polygon(p, hole) {
+            return false;
+        }
+    }
+    true
+}
+
+fn segment_touches_pour(a: Pt, b: Pt, half_w: i64, shape: &PourShape) -> bool {
+    let mid = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+    if point_in_pour(a, shape) || point_in_pour(b, shape) || point_in_pour(mid, shape) {
+        return true;
+    }
+    // Check if segment crosses or touches outer polygon boundary or any hole boundary within half_w
+    let n = shape.outer.len();
+    if n < 3 {
+        return false;
+    }
+    let hw2 = (half_w as i128) * (half_w as i128);
+    for i in 0..n {
+        let p0 = shape.outer[i];
+        let p1 = shape.outer[(i + 1) % n];
+        if segment_to_segment_dist_sq(a, b, p0, p1) <= hw2 {
+            return true;
+        }
+    }
+    for hole in &shape.holes {
+        let hn = hole.len();
+        if hn < 3 {
+            continue;
+        }
+        for i in 0..hn {
+            let p0 = hole[i];
+            let p1 = hole[(i + 1) % hn];
+            if segment_to_segment_dist_sq(a, b, p0, p1) <= hw2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn pad_touches_pour(pos: Pt, rect: &OrientedRoundRect, shape: &PourShape) -> bool {
+    if point_in_pour(pos, shape) {
+        return true;
+    }
+    // Check perimeter sample points (4 cardinal midpoints + 4 rounded-corner points)
+    // so a solid pad whose center sits in a hole still connects if its copper touches the pour.
+    // Note: thermal-relieved pads have a >= min_clearance isolation gap outside copper, so
+    // perimeter points on the pad copper remain strictly inside the thermal relief hole.
+    let hw = rect.half_w;
+    let hh = rect.half_h;
+    let r = rect.corner_r;
+    let cx = hw - r + (r * 707) / 1000;
+    let cy = hh - r + (r * 707) / 1000;
+    let perimeter = [
+        Pt::new(hw, 0),
+        Pt::new(-hw, 0),
+        Pt::new(0, hh),
+        Pt::new(0, -hh),
+        Pt::new(cx, cy),
+        Pt::new(-cx, cy),
+        Pt::new(cx, -cy),
+        Pt::new(-cx, -cy),
+    ];
+    for lp in perimeter {
+        if point_in_pour(rect.local_to_world(lp), shape) {
+            return true;
+        }
+    }
+    false
+}
+
+fn via_touches_pour(pos: Pt, r: i64, shape: &PourShape) -> bool {
+    if point_in_pour(pos, shape) {
+        return true;
+    }
+    let rd = (r * 707) / 1000;
+    let perimeter = [
+        Pt::new(pos.x + r, pos.y),
+        Pt::new(pos.x - r, pos.y),
+        Pt::new(pos.x, pos.y + r),
+        Pt::new(pos.x, pos.y - r),
+        Pt::new(pos.x + rd, pos.y + rd),
+        Pt::new(pos.x - rd, pos.y + rd),
+        Pt::new(pos.x + rd, pos.y - rd),
+        Pt::new(pos.x - rd, pos.y - rd),
+    ];
+    for pt in perimeter {
+        if point_in_pour(pt, shape) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Touch tolerance (5 um) to handle integer grid rounding at pad centers / junctions.
+const TOUCH_TOL_NM: i64 = 5_000;
+
+fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
+    match (a, b) {
+        (
+            CopperNode::Pad {
+                layers: la,
+                rect: ra,
+                ..
+            },
+            CopperNode::Pad {
+                layers: lb,
+                rect: rb,
+                ..
+            },
+        ) => {
+            if !((la[0] && lb[0]) || (la[1] && lb[1])) {
+                return false;
+            }
+            tracera_core::oriented_roundrect_dist(ra, rb) <= TOUCH_TOL_NM
+        }
+        (
+            CopperNode::Pad { layers, rect, .. },
+            CopperNode::Track {
+                layer,
+                a: sa,
+                b: sb,
+                half_w,
+            },
+        )
+        | (
+            CopperNode::Track {
+                layer,
+                a: sa,
+                b: sb,
+                half_w,
+            },
+            CopperNode::Pad { layers, rect, .. },
+        ) => {
+            if !layers[layer_idx(*layer)] {
+                return false;
+            }
+            segment_to_oriented_roundrect_dist(*sa, *sb, rect) <= *half_w + TOUCH_TOL_NM
+        }
+        (CopperNode::Pad { rect, .. }, CopperNode::Via { pos, r })
+        | (CopperNode::Via { pos, r }, CopperNode::Pad { rect, .. }) => {
+            point_to_oriented_roundrect_dist(*pos, rect) <= *r + TOUCH_TOL_NM
+        }
+        (
+            CopperNode::Pad {
+                layers,
+                rect,
+                pos,
+                ..
+            },
+            CopperNode::Pour { layer, shape, bbox },
+        )
+        | (
+            CopperNode::Pour { layer, shape, bbox },
+            CopperNode::Pad {
+                layers,
+                rect,
+                pos,
+                ..
+            },
+        ) => {
+            if !layers[layer_idx(*layer)] || !rect.bbox().intersects(bbox) {
+                return false;
+            }
+            // Direct containment or perimeter touch (solid pads/ePads) — thermal-relieved pads connect via accepted spokes!
+            pad_touches_pour(*pos, rect, shape)
+        }
+        (
+            CopperNode::Track {
+                layer: l1,
+                a: a1,
+                b: b1,
+                half_w: hw1,
+            },
+            CopperNode::Track {
+                layer: l2,
+                a: a2,
+                b: b2,
+                half_w: hw2,
+            },
+        ) => {
+            if l1 != l2 {
+                return false;
+            }
+            let r = hw1 + hw2 + TOUCH_TOL_NM;
+            segment_to_segment_dist_sq(*a1, *b1, *a2, *b2) <= (r as i128) * (r as i128)
+        }
+        (
+            CopperNode::Track {
+                a: sa,
+                b: sb,
+                half_w,
+                ..
+            },
+            CopperNode::Via { pos, r },
+        )
+        | (
+            CopperNode::Via { pos, r },
+            CopperNode::Track {
+                a: sa,
+                b: sb,
+                half_w,
+                ..
+            },
+        ) => {
+            let tol = half_w + r + TOUCH_TOL_NM;
+            point_to_segment_dist_sq(*pos, *sa, *sb) <= (tol as i128) * (tol as i128)
+        }
+        (
+            CopperNode::Track {
+                layer: tl,
+                a: sa,
+                b: sb,
+                half_w,
+            },
+            CopperNode::Pour {
+                layer: pl,
+                shape,
+                bbox,
+            },
+        )
+        | (
+            CopperNode::Pour {
+                layer: pl,
+                shape,
+                bbox,
+            },
+            CopperNode::Track {
+                layer: tl,
+                a: sa,
+                b: sb,
+                half_w,
+            },
+        ) => {
+            if tl != pl {
+                return false;
+            }
+            let sbb = tracera_core::RectNm::new(
+                sa.x.min(sb.x) - half_w,
+                sa.y.min(sb.y) - half_w,
+                sa.x.max(sb.x) + half_w,
+                sa.y.max(sb.y) + half_w,
+            );
+            if !sbb.intersects(bbox) {
+                return false;
+            }
+            segment_touches_pour(*sa, *sb, *half_w, shape)
+        }
+        (CopperNode::Via { pos: p1, r: r1 }, CopperNode::Via { pos: p2, r: r2 }) => {
+            let d = r1 + r2 + TOUCH_TOL_NM;
+            dist_sq128(*p1, *p2) <= (d as i128) * (d as i128)
+        }
+        (CopperNode::Via { pos, r }, CopperNode::Pour { shape, bbox, .. })
+        | (CopperNode::Pour { shape, bbox, .. }, CopperNode::Via { pos, r }) => {
+            bbox.expand(*r).contains_pt(*pos) && via_touches_pour(*pos, *r, shape)
+        }
+        (CopperNode::Pour { .. }, CopperNode::Pour { .. }) => false,
+    }
+}
+
+/// Returns `(num_pad_components, airwires)` for a single net via physical Union-Find.
+pub fn net_connected_components(state: &BoardState, net_name: &str) -> (usize, Vec<Airwire>) {
+    let Some(net) = state.nets.get(net_name) else {
+        return (0, Vec::new());
+    };
+    let mut nodes: Vec<CopperNode> = Vec::new();
+    let mut pad_node_indices: Vec<(usize, Pt)> = Vec::new();
+
+    for pr in &net.pads {
+        if let Some((comp, pad, pos)) = state.resolve_pad(pr) {
+            let rect = comp.pad_world_oriented(pad);
+            let layers = [
+                pad.occupies_layer(Layer::Top, comp.side),
+                pad.occupies_layer(Layer::Bottom, comp.side),
+            ];
+            let ni = nodes.len();
+            nodes.push(CopperNode::Pad {
+                layers,
+                rect,
+                pos,
+            });
+            pad_node_indices.push((ni, pos));
+        }
+    }
+    if pad_node_indices.len() < 2 {
+        return (pad_node_indices.len(), Vec::new());
+    }
+
+    for trk in state.tracks.iter().filter(|t| t.net == net_name) {
+        nodes.push(CopperNode::Track {
+            layer: trk.layer,
+            a: trk.a,
+            b: trk.b,
+            half_w: trk.width_nm / 2,
+        });
+    }
+    for v in state.all_vias().into_iter().filter(|v| v.net == net_name) {
+        nodes.push(CopperNode::Via {
+            pos: v.pos,
+            r: v.outer_dia_nm / 2,
+        });
+    }
+    for pour in state.pours.iter().filter(|p| p.net == net_name) {
+        for shape in &pour.shapes {
+            let bbox = tracera_core::polygon_bbox(&shape.outer);
+            nodes.push(CopperNode::Pour {
+                layer: pour.layer,
+                shape: shape.clone(),
+                bbox,
+            });
+        }
+        for sp in &pour.spokes {
+            nodes.push(CopperNode::Track {
+                layer: sp.layer,
+                a: sp.a,
+                b: sp.b,
+                half_w: sp.width_nm / 2,
+            });
+        }
+    }
+
+    let n = nodes.len();
+    let mut uf = UnionFind::new(n);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if uf.find(i) != uf.find(j) && nodes_touch(&nodes[i], &nodes[j]) {
+                uf.union(i, j);
+            }
+        }
+    }
+
+    // Group pads by connected component
+    let mut comp_groups: std::collections::BTreeMap<usize, Vec<Pt>> = std::collections::BTreeMap::new();
+    for &(ni, pos) in &pad_node_indices {
+        let root = uf.find(ni);
+        comp_groups.entry(root).or_default().push(pos);
+    }
+    let groups: Vec<Vec<Pt>> = comp_groups.into_values().collect();
+    let num_comps = groups.len();
+    if num_comps <= 1 {
+        return (1, Vec::new());
+    }
+
+    // Build minimum-distance MST airwires connecting disconnected components
+    let mut in_tree = vec![false; num_comps];
+    in_tree[0] = true;
+    let mut airwires = Vec::with_capacity(num_comps - 1);
+    for _ in 1..num_comps {
+        let mut best: Option<(i128, usize, Pt, Pt)> = None;
+        for i in 0..num_comps {
+            if !in_tree[i] {
+                continue;
+            }
+            for j in 0..num_comps {
+                if in_tree[j] {
+                    continue;
+                }
+                for &pa in &groups[i] {
+                    for &pb in &groups[j] {
+                        let d2 = dist_sq128(pa, pb);
+                        if best.is_none_or(|(bd, _, _, _)| d2 < bd) {
+                            best = Some((d2, j, pa, pb));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, j, pa, pb)) = best {
+            in_tree[j] = true;
+            airwires.push(Airwire {
+                net: net_name.to_string(),
+                a: pa,
+                b: pb,
+            });
+        }
+    }
+    let _ = isqrt128(0);
+    (num_comps, airwires)
+}
+
+pub fn compute_airwires(state: &BoardState) -> Vec<Airwire> {
+    let mut all = Vec::new();
+    for net_name in state.nets.keys() {
+        let (_, aws) = net_connected_components(state, net_name);
+        all.extend(aws);
+    }
+    all
+}
+
+/// Compute true pad-to-pad electrical path length (nm) for a net:
+/// longest shortest-path between distinct component terminals through the
+/// physical track/via copper graph (including via Z-barrel = `outline.thickness_nm`),
+/// falling back to raw total segment length if terminals are disconnected or < 2 components.
+/// Avoids double-counting same-component twin-pad bridges (e.g. USB-C A6/B6, A7/B7).
+pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 {
+    let tracks: Vec<&tracera_core::TrackSegment> = state
+        .tracks
+        .iter()
+        .filter(|t| t.net == net_name)
+        .collect();
+    if tracks.is_empty() {
+        return 0;
+    }
+    let raw_sum: i64 = tracks
+        .iter()
+        .map(|t| isqrt128(dist_sq128(t.a, t.b)))
+        .sum();
+    let Some(net) = state.nets.get(net_name) else {
+        return raw_sum;
+    };
+
+    let via_z_nm = state
+        .outline
+        .as_ref()
+        .map(|o| o.thickness_nm)
+        .unwrap_or(1_600_000);
+    let vias: Vec<tracera_core::Via> = state
+        .all_vias()
+        .into_iter()
+        .filter(|v| v.net == net_name)
+        .collect();
+
+    // Vertices: (layer_idx, Pt) merged within TOUCH_TOL_NM on same layer.
+    let mut verts: Vec<(usize, Pt)> = Vec::new();
+    let tol2 = (TOUCH_TOL_NM as i128) * (TOUCH_TOL_NM as i128);
+    let mut add_vert = |li: usize, p: Pt| -> usize {
+        for (idx, &(vli, vp)) in verts.iter().enumerate() {
+            if vli == li && dist_sq128(vp, p) <= tol2 {
+                return idx;
+            }
+        }
+        let idx = verts.len();
+        verts.push((li, p));
+        idx
+    };
+
+    // Register track endpoints
+    let mut trk_ends: Vec<(usize, usize, usize)> = Vec::with_capacity(tracks.len());
+    for t in &tracks {
+        let li = layer_idx(t.layer);
+        let u = add_vert(li, t.a);
+        let v = add_vert(li, t.b);
+        trk_ends.push((li, u, v));
+    }
+
+    // Register vias on both layers
+    let mut via_nodes: Vec<(usize, usize, Pt, i64)> = Vec::with_capacity(vias.len());
+    for v in &vias {
+        let vt = add_vert(0, v.pos);
+        let vb = add_vert(1, v.pos);
+        via_nodes.push((vt, vb, v.pos, v.outer_dia_nm / 2));
+    }
+
+    // Register pads grouped by component refdes
+    let mut comp_pad_nodes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut pad_meta: Vec<(usize, usize, Pt, OrientedRoundRect)> = Vec::new();
+    for pr in &net.pads {
+        if let Some((comp, pad, pos)) = state.resolve_pad(pr) {
+            if !pad.has_copper() {
+                continue;
+            }
+            let rect = comp.pad_world_oriented(pad);
+            for (li, layer) in [(0usize, Layer::Top), (1usize, Layer::Bottom)] {
+                if pad.occupies_layer(layer, comp.side) {
+                    let vn = add_vert(li, pos);
+                    comp_pad_nodes.entry(comp.refdes.clone()).or_default().push(vn);
+                    pad_meta.push((vn, li, pos, rect));
+                }
+            }
+        }
+    }
+
+    if comp_pad_nodes.len() < 2 {
+        return raw_sum;
+    }
+
+    let n = verts.len();
+    let mut adj: Vec<Vec<(usize, i64)>> = vec![Vec::new(); n];
+    let mut add_edge = |u: usize, v: usize, w: i64| {
+        if u != v {
+            adj[u].push((v, w));
+            adj[v].push((u, w));
+        }
+    };
+
+    // Add track edges, splitting at any vertices touching the interior (T-junctions / vias / pads)
+    for (ti, t) in tracks.iter().enumerate() {
+        let (li, u0, u1) = trk_ends[ti];
+        let seg_len = isqrt128(dist_sq128(t.a, t.b));
+        if seg_len == 0 {
+            continue;
+        }
+        let ux = t.b.x - t.a.x;
+        let uy = t.b.y - t.a.y;
+        let len2 = dot128(ux, uy, ux, uy);
+        let touch_r = t.width_nm / 2 + TOUCH_TOL_NM;
+        let touch_r2 = (touch_r as i128) * (touch_r as i128);
+
+        let mut on_seg: Vec<(i128, usize)> = vec![(0, u0), (len2, u1)];
+        for (vi, &(vli, vp)) in verts.iter().enumerate() {
+            if vli != li || vi == u0 || vi == u1 {
+                continue;
+            }
+            if point_to_segment_dist_sq(vp, t.a, t.b) <= touch_r2 {
+                let proj = dot128(vp.x - t.a.x, vp.y - t.a.y, ux, uy).clamp(0, len2);
+                on_seg.push((proj, vi));
+            }
+        }
+        on_seg.sort_by_key(|&(proj, vi)| (proj, vi));
+        for win in on_seg.windows(2) {
+            let a_idx = win[0].1;
+            let b_idx = win[1].1;
+            if a_idx != b_idx {
+                let w = isqrt128(dist_sq128(verts[a_idx].1, verts[b_idx].1));
+                add_edge(a_idx, b_idx, w);
+            }
+        }
+    }
+
+    // Add via Z-barrel edges and pad-touch edges
+    for &(vt, vb, vpos, vr) in &via_nodes {
+        add_edge(vt, vb, via_z_nm);
+        let vr2 = ((vr + TOUCH_TOL_NM) as i128).pow(2);
+        for (vi, &(vli, vp)) in verts.iter().enumerate() {
+            let vn = if vli == 0 { vt } else { vb };
+            if vi != vn && dist_sq128(vp, vpos) <= vr2 {
+                let w = isqrt128(dist_sq128(vp, vpos));
+                add_edge(vn, vi, w);
+            }
+        }
+    }
+
+    for &(pn, pli, ppos, ref prect) in &pad_meta {
+        for (vi, &(vli, vp)) in verts.iter().enumerate() {
+            if vli == pli && vi != pn && point_to_oriented_roundrect_dist(vp, prect) <= TOUCH_TOL_NM {
+                let w = isqrt128(dist_sq128(ppos, vp));
+                add_edge(pn, vi, w);
+            }
+        }
+        // Also connect THT pads between top and bottom (zero Z-distance across component pin)
+        for &(pn2, pli2, ppos2, _) in &pad_meta {
+            if pli != pli2 && pn != pn2 && dist_sq128(ppos, ppos2) <= tol2 {
+                add_edge(pn, pn2, 0);
+            }
+        }
+    }
+
+    // Dijkstra from each component's pads to all other components' pads
+    let comp_list: Vec<(&String, &Vec<usize>)> = comp_pad_nodes.iter().collect();
+    let mut max_shortest: i64 = 0;
+    let mut found_any = false;
+
+    for i in 0..comp_list.len() {
+        let mut dist = vec![i64::MAX; n];
+        let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
+        for &src in comp_list[i].1 {
+            if dist[src] > 0 {
+                dist[src] = 0;
+                heap.push(Reverse((0, src)));
+            }
+        }
+        while let Some(Reverse((d, u))) = heap.pop() {
+            if d > dist[u] {
+                continue;
+            }
+            for &(v, w) in &adj[u] {
+                let nd = d.saturating_add(w);
+                if nd < dist[v] {
+                    dist[v] = nd;
+                    heap.push(Reverse((nd, v)));
+                }
+            }
+        }
+        for (_, dst_nodes) in comp_list.iter().skip(i + 1) {
+            let best_pair = dst_nodes
+                .iter()
+                .map(|&dst| dist[dst])
+                .min()
+                .unwrap_or(i64::MAX);
+            if best_pair < i64::MAX {
+                found_any = true;
+                if best_pair > max_shortest {
+                    max_shortest = best_pair;
+                }
+            }
+        }
+    }
+
+    if found_any && max_shortest > 0 {
+        max_shortest
+    } else {
+        raw_sum
+    }
+}
