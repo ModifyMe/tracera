@@ -39,10 +39,4 @@ strip = true
 panic = "unwind"
 
 [profile.release.package.tracera-route]
-opt-level = 3
-
-[profile.release.package.tracera-drc]
-opt-level = 3
-
-[profile.release.package.tracera-render]
-opt-level = 3
+opt-level = 2
