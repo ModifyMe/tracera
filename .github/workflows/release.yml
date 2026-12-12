@@ -29,13 +29,13 @@ jobs:
             archive: tar.gz
             cross: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             pkg_dir: tracera-darwin-arm64
             bin: tracera
             archive: tar.gz
             cross: false
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             pkg_dir: tracera-darwin-x64
             bin: tracera
             archive: tar.gz
@@ -69,7 +69,7 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Build stripped release binary (${{ matrix.target }})
         env:
