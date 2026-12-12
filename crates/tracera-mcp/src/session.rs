@@ -200,13 +200,114 @@ impl Session {
         targets: &[ExportTarget],
         view: RenderView,
     ) -> Result<SessionEvalResult, CoreError> {
+        let trimmed = src.trim();
+        if trimmed.starts_with("(kicad_pcb") {
+            return self.eval_kicad_with_rules(trimmed, None, None, strict, targets, view);
+        }
+        #[cfg(feature = "native")]
+        if let Some(path_str) = parse_import_kicad_file_call(trimmed) {
+            let safe = self.resolve_safe_input_kicad(&path_str)?;
+            let ksrc = std::fs::read_to_string(&safe)
+                .map_err(|e| CoreError::new(format!("failed to read {}: {}", path_str, e)))?;
+            let pro_path = safe.with_extension("kicad_pro");
+            let pro_src = std::fs::read_to_string(&pro_path).ok();
+            return self.eval_kicad_with_rules(
+                &ksrc,
+                pro_src.as_deref(),
+                None,
+                strict,
+                targets,
+                view,
+            );
+        }
+
         let prev = self.state.clone();
         let mut candidate = self.state.clone();
         let mut hooks = EngineHooks;
 
         let outcome = eval_script(&mut candidate, src, &mut hooks)?;
         let report = hooks.verify(&mut candidate)?;
+        self.commit_and_export(prev, candidate, outcome, report, strict, targets, view)
+    }
 
+    /// Load a KiCad 6/7/8/9 `.kicad_pcb` S-expression directly into `Session` as a
+    /// DRC / ERC / connectivity / render / export oracle!
+    pub fn eval_kicad_with_rules(
+        &mut self,
+        kicad_src: &str,
+        pro_src: Option<&str>,
+        rules_preset: Option<&str>,
+        strict: bool,
+        targets: &[ExportTarget],
+        view: RenderView,
+    ) -> Result<SessionEvalResult, CoreError> {
+        let prev = self.state.clone();
+        let mut rules = match rules_preset {
+            Some(name) => tracera_core::DesignRules::from_preset(name)?,
+            None => self.state.rules.as_ref().clone(),
+        };
+        if rules_preset.is_none() {
+            if let Some(pro) = pro_src {
+                tracera_fp::apply_kicad_pro_rules(pro, &mut rules);
+            }
+        }
+        let mut candidate = tracera_fp::parse_kicad_pcb(kicad_src, &rules)?;
+        let mut hooks = EngineHooks;
+        let report = hooks.verify(&mut candidate)?;
+        let outcome = EvalOutcome {
+            moved: Vec::new(),
+            notes: vec!["imported KiCad .kicad_pcb".to_string()],
+            route_summary: None,
+        };
+        self.commit_and_export(prev, candidate, outcome, report, strict, targets, view)
+    }
+
+    #[cfg(feature = "native")]
+    fn resolve_safe_input_kicad(&self, path_str: &str) -> Result<PathBuf, CoreError> {
+        let p = Path::new(path_str);
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "kicad_pcb" {
+            return Err(CoreError::new(
+                "import_kicad_file only accepts .kicad_pcb files",
+            ));
+        }
+        if let Some(root) = self.sandbox_root.as_deref() {
+            let canon_root = std::fs::canonicalize(root)
+                .map_err(|e| CoreError::new(format!("invalid sandbox root: {}", e)))?;
+            let target = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                canon_root.join(p)
+            };
+            let canon = std::fs::canonicalize(&target)
+                .map_err(|e| CoreError::new(format!("cannot open '{}': {}", path_str, e)))?;
+            if !canon.starts_with(&canon_root) {
+                return Err(CoreError::new(format!(
+                    "input path '{}' escapes workspace root",
+                    path_str
+                )));
+            }
+            Ok(canon)
+        } else {
+            Ok(p.to_path_buf())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_and_export(
+        &mut self,
+        prev: BoardState,
+        candidate: BoardState,
+        outcome: EvalOutcome,
+        report: VerifyReport,
+        strict: bool,
+        targets: &[ExportTarget],
+        view: RenderView,
+    ) -> Result<SessionEvalResult, CoreError> {
         let status = if report.is_clean() {
             EvalStatus::Ok
         } else {
@@ -949,6 +1050,18 @@ impl Session {
         }
         Ok(out)
     }
+}
+
+/// Recognize `import_kicad_file("path/to/board.kicad_pcb")` in MCP `eval` calls.
+#[cfg(feature = "native")]
+fn parse_import_kicad_file_call(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("import_kicad_file")?.trim_start();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let unquoted = inner.strip_prefix('"')?.strip_suffix('"')?;
+    if unquoted.is_empty() || unquoted.contains('"') {
+        return None;
+    }
+    Some(unquoted.to_string())
 }
 
 pub fn core_spec_text() -> &'static str {

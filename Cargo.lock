@@ -121,6 +121,7 @@ dependencies = [
  "tracera-core",
  "tracera-drc",
  "tracera-export",
+ "tracera-fp",
  "tracera-lang",
  "tracera-render",
  "tracera-route",

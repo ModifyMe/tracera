@@ -47,6 +47,22 @@ export function lintBoard(code) {
   return JSON.parse(r.stdout);
 }
 
+export function lintKicadFile(kicadPcbPath, rules) {
+  const args = ["lint", "--json"];
+  if (rules) args.push("--rules", rules);
+  args.push(kicadPcbPath);
+  const r = runCli(args);
+  if (!r.stdout.trim()) throw new Error(r.stderr || `tracera lint failed (${r.exitCode})`);
+  return JSON.parse(r.stdout);
+}
+
+export function renderKicadFile(kicadPcbPath, outPngPath, view = "both", rules) {
+  const args = ["render", "--view", view];
+  if (rules) args.push("--rules", rules);
+  args.push(kicadPcbPath, outPngPath);
+  return runCli(args);
+}
+
 export class TraceraSession {
   constructor(root, logPath) {
     const bin = resolveTraceraBinary();

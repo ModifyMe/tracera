@@ -108,6 +108,29 @@ export function lintBoard(code: string): LintReport {
   return JSON.parse(r.stdout) as LintReport;
 }
 
+export function lintKicadFile(kicadPcbPath: string, rules?: string): LintReport {
+  const args = ["lint", "--json"];
+  if (rules) args.push("--rules", rules);
+  args.push(kicadPcbPath);
+  const r = runCli(args);
+  if (!r.stdout.trim()) {
+    throw new Error(r.stderr || `tracera lint failed with exit ${r.exitCode}`);
+  }
+  return JSON.parse(r.stdout) as LintReport;
+}
+
+export function renderKicadFile(
+  kicadPcbPath: string,
+  outPngPath: string,
+  view: RenderView = "both",
+  rules?: string
+): CliResult {
+  const args = ["render", "--view", view];
+  if (rules) args.push("--rules", rules);
+  args.push(kicadPcbPath, outPngPath);
+  return runCli(args);
+}
+
 export interface SessionEvalOptions {
   strict?: boolean;
   out?: string[];

@@ -22,15 +22,25 @@ fn main() -> ExitCode {
     }
 }
 
-fn read_script(path: Option<String>) -> Result<String, String> {
+fn read_input_source(path: Option<String>) -> Result<(String, bool, Option<String>), String> {
     if let Some(p) = path {
-        fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {}", p, e))
+        let src = fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {}", p, e))?;
+        let is_kicad = p.to_ascii_lowercase().ends_with(".kicad_pcb")
+            || src.trim_start().starts_with("(kicad_pcb");
+        let pro_src = if is_kicad {
+            let pro_path = PathBuf::from(&p).with_extension("kicad_pro");
+            fs::read_to_string(&pro_path).ok()
+        } else {
+            None
+        };
+        Ok((src, is_kicad, pro_src))
     } else {
         let mut buf = String::new();
         io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| format!("stdin read failed: {}", e))?;
-        Ok(buf)
+        let is_kicad = buf.trim_start().starts_with("(kicad_pcb");
+        Ok((buf, is_kicad, None))
     }
 }
 
@@ -82,6 +92,9 @@ fn run() -> Result<ExitCode, String> {
         }
         "lint" | "inspect" => {
             let as_json = pargs.contains("--json");
+            let rules_preset: Option<String> = pargs
+                .opt_value_from_str("--rules")
+                .map_err(|e| e.to_string())?;
             let view: Option<String> = pargs
                 .opt_value_from_str("--view")
                 .map_err(|e| e.to_string())?;
@@ -103,11 +116,24 @@ fn run() -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
 
-            let src = read_script(script_path)?;
+            let (src, is_kicad, pro_src) = read_input_source(script_path)?;
             let mut session = Session::new(None);
-            let res = session
-                .eval(&src, false, &[], RenderView::Both)
-                .map_err(|e| e.msg)?;
+            let res = if is_kicad {
+                session
+                    .eval_kicad_with_rules(
+                        &src,
+                        pro_src.as_deref(),
+                        rules_preset.as_deref(),
+                        false,
+                        &[],
+                        RenderView::Both,
+                    )
+                    .map_err(|e| e.msg)?
+            } else {
+                session
+                    .eval(&src, false, &[], RenderView::Both)
+                    .map_err(|e| e.msg)?
+            };
             let is_lint = sub == "lint";
             let txt = if as_json {
                 session.inspect_json().map_err(|e| e.msg)?
@@ -135,6 +161,9 @@ fn run() -> Result<ExitCode, String> {
         "eval" | "render" | "draw" => {
             let strict = pargs.contains("--strict");
             let critique = pargs.contains("--critique");
+            let rules_preset: Option<String> = pargs
+                .opt_value_from_str("--rules")
+                .map_err(|e| e.to_string())?;
             let mut targets: Vec<ExportTarget> = Vec::new();
             for flag in ["--out", "--kicad", "--render", "--draw"] {
                 while let Some(p) = pargs
@@ -163,7 +192,7 @@ fn run() -> Result<ExitCode, String> {
             let view = RenderView::parse(&view_str).map_err(|e| e.msg)?;
             let script_path: Option<String> =
                 pargs.opt_free_from_str().map_err(|e| e.to_string())?;
-            // For `tracera render board.trc out.png` / `tracera draw board.trc out.svg`
+            // For `tracera render board.trc|board.kicad_pcb out.png` / `tracera draw ... out.svg`
             if sub == "render" || sub == "draw" {
                 if let Some(extra_out) = pargs
                     .opt_free_from_str::<String>()
@@ -173,12 +202,25 @@ fn run() -> Result<ExitCode, String> {
                 }
             }
             reject_remaining_args(pargs)?;
-            let src = read_script(script_path)?;
+            let (src, is_kicad, pro_src) = read_input_source(script_path)?;
 
             let mut session = Session::new(None);
-            let res = session
-                .eval_targets(&src, strict, &targets, view)
-                .map_err(|e| e.msg)?;
+            let res = if is_kicad {
+                session
+                    .eval_kicad_with_rules(
+                        &src,
+                        pro_src.as_deref(),
+                        rules_preset.as_deref(),
+                        strict,
+                        &targets,
+                        view,
+                    )
+                    .map_err(|e| e.msg)?
+            } else {
+                session
+                    .eval_targets(&src, strict, &targets, view)
+                    .map_err(|e| e.msg)?
+            };
             println!("{}", session.format_eval_summary(&res, critique));
             if strict && res.status != EvalStatus::Ok {
                 Ok(ExitCode::from(2))
@@ -187,16 +229,16 @@ fn run() -> Result<ExitCode, String> {
             }
         }
         "help" | "-h" | "--help" => {
-            println!("tracera v0.1.0 — pure-Rust AI-native 2-layer PCB engine");
+            println!("tracera v0.1.0 — pure-Rust AI-native 2-layer PCB engine & KiCad DRC/render oracle");
             println!("Usage:");
             println!("  tracera spec [--topic footprints|routing|assembly|rules] [--gbnf]");
-            println!("  tracera eval [--strict] [--critique] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
+            println!("  tracera eval [--strict] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
             println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom]");
-            println!("               [--draw blueprint.svg] [board.trc]");
-            println!("  tracera render [board.trc] [out.png] [--view both|layers|top|bottom]");
-            println!("  tracera draw [board.trc] [out.svg]");
-            println!("  tracera inspect [--json] [--view parts|nets] [--part U1] [--net 3V3] [--topic <t>] [board.trc]");
-            println!("  tracera lint [--json] [board.trc]");
+            println!("               [--draw blueprint.svg] [board.trc|board.kicad_pcb]");
+            println!("  tracera render [--rules <preset>] [board.trc|board.kicad_pcb] [out.png] [--view both|layers|top|bottom]");
+            println!("  tracera draw [--rules <preset>] [board.trc|board.kicad_pcb] [out.svg]");
+            println!("  tracera inspect [--json] [--rules <preset>] [--view parts|nets] [--part U1] [--net 3V3] [--topic <t>] [board.trc|board.kicad_pcb]");
+            println!("  tracera lint [--json] [--rules <preset>] [board.trc|board.kicad_pcb]");
             println!("  tracera mcp [--root <workspace_dir>] [--log <session.jsonl>]");
             Ok(ExitCode::SUCCESS)
         }

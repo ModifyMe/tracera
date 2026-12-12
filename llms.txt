@@ -23,9 +23,17 @@ Start: `tracera mcp --root <workspace>` (or via Bun: `bun packages/tracera/bin/t
 
 ## CLI Quick Reference
 - `tracera spec [--topic footprints|routing|assembly|rules] [--gbnf]`
-- `tracera eval [--strict] [--critique] [--out board.zip] [--kicad board.kicad_pcb] [--bom bom.csv] [--cpl cpl.csv] [--render preview.png --view both|layers|top|bottom] [--draw blueprint.svg] [board.trc]`
-- `tracera lint [--json] [board.trc]`
-- `tracera inspect [--json] [--view parts|nets] [--part U1] [--net 3V3] [board.trc]`
+- `tracera eval [--strict] [--critique] [--rules jlcpcb_2l|...] [--out board.zip] [--kicad board.kicad_pcb] [--bom bom.csv] [--cpl cpl.csv] [--render preview.png --view both|layers|top|bottom] [--draw blueprint.svg] [board.trc|board.kicad_pcb]`
+- `tracera lint [--json] [--rules jlcpcb_2l|...] [board.trc|board.kicad_pcb]`
+- `tracera inspect [--json] [--rules jlcpcb_2l|...] [--view parts|nets] [--part U1] [--net 3V3] [board.trc|board.kicad_pcb]`
+- `tracera render [--rules jlcpcb_2l|...] [--view both|layers|top|bottom] <board.trc|board.kicad_pcb> <out.png>`
+- `tracera draw [--rules jlcpcb_2l|...] <board.trc|board.kicad_pcb> <out.svg>`
+
+## KiCad 6/7/8/9 `.kicad_pcb` DRC & Render Oracle
+- **CLI:** pass any `.kicad_pcb` to `lint`, `inspect`, `render`, `draw`, or `eval` (auto-loads sibling `.kicad_pro` rules when present).
+- **MCP `eval`:** pass raw `(kicad_pcb ...)` or call `import_kicad_file("path/to/board.kicad_pcb")` (sandboxed to `--root`, auto-loads `.kicad_pro`).
+- **DSL:** `import_kicad(src, rules="jlcpcb_2l")` (and `kicad_mod(src)` for `.kicad_mod` footprints).
+- **Bun/TS SDK:** `lintKicadFile(path, rules?)` and `renderKicadFile(path, outPng, view?, rules?)`.
 
 ## Tracera-Pipe DSL Cheat Sheet (units = mm, origin = bottom-left)
 ```

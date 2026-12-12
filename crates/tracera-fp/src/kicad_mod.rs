@@ -32,20 +32,20 @@ enum Token {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SExpr {
+pub(crate) enum SExpr {
     Atom(String),
     List(Vec<SExpr>),
 }
 
 impl SExpr {
-    fn as_atom(&self) -> Option<&str> {
+    pub(crate) fn as_atom(&self) -> Option<&str> {
         match self {
             SExpr::Atom(s) => Some(s.as_str()),
             SExpr::List(_) => None,
         }
     }
 
-    fn as_list(&self) -> Option<&[SExpr]> {
+    pub(crate) fn as_list(&self) -> Option<&[SExpr]> {
         match self {
             SExpr::List(v) => Some(v.as_slice()),
             SExpr::Atom(_) => None,
@@ -160,7 +160,7 @@ fn parse_expr(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<SExpr, 
     }
 }
 
-fn parse_sexpr(src: &str) -> Result<SExpr, CoreError> {
+pub(crate) fn parse_sexpr(src: &str) -> Result<SExpr, CoreError> {
     let tokens = tokenize(src)?;
     if tokens.is_empty() {
         return Err(CoreError::new("kicad_mod: empty input"));
@@ -175,7 +175,7 @@ fn parse_sexpr(src: &str) -> Result<SExpr, CoreError> {
     Ok(expr)
 }
 
-fn parse_f64(expr: &SExpr, ctx: &str) -> Result<f64, CoreError> {
+pub(crate) fn parse_f64(expr: &SExpr, ctx: &str) -> Result<f64, CoreError> {
     let s = expr
         .as_atom()
         .ok_or_else(|| CoreError::new(format!("kicad_mod: expected number for {}", ctx)))?;
@@ -191,11 +191,11 @@ fn parse_f64(expr: &SExpr, ctx: &str) -> Result<f64, CoreError> {
     Ok(v)
 }
 
-fn parse_mm(expr: &SExpr, ctx: &str) -> Result<i64, CoreError> {
+pub(crate) fn parse_mm(expr: &SExpr, ctx: &str) -> Result<i64, CoreError> {
     mm_to_nm(parse_f64(expr, ctx)?)
 }
 
-fn find_child<'a>(list: &'a [SExpr], tag: &str) -> Option<&'a [SExpr]> {
+pub(crate) fn find_child<'a>(list: &'a [SExpr], tag: &str) -> Option<&'a [SExpr]> {
     list.iter()
         .filter_map(|e| e.as_list())
         .find(|sub| sub.first().and_then(|s| s.as_atom()) == Some(tag))

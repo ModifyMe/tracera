@@ -10,6 +10,7 @@ native = []
 
 [dependencies]
 tracera-core.workspace = true
+tracera-fp.workspace = true
 tracera-lang.workspace = true
 tracera-route.workspace = true
 tracera-drc.workspace = true

@@ -6,6 +6,8 @@ import {
   evalBoard,
   getSpec,
   lintBoard,
+  lintKicadFile,
+  renderKicadFile,
   resolveTraceraBinary,
   TraceraSession,
 } from "../src/index.ts";
@@ -83,6 +85,35 @@ describe("tracera precompiled Bun/npm package", () => {
       expect(exp.isError).toBe(false);
       expect(readFileSync(join(dir, "bom.csv"), "utf8")).toContain("Designator");
       expect(readFileSync(join(dir, "cpl.csv"), "utf8")).toContain("Mid X");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("KiCad .kicad_pcb DRC & PNG render oracle via CLI + Bun SDK + MCP", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tracera-kicad-oracle-"));
+    try {
+      const kpcbPath = join(dir, "board.kicad_pcb");
+      const pngPath = join(dir, "oracle.png");
+      const r = evalBoard(SIMPLE_BOARD, { strict: true, kicad: kpcbPath });
+      expect(r.exitCode).toBe(0);
+
+      const rep = lintKicadFile(kpcbPath);
+      expect(rep.clean).toBe(true);
+      expect(rep.erc_count).toBe(0);
+      expect(rep.drc_count).toBe(0);
+      expect(rep.unrouted_count).toBe(0);
+
+      const ren = renderKicadFile(kpcbPath, pngPath, "layers");
+      expect(ren.exitCode).toBe(0);
+      const pngBytes = readFileSync(pngPath);
+      expect(pngBytes[0]).toBe(0x89);
+      expect(pngBytes[1]).toBe(0x50);
+
+      await using session = await TraceraSession.open({ root: dir });
+      const mcpRes = await session.eval(`import_kicad_file("board.kicad_pcb")`);
+      expect(mcpRes.isError).toBe(false);
+      expect(mcpRes.text).toContain("ERC=0 DRC=0 UNROUTED=0");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

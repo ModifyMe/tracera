@@ -17,8 +17,8 @@ use tracera_core::{
 };
 use tracera_fp::{
     ams1117, ch340c, configure_thermal_vias, dfn, diode_pkg, dpak, fiducial, gullwing_ic, header,
-    hole, jst_ph, jst_sh, lqfp, parse_kicad_mod, qfn, screw_terminal, smd_chip, sot223, sot23,
-    tact_switch, testpoint, usb_c, usblc6, xtal_3225,
+    hole, jst_ph, jst_sh, lqfp, parse_kicad_mod, parse_kicad_pcb, qfn, screw_terminal, smd_chip,
+    sot223, sot23, tact_switch, testpoint, usb_c, usblc6, xtal_3225,
 };
 
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt, UnaryOp};
@@ -1341,6 +1341,21 @@ impl<'a> Evaluator<'a> {
                     custom_ref: None,
                     unused_nc,
                 })
+            }
+            "import_kicad" => {
+                reject_unknown_kwargs(&kw, &["src", "rules"], "import_kicad", line)?;
+                let src = pos
+                    .first()
+                    .or_else(|| kw.get("src"))
+                    .ok_or_else(|| CoreError::new(format!("line {}: import_kicad(src) requires KiCad S-expr string", line)))?
+                    .as_str(line, "src")?;
+                let rules = if let Some(rv) = kw.get("rules") {
+                    DesignRules::from_preset(rv.as_str(line, "rules")?)?
+                } else {
+                    self.state.rules.as_ref().clone()
+                };
+                *self.state = parse_kicad_pcb(src, &rules)?;
+                Ok(Val::BoardRef)
             }
             "header" => {
                 reject_unknown_kwargs(

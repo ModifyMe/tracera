@@ -253,3 +253,71 @@ fn test_v21_usbc_and_ex04_zero_skew_and_zero_acid_traps() {
         assert!(skews.is_empty(), "{} had diff_pair skew: {:?}", name, skews);
     }
 }
+
+#[test]
+fn test_kicad_pcb_oracle_roundtrip_and_violation_detection() {
+    // 1. Round-trip ALL major reference/exercise boards through KiCad 8 export -> parse_kicad_pcb -> DRC/ERC/PNG oracle!
+    for (name, src) in [
+        ("sensor_breakout", include_str!("../../../examples/sensor_breakout.trc")),
+        ("usbc_uart_bridge", include_str!("../../../examples/usbc_uart_bridge.trc")),
+        ("ex02_usbc_ldo_psu", include_str!("../../../exercises/ex02_usbc_ldo_psu.trc")),
+        ("ex04_qfn24_mcu_mini", include_str!("../../../exercises/ex04_qfn24_mcu_mini.trc")),
+        ("ex05_usbc_pro_controller", include_str!("../../../exercises/ex05_usbc_pro_controller.trc")),
+    ] {
+        let mut s_orig = Session::new(None);
+        let r_orig = s_orig.eval(src, true, &[], RenderView::Both).unwrap();
+        assert_eq!(r_orig.status, EvalStatus::Ok, "{} original failed", name);
+
+        let kpcb = export_kicad_pcb(&s_orig.state).unwrap();
+        let kpro = export_kicad_pro(&s_orig.state);
+
+        let mut s_oracle = Session::new(None);
+        let r_rt = s_oracle
+            .eval_kicad_with_rules(&kpcb, Some(&kpro), None, true, &[], RenderView::Both)
+            .unwrap();
+        assert_eq!(
+            r_rt.status,
+            EvalStatus::Ok,
+            "{} KiCad round-trip failed: ERC={:?} DRC={:?} UNROUTED={:?}",
+            name,
+            r_rt.report.erc_errors,
+            r_rt.report.drc_errors,
+            r_rt.report.airwires
+        );
+        // Zero-GPU PNG render on imported KiCad board must succeed!
+        let png = tracera_render::render_png(&s_oracle.state, Some(&r_rt.report), RenderView::Both)
+            .unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    // 2. Deliberately defective external KiCad board: clearance short + edge violation + unrouted airwire
+    let defective_kicad = r#"
+(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (net 0 "")
+  (net 1 "A")
+  (net 2 "B")
+  (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+  (footprint "R_0603" (layer "F.Cu") (at 105 110 0)
+    (property "Reference" "R1" (at 0 -1.5 0) (layer "F.SilkS"))
+    (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Mask") (net 1 "A"))
+    (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Mask") (net 2 "B"))
+  )
+  (footprint "R_0603" (layer "F.Cu") (at 115 110 0)
+    (property "Reference" "R2" (at 0 -1.5 0) (layer "F.SilkS"))
+    (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Mask") (net 1 "A"))
+    (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Mask") (net 2 "B"))
+  )
+  ; Net A routed, Net B unrouted; Net A track runs 0.05mm from board edge AND shorts right into Net B track!
+  (segment (start 104.2 110) (end 104.2 100.15) (width 0.2) (layer "F.Cu") (net 1))
+  (segment (start 104.2 100.15) (end 114.2 100.15) (width 0.2) (layer "F.Cu") (net 1))
+  (segment (start 114.2 100.15) (end 114.2 110) (width 0.2) (layer "F.Cu") (net 1))
+  (segment (start 105.8 110) (end 104.2 105) (width 0.2) (layer "F.Cu") (net 2))
+)
+"#;
+    let mut s_bad = Session::new(None);
+    let r_bad = s_bad.eval(defective_kicad, false, &[], RenderView::Layers).unwrap();
+    assert_eq!(r_bad.status, EvalStatus::FailVerify);
+    assert!(r_bad.report.drc_count() >= 2, "expected edge + clearance DRC errors: {:?}", r_bad.report.drc_errors);
+    assert!(r_bad.report.unrouted_count() >= 1, "expected unrouted airwire on net B");
+}

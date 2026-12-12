@@ -38,7 +38,20 @@ tracera eval --strict --critique \
   --draw blueprint.svg board.trc
 tracera lint --json board.trc                       # Machine-readable JSON report
 ```
-Or via Bun (`packages/tracera`): `bun packages/tracera/bin/tracera.mjs ...` or `import { TraceraSession } from "tracera"`.
+Or via Bun (`packages/tracera`): `bun packages/tracera/bin/tracera.mjs ...` or `import { TraceraSession, lintKicadFile, renderKicadFile } from "tracera"`.
+
+### Option C — KiCad 6/7/8/9 `.kicad_pcb` DRC & Render Oracle
+Tracera natively reads KiCad `.kicad_pcb` boards (and automatically picks up sibling `.kicad_pro` design rules) so you can use it as a headless `< 50 ms` ERC/DRC/connectivity/SI/PI & PNG/SVG oracle on external KiCad projects:
+```bash
+# CLI: lint, inspect, or render any .kicad_pcb directly (optional --rules preset)
+tracera lint --json path/to/board.kicad_pcb
+tracera inspect path/to/board.kicad_pcb
+tracera render path/to/board.kicad_pcb preview.png --view layers
+tracera draw path/to/board.kicad_pcb blueprint.svg
+```
+- **MCP `eval`:** pass raw `(kicad_pcb ...)` S-expression text OR call `import_kicad_file("path/to/board.kicad_pcb")` (workspace-sandboxed, auto-loads sibling `.kicad_pro`), then run `inspect(lint=true)` / `export(["preview.png"], view="layers")`.
+- **DSL:** `import_kicad(kicad_pcb_string, rules="jlcpcb_2l")`.
+- **Bun/TS SDK:** `await lintKicadFile("board.kicad_pcb")` and `await renderKicadFile("board.kicad_pcb", "preview.png", "layers")`.
 
 ## 2. Best Practices for AI Agents (Aligned with `docs/PCB_DESIGN_NOTES.md`)
 

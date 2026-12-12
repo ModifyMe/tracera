@@ -73,6 +73,13 @@ export function runCli(args: string[], stdin?: string): CliResult;
 export function getSpec(topic?: SpecTopic | "gbnf"): string;
 export function evalBoard(code: string, opts?: EvalOptions): CliResult;
 export function lintBoard(code: string): LintReport;
+export function lintKicadFile(kicadPcbPath: string, rules?: string): LintReport;
+export function renderKicadFile(
+  kicadPcbPath: string,
+  outPngPath: string,
+  view?: RenderView,
+  rules?: string
+): CliResult;
 
 export class TraceraSession {
   static open(opts?: { root?: string; logPath?: string }): Promise<TraceraSession>;
