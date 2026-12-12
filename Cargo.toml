@@ -10,6 +10,7 @@ members = [
     "crates/tracera-render",
     "crates/tracera-mcp",
     "crates/tracera-cli",
+    "crates/tracera-wasm",
 ]
 
 [workspace.package]

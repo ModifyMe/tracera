@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 // Zero-dependency launcher for Tracera's precompiled native Rust binary (~1.8 MB).
 // Works with `bunx tracera`, `npx tracera`, and direct execution in Bun or Node.
 

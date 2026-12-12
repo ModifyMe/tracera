@@ -1,0 +1,52 @@
+{
+  "name": "@tracera/wasm",
+  "version": "1.2.0",
+  "description": "Zero-dependency WebAssembly browser, edge, and Bun/Node runtime for the Tracera PCB engine",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "bun": "./src/index.ts",
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/",
+    "src/",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ModifyMe/tracera.git",
+    "directory": "packages/tracera-wasm"
+  },
+  "homepage": "https://github.com/ModifyMe/tracera#readme",
+  "bugs": {
+    "url": "https://github.com/ModifyMe/tracera/issues"
+  },
+  "keywords": [
+    "pcb",
+    "eda",
+    "kicad",
+    "gerber",
+    "drc",
+    "wasm",
+    "webassembly",
+    "tracera"
+  ],
+  "engines": {
+    "node": ">=18.0.0",
+    "bun": ">=1.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}

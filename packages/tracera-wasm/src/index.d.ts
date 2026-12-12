@@ -1,0 +1,94 @@
+export type RenderView = "both" | "layers" | "top" | "bottom";
+export type WasmSource = BufferSource | WebAssembly.Module | Response | URL | string;
+
+export interface WasmViolation {
+  severity: "Error" | "Warning";
+  kind: string;
+  message: string;
+  layer?: "top" | "bottom";
+  pos?: { x_mm: string; y_mm: string };
+  hint?: string;
+}
+
+export interface WasmAirwire {
+  net: string;
+  ax_mm: string;
+  ay_mm: string;
+  bx_mm: string;
+  by_mm: string;
+}
+
+export interface WasmPart {
+  refdes: string;
+  footprint: string;
+  value: string;
+  x_mm: string;
+  y_mm: string;
+  rot_deg: number;
+  side: "top" | "bottom";
+  dnp: boolean;
+  pad_count: number;
+  lcsc?: string;
+}
+
+export interface WasmNet {
+  name: string;
+  pad_count: number;
+  length_mm: string;
+  vias: number;
+  unrouted: number;
+}
+
+export interface WasmEvalResult {
+  status: "ok" | "fail_verify" | "error";
+  clean: boolean;
+  summary: string;
+  error?: string;
+  width_mm?: string;
+  height_mm?: string;
+  rules?: string;
+  part_count: number;
+  net_count: number;
+  vias: number;
+  tracks_mm?: string;
+  erc_count: number;
+  drc_count: number;
+  unrouted_count: number;
+  lint_count: number;
+  erc: WasmViolation[];
+  drc: WasmViolation[];
+  lint: WasmViolation[];
+  airwires: WasmAirwire[];
+  parts: WasmPart[];
+  nets: WasmNet[];
+}
+
+export interface TraceraWasmExports extends WebAssembly.Exports {
+  memory: WebAssembly.Memory;
+  tracera_alloc: (len: number) => number;
+  tracera_free: (ptr: number, len: number) => void;
+  tracera_last_error?: () => bigint;
+  tracera_eval_json: (srcPtr: number, srcLen: number) => bigint;
+  tracera_lint_kicad_json: (
+    pcbPtr: number,
+    pcbLen: number,
+    proPtr: number,
+    proLen: number
+  ) => bigint;
+  tracera_render_png: (srcPtr: number, srcLen: number, viewCode: number) => bigint;
+  tracera_render_svg: (srcPtr: number, srcLen: number) => bigint;
+  tracera_export_gerber_zip: (srcPtr: number, srcLen: number) => bigint;
+  tracera_export_kicad_pcb: (srcPtr: number, srcLen: number) => bigint;
+}
+
+export interface TraceraWasm {
+  evalJson(src: string): WasmEvalResult;
+  lintKicadJson(kicadPcb: string, kicadPro?: string): WasmEvalResult;
+  renderPng(src: string, view?: RenderView): Uint8Array;
+  renderSvg(src: string): string;
+  exportGerberZip(src: string): Uint8Array;
+  exportKicadPcb(src: string): string;
+}
+
+export function createTraceraWasm(instance: WebAssembly.Instance): TraceraWasm;
+export function loadTraceraWasm(wasmBytesOrUrl: WasmSource): Promise<TraceraWasm>;

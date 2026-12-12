@@ -7,19 +7,44 @@
   "bin": {
     "tracera": "./bin/tracera.mjs"
   },
-  "main": "./src/index.ts",
+  "main": "./src/index.mjs",
   "types": "./src/index.d.ts",
   "exports": {
     ".": {
-      "bun": "./src/index.ts",
       "types": "./src/index.d.ts",
-      "import": "./src/index.mjs"
-    }
+      "bun": "./src/index.ts",
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "bin/",
     "src/"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ModifyMe/tracera.git",
+    "directory": "packages/tracera"
+  },
+  "homepage": "https://github.com/ModifyMe/tracera#readme",
+  "bugs": {
+    "url": "https://github.com/ModifyMe/tracera/issues"
+  },
+  "keywords": [
+    "pcb",
+    "eda",
+    "kicad",
+    "gerber",
+    "drc",
+    "mcp",
+    "cli",
+    "tracera"
+  ],
+  "engines": {
+    "node": ">=18.0.0",
+    "bun": ">=1.0.0"
+  },
   "optionalDependencies": {
     "@tracera/linux-x64": "1.2.0",
     "@tracera/linux-arm64": "1.2.0",

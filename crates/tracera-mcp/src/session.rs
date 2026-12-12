@@ -3,18 +3,25 @@
 //! and progressive-disclosure spec topics (§7).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "native")]
+use std::path::Path;
+use std::path::PathBuf;
 
+#[cfg(feature = "native")]
+use tracera_core::MAX_EXPORT_PATHS_PER_CALL;
 use tracera_core::{
     fmt_nm_mm, BoardState, CoreError, EvalHooks, RouteConfig, StitchConfig, VerifyReport,
-    MAX_CHECKPOINTS, MAX_DRC_MCP_RETURNED, MAX_EXPORT_PATHS_PER_CALL, MAX_UNDO_STACK,
+    MAX_CHECKPOINTS, MAX_DRC_MCP_RETURNED, MAX_UNDO_STACK,
 };
+#[cfg(feature = "native")]
 use tracera_export::{
     export_bom_csv, export_cpl_csv, export_excellon_npth, export_excellon_pth, export_gerber_set,
     export_gerber_zip, export_kicad_pcb, export_kicad_pro,
 };
 use tracera_lang::{eval_script, EvalOutcome};
-use tracera_render::{render_png, render_svg, RenderView};
+#[cfg(feature = "native")]
+use tracera_render::{render_png, render_svg};
+use tracera_render::RenderView;
 
 use crate::json::Json;
 #[cfg(feature = "native")]
