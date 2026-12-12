@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tracera_core::{
-    deg_to_mdeg, ipc2152_width_nm, ipc2221_clearance_nm, mm_to_nm, norm_mdeg, polygon_area_2x,
-    polygon_is_self_intersecting, rect_with_corner_radius_poly, refresh_auto_refdes, BoardOutline,
-    BoardState, CardinalDir, Component, CopperOrigin, CoreError, DesignRules, DiffPair, EvalHooks,
-    Keepout, KeepoutLayers, KeepoutShape, Layer, Net, NetClass, PadRef, PinType,
-    PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue, SilkLabel,
-    StitchConfig, TeardropConfig, TrackSegment, Via, MAX_BOARD_DIM_NM, MAX_COMPONENTS,
-    MAX_CUTOUTS, MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS, MAX_LIST_LEN,
-    MAX_NETS, MAX_OUTLINE_VERTS, MAX_PADS, MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM, MIN_RIPUP,
-    MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
+    deg_to_mdeg, fmt_nm_mm, ipc2152_width_nm, ipc2221_clearance_nm, mm_to_nm, norm_mdeg,
+    polygon_area_2x, polygon_is_self_intersecting, rect_with_corner_radius_poly,
+    refresh_auto_refdes, BoardOutline, BoardState, CardinalDir, Component, CopperOrigin, CoreError,
+    DesignRules, DiffPair, EvalHooks, Keepout, KeepoutLayers, KeepoutShape, Layer, Net, NetClass,
+    PadRef, PanelConfig, PanelStyle, PinType, PlacementConstraint, PlaneIntent, Pt, RectNm,
+    RouteConfig, ScalarValue, SilkLabel, StitchConfig, TeardropConfig, TrackSegment, Via,
+    MAX_BOARD_DIM_NM, MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS,
+    MAX_LABEL_CHARS, MAX_LIST_LEN, MAX_NETS, MAX_OUTLINE_VERTS, MAX_PADS, MAX_RIPUP, MAX_VIA_COST,
+    MIN_BOARD_DIM_NM, MIN_RIPUP, MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
 };
 use tracera_fp::{
     ams1117, ch340c, configure_thermal_vias, dfn, diode_pkg, dpak, fiducial, gullwing_ic, header,
@@ -1010,6 +1010,7 @@ impl<'a> Evaluator<'a> {
                     cutouts: Vec::new(),
                     thickness_nm: thickness,
                     copper_oz: copper_oz as u8,
+                    vscore_lines: Vec::new(),
                 }));
                 let dag_keys: Vec<String> = self.state.placement_dag.keys().cloned().collect();
                 Arc::make_mut(&mut self.state.placement_dirty).extend(dag_keys);
@@ -1607,10 +1608,104 @@ impl<'a> Evaluator<'a> {
                 Ok(Val::Unit)
             }
             // Pours & routing
+            "panelize" => {
+                reject_unknown_kwargs(
+                    &kw,
+                    &["cols", "rows", "rail", "gap", "style"],
+                    "panelize",
+                    line,
+                )?;
+                let cols_i = pos
+                    .first()
+                    .or_else(|| kw.get("cols"))
+                    .map(|v| v.as_int(line, "cols"))
+                    .transpose()?
+                    .unwrap_or(2);
+                let rows_i = pos
+                    .get(1)
+                    .or_else(|| kw.get("rows"))
+                    .map(|v| v.as_int(line, "rows"))
+                    .transpose()?
+                    .unwrap_or(2);
+                if cols_i < 1 || rows_i < 1 {
+                    return Err(CoreError::new(format!(
+                        "line {}: panelize cols and rows must both be >= 1",
+                        line
+                    )));
+                }
+                let cols = cols_i as usize;
+                let rows = rows_i as usize;
+                if cols.saturating_mul(rows) > 64 {
+                    return Err(CoreError::new(format!(
+                        "line {}: panelize cols*rows ({}) exceeds limit (64)",
+                        line,
+                        cols.saturating_mul(rows)
+                    )));
+                }
+                let style_str = kw
+                    .get("style")
+                    .map(|v| v.as_str(line, "style"))
+                    .transpose()?
+                    .unwrap_or("vscore");
+                let style = match style_str.to_ascii_lowercase().as_str() {
+                    "vscore" | "v-score" | "v_score" => PanelStyle::VScore,
+                    "mousebite" | "mouse-bite" | "mouse_bite" | "mousebites" => {
+                        PanelStyle::MouseBite
+                    }
+                    other => {
+                        return Err(CoreError::new(format!(
+                            "line {}: unknown panelize style '{}' (expected \"vscore\" or \"mousebite\")",
+                            line, other
+                        )))
+                    }
+                };
+                let rail_mm = kw
+                    .get("rail")
+                    .map(|v| v.as_num(line, "rail"))
+                    .transpose()?
+                    .unwrap_or(5.0);
+                if rail_mm < 0.0 {
+                    return Err(CoreError::new(format!(
+                        "line {}: panelize rail must be >= 0",
+                        line
+                    )));
+                }
+                let default_gap = match style {
+                    PanelStyle::VScore => 0.0,
+                    PanelStyle::MouseBite => 2.0,
+                };
+                let gap_mm = kw
+                    .get("gap")
+                    .map(|v| v.as_num(line, "gap"))
+                    .transpose()?
+                    .unwrap_or(default_gap);
+                if gap_mm < 0.0 {
+                    return Err(CoreError::new(format!(
+                        "line {}: panelize gap must be >= 0",
+                        line
+                    )));
+                }
+                let rail_nm = mm_to_nm(rail_mm)?;
+                let gap_nm = mm_to_nm(gap_mm)?;
+                if style == PanelStyle::MouseBite && gap_nm < NM_PER_MM {
+                    return Err(CoreError::new(format!(
+                        "line {}: panelize style=\"mousebite\" requires gap >= 1.0 mm",
+                        line
+                    )));
+                }
+                self.state.panel = Some(PanelConfig {
+                    cols,
+                    rows,
+                    rail_nm,
+                    gap_nm,
+                    style,
+                });
+                Ok(Val::Unit)
+            }
             "pour" => {
                 reject_unknown_kwargs(
                     &kw,
-                    &["layer", "clearance", "clr", "thermal", "spoke_w"],
+                    &["layer", "clearance", "clr", "thermal", "spoke_w", "rect"],
                     "pour",
                     line,
                 )?;
@@ -1643,26 +1738,99 @@ impl<'a> Evaluator<'a> {
                         .transpose()?
                         .unwrap_or(0.25),
                 )?;
-                let intents = Arc::make_mut(&mut self.state.plane_intents);
-                if let Some(existing) = intents.iter().find(|p| p.layer == layer && p.net != net_name) {
-                    return Err(CoreError::new(format!(
-                        "line {}: layer '{}' already has a full-board pour for net '{}'; call unpour(\"{}\", layer=\"{}\") first or pour \"{}\" on layer=\"{}\"",
-                        line,
-                        layer.as_str(),
-                        existing.net,
-                        existing.net,
-                        layer.as_str(),
-                        net_name,
-                        layer.opposite().as_str()
-                    )));
+                let bounds = if let Some(rv) = kw.get("rect") {
+                    match rv {
+                        Val::Tuple(v) if v.len() == 4 => {
+                            let x1 = mm_to_nm(v[0].as_num(line, "rect.x1")?)?;
+                            let y1 = mm_to_nm(v[1].as_num(line, "rect.y1")?)?;
+                            let x2 = mm_to_nm(v[2].as_num(line, "rect.x2")?)?;
+                            let y2 = mm_to_nm(v[3].as_num(line, "rect.y2")?)?;
+                            if x1 >= x2 || y1 >= y2 {
+                                return Err(CoreError::new(format!(
+                                    "line {}: pour rect=(x1, y1, x2, y2) requires x1 < x2 and y1 < y2",
+                                    line
+                                )));
+                            }
+                            Some(RectNm::new(x1, y1, x2, y2))
+                        }
+                        _ => {
+                            return Err(CoreError::new(format!(
+                                "line {}: pour rect must be a 4-tuple (x1, y1, x2, y2) in mm",
+                                line
+                            )))
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let min_clr_rule = self.state.rules.min_clearance_nm;
+                let new_net_clr = self.state.net_clearance(&net_name);
+                let existing_intents = self.state.plane_intents.as_ref().clone();
+                for existing in existing_intents
+                    .iter()
+                    .filter(|p| p.layer == layer && p.net != net_name)
+                {
+                    match (bounds, existing.bounds) {
+                        (Some(b_new), Some(b_ex)) => {
+                            let req_sep = clearance
+                                .max(existing.clearance_nm)
+                                .max(min_clr_rule)
+                                .max(new_net_clr)
+                                .max(self.state.net_clearance(&existing.net));
+                            let dx = (b_new.min_x - b_ex.max_x)
+                                .max(b_ex.min_x - b_new.max_x)
+                                .max(0) as i128;
+                            let dy = (b_new.min_y - b_ex.max_y)
+                                .max(b_ex.min_y - b_new.max_y)
+                                .max(0) as i128;
+                            let req2 = (req_sep as i128) * (req_sep as i128);
+                            if dx * dx + dy * dy < req2 {
+                                return Err(CoreError::new(format!(
+                                    "line {}: bounded pour '{}' on layer '{}' overlaps or violates {}mm clearance with existing '{}' pour; separate rect bounds by >= {}mm or call unpour(\"{}\", layer=\"{}\")",
+                                    line,
+                                    net_name,
+                                    layer.as_str(),
+                                    fmt_nm_mm(req_sep, 3),
+                                    existing.net,
+                                    fmt_nm_mm(req_sep, 3),
+                                    existing.net,
+                                    layer.as_str()
+                                )));
+                            }
+                        }
+                        _ => {
+                            return Err(CoreError::new(format!(
+                                "line {}: layer '{}' already has a full-board pour for net '{}'; call unpour(\"{}\", layer=\"{}\") first or pour \"{}\" on layer=\"{}\" (or use disjoint rect=(x1,y1,x2,y2) split pours)",
+                                line,
+                                layer.as_str(),
+                                existing.net,
+                                existing.net,
+                                layer.as_str(),
+                                net_name,
+                                layer.opposite().as_str()
+                            )));
+                        }
+                    }
                 }
-                intents.retain(|p| !(p.layer == layer && p.net == net_name));
+
+                let intents = Arc::make_mut(&mut self.state.plane_intents);
+                if bounds.is_none() {
+                    intents.retain(|p| !(p.layer == layer && p.net == net_name));
+                } else {
+                    intents.retain(|p| {
+                        !(p.layer == layer
+                            && p.net == net_name
+                            && (p.bounds.is_none() || p.bounds == bounds))
+                    });
+                }
                 intents.push(PlaneIntent {
                     net: net_name,
                     layer,
                     clearance_nm: clearance,
                     thermal,
                     spoke_width_nm: spoke_w.max(self.state.rules.min_pour_width_nm),
+                    bounds,
                 });
                 self.state.pours_dirty = true;
                 Ok(Val::Unit)
@@ -3835,5 +4003,63 @@ net("GND", [U1.GND, C1.2])
         assert!(!state.components.contains_key("R9"));
         assert!(!state.nets.contains_key("ONLY_R9"));
         assert!(!state.scalars.contains_key("ref_r9"));
+    }
+
+    #[test]
+    fn test_panelize_and_split_bounded_pours_dsl() {
+        let mut state = BoardState::new();
+        let mut hooks = NoopHooks;
+        eval_script(
+            &mut state,
+            r#"
+board(30, 20)
+pour("3V3", layer="top", rect=(1.0, 1.0, 14.0, 19.0), clearance=0.25, thermal=true)
+pour("GND", layer="top", rect=(14.5, 1.0, 29.0, 19.0), clearance=0.25, thermal=true)
+panelize(cols=2, rows=2, rail=5.0, gap=2.0, style="mousebite")
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+        assert_eq!(state.plane_intents.len(), 2);
+        assert_eq!(
+            state.plane_intents[0].bounds,
+            Some(RectNm::new(1_000_000, 1_000_000, 14_000_000, 19_000_000))
+        );
+        assert_eq!(
+            state.plane_intents[1].bounds,
+            Some(RectNm::new(14_500_000, 1_000_000, 29_000_000, 19_000_000))
+        );
+        let p = state.panel.unwrap();
+        assert_eq!(p.cols, 2);
+        assert_eq!(p.rows, 2);
+        assert_eq!(p.rail_nm, 5_000_000);
+        assert_eq!(p.gap_nm, 2_000_000);
+        assert_eq!(p.style, PanelStyle::MouseBite);
+
+        // Overlapping or < clearance bounded pour on same layer must hard-error!
+        let err = eval_script(
+            &mut state,
+            "pour(\"5V\", layer=\"top\", rect=(13.9, 1.0, 14.4, 19.0), clearance=0.25)\n",
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(err.msg.contains("overlaps or violates"), "got: {}", err.msg);
+
+        // Full-board pour on a layer that already has bounded different-net pours must hard-error!
+        let err2 = eval_script(&mut state, "pour(\"5V\", layer=\"top\")\n", &mut hooks).unwrap_err();
+        assert!(err2.msg.contains("already has a full-board pour"), "got: {}", err2.msg);
+
+        // V-score panelize DSL
+        eval_script(
+            &mut state,
+            "panelize(cols=3, rows=2, rail=5.0, style=\"vscore\")\n",
+            &mut hooks,
+        )
+        .unwrap();
+        let pv = state.panel.unwrap();
+        assert_eq!(pv.cols, 3);
+        assert_eq!(pv.rows, 2);
+        assert_eq!(pv.gap_nm, 0);
+        assert_eq!(pv.style, PanelStyle::VScore);
     }
 }

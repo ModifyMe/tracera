@@ -771,16 +771,30 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             && matches!(v.origin, CopperOrigin::Auto | CopperOrigin::Stitch))
     });
 
+    let net_covered_by_intent = |intent: &tracera_core::PlaneIntent| -> bool {
+        let Some(b) = intent.bounds else {
+            return true;
+        };
+        let Some(net) = state.nets.get(&intent.net) else {
+            return false;
+        };
+        !net.pads.is_empty()
+            && net
+                .pads
+                .iter()
+                .all(|pr| state.resolve_pad(pr).is_some_and(|(_, _, pos)| b.contains_pt(pos)))
+    };
+
     let bottom_plane_nets: BTreeSet<String> = state
         .plane_intents
         .iter()
-        .filter(|p| p.layer == Layer::Bottom)
+        .filter(|p| p.layer == Layer::Bottom && net_covered_by_intent(p))
         .map(|p| p.net.clone())
         .collect();
     let top_plane_nets: BTreeSet<String> = state
         .plane_intents
         .iter()
-        .filter(|p| p.layer == Layer::Top)
+        .filter(|p| p.layer == Layer::Top && net_covered_by_intent(p))
         .map(|p| p.net.clone())
         .collect();
     let preserve_bottom = !bottom_plane_nets.is_empty();
@@ -2851,6 +2865,7 @@ mod tests {
             clearance_nm: 250_000,
             thermal: true,
             spoke_width_nm: 300_000,
+            bounds: None,
         });
 
         autoroute_board(&mut st, RouteConfig::default()).unwrap();
@@ -3070,6 +3085,7 @@ mod tests {
             clearance_nm: 250_000,
             thermal: true,
             spoke_width_nm: 300_000,
+            bounds: None,
         });
 
         materialize_pours(&mut st).unwrap();
@@ -3141,6 +3157,7 @@ mod tests {
             clearance_nm: 250_000,
             thermal: true,
             spoke_width_nm: 300_000,
+            bounds: None,
         });
         Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
             net: "GND".into(),
@@ -3148,6 +3165,7 @@ mod tests {
             clearance_nm: 250_000,
             thermal: true,
             spoke_width_nm: 300_000,
+            bounds: None,
         });
 
         materialize_pours(&mut st).unwrap();
@@ -3215,5 +3233,105 @@ mod tests {
         let rep = tracera_drc::verify_board(&st);
         assert_eq!(rep.unrouted_count(), 0, "{:?}", rep.airwires);
         assert_eq!(rep.drc_count(), 0, "{:?}", rep.drc_errors);
+    }
+
+    #[test]
+    fn test_split_same_layer_bounded_pours_drc_clean() {
+        let mut st = base_board(30, 20);
+        // Left zone [1..14] x [1..19]: 3V3 pads at (5,10) and (11,10)
+        // Right zone [15..29] x [1..19]: GND pads at (19,10) and (25,10)
+        // Separation = 1.0 mm >= 0.25 mm clearance!
+        Arc::make_mut(&mut st.components).insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                Layer::Top,
+                Pt::new(5 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "R2".into(),
+            make_comp(
+                "R2",
+                Layer::Top,
+                Pt::new(11 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "R3".into(),
+            make_comp(
+                "R3",
+                Layer::Top,
+                Pt::new(19 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "R4".into(),
+            make_comp(
+                "R4",
+                Layer::Top,
+                Pt::new(25 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "3V3".into(),
+            Net {
+                name: "3V3".into(),
+                pads: vec![PadRef::new("R1", "1"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("R3", "1"), PadRef::new("R4", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        let b_left = RectNm::new(NM_PER_MM, NM_PER_MM, 14 * NM_PER_MM, 19 * NM_PER_MM);
+        let b_right = RectNm::new(15 * NM_PER_MM, NM_PER_MM, 29 * NM_PER_MM, 19 * NM_PER_MM);
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "3V3".into(),
+            layer: Layer::Top,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: Some(b_left),
+        });
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Top,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: Some(b_right),
+        });
+
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        assert_eq!(st.pours.len(), 2);
+        assert!(!st.pours[0].shapes.is_empty());
+        assert!(!st.pours[1].shapes.is_empty());
+        // Verify every vertex of each pour respects its regional bounds!
+        for sh in &st.pours[0].shapes {
+            for &pt in &sh.outer {
+                assert!(b_left.contains_pt(pt), "3V3 pour vertex {:?} outside {:?}", pt, b_left);
+            }
+        }
+        for sh in &st.pours[1].shapes {
+            for &pt in &sh.outer {
+                assert!(b_right.contains_pt(pt), "GND pour vertex {:?} outside {:?}", pt, b_right);
+            }
+        }
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.erc_count(), 0, "{:?}", rep.erc_errors);
+        assert_eq!(rep.drc_count(), 0, "{:?}", rep.drc_errors);
+        assert_eq!(rep.unrouted_count(), 0, "{:?}", rep.airwires);
     }
 }

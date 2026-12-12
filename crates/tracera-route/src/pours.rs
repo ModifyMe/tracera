@@ -41,6 +41,16 @@ fn nm_to_u(nm: i64) -> i32 {
     ((nm + POUR_UNIT_NM - 1) / POUR_UNIT_NM) as i32
 }
 
+#[inline]
+fn ceil_div_unit(nm: i64) -> i32 {
+    (nm + POUR_UNIT_NM - 1).div_euclid(POUR_UNIT_NM) as i32
+}
+
+#[inline]
+fn floor_div_unit(nm: i64) -> i32 {
+    nm.div_euclid(POUR_UNIT_NM) as i32
+}
+
 /// Circumscribed 16-gon approximating a circle of radius `r_nm` (guaranteed >= r_nm everywhere!).
 fn circumscribed_circle(center: Pt, r_nm: i64) -> IntContour<i32> {
     // Circumscribed radius = r / cos(pi / 16) ~= r * 1.0195912
@@ -326,6 +336,25 @@ fn build_single_pour(
         subject = overlay_diff(&subject, &cut_contours);
     }
 
+    // 1a-bis. Clip pour subject to regional split-pour bounds (conservatively inward so zero overshoot)
+    if let Some(b) = intent.bounds {
+        let x0 = ceil_div_unit(b.min_x);
+        let y0 = ceil_div_unit(b.min_y);
+        let x1 = floor_div_unit(b.max_x);
+        let y1 = floor_div_unit(b.max_y);
+        if x0 < x1 && y0 < y1 {
+            let rect_c: IntContour<i32> = vec![
+                IntPoint::new(x0, y0),
+                IntPoint::new(x1, y0),
+                IntPoint::new(x1, y1),
+                IntPoint::new(x0, y1),
+            ];
+            subject = overlay_intersect(&subject, &vec![vec![rect_c]]);
+        } else {
+            subject.clear();
+        }
+    }
+
     // 1b. Collect foreign obstacle subtraction polygons & exact foreign obstacle list (for spoke checks)
     let mut clip_contours: Vec<IntContour<i32>> = Vec::new();
     let mut foreign_obs: Vec<ForeignObstacle> = Vec::new();
@@ -523,6 +552,23 @@ fn build_single_pour(
             if !segment_clears_outline_and_cutouts(*center, tip, edge_clear + spoke_w / 2, outline)
             {
                 continue;
+            }
+            // Keep thermal spoke strictly inside regional split-pour bounds (including half-width)
+            if let Some(b) = intent.bounds {
+                let hw = spoke_w / 2;
+                let inset = tracera_core::RectNm::new(
+                    b.min_x + hw,
+                    b.min_y + hw,
+                    b.max_x - hw,
+                    b.max_y - hw,
+                );
+                if inset.min_x >= inset.max_x
+                    || inset.min_y >= inset.max_y
+                    || !inset.contains_pt(*center)
+                    || !inset.contains_pt(tip)
+                {
+                    continue;
+                }
             }
             // Tip must strictly penetrate P_clean!
             if !all_shapes.iter().any(|s| point_in_pour_shape(tip, s)) {

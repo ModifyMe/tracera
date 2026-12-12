@@ -165,7 +165,7 @@ fn run() -> Result<ExitCode, String> {
                 .opt_value_from_str("--rules")
                 .map_err(|e| e.to_string())?;
             let mut targets: Vec<ExportTarget> = Vec::new();
-            for flag in ["--out", "--kicad", "--render", "--draw"] {
+            for flag in ["--out", "--kicad", "--render", "--draw", "--gltf", "--step"] {
                 while let Some(p) = pargs
                     .opt_value_from_str::<_, String>(flag)
                     .map_err(|e| e.to_string())?
@@ -234,7 +234,7 @@ fn run() -> Result<ExitCode, String> {
             println!("  tracera spec [--topic footprints|routing|assembly|rules] [--gbnf]");
             println!("  tracera eval [--strict] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
             println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom]");
-            println!("               [--draw blueprint.svg] [board.trc|board.kicad_pcb]");
+            println!("               [--draw blueprint.svg] [--gltf board.gltf] [--step board.step] [board.trc|board.kicad_pcb]");
             println!("  tracera render [--rules <preset>] [board.trc|board.kicad_pcb] [out.png] [--view both|layers|top|bottom]");
             println!("  tracera draw [--rules <preset>] [board.trc|board.kicad_pcb] [out.svg]");
             println!("  tracera inspect [--json] [--rules <preset>] [--view parts|nets] [--part U1] [--net 3V3] [--topic <t>] [board.trc|board.kicad_pcb]");

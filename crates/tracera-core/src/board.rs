@@ -489,6 +489,8 @@ pub struct PlaneIntent {
     pub clearance_nm: i64,
     pub thermal: bool,
     pub spoke_width_nm: i64,
+    /// Optional bounding rectangle (nm) for regional split copper pours (`None` = full board).
+    pub bounds: Option<RectNm>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -557,6 +559,42 @@ pub struct SilkLabel {
     pub auto_refdes: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelStyle {
+    VScore,
+    MouseBite,
+}
+
+impl PanelStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VScore => "vscore",
+            Self::MouseBite => "mousebite",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelConfig {
+    pub cols: usize,
+    pub rows: usize,
+    /// Breakaway tooling rail width in nm (default 5.0 mm).
+    pub rail_nm: i64,
+    /// Inter-board routing gap in nm (default 0.0 mm for V-score, 2.0 mm for mouse-bite).
+    pub gap_nm: i64,
+    pub style: PanelStyle,
+}
+
+impl PanelConfig {
+    pub fn rail_mm(&self) -> f64 {
+        (self.rail_nm as f64) / (NM_PER_MM as f64)
+    }
+
+    pub fn gap_mm(&self) -> f64 {
+        (self.gap_nm as f64) / (NM_PER_MM as f64)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardOutline {
     pub width_nm: i64,
@@ -566,6 +604,8 @@ pub struct BoardOutline {
     pub cutouts: Vec<Vec<Pt>>,
     pub thickness_nm: i64,
     pub copper_oz: u8,
+    /// Optional open V-score cut lines spanning the panelized board (empty for single boards).
+    pub vscore_lines: Vec<(Pt, Pt)>,
 }
 
 impl BoardOutline {
@@ -579,6 +619,7 @@ impl BoardOutline {
             cutouts: Vec::new(),
             thickness_nm,
             copper_oz,
+            vscore_lines: Vec::new(),
         }
     }
 
@@ -657,6 +698,8 @@ pub struct BoardState {
     pub scalars: Arc<BTreeMap<String, ScalarValue>>,
     /// Persisted verbatim source strings for `def name(...) = ...` across Turn-2 evals (zero crate cycle).
     pub def_sources: Arc<BTreeMap<String, String>>,
+    /// Optional multi-board panelization specification (`None` = single board, 100% unchanged).
+    pub panel: Option<PanelConfig>,
 }
 
 impl Default for BoardState {
@@ -686,6 +729,7 @@ impl BoardState {
             labels: Arc::new(Vec::new()),
             scalars: Arc::new(BTreeMap::new()),
             def_sources: Arc::new(BTreeMap::new()),
+            panel: None,
         }
     }
 

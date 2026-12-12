@@ -1,0 +1,1133 @@
+//! Zero-dependency deterministic 3D PCB exporters:
+//! - `export_gltf(state)`: self-contained glTF 2.0 JSON with embedded RFC 4648 base64 binary buffer.
+//! - `export_step(state)`: ISO-10303-21 STEP AP214 (`AUTOMOTIVE_DESIGN`) watertight B-Rep mechanical model.
+
+use std::fmt::Write;
+
+use tracera_core::{
+    expand_panel, point_in_polygon, polygon_area_2x, BoardState, Component, CoreError, Layer,
+    MountType, PadShape, Pt, NM_PER_MM,
+};
+
+const COPPER_Z_OFFSET_NM: i64 = 35_000; // 0.035 mm (1 oz copper height above substrate)
+
+// Material indices for glTF 2.0 PBR materials
+const MAT_FR4: usize = 0;
+const MAT_COPPER: usize = 1;
+const MAT_IC_DARK: usize = 2;
+const MAT_CAP_TAN: usize = 3;
+const MAT_CONN_SILVER: usize = 4;
+const MAT_CONN_IVORY: usize = 5;
+const NUM_MATERIALS: usize = 6;
+
+#[inline]
+fn clean_f32(v: f32) -> f32 {
+    if v == 0.0 || !v.is_finite() {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn nm_to_m(nm: i64) -> f32 {
+    clean_f32(((nm as f64) * 1e-9) as f32)
+}
+
+#[inline]
+fn nm_to_mm_f64(nm: i64) -> f64 {
+    let v = (nm as f64) / (NM_PER_MM as f64);
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn fmt_f32_json(v: f32) -> String {
+    let c = clean_f32(v);
+    format!("{:.7}", c)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
+fn fmt_step_num(v: f64) -> String {
+    let c = if v.abs() < 1e-9 { 0.0 } else { v };
+    let s = format!("{:.6}", c);
+    let trimmed = s.trim_end_matches('0');
+    if trimmed.ends_with('.') {
+        format!("{}0", trimmed)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Skip non-physical / zero-height mechanical features (holes, fiducials, testpoints, mouse-bites).
+fn is_physical_component(comp: &Component) -> bool {
+    if comp.mount_type == MountType::Mech {
+        return false;
+    }
+    let fp = comp.footprint_name.to_ascii_lowercase();
+    !(fp.contains("fiducial")
+        || fp.contains("mountinghole")
+        || fp.contains("toolinghole")
+        || fp.contains("mousebite")
+        || fp.starts_with("hole")
+        || fp.starts_with("testpoint"))
+}
+
+/// Package-type 3D height heuristic (nm) and glTF PBR material index.
+fn component_height_and_material(comp: &Component) -> (i64, usize) {
+    let fp = comp.footprint_name.to_ascii_lowercase();
+    let ref_up = comp.refdes.to_ascii_uppercase();
+    // Strip panel prefix `P1x1_` if present to inspect base refdes prefix
+    let base_ref = ref_up
+        .rsplit_once('_')
+        .map(|(_, tail)| tail)
+        .unwrap_or(ref_up.as_str());
+
+    if fp.contains("usb") {
+        (3_200_000, MAT_CONN_SILVER)
+    } else if fp.contains("jst") {
+        (4_500_000, MAT_CONN_IVORY)
+    } else if fp.contains("header") || fp.contains("pinheader") || fp.contains("screw") || fp.contains("terminal") {
+        (8_500_000, MAT_CONN_SILVER)
+    } else if fp.contains("tact") || fp.contains("switch") || base_ref.starts_with("SW") {
+        (2_500_000, MAT_CONN_SILVER)
+    } else if fp.contains("xtal") || fp.contains("crystal") || fp.contains("3225") || base_ref.starts_with('Y') {
+        (800_000, MAT_CONN_SILVER)
+    } else if fp.contains("qfn") || fp.contains("dfn") {
+        (900_000, MAT_IC_DARK)
+    } else if fp.contains("soic")
+        || fp.contains("ssop")
+        || fp.contains("tssop")
+        || fp.contains("lqfp")
+        || fp.contains("qfp")
+        || fp.contains("sot-223")
+        || fp.contains("sot223")
+        || fp.contains("dpak")
+    {
+        (1_600_000, MAT_IC_DARK)
+    } else if fp.contains("sot-23") || fp.contains("sot23") {
+        (1_100_000, MAT_IC_DARK)
+    } else if fp.contains("0402") {
+        let mat = if base_ref.starts_with('C') || base_ref.starts_with('L') {
+            MAT_CAP_TAN
+        } else {
+            MAT_IC_DARK
+        };
+        (600_000, mat)
+    } else if fp.contains("0603") {
+        let mat = if base_ref.starts_with('C') || base_ref.starts_with('L') {
+            MAT_CAP_TAN
+        } else {
+            MAT_IC_DARK
+        };
+        (800_000, mat)
+    } else if fp.contains("0805") {
+        let mat = if base_ref.starts_with('C') || base_ref.starts_with('L') {
+            MAT_CAP_TAN
+        } else {
+            MAT_IC_DARK
+        };
+        (1_000_000, mat)
+    } else if fp.contains("1206") || fp.contains("1210") || fp.contains("2512") {
+        let mat = if base_ref.starts_with('C') || base_ref.starts_with('L') {
+            MAT_CAP_TAN
+        } else {
+            MAT_IC_DARK
+        };
+        (1_200_000, mat)
+    } else if fp.contains("sod") || fp.contains("diode") || fp.contains("sma") || fp.contains("smb") {
+        (1_100_000, MAT_IC_DARK)
+    } else if base_ref.starts_with('C') || base_ref.starts_with('L') {
+        (900_000, MAT_CAP_TAN)
+    } else if base_ref.starts_with('J') || base_ref.starts_with('P') {
+        (4_500_000, MAT_CONN_SILVER)
+    } else {
+        (1_200_000, MAT_IC_DARK)
+    }
+}
+
+/// Ensure a polygon has CCW winding (positive signed area) and no consecutive duplicate vertices.
+fn normalize_ccw(poly: &[Pt]) -> Vec<Pt> {
+    let mut pts: Vec<Pt> = Vec::with_capacity(poly.len());
+    for &p in poly {
+        if pts.last().copied() != Some(p) {
+            pts.push(p);
+        }
+    }
+    if pts.len() >= 2 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    if pts.len() >= 3 && polygon_area_2x(&pts) < 0 {
+        pts.reverse();
+    }
+    pts
+}
+
+/// Deterministic ear-clipping triangulator for arbitrary simple CCW 2D polygons (i128 exact predicates).
+fn triangulate_ccw(poly: &[Pt]) -> Vec<[usize; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 {
+        return vec![[0, 1, 2]];
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(n - 2);
+
+    let cross2 = |a: Pt, b: Pt, c: Pt| -> i128 {
+        (b.x as i128 - a.x as i128) * (c.y as i128 - a.y as i128)
+            - (b.y as i128 - a.y as i128) * (c.x as i128 - a.x as i128)
+    };
+    let pt_in_tri = |p: Pt, a: Pt, b: Pt, c: Pt| -> bool {
+        let c1 = cross2(a, b, p);
+        let c2 = cross2(b, c, p);
+        let c3 = cross2(c, a, p);
+        c1 >= 0 && c2 >= 0 && c3 >= 0
+    };
+
+    let mut guard = n * n + 4;
+    while idx.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let i_prev = idx[(i + m - 1) % m];
+            let i_curr = idx[i];
+            let i_next = idx[(i + 1) % m];
+            let a = poly[i_prev];
+            let b = poly[i_curr];
+            let c = poly[i_next];
+            if cross2(a, b, c) <= 0 {
+                continue;
+            }
+            let mut has_inside = false;
+            for &k in &idx {
+                if k == i_prev || k == i_curr || k == i_next {
+                    continue;
+                }
+                let p = poly[k];
+                if p == a || p == b || p == c {
+                    continue;
+                }
+                if pt_in_tri(p, a, b, c) {
+                    has_inside = true;
+                    break;
+                }
+            }
+            if !has_inside {
+                tris.push([i_prev, i_curr, i_next]);
+                idx.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Degenerate/collinear fallback: clip first non-negative corner
+            let mut removed = false;
+            for i in 0..m {
+                let i_prev = idx[(i + m - 1) % m];
+                let i_curr = idx[i];
+                let i_next = idx[(i + 1) % m];
+                if cross2(poly[i_prev], poly[i_curr], poly[i_next]) >= 0 {
+                    if cross2(poly[i_prev], poly[i_curr], poly[i_next]) > 0 {
+                        tris.push([i_prev, i_curr, i_next]);
+                    }
+                    idx.remove(i);
+                    removed = true;
+                    break;
+                }
+            }
+            if !removed {
+                break;
+            }
+        }
+    }
+    if idx.len() == 3 && cross2(poly[idx[0]], poly[idx[1]], poly[idx[2]]) > 0 {
+        tris.push([idx[0], idx[1], idx[2]]);
+    }
+    tris
+}
+
+#[derive(Default)]
+struct PrimMesh {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+}
+
+impl PrimMesh {
+    fn push_tri(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], n: [f32; 3]) {
+        let base = self.positions.len() as u32;
+        let nn = [clean_f32(n[0]), clean_f32(n[1]), clean_f32(n[2])];
+        self.positions.push([clean_f32(a[0]), clean_f32(a[1]), clean_f32(a[2])]);
+        self.positions.push([clean_f32(b[0]), clean_f32(b[1]), clean_f32(b[2])]);
+        self.positions.push([clean_f32(c[0]), clean_f32(c[1]), clean_f32(c[2])]);
+        self.normals.push(nn);
+        self.normals.push(nn);
+        self.normals.push(nn);
+        self.indices.push(base);
+        self.indices.push(base + 1);
+        self.indices.push(base + 2);
+    }
+
+    fn push_quad(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], n: [f32; 3]) {
+        let base = self.positions.len() as u32;
+        let nn = [clean_f32(n[0]), clean_f32(n[1]), clean_f32(n[2])];
+        for p in [a, b, c, d] {
+            self.positions.push([clean_f32(p[0]), clean_f32(p[1]), clean_f32(p[2])]);
+            self.normals.push(nn);
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    /// Add an extruded oriented box from 4 CCW XY corners and Z range `[z0, z1]`.
+    fn push_oriented_box(&mut self, corners: [Pt; 4], z0_nm: i64, z1_nm: i64) {
+        let z0 = nm_to_m(z0_nm);
+        let z1 = nm_to_m(z1_nm);
+        let bot: [[f32; 3]; 4] = [
+            [nm_to_m(corners[0].x), nm_to_m(corners[0].y), z0],
+            [nm_to_m(corners[1].x), nm_to_m(corners[1].y), z0],
+            [nm_to_m(corners[2].x), nm_to_m(corners[2].y), z0],
+            [nm_to_m(corners[3].x), nm_to_m(corners[3].y), z0],
+        ];
+        let top: [[f32; 3]; 4] = [
+            [nm_to_m(corners[0].x), nm_to_m(corners[0].y), z1],
+            [nm_to_m(corners[1].x), nm_to_m(corners[1].y), z1],
+            [nm_to_m(corners[2].x), nm_to_m(corners[2].y), z1],
+            [nm_to_m(corners[3].x), nm_to_m(corners[3].y), z1],
+        ];
+        // Top (+Z) and Bottom (-Z)
+        self.push_quad(top[0], top[1], top[2], top[3], [0.0, 0.0, 1.0]);
+        self.push_quad(bot[3], bot[2], bot[1], bot[0], [0.0, 0.0, -1.0]);
+        // 4 side walls (outward normals)
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            let dx = (corners[j].x - corners[i].x) as f64;
+            let dy = (corners[j].y - corners[i].y) as f64;
+            let len = dx.hypot(dy);
+            if len < 1.0 {
+                continue;
+            }
+            let nx = (dy / len) as f32;
+            let ny = (-dx / len) as f32;
+            self.push_quad(bot[i], bot[j], top[j], top[i], [nx, ny, 0.0]);
+        }
+    }
+
+    /// Add a thin flat CCW polygon quad/n-gon on `z_nm` facing `+Z` (top) or `-Z` (bottom).
+    fn push_flat_poly(&mut self, pts: &[Pt], z_nm: i64, facing_top: bool) {
+        if pts.len() < 3 {
+            return;
+        }
+        let z = nm_to_m(z_nm);
+        let n = if facing_top { [0.0, 0.0, 1.0] } else { [0.0, 0.0, -1.0] };
+        let base = self.positions.len() as u32;
+        for &p in pts {
+            self.positions.push([nm_to_m(p.x), nm_to_m(p.y), z]);
+            self.normals.push(n);
+        }
+        for i in 1..(pts.len() - 1) {
+            let i1 = base + (i as u32);
+            let i2 = base + ((i + 1) as u32);
+            if facing_top {
+                self.indices.extend_from_slice(&[base, i1, i2]);
+            } else {
+                self.indices.extend_from_slice(&[base, i2, i1]);
+            }
+        }
+    }
+
+    fn push_copper_segment(&mut self, a: Pt, b: Pt, width_nm: i64, z_nm: i64, facing_top: bool) {
+        let hw = (width_nm / 2).max(10_000);
+        let dx = (b.x - a.x) as f64;
+        let dy = (b.y - a.y) as f64;
+        let len = dx.hypot(dy);
+        if len < 100.0 {
+            self.push_copper_octagon(a, hw, z_nm, facing_top);
+            return;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let px = (-uy * hw as f64).round() as i64;
+        let py = (ux * hw as f64).round() as i64;
+        // Extend ends slightly by hw/2 for clean miter appearance
+        let ex = (ux * (hw as f64) * 0.5).round() as i64;
+        let ey = (uy * (hw as f64) * 0.5).round() as i64;
+        let a_ext = Pt::new(a.x - ex, a.y - ey);
+        let b_ext = Pt::new(b.x + ex, b.y + ey);
+        let pts = [
+            Pt::new(a_ext.x - px, a_ext.y - py),
+            Pt::new(b_ext.x - px, b_ext.y - py),
+            Pt::new(b_ext.x + px, b_ext.y + py),
+            Pt::new(a_ext.x + px, a_ext.y + py),
+        ];
+        self.push_flat_poly(&pts, z_nm, facing_top);
+    }
+
+    fn push_copper_octagon(&mut self, c: Pt, r_nm: i64, z_nm: i64, facing_top: bool) {
+        let r = r_nm.max(10_000) as f64;
+        let mut pts = [Pt::default(); 8];
+        for (i, slot) in pts.iter_mut().enumerate() {
+            let ang = (i as f64) * (core::f64::consts::FRAC_PI_4);
+            *slot = Pt::new(
+                c.x + (r * ang.cos()).round() as i64,
+                c.y + (r * ang.sin()).round() as i64,
+            );
+        }
+        self.push_flat_poly(&pts, z_nm, facing_top);
+    }
+}
+
+/// RFC 4648 base64 encoder (zero external dependencies).
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Export a self-contained, deterministic glTF 2.0 JSON (`.gltf`) with embedded base64 buffer.
+pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
+    let expanded;
+    let st = if state.panel.is_some() {
+        expanded = expand_panel(state)?;
+        &expanded
+    } else {
+        state
+    };
+    let outline = st
+        .outline
+        .as_ref()
+        .ok_or_else(|| CoreError::new("board(...) required before glTF 3D export"))?;
+
+    let mut meshes: [PrimMesh; NUM_MATERIALS] = Default::default();
+    let half_t = outline.thickness_nm / 2;
+    let z_top_cu = half_t + COPPER_Z_OFFSET_NM;
+    let z_bot_cu = -half_t - COPPER_Z_OFFSET_NM;
+
+    // 1. FR-4 PCB Substrate prism (triangulated board outline of thickness_nm)
+    let outer = normalize_ccw(&outline.outer);
+    if outer.len() >= 3 {
+        let tris = triangulate_ccw(&outer);
+        let z_top = nm_to_m(half_t);
+        let z_bot = nm_to_m(-half_t);
+        for [i0, i1, i2] in tris {
+            let p0 = outer[i0];
+            let p1 = outer[i1];
+            let p2 = outer[i2];
+            // Skip triangles whose centroid lies strictly inside a board cutout
+            let centroid = Pt::new((p0.x + p1.x + p2.x) / 3, (p0.y + p1.y + p2.y) / 3);
+            if outline.cutouts.iter().any(|c| point_in_polygon(centroid, c)) {
+                continue;
+            }
+            let a_t = [nm_to_m(p0.x), nm_to_m(p0.y), z_top];
+            let b_t = [nm_to_m(p1.x), nm_to_m(p1.y), z_top];
+            let c_t = [nm_to_m(p2.x), nm_to_m(p2.y), z_top];
+            meshes[MAT_FR4].push_tri(a_t, b_t, c_t, [0.0, 0.0, 1.0]);
+
+            let a_b = [nm_to_m(p0.x), nm_to_m(p0.y), z_bot];
+            let b_b = [nm_to_m(p1.x), nm_to_m(p1.y), z_bot];
+            let c_b = [nm_to_m(p2.x), nm_to_m(p2.y), z_bot];
+            meshes[MAT_FR4].push_tri(a_b, c_b, b_b, [0.0, 0.0, -1.0]);
+        }
+        // Outer perimeter side walls
+        let n = outer.len();
+        for i in 0..n {
+            let p0 = outer[i];
+            let p1 = outer[(i + 1) % n];
+            let dx = (p1.x - p0.x) as f64;
+            let dy = (p1.y - p0.y) as f64;
+            let len = dx.hypot(dy);
+            if len < 1.0 {
+                continue;
+            }
+            let nx = (dy / len) as f32;
+            let ny = (-dx / len) as f32;
+            meshes[MAT_FR4].push_quad(
+                [nm_to_m(p0.x), nm_to_m(p0.y), z_bot],
+                [nm_to_m(p1.x), nm_to_m(p1.y), z_bot],
+                [nm_to_m(p1.x), nm_to_m(p1.y), z_top],
+                [nm_to_m(p0.x), nm_to_m(p0.y), z_top],
+                [nx, ny, 0.0],
+            );
+        }
+        // Inner cutout walls
+        for cut in &outline.cutouts {
+            let cpts = normalize_ccw(cut);
+            let cn = cpts.len();
+            if cn < 3 {
+                continue;
+            }
+            for i in 0..cn {
+                let p0 = cpts[i];
+                let p1 = cpts[(i + 1) % cn];
+                let dx = (p1.x - p0.x) as f64;
+                let dy = (p1.y - p0.y) as f64;
+                let len = dx.hypot(dy);
+                if len < 1.0 {
+                    continue;
+                }
+                // Inward normal pointing into the cutout void
+                let nx = (-dy / len) as f32;
+                let ny = (dx / len) as f32;
+                meshes[MAT_FR4].push_quad(
+                    [nm_to_m(p1.x), nm_to_m(p1.y), z_bot],
+                    [nm_to_m(p0.x), nm_to_m(p0.y), z_bot],
+                    [nm_to_m(p0.x), nm_to_m(p0.y), z_top],
+                    [nm_to_m(p1.x), nm_to_m(p1.y), z_top],
+                    [nx, ny, 0.0],
+                );
+            }
+        }
+    }
+
+    // 2. Top & bottom copper pads, tracks, vias, and thermal spokes
+    for comp in st.components.values() {
+        for pad in &comp.pads {
+            if !pad.has_copper() {
+                continue;
+            }
+            let rect = comp.pad_world_oriented(pad);
+            for (layer, z_nm, top) in [
+                (Layer::Top, z_top_cu, true),
+                (Layer::Bottom, z_bot_cu, false),
+            ] {
+                if !pad.occupies_layer(layer, comp.side) {
+                    continue;
+                }
+                if matches!(pad.shape, PadShape::Circle) {
+                    let r = pad.size.0.min(pad.size.1) / 2;
+                    meshes[MAT_COPPER].push_copper_octagon(rect.center, r, z_nm, top);
+                } else {
+                    let corners = rect.corners();
+                    meshes[MAT_COPPER].push_flat_poly(&corners, z_nm, top);
+                }
+            }
+        }
+    }
+    for trk in st.tracks.iter() {
+        let (z_nm, top) = match trk.layer {
+            Layer::Top => (z_top_cu, true),
+            Layer::Bottom => (z_bot_cu, false),
+        };
+        meshes[MAT_COPPER].push_copper_segment(trk.a, trk.b, trk.width_nm, z_nm, top);
+    }
+    for v in st.all_vias() {
+        let r = v.outer_dia_nm / 2;
+        meshes[MAT_COPPER].push_copper_octagon(v.pos, r, z_top_cu, true);
+        meshes[MAT_COPPER].push_copper_octagon(v.pos, r, z_bot_cu, false);
+    }
+    for pour in st.pours.iter() {
+        let (z_nm, top) = match pour.layer {
+            Layer::Top => (z_top_cu, true),
+            Layer::Bottom => (z_bot_cu, false),
+        };
+        for sp in &pour.spokes {
+            meshes[MAT_COPPER].push_copper_segment(sp.a, sp.b, sp.width_nm, z_nm, top);
+        }
+    }
+
+    // 3. Extruded 3D component body boxes on Top & Bottom
+    for comp in st.components.values() {
+        if !is_physical_component(comp) {
+            continue;
+        }
+        let body = comp.world_body_oriented();
+        if body.half_w <= 0 || body.half_h <= 0 {
+            continue;
+        }
+        let (h_nm, mat_idx) = component_height_and_material(comp);
+        let corners = body.corners();
+        let (z0, z1) = match comp.side {
+            Layer::Top => (z_top_cu, z_top_cu + h_nm),
+            Layer::Bottom => (z_bot_cu - h_nm, z_bot_cu),
+        };
+        meshes[mat_idx].push_oriented_box(corners, z0, z1);
+    }
+
+    // 4. Pack non-empty primitives into a single 4-byte-aligned binary buffer
+    let mut bin: Vec<u8> = Vec::new();
+    struct BufferViewMeta {
+        offset: usize,
+        length: usize,
+        target: u32,
+    }
+    struct AccessorMeta {
+        view: usize,
+        comp_type: u32,
+        count: usize,
+        acc_type: &'static str,
+        min_max: Option<([f32; 3], [f32; 3])>,
+    }
+    struct PrimMeta {
+        pos_acc: usize,
+        norm_acc: usize,
+        idx_acc: usize,
+        mat: usize,
+    }
+
+    let mut views: Vec<BufferViewMeta> = Vec::new();
+    let mut accessors: Vec<AccessorMeta> = Vec::new();
+    let mut prims: Vec<PrimMeta> = Vec::new();
+
+    for (mat_idx, mesh) in meshes.iter().enumerate() {
+        if mesh.indices.is_empty() || mesh.positions.is_empty() {
+            continue;
+        }
+
+        // Positions (ARRAY_BUFFER = 34962, FLOAT = 5126)
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let pos_off = bin.len();
+        let mut pmin = [f32::INFINITY; 3];
+        let mut pmax = [f32::NEG_INFINITY; 3];
+        for p in &mesh.positions {
+            for k in 0..3 {
+                if p[k] < pmin[k] {
+                    pmin[k] = p[k];
+                }
+                if p[k] > pmax[k] {
+                    pmax[k] = p[k];
+                }
+                bin.extend_from_slice(&p[k].to_le_bytes());
+            }
+        }
+        let pos_view = views.len();
+        views.push(BufferViewMeta {
+            offset: pos_off,
+            length: bin.len() - pos_off,
+            target: 34962,
+        });
+        let pos_acc = accessors.len();
+        accessors.push(AccessorMeta {
+            view: pos_view,
+            comp_type: 5126,
+            count: mesh.positions.len(),
+            acc_type: "VEC3",
+            min_max: Some((pmin, pmax)),
+        });
+
+        // Normals (ARRAY_BUFFER = 34962, FLOAT = 5126)
+        let norm_off = bin.len();
+        for n in &mesh.normals {
+            for &c in n {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let norm_view = views.len();
+        views.push(BufferViewMeta {
+            offset: norm_off,
+            length: bin.len() - norm_off,
+            target: 34962,
+        });
+        let norm_acc = accessors.len();
+        accessors.push(AccessorMeta {
+            view: norm_view,
+            comp_type: 5126,
+            count: mesh.normals.len(),
+            acc_type: "VEC3",
+            min_max: None,
+        });
+
+        // Indices (ELEMENT_ARRAY_BUFFER = 34963, UNSIGNED_INT = 5125)
+        let idx_off = bin.len();
+        for &ix in &mesh.indices {
+            bin.extend_from_slice(&ix.to_le_bytes());
+        }
+        let idx_view = views.len();
+        views.push(BufferViewMeta {
+            offset: idx_off,
+            length: bin.len() - idx_off,
+            target: 34963,
+        });
+        let idx_acc = accessors.len();
+        accessors.push(AccessorMeta {
+            view: idx_view,
+            comp_type: 5125,
+            count: mesh.indices.len(),
+            acc_type: "SCALAR",
+            min_max: None,
+        });
+
+        prims.push(PrimMeta {
+            pos_acc,
+            norm_acc,
+            idx_acc,
+            mat: mat_idx,
+        });
+    }
+
+    let b64 = base64_encode(&bin);
+
+    // 5. Emit deterministic glTF 2.0 JSON
+    let mut out = String::with_capacity(b64.len() + 4096);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(
+        out,
+        "  \"asset\": {{\"version\": \"2.0\", \"generator\": \"Tracera 0.1.0\"}},"
+    );
+    let _ = writeln!(out, "  \"scene\": 0,");
+    let _ = writeln!(out, "  \"scenes\": [{{\"name\": \"PCB\", \"nodes\": [0]}}],");
+    let _ = writeln!(out, "  \"nodes\": [{{\"name\": \"Board\", \"mesh\": 0}}],");
+    let _ = writeln!(out, "  \"materials\": [");
+    let mat_defs: [(&str, [f32; 4], f32, f32); NUM_MATERIALS] = [
+        ("FR4_Green", [0.06, 0.34, 0.16, 1.0], 0.05, 0.45),
+        ("Copper_ENIG", [0.85, 0.68, 0.28, 1.0], 0.90, 0.25),
+        ("IC_Charcoal", [0.12, 0.13, 0.15, 1.0], 0.05, 0.55),
+        ("Cap_Ceramic_Tan", [0.72, 0.56, 0.34, 1.0], 0.05, 0.45),
+        ("Connector_Silver", [0.78, 0.80, 0.83, 1.0], 0.82, 0.28),
+        ("Connector_Ivory", [0.88, 0.86, 0.78, 1.0], 0.05, 0.50),
+    ];
+    for (mi, (name, rgba, met, rough)) in mat_defs.iter().enumerate() {
+        let comma = if mi + 1 < mat_defs.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"name\": \"{}\", \"pbrMetallicRoughness\": {{\"baseColorFactor\": [{:.2}, {:.2}, {:.2}, {:.2}], \"metallicFactor\": {:.2}, \"roughnessFactor\": {:.2}}}}}{}",
+            name, rgba[0], rgba[1], rgba[2], rgba[3], met, rough, comma
+        );
+    }
+    let _ = writeln!(out, "  ],");
+
+    let _ = writeln!(out, "  \"meshes\": [{{");
+    let _ = writeln!(out, "    \"name\": \"PCB_Assembly\",");
+    let _ = writeln!(out, "    \"primitives\": [");
+    for (pi, p) in prims.iter().enumerate() {
+        let comma = if pi + 1 < prims.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "      {{\"attributes\": {{\"POSITION\": {}, \"NORMAL\": {}}}, \"indices\": {}, \"material\": {}, \"mode\": 4}}{}",
+            p.pos_acc, p.norm_acc, p.idx_acc, p.mat, comma
+        );
+    }
+    let _ = writeln!(out, "    ]");
+    let _ = writeln!(out, "  }}],");
+
+    let _ = writeln!(out, "  \"accessors\": [");
+    for (ai, a) in accessors.iter().enumerate() {
+        let comma = if ai + 1 < accessors.len() { "," } else { "" };
+        if let Some((mn, mx)) = a.min_max {
+            let _ = writeln!(
+                out,
+                "    {{\"bufferView\": {}, \"componentType\": {}, \"count\": {}, \"type\": \"{}\", \"min\": [{}, {}, {}], \"max\": [{}, {}, {}]}}{}",
+                a.view,
+                a.comp_type,
+                a.count,
+                a.acc_type,
+                fmt_f32_json(mn[0]),
+                fmt_f32_json(mn[1]),
+                fmt_f32_json(mn[2]),
+                fmt_f32_json(mx[0]),
+                fmt_f32_json(mx[1]),
+                fmt_f32_json(mx[2]),
+                comma
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    {{\"bufferView\": {}, \"componentType\": {}, \"count\": {}, \"type\": \"{}\"}}{}",
+                a.view, a.comp_type, a.count, a.acc_type, comma
+            );
+        }
+    }
+    let _ = writeln!(out, "  ],");
+
+    let _ = writeln!(out, "  \"bufferViews\": [");
+    for (vi, v) in views.iter().enumerate() {
+        let comma = if vi + 1 < views.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"buffer\": 0, \"byteOffset\": {}, \"byteLength\": {}, \"target\": {}}}{}",
+            v.offset, v.length, v.target, comma
+        );
+    }
+    let _ = writeln!(out, "  ],");
+
+    let _ = writeln!(
+        out,
+        "  \"buffers\": [{{\"byteLength\": {}, \"uri\": \"data:application/octet-stream;base64,{}\"}}]",
+        bin.len(),
+        b64
+    );
+    let _ = writeln!(out, "}}");
+    Ok(out)
+}
+
+struct StepWriter {
+    next_id: usize,
+    body: String,
+}
+
+impl StepWriter {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            body: String::with_capacity(16_384),
+        }
+    }
+
+    fn emit(&mut self, entity: &str) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let _ = writeln!(self.body, "#{} = {};", id, entity);
+        id
+    }
+
+    fn pt3(&mut self, x: f64, y: f64, z: f64) -> usize {
+        self.emit(&format!(
+            "CARTESIAN_POINT('',({},{},{}))",
+            fmt_step_num(x),
+            fmt_step_num(y),
+            fmt_step_num(z)
+        ))
+    }
+
+    fn dir3(&mut self, x: f64, y: f64, z: f64) -> usize {
+        self.emit(&format!(
+            "DIRECTION('',({},{},{}))",
+            fmt_step_num(x),
+            fmt_step_num(y),
+            fmt_step_num(z)
+        ))
+    }
+
+    fn edge_curve(&mut self, v0: usize, v1: usize, p0: [f64; 3], p1: [f64; 3]) -> usize {
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let dz = p1[2] - p0[2];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-9);
+        let origin = self.pt3(p0[0], p0[1], p0[2]);
+        let dir = self.dir3(dx / len, dy / len, dz / len);
+        let vec = self.emit(&format!("VECTOR('',#{},1.0)", dir));
+        let line = self.emit(&format!("LINE('',#{},#{})", origin, vec));
+        self.emit(&format!("EDGE_CURVE('',#{},#{},#{},.T.)", v0, v1, line))
+    }
+
+    fn plane(&mut self, origin: [f64; 3], normal: [f64; 3], ref_dir: [f64; 3]) -> usize {
+        let o = self.pt3(origin[0], origin[1], origin[2]);
+        let n = self.dir3(normal[0], normal[1], normal[2]);
+        let r = self.dir3(ref_dir[0], ref_dir[1], ref_dir[2]);
+        let ax = self.emit(&format!("AXIS2_PLACEMENT_3D('',#{},#{},#{})", o, n, r));
+        self.emit(&format!("PLANE('',#{})", ax))
+    }
+
+    /// Emit a watertight `MANIFOLD_SOLID_BREP` prism extruded from CCW `outer` polygon
+    /// (plus optional CCW `holes`) over `[z0_mm, z1_mm]`.
+    fn emit_prism_solid(
+        &mut self,
+        name: &str,
+        outer: &[Pt],
+        holes: &[Vec<Pt>],
+        z0_mm: f64,
+        z1_mm: f64,
+    ) -> Option<usize> {
+        let poly = normalize_ccw(outer);
+        let n = poly.len();
+        if n < 3 || z1_mm <= z0_mm {
+            return None;
+        }
+
+        let mut faces: Vec<usize> = Vec::with_capacity(n + 2);
+
+        // Outer ring vertices & edges
+        let mut pb: Vec<[f64; 3]> = Vec::with_capacity(n);
+        let mut pt_top: Vec<[f64; 3]> = Vec::with_capacity(n);
+        let mut vb: Vec<usize> = Vec::with_capacity(n);
+        let mut vt: Vec<usize> = Vec::with_capacity(n);
+        for &p in &poly {
+            let x = nm_to_mm_f64(p.x);
+            let y = nm_to_mm_f64(p.y);
+            pb.push([x, y, z0_mm]);
+            pt_top.push([x, y, z1_mm]);
+            let cb = self.pt3(x, y, z0_mm);
+            vb.push(self.emit(&format!("VERTEX_POINT('',#{})", cb)));
+            let ct = self.pt3(x, y, z1_mm);
+            vt.push(self.emit(&format!("VERTEX_POINT('',#{})", ct)));
+        }
+
+        let mut eb: Vec<usize> = Vec::with_capacity(n);
+        let mut et: Vec<usize> = Vec::with_capacity(n);
+        let mut ev: Vec<usize> = Vec::with_capacity(n);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            eb.push(self.edge_curve(vb[i], vb[j], pb[i], pb[j]));
+            et.push(self.edge_curve(vt[i], vt[j], pt_top[i], pt_top[j]));
+            ev.push(self.edge_curve(vb[i], vt[i], pb[i], pt_top[i]));
+        }
+
+        // Outer side wall faces (outward normals)
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let dx = pb[j][0] - pb[i][0];
+            let dy = pb[j][1] - pb[i][1];
+            let len = dx.hypot(dy).max(1e-9);
+            let nx = dy / len;
+            let ny = -dx / len;
+            let rx = dx / len;
+            let ry = dy / len;
+            let oe0 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", eb[i]));
+            let oe1 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", ev[j]));
+            let oe2 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", et[i]));
+            let oe3 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", ev[i]));
+            let el = self.emit(&format!("EDGE_LOOP('',(#{},#{},#{},#{}))", oe0, oe1, oe2, oe3));
+            let fb = self.emit(&format!("FACE_OUTER_BOUND('',#{},.T.)", el));
+            let pl = self.plane(pb[i], [nx, ny, 0.0], [rx, ry, 0.0]);
+            faces.push(self.emit(&format!("ADVANCED_FACE('',(#{}),#{},.T.)", fb, pl)));
+        }
+
+        // Top & bottom outer bounds
+        let mut top_bounds: Vec<usize> = Vec::new();
+        let mut bot_bounds: Vec<usize> = Vec::new();
+
+        let top_oes: Vec<String> = et
+            .iter()
+            .map(|&e| format!("#{}", self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", e))))
+            .collect();
+        let top_loop = self.emit(&format!("EDGE_LOOP('',({}))", top_oes.join(",")));
+        top_bounds.push(self.emit(&format!("FACE_OUTER_BOUND('',#{},.T.)", top_loop)));
+
+        let bot_oes: Vec<String> = eb
+            .iter()
+            .rev()
+            .map(|&e| format!("#{}", self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", e))))
+            .collect();
+        let bot_loop = self.emit(&format!("EDGE_LOOP('',({}))", bot_oes.join(",")));
+        bot_bounds.push(self.emit(&format!("FACE_OUTER_BOUND('',#{},.T.)", bot_loop)));
+
+        // Optional interior cutout holes (inner FACE_BOUNDs + inward wall faces)
+        for hole in holes {
+            let hpoly = normalize_ccw(hole);
+            let hn = hpoly.len();
+            if hn < 3 {
+                continue;
+            }
+            let mut hpb: Vec<[f64; 3]> = Vec::with_capacity(hn);
+            let mut hpt: Vec<[f64; 3]> = Vec::with_capacity(hn);
+            let mut hvb: Vec<usize> = Vec::with_capacity(hn);
+            let mut hvt: Vec<usize> = Vec::with_capacity(hn);
+            for &p in &hpoly {
+                let x = nm_to_mm_f64(p.x);
+                let y = nm_to_mm_f64(p.y);
+                hpb.push([x, y, z0_mm]);
+                hpt.push([x, y, z1_mm]);
+                let cb = self.pt3(x, y, z0_mm);
+                hvb.push(self.emit(&format!("VERTEX_POINT('',#{})", cb)));
+                let ct = self.pt3(x, y, z1_mm);
+                hvt.push(self.emit(&format!("VERTEX_POINT('',#{})", ct)));
+            }
+            let mut heb: Vec<usize> = Vec::with_capacity(hn);
+            let mut het: Vec<usize> = Vec::with_capacity(hn);
+            let mut hev: Vec<usize> = Vec::with_capacity(hn);
+            for i in 0..hn {
+                let j = (i + 1) % hn;
+                heb.push(self.edge_curve(hvb[i], hvb[j], hpb[i], hpb[j]));
+                het.push(self.edge_curve(hvt[i], hvt[j], hpt[i], hpt[j]));
+                hev.push(self.edge_curve(hvb[i], hvt[i], hpb[i], hpt[i]));
+            }
+            // Inward wall faces (pointing into the cutout void)
+            for i in 0..hn {
+                let j = (i + 1) % hn;
+                let dx = hpb[j][0] - hpb[i][0];
+                let dy = hpb[j][1] - hpb[i][1];
+                let len = dx.hypot(dy).max(1e-9);
+                let nx = -dy / len;
+                let ny = dx / len;
+                let rx = -dx / len;
+                let ry = -dy / len;
+                let oe0 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", heb[i]));
+                let oe1 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", hev[i]));
+                let oe2 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", het[i]));
+                let oe3 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", hev[j]));
+                let el = self.emit(&format!("EDGE_LOOP('',(#{},#{},#{},#{}))", oe0, oe1, oe2, oe3));
+                let fb = self.emit(&format!("FACE_OUTER_BOUND('',#{},.T.)", el));
+                let pl = self.plane(hpb[j], [nx, ny, 0.0], [rx, ry, 0.0]);
+                faces.push(self.emit(&format!("ADVANCED_FACE('',(#{}),#{},.T.)", fb, pl)));
+            }
+            // Top hole inner bound (CW when looking from +Z -> reverse het with .F.)
+            let h_top_oes: Vec<String> = het
+                .iter()
+                .rev()
+                .map(|&e| format!("#{}", self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", e))))
+                .collect();
+            let h_top_loop = self.emit(&format!("EDGE_LOOP('',({}))", h_top_oes.join(",")));
+            top_bounds.push(self.emit(&format!("FACE_BOUND('',#{},.T.)", h_top_loop)));
+
+            // Bottom hole inner bound (CW when looking from -Z -> forward heb with .T.)
+            let h_bot_oes: Vec<String> = heb
+                .iter()
+                .map(|&e| format!("#{}", self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", e))))
+                .collect();
+            let h_bot_loop = self.emit(&format!("EDGE_LOOP('',({}))", h_bot_oes.join(",")));
+            bot_bounds.push(self.emit(&format!("FACE_BOUND('',#{},.T.)", h_bot_loop)));
+        }
+
+        // Top face (+Z) & Bottom face (-Z)
+        let top_plane = self.plane(pt_top[0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let top_b_str: Vec<String> = top_bounds.iter().map(|id| format!("#{}", id)).collect();
+        faces.push(self.emit(&format!(
+            "ADVANCED_FACE('',({}),#{},.T.)",
+            top_b_str.join(","),
+            top_plane
+        )));
+
+        let bot_plane = self.plane(pb[0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let bot_b_str: Vec<String> = bot_bounds.iter().map(|id| format!("#{}", id)).collect();
+        faces.push(self.emit(&format!(
+            "ADVANCED_FACE('',({}),#{},.T.)",
+            bot_b_str.join(","),
+            bot_plane
+        )));
+
+        let face_refs: Vec<String> = faces.iter().map(|id| format!("#{}", id)).collect();
+        let shell = self.emit(&format!("CLOSED_SHELL('',({}))", face_refs.join(",")));
+        let safe_name = step_escape(name);
+        Some(self.emit(&format!("MANIFOLD_SOLID_BREP('{}',#{})", safe_name, shell)))
+    }
+}
+
+fn step_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\'' => out.push_str("''"),
+            '\n' | '\r' => out.push(' '),
+            c if c.is_ascii() => out.push(c),
+            _ => out.push('_'),
+        }
+    }
+    out
+}
+
+/// Export a deterministic ISO-10303-21 STEP AP214 (`.step`) mechanical enclosure model
+/// containing the exact extruded PCB substrate solid plus oriented 3D component bounding boxes.
+pub fn export_step(state: &BoardState) -> Result<String, CoreError> {
+    let expanded;
+    let st = if state.panel.is_some() {
+        expanded = expand_panel(state)?;
+        &expanded
+    } else {
+        state
+    };
+    let outline = st
+        .outline
+        .as_ref()
+        .ok_or_else(|| CoreError::new("board(...) required before STEP 3D export"))?;
+
+    let mut w = StepWriter::new();
+
+    // AP214 Product Definition & Geometric Representation Context (mm, rad, sr)
+    let app_ctx = w.emit("APPLICATION_CONTEXT('automotive design')");
+    w.emit(&format!(
+        "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{})",
+        app_ctx
+    ));
+    let prod_ctx = w.emit(&format!("PRODUCT_CONTEXT('',#{},'mechanical')", app_ctx));
+    let prod = w.emit(&format!("PRODUCT('PCB','Tracera PCB','',(#{}))", prod_ctx));
+    let pdf = w.emit(&format!("PRODUCT_DEFINITION_FORMATION('',$,#{})", prod));
+    let pd_ctx = w.emit(&format!(
+        "PRODUCT_DEFINITION_CONTEXT('part definition',#{},'design')",
+        app_ctx
+    ));
+    let pd = w.emit(&format!("PRODUCT_DEFINITION('design','',#{},#{})", pdf, pd_ctx));
+    let pds = w.emit(&format!("PRODUCT_DEFINITION_SHAPE('','',#{})", pd));
+
+    let len_unit = w.emit("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )");
+    let ang_unit = w.emit("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )");
+    let sr_unit = w.emit("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )");
+    let unc = w.emit(&format!(
+        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-04),#{},'distance_accuracy_value','confusion accuracy')",
+        len_unit
+    ));
+    let geom_ctx = w.emit(&format!(
+        "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY') )",
+        unc, len_unit, ang_unit, sr_unit
+    ));
+
+    let origin = w.pt3(0.0, 0.0, 0.0);
+    let z_dir = w.dir3(0.0, 0.0, 1.0);
+    let x_dir = w.dir3(1.0, 0.0, 0.0);
+    let root_axis = w.emit(&format!(
+        "AXIS2_PLACEMENT_3D('Origin',#{},#{},#{})",
+        origin, z_dir, x_dir
+    ));
+
+    let mut items: Vec<usize> = vec![root_axis];
+
+    // 1. PCB Substrate solid (exact Edge.Cuts polygon + cutouts, thickness_nm)
+    let half_t_mm = nm_to_mm_f64(outline.thickness_nm) * 0.5;
+    if let Some(sub_id) =
+        w.emit_prism_solid("PCB_Substrate", &outline.outer, &outline.cutouts, -half_t_mm, half_t_mm)
+    {
+        items.push(sub_id);
+    }
+
+    // 2. Exact 3D oriented component bounding-box solids
+    for comp in st.components.values() {
+        if !is_physical_component(comp) {
+            continue;
+        }
+        let body = comp.world_body_oriented();
+        if body.half_w <= 0 || body.half_h <= 0 {
+            continue;
+        }
+        let (h_nm, _) = component_height_and_material(comp);
+        let h_mm = nm_to_mm_f64(h_nm);
+        let (z0, z1) = match comp.side {
+            Layer::Top => (half_t_mm, half_t_mm + h_mm),
+            Layer::Bottom => (-half_t_mm - h_mm, -half_t_mm),
+        };
+        let corners = body.corners();
+        let solid_name = format!("{}_{}", comp.refdes, comp.footprint_name);
+        if let Some(cid) = w.emit_prism_solid(&solid_name, &corners, &[], z0, z1) {
+            items.push(cid);
+        }
+    }
+
+    let item_refs: Vec<String> = items.iter().map(|id| format!("#{}", id)).collect();
+    let rep = w.emit(&format!(
+        "ADVANCED_BREP_SHAPE_REPRESENTATION('PCB',({}),#{})",
+        item_refs.join(","),
+        geom_ctx
+    ));
+    w.emit(&format!("SHAPE_DEFINITION_REPRESENTATION(#{},#{})", pds, rep));
+
+    let mut out = String::with_capacity(w.body.len() + 512);
+    let _ = writeln!(out, "ISO-10303-21;");
+    let _ = writeln!(out, "HEADER;");
+    let _ = writeln!(
+        out,
+        "FILE_DESCRIPTION(('Tracera 3D PCB Mechanical Model'),'2;1');"
+    );
+    let _ = writeln!(
+        out,
+        "FILE_NAME('board.step','1980-01-01T00:00:00',('Tracera'),('Tracera'),'Tracera 0.1.0','Tracera','');"
+    );
+    let _ = writeln!(
+        out,
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));"
+    );
+    let _ = writeln!(out, "ENDSEC;");
+    let _ = writeln!(out, "DATA;");
+    out.push_str(&w.body);
+    let _ = writeln!(out, "ENDSEC;");
+    let _ = writeln!(out, "END-ISO-10303-21;");
+    Ok(out)
+}

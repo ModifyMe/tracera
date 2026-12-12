@@ -5,12 +5,15 @@ pub mod assembly;
 pub mod excellon;
 pub mod gerber;
 pub mod kicad;
+pub mod model3d;
 pub mod zip;
 
 pub use assembly::{export_bom_csv, export_cpl_csv};
 pub use excellon::{export_excellon_npth, export_excellon_pth, has_npth_drills};
 pub use gerber::export_gerber_set;
 pub use kicad::{export_kicad_pcb, export_kicad_pro};
+pub use model3d::{export_gltf, export_step};
+pub use tracera_core::expand_panel;
 pub use zip::export_gerber_zip;
 
 #[cfg(test)]
@@ -673,6 +676,7 @@ mod tests {
                 clearance_nm: 250_000,
                 thermal: true,
                 spoke_width_nm: 300_000,
+                bounds: None,
             },
             PlaneIntent {
                 net: "GND".into(),
@@ -680,6 +684,7 @@ mod tests {
                 clearance_nm: 300_000,
                 thermal: false,
                 spoke_width_nm: 300_000,
+                bounds: None,
             },
         ]);
 
