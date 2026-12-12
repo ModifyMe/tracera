@@ -1140,12 +1140,17 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     mask |= 1u8 << l.idx();
                 }
             }
+            let mask_clr = pad
+                .mask_expansion_nm
+                .filter(|&m| m > rules.mask_expansion_nm)
+                .map(|m| m + rules.min_mask_bridge_nm + 50_000)
+                .unwrap_or(0);
             static_obs.push(StaticObs {
                 layer_mask: mask,
                 net_id,
                 bbox: rect.bbox(),
                 kind: StaticObsKind::Pad(rect),
-                clearance_nm: net_clr,
+                clearance_nm: net_clr.max(mask_clr),
             });
         }
     }
