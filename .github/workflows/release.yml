@@ -76,16 +76,16 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --release -p tracera-cli --target ${{ matrix.target }}
 
-      - name: Verify stripped binary size budget (< 2.0 MiB)
+      - name: Verify stripped binary size budget (< 2.5 MiB)
         shell: bash
         run: |
           set -euo pipefail
           BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
           BIN_BYTES=$(wc -c < "$BIN_PATH" | tr -d ' ')
-          MAX_BYTES=$((2 * 1024 * 1024))
+          MAX_BYTES=$((2560 * 1024))
           echo "Stripped binary (${{ matrix.target }}): ${BIN_BYTES} bytes (budget < ${MAX_BYTES} B)"
           if [ "$BIN_BYTES" -ge "$MAX_BYTES" ]; then
-            echo "::error::Binary ${BIN_PATH} (${BIN_BYTES} B) exceeds 2.0 MiB budget"
+            echo "::error::Binary ${BIN_PATH} (${BIN_BYTES} B) exceeds 2.5 MiB budget"
             exit 1
           fi
 

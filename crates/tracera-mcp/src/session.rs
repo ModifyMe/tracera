@@ -1123,34 +1123,28 @@ fn parse_import_kicad_file_call(trimmed: &str) -> Option<String> {
 }
 
 pub fn core_spec_text() -> &'static str {
-    r#"# Tracera-Pipe Core Reference (<750 tok, 2L/4L PCB DSL, units=mm, origin=bottom-left)
+    r#"# Tracera-Pipe Core (<750 tok, 2L/4L PCB DSL, mm, origin=bottom-left)
 board(w, h, rules="jlcpcb_2l"|"jlcpcb_4l", layers=2|4, stackup="7628"|"3313", thickness=1.6, copper_oz=1)
-  | corner_radius(r) | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw","ne"])
-  | cutout(w, h, at=(x,y)) | teardrops()
-Parts: res|cap|ind|led|diode("0402"|"0603"|"0805"|"1206", val)  # led/diode:.A/.K, cap:.P/.N
-  sot23(3|5|6), sot223(), soic|ssop|tssop(n, pitch=..., body_w=...)
-  qfn|dfn(n, pitch=0.5, body=3.0, epad=1.6, unused="nc"), header(r, c, pitch=2.54)
-  testpoint(dia), fiducial(at=(x,y)), hole(dia, plated=false)
-Presets: usb_c("16p_m12"), jst_sh(4), ch340c(), ams1117()
-Part ops: | value(s) | lcsc(s) | mpn(s) | dnp() | lock() | side("top"|"bottom") | flip()
+  | corner_radius(r) | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw","ne"]) | cutout(w,h,at=(x,y)) | teardrops()
+Parts: res|cap|ind|led|diode("0402".."1206", val) # led:.A/.K cap:.P/.N
+  sot23(3|5|6), sot223(), soic|ssop|tssop(n,pitch,body_w), lqfp(n), dpak(), header(r,c,pitch=2.54)
+  qfn|dfn(n, pitch=0.5, body=3.0, epad=1.6, unused="nc"), testpoint(dia), fiducial(at=(x,y)), hole(dia), custom_footprint(...)
+Presets: usb_c("16p_m12"), jst_sh(4), jst_ph(n), ch340c(), ams1117(), usblc6(), xtal_3225()
+Ops: | value(s) | lcsc(s) | mpn(s) | dnp() | lock() | side("top"|"bottom") | flip() | ref(name)
   | pins(1="3V3", epad="GND") | nc([...]) | thermal_vias(grid=(1,1), drill=0.3, net="GND")
   | at(x,y)|at("center") | rot(deg) | edge("north"|"south"|"east"|"west", inset=0, offset=0)
-  | near(U1.VDD, gap=0.8, side="west") | beside(R1, gap=0.8, dir="north") | align("x"|"y", to=U1)
-  | cpl_rot(deg) | cpl_offset(x,y) | ref(name)
-Nets: net("3V3", [J1["3V3"], U1.VDD, C1.1]) | class(width=0.35, current=1.0, voltage=24) | power_source()
-  net_add(n, [...]), net_remove(n, [...]), diff_pair(p, n, max_skew=2.0)
-Pours & Routing (declare pour BEFORE autoroute!; layers: top|in1|in2|bottom):
-  pour("GND", layer="bottom", clearance=0.25, thermal=true, rect=(x1,y1,x2,y2)?), unpour("GND", layer="bottom")
+  | near(U1.VDD, gap=0.8, side="west") | beside(R1, gap=0.8, dir="north") | align("x"|"y", to=U1) | cpl_rot(deg) | cpl_offset(x,y)
+Nets: net("3V3",[J1["3V3"],U1.VDD]) | class(width=0.35,current=1.0,voltage=24) | power_source()
+  net_add(n,[...]), net_remove(n,[...]), diff_pair(p,n,max_skew=2.0), import_netlist(src)
+Pours/Route (pour BEFORE autoroute!; layers=top|in1|in2|bottom):
+  pour("GND", layer="bottom", clearance=0.25, thermal=true, rect=(x1,y1,x2,y2)?), unpour(net, layer)
   panelize(cols=2, rows=2, rail=5.0, gap=2.0, style="vscore"|"mousebite")
   legalize(), autoroute(ripup=25, via_cost=8, grid=0.125), stitch_vias("GND", pitch=5.0)
-  route(net, layer="top", width=0.35, tag="t1", pts=[U1.VDD, via(x,y,to="in2"), C1.1], lock=true)
+  route(net, layer="top", width=0.35, pts=[U1.VDD, via(x,y,to="in2"), C1.1], lock=true)
   unroute(net?), remove(R1), keepout(w, h, at=(x,y)), label(text, at=(x,y), size=1.0)
-Helpers: def f(x) = ..., range(n), str(x), mil(x), ipc_width(a), ipc_clearance(v), imp_width(z, diff=false)
-Example:
-  board(25, 20) | corner_radius(1.5)
-  J1 = header(1, 4) | pins(1="3V3", 2="GND") | dnp() | edge("south", inset=2.5)
-  C1 = cap("0603", "100nF") | lcsc("C14663") | near(J1["3V3"], gap=0.8)
-  net("3V3", [J1["3V3"], C1.1]) | power_source(); net("GND", [J1.GND, C1.2]); pour("GND", layer="bottom"); legalize(); autoroute()
+Helpers: def f(x)=..., range(n), str(x), mil(x), ipc_width(a), ipc_clearance(v), imp_width(z, diff=false)
+Ex: board(25,20)|corner_radius(1.5); J1=header(1,4)|pins(1="3V3",2="GND")|dnp()|edge("south",inset=2.5)
+  C1=cap("0603","100nF")|near(J1["3V3"],gap=0.8); net("3V3",[J1["3V3"],C1.1])|power_source(); net("GND",[J1.GND,C1.2]); pour("GND",layer="bottom"); legalize(); autoroute()
 "#
 }
 
