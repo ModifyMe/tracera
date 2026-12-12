@@ -22,6 +22,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -61,6 +62,15 @@ jobs:
         run: |
           bun packages/scripts/stage-binary.mjs
           cd packages/tracera && bun test
+
+      - name: Build tracera-wasm (wasm32-unknown-unknown release) & run WASM Bun tests
+        run: |
+          cargo clippy -p tracera-mcp --no-default-features -- -D warnings
+          cargo build -p tracera-wasm --target wasm32-unknown-unknown --release
+          WASM_PATH="./target/wasm32-unknown-unknown/release/tracera_wasm.wasm"
+          WASM_BYTES=$(stat -c%s "$WASM_PATH")
+          echo "tracera_wasm.wasm size: ${WASM_BYTES} bytes"
+          cd packages/tracera-wasm && TRACERA_WASM_REQUIRE_REAL=1 bun test
 
       - name: Run fab, determinism, Gerber X2, Excellon & KiCad 8 verification
         run: bash scripts/verify_fab.sh --export-kicad-dir ci-kicad-artifacts

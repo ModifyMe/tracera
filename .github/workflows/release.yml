@@ -71,10 +71,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
 
-      - name: Build release binary (${{ matrix.target }})
+      - name: Build stripped release binary (${{ matrix.target }})
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release -p tracera-cli --target ${{ matrix.target }}
+
+      - name: Verify stripped binary size budget (< 2.0 MiB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          BIN_BYTES=$(wc -c < "$BIN_PATH" | tr -d ' ')
+          MAX_BYTES=$((2 * 1024 * 1024))
+          echo "Stripped binary (${{ matrix.target }}): ${BIN_BYTES} bytes (budget < ${MAX_BYTES} B)"
+          if [ "$BIN_BYTES" -ge "$MAX_BYTES" ]; then
+            echo "::error::Binary ${BIN_PATH} (${BIN_BYTES} B) exceeds 2.0 MiB budget"
+            exit 1
+          fi
 
       - name: Smoke-test native build & stage via stage-binary.mjs
         if: ${{ !matrix.cross }}
@@ -96,7 +109,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-v0.1.0}"
+          TAG="${GITHUB_REF_NAME:-v1.2.0}"
           mkdir -p dist
           chmod +x "target/${{ matrix.target }}/release/${{ matrix.bin }}"
           tar -czf "dist/tracera-${TAG}-${{ matrix.target }}.tar.gz" \
@@ -109,7 +122,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $Tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.1.0" }
+          $Tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.2.0" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $Dest = "dist/tracera-$Tag-${{ matrix.target }}.zip"
           Compress-Archive -Force -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath $Dest
@@ -129,9 +142,58 @@ jobs:
           path: dist/tracera-*
           retention-days: 7
 
+  build-wasm:
+    name: Build (wasm32-unknown-unknown)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32-unknown-unknown
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build stripped tracera-wasm artifact
+        run: |
+          set -euo pipefail
+          cargo build -p tracera-wasm --target wasm32-unknown-unknown --release
+          WASM_SRC="target/wasm32-unknown-unknown/release/tracera_wasm.wasm"
+          WASM_BYTES=$(stat -c%s "$WASM_SRC")
+          echo "Stripped tracera_wasm.wasm: ${WASM_BYTES} bytes"
+          mkdir -p dist packages/tracera-wasm/dist
+          TAG="${GITHUB_REF_NAME:-v1.2.0}"
+          cp "$WASM_SRC" "packages/tracera-wasm/dist/tracera_wasm.wasm"
+          cp "$WASM_SRC" "dist/tracera-${TAG}-wasm32-unknown-unknown.wasm"
+
+      - name: Smoke-test compiled .wasm in Bun WebAssembly engine
+        run: cd packages/tracera-wasm && TRACERA_WASM_REQUIRE_REAL=1 bun test
+
+      - name: Upload raw tracera_wasm.wasm for @tracera/wasm npm package
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-binary
+          path: packages/tracera-wasm/dist/tracera_wasm.wasm
+          retention-days: 7
+
+      - name: Upload standalone .wasm release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-archive-wasm32-unknown-unknown
+          path: dist/tracera-*-wasm32-unknown-unknown.wasm
+          retention-days: 7
+
   release:
     name: Stage npm Packages, Pack Tarballs & Publish GitHub Release
-    needs: build
+    needs: [build, build-wasm]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -145,7 +207,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Download standalone release archives
+      - name: Download standalone release archives & .wasm artifact
         uses: actions/download-artifact@v4
         with:
           pattern: release-archive-*
@@ -157,6 +219,12 @@ jobs:
         with:
           pattern: bin-*
           path: dist/bins
+
+      - name: Download compiled tracera_wasm.wasm into @tracera/wasm package
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-binary
+          path: packages/tracera-wasm/dist
 
       - name: Stage all 5 @tracera/<os>-<arch> packages via stage-binary.mjs
         run: |
@@ -180,8 +248,11 @@ jobs:
             packages/tracera-darwin-arm64/bin/tracera \
             packages/tracera-darwin-x64/bin/tracera
 
-      - name: Verify staged package with Bun test suite
-        run: cd packages/tracera && bun test
+      - name: Verify staged native & WASM packages with Bun test suites
+        run: |
+          set -euo pipefail
+          (cd packages/tracera && bun test)
+          (cd packages/tracera-wasm && TRACERA_WASM_REQUIRE_REAL=1 bun test)
 
       - name: Pack ready-to-publish npm tarballs (npm pack)
         run: |
@@ -189,6 +260,7 @@ jobs:
           mkdir -p dist/release
           for pkg in \
             packages/tracera \
+            packages/tracera-wasm \
             packages/tracera-linux-x64 \
             packages/tracera-linux-arm64 \
             packages/tracera-darwin-arm64 \
@@ -197,12 +269,13 @@ jobs:
             npm pack "./$pkg" --pack-destination dist/release
           done
 
-      - name: Generate deterministic SHA256SUMS.txt
+      - name: Generate & verify deterministic SHA256SUMS.txt
         run: |
           set -euo pipefail
           cd dist/release
           LC_ALL=C sha256sum $(LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$') > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@v4

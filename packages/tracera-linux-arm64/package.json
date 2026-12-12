@@ -3,6 +3,15 @@
   "version": "1.2.0",
   "description": "Precompiled native Tracera PCB engine binary for linux-arm64",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ModifyMe/tracera.git",
+    "directory": "packages/tracera-linux-arm64"
+  },
+  "homepage": "https://github.com/ModifyMe/tracera#readme",
+  "bugs": {
+    "url": "https://github.com/ModifyMe/tracera/issues"
+  },
   "os": [
     "linux"
   ],
@@ -11,5 +20,8 @@
   ],
   "files": [
     "bin/"
-  ]
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

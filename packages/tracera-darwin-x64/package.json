@@ -3,6 +3,15 @@
   "version": "1.2.0",
   "description": "Precompiled native Tracera PCB engine binary for darwin-x64",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ModifyMe/tracera.git",
+    "directory": "packages/tracera-darwin-x64"
+  },
+  "homepage": "https://github.com/ModifyMe/tracera#readme",
+  "bugs": {
+    "url": "https://github.com/ModifyMe/tracera/issues"
+  },
   "os": [
     "darwin"
   ],
@@ -11,5 +20,8 @@
   ],
   "files": [
     "bin/"
-  ]
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

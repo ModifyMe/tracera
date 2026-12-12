@@ -26,9 +26,21 @@ for (const p of PLATFORMS) {
     version: VERSION,
     description: `Precompiled native Tracera PCB engine binary for ${p.os}-${p.cpu}`,
     license: "MIT OR Apache-2.0",
+    repository: {
+      type: "git",
+      url: "git+https://github.com/ModifyMe/tracera.git",
+      directory: `packages/${p.dir}`,
+    },
+    homepage: "https://github.com/ModifyMe/tracera#readme",
+    bugs: {
+      url: "https://github.com/ModifyMe/tracera/issues",
+    },
     os: [p.os],
     cpu: [p.cpu],
     files: ["bin/"],
+    publishConfig: {
+      access: "public",
+    },
   };
   writeFileSync(resolve(pkgDir, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
 }
