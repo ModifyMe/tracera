@@ -1,6 +1,6 @@
 {
   "name": "tracera",
-  "version": "0.1.0",
+  "version": "1.2.0",
   "description": "Pure-Rust AI-native 2-layer PCB design engine — zero-install precompiled binary CLI, MCP server, and Bun/TypeScript SDK",
   "license": "MIT OR Apache-2.0",
   "type": "module",
@@ -21,11 +21,11 @@
     "src/"
   ],
   "optionalDependencies": {
-    "@tracera/linux-x64": "0.1.0",
-    "@tracera/linux-arm64": "0.1.0",
-    "@tracera/darwin-arm64": "0.1.0",
-    "@tracera/darwin-x64": "0.1.0",
-    "@tracera/win32-x64": "0.1.0"
+    "@tracera/linux-x64": "1.2.0",
+    "@tracera/linux-arm64": "1.2.0",
+    "@tracera/darwin-arm64": "1.2.0",
+    "@tracera/darwin-x64": "1.2.0",
+    "@tracera/win32-x64": "1.2.0"
   },
   "scripts": {
     "stage": "bun ../scripts/stage-binary.mjs",

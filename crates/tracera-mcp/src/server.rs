@@ -80,7 +80,7 @@ pub fn run_mcp_stdio_with_log(root: Option<PathBuf>, log_path: Option<PathBuf>) 
                 caps.insert("tools".into(), Json::Obj(BTreeMap::new()));
                 let mut info = BTreeMap::new();
                 info.insert("name".into(), Json::Str("tracera".into()));
-                info.insert("version".into(), Json::Str("0.1.0".into()));
+                info.insert("version".into(), Json::Str(env!("CARGO_PKG_VERSION").into()));
                 let mut res = BTreeMap::new();
                 res.insert("protocolVersion".into(), Json::Str("2024-11-05".into()));
                 res.insert("capabilities".into(), Json::Obj(caps));

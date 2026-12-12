@@ -6,7 +6,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, statSync, writeFileSync
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.1.0";
+const VERSION = "1.2.0";
 const PLATFORMS = [
   { os: "linux", cpu: "x64", dir: "tracera-linux-x64", bin: "tracera" },
   { os: "linux", cpu: "arm64", dir: "tracera-linux-arm64", bin: "tracera" },
