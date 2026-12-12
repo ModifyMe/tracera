@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tracera_core::{
     dist_sq128, dot128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
     point_to_segment_dist_sq, segment_to_oriented_roundrect_dist, segment_to_segment_dist_sq,
-    BoardOutline, BoardState, CopperOrigin, HoleType, KeepoutLayers, KeepoutShape, Layer,
+    BoardOutline, BoardState, CopperOrigin, HoleType, KeepoutShape, Layer,
     OrientedRoundRect, Pt, RectNm, TrackSegment, Via,
 };
 
@@ -275,15 +275,10 @@ fn bump_is_drc_and_self_clear(
 
         // Keepouts
         for k in state.keepouts.iter() {
-            if !k.block_copper {
-                continue;
-            }
-            let applies = match k.layers {
-                KeepoutLayers::Both => true,
-                KeepoutLayers::Top => layer == Layer::Top,
-                KeepoutLayers::Bottom => layer == Layer::Bottom,
-            };
-            if !applies || !k.shape.bbox().expand(hw + MEANDER_MARGIN_NM).intersects(&sbb) {
+            if !k.block_copper
+                || !k.layers.applies_to(layer)
+                || !k.shape.bbox().expand(hw + MEANDER_MARGIN_NM).intersects(&sbb)
+            {
                 continue;
             }
             match k.shape {
@@ -427,11 +422,15 @@ pub fn match_diff_pair_lengths(state: &mut BoardState) {
     let plane_layers: BTreeSet<Layer> = state.plane_intents.iter().map(|p| p.layer).collect();
     let preferred_layers: Vec<Layer> = {
         let mut v = Vec::new();
-        if !plane_layers.contains(&Layer::Top) {
-            v.push(Layer::Top);
+        for &l in state.active_layers() {
+            if l.is_outer() && !plane_layers.contains(&l) {
+                v.push(l);
+            }
         }
-        if !plane_layers.contains(&Layer::Bottom) {
-            v.push(Layer::Bottom);
+        for &l in state.active_layers() {
+            if !l.is_outer() && !plane_layers.contains(&l) {
+                v.push(l);
+            }
         }
         if v.is_empty() {
             v.push(Layer::Top);

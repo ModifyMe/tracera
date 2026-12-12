@@ -33,6 +33,8 @@ pub enum RenderView {
     Bottom,
     Both,
     Layers,
+    In1,
+    In2,
 }
 
 impl RenderView {
@@ -42,8 +44,10 @@ impl RenderView {
             "bottom" => Ok(Self::Bottom),
             "both" => Ok(Self::Both),
             "layers" => Ok(Self::Layers),
+            "in1" | "In1.Cu" => Ok(Self::In1),
+            "in2" | "In2.Cu" => Ok(Self::In2),
             other => Err(CoreError::new(format!(
-                "unknown render view '{}' (expected top|bottom|both|layers)",
+                "unknown render view '{}' (expected top|bottom|both|layers|in1|in2)",
                 other
             ))),
         }
@@ -176,6 +180,16 @@ pub fn render_png(
         }
         RenderView::Layers => {
             let rgb = render_layers_overlay(state, report, view_bb, board_bb, pw, ph, px_per_nm);
+            Ok(encode_png_rgb(pw as u32, ph as u32, &rgb))
+        }
+        RenderView::In1 => {
+            let rgb =
+                render_inner_layer(state, Layer::In1, report, view_bb, board_bb, pw, ph, px_per_nm);
+            Ok(encode_png_rgb(pw as u32, ph as u32, &rgb))
+        }
+        RenderView::In2 => {
+            let rgb =
+                render_inner_layer(state, Layer::In2, report, view_bb, board_bb, pw, ph, px_per_nm);
             Ok(encode_png_rgb(pw as u32, ph as u32, &rgb))
         }
     }
@@ -377,8 +391,10 @@ fn render_realistic_side(
     rgb
 }
 
-fn render_layers_overlay(
+#[allow(clippy::too_many_arguments)]
+fn render_inner_layer(
     state: &BoardState,
+    layer: Layer,
     report: Option<&VerifyReport>,
     view_bb: RectNm,
     board_bb: RectNm,
@@ -398,8 +414,200 @@ fn render_layers_overlay(
     let n = w * h;
     let mut board_cov = vec![0u8; n];
     let mut keepout_cov = vec![0u8; n];
+    let mut pour_cov = vec![0u8; n];
+    let mut cu_cov = vec![0u8; n];
+    let mut via_cov = vec![0u8; n];
+    let mut drill = vec![0u8; n];
+    let mut outline_cov = vec![0u8; n];
+    let mut drc_mark = vec![0u8; n];
+
+    let outline = state.outline.as_ref().unwrap();
+    let mut board_polys: Vec<&[Pt]> = vec![&outline.outer];
+    for c in &outline.cutouts {
+        board_polys.push(c);
+    }
+    fill_polygons_even_odd(&board_polys, &tf, &mut board_cov);
+
+    for ko in state.keepouts.iter().filter(|k| k.layers.applies_to(layer)) {
+        match ko.shape {
+            KeepoutShape::Rect(r) => {
+                let poly = [
+                    Pt::new(r.min_x, r.min_y),
+                    Pt::new(r.max_x, r.min_y),
+                    Pt::new(r.max_x, r.max_y),
+                    Pt::new(r.min_x, r.max_y),
+                ];
+                let slice: &[Pt] = &poly;
+                fill_polygons_even_odd(&[slice], &tf, &mut keepout_cov);
+            }
+            KeepoutShape::Circle { center, radius_nm } => {
+                draw_circle_sdf(center, radius_nm, &tf, &mut keepout_cov);
+            }
+        }
+    }
+
+    for pour in state.pours.iter().filter(|p| p.layer == layer) {
+        for s in &pour.shapes {
+            let mut polys: Vec<&[Pt]> = vec![&s.outer];
+            for h in &s.holes {
+                polys.push(h);
+            }
+            fill_polygons_even_odd(&polys, &tf, &mut pour_cov);
+        }
+        for sp in &pour.spokes {
+            draw_capsule_sdf(sp.a, sp.b, sp.width_nm / 2, &tf, &mut cu_cov);
+        }
+    }
+    for td in state.teardrops.iter().filter(|t| t.layer == layer) {
+        let poly: &[Pt] = &td.poly;
+        fill_polygons_even_odd(&[poly], &tf, &mut cu_cov);
+    }
+    for trk in state.tracks.iter().filter(|t| t.layer == layer) {
+        draw_capsule_sdf(trk.a, trk.b, trk.width_nm / 2, &tf, &mut cu_cov);
+    }
+    for v in state.all_vias() {
+        draw_circle_sdf(v.pos, v.outer_dia_nm / 2, &tf, &mut via_cov);
+        draw_circle_sdf(v.pos, v.drill_nm / 2, &tf, &mut drill);
+    }
+    for comp in state.components.values() {
+        for pad in &comp.pads {
+            if pad.occupies_layer(layer, comp.side) {
+                let c = comp.pad_world_pos(pad);
+                let rot = comp.pad_world_rot(pad);
+                let r = match pad.shape {
+                    PadShape::Rect => 0,
+                    PadShape::RoundedRect { radius_nm } => radius_nm,
+                    PadShape::Circle | PadShape::Obround => pad.size.0.min(pad.size.1) / 2,
+                };
+                draw_oriented_roundrect_sdf(c, pad.size.0, pad.size.1, r, rot, &tf, &mut cu_cov);
+            }
+            if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
+                if p0 == p1 {
+                    draw_circle_sdf(p0, dia / 2, &tf, &mut drill);
+                } else {
+                    draw_capsule_sdf(p0, p1, dia / 2, &tf, &mut drill);
+                }
+            }
+        }
+    }
+
+    let mut stroke_poly = |poly: &[Pt]| {
+        if poly.len() < 2 {
+            return;
+        }
+        for i in 0..poly.len() {
+            draw_capsule_sdf(poly[i], poly[(i + 1) % poly.len()], 45_000, &tf, &mut outline_cov);
+        }
+    };
+    stroke_poly(&outline.outer);
+    for cut in &outline.cutouts {
+        stroke_poly(cut);
+    }
+
+    if let Some(rep) = report {
+        for v in rep.drc_errors.iter().chain(rep.erc_errors.iter()) {
+            if v.layer.is_none_or(|l| l == layer) {
+                if let Some(p) = v.pos {
+                    draw_ring_sdf(p, 700_000, 120_000, &tf, &mut drc_mark);
+                }
+            }
+        }
+    }
+
+    let (pour_rgb, cu_rgb) = if layer == Layer::In1 {
+        ([20.0_f32, 184.0, 166.0], [45.0_f32, 212.0, 191.0])
+    } else {
+        ([245.0_f32, 158.0, 11.0], [251.0_f32, 191.0, 36.0])
+    };
+    let mut rgb = vec![0u8; n * 3];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let i = row + x;
+            let mut col = if board_cov[i] > 0 {
+                [24.0_f32, 26.0, 32.0]
+            } else {
+                [12.0_f32, 13.0, 16.0]
+            };
+            let ko_a = keepout_cov[i] as f32 / 255.0;
+            if ko_a > 0.0 {
+                let hatch = if ((x + y) % 8) < 2 { 0.50 } else { 0.16 };
+                let a = ko_a * hatch;
+                col[0] = lerp(col[0], 235.0, a);
+                col[1] = lerp(col[1], 145.0, a);
+                col[2] = lerp(col[2], 42.0, a);
+            }
+            let p_a = (pour_cov[i] as f32 / 255.0) * 0.72;
+            col[0] = lerp(col[0], pour_rgb[0], p_a);
+            col[1] = lerp(col[1], pour_rgb[1], p_a);
+            col[2] = lerp(col[2], pour_rgb[2], p_a);
+            let c_a = (cu_cov[i] as f32 / 255.0) * 0.92;
+            col[0] = lerp(col[0], cu_rgb[0], c_a);
+            col[1] = lerp(col[1], cu_rgb[1], c_a);
+            col[2] = lerp(col[2], cu_rgb[2], c_a);
+            let v_a = (via_cov[i] as f32 / 255.0) * 0.85;
+            col[0] = lerp(col[0], 220.0, v_a);
+            col[1] = lerp(col[1], 235.0, v_a);
+            col[2] = lerp(col[2], 245.0, v_a);
+            let d_a = drill[i] as f32 / 255.0;
+            col[0] = lerp(col[0], 14.0, d_a);
+            col[1] = lerp(col[1], 14.0, d_a);
+            col[2] = lerp(col[2], 18.0, d_a);
+            let ol_a = (outline_cov[i] as f32 / 255.0) * 0.90;
+            col[0] = lerp(col[0], 216.0, ol_a);
+            col[1] = lerp(col[1], 232.0, ol_a);
+            col[2] = lerp(col[2], 72.0, ol_a);
+            let m_a = drc_mark[i] as f32 / 255.0;
+            col[0] = lerp(col[0], 255.0, m_a);
+            col[1] = lerp(col[1], 24.0, m_a);
+            col[2] = lerp(col[2], 220.0, m_a);
+
+            rgb[i * 3] = col[0].round().clamp(0.0, 255.0) as u8;
+            rgb[i * 3 + 1] = col[1].round().clamp(0.0, 255.0) as u8;
+            rgb[i * 3 + 2] = col[2].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    draw_px_text_centered(
+        &mut rgb,
+        w,
+        h,
+        (w as f64) * 0.5,
+        12.0,
+        10.0,
+        layer.kicad_name(),
+        [234, 240, 248],
+    );
+    rgb
+}
+
+fn render_layers_overlay(
+    state: &BoardState,
+    report: Option<&VerifyReport>,
+    view_bb: RectNm,
+    board_bb: RectNm,
+    w: usize,
+    h: usize,
+    px_per_nm: f64,
+) -> Vec<u8> {
+    let tf = ViewTransform {
+        origin_x: view_bb.min_x as f64,
+        origin_y: view_bb.min_y as f64,
+        px_per_nm,
+        w,
+        h,
+        mirror_x: false,
+        board_max_x: board_bb.max_x as f64,
+    };
+    let n = w * h;
+    let is_4l = state.layer_count() >= 4;
+    let mut board_cov = vec![0u8; n];
+    let mut keepout_cov = vec![0u8; n];
     let mut fcu = vec![0u8; n];
     let mut bcu = vec![0u8; n];
+    let mut in1_pour = if is_4l { vec![0u8; n] } else { Vec::new() };
+    let mut in1_trk = if is_4l { vec![0u8; n] } else { Vec::new() };
+    let mut in2_pour = if is_4l { vec![0u8; n] } else { Vec::new() };
+    let mut in2_trk = if is_4l { vec![0u8; n] } else { Vec::new() };
     let mut via_cov = vec![0u8; n];
     let mut drill = vec![0u8; n];
     let mut crtyd_cov = vec![0u8; n];
@@ -435,7 +643,13 @@ fn render_layers_overlay(
     }
 
     for pour in state.pours.iter() {
-        let dst = if pour.layer == Layer::Top { &mut fcu } else { &mut bcu };
+        let dst = match pour.layer {
+            Layer::Top => &mut fcu,
+            Layer::Bottom => &mut bcu,
+            Layer::In1 if is_4l => &mut in1_pour,
+            Layer::In2 if is_4l => &mut in2_pour,
+            _ => continue,
+        };
         for s in &pour.shapes {
             let mut polys: Vec<&[Pt]> = vec![&s.outer];
             for h in &s.holes {
@@ -450,13 +664,25 @@ fn render_layers_overlay(
 
     // Drilled-junction teardrops
     for td in state.teardrops.iter() {
-        let dst = if td.layer == Layer::Top { &mut fcu } else { &mut bcu };
+        let dst = match td.layer {
+            Layer::Top => &mut fcu,
+            Layer::Bottom => &mut bcu,
+            Layer::In1 if is_4l => &mut in1_trk,
+            Layer::In2 if is_4l => &mut in2_trk,
+            _ => continue,
+        };
         let poly: &[Pt] = &td.poly;
         fill_polygons_even_odd(&[poly], &tf, dst);
     }
 
     for trk in state.tracks.iter() {
-        let dst = if trk.layer == Layer::Top { &mut fcu } else { &mut bcu };
+        let dst = match trk.layer {
+            Layer::Top => &mut fcu,
+            Layer::Bottom => &mut bcu,
+            Layer::In1 if is_4l => &mut in1_trk,
+            Layer::In2 if is_4l => &mut in2_trk,
+            _ => continue,
+        };
         draw_capsule_sdf(trk.a, trk.b, trk.width_nm / 2, &tf, dst);
     }
     for v in state.all_vias() {
@@ -561,6 +787,26 @@ fn render_layers_overlay(
             col[0] = lerp(col[0], 55.0, b_a * 0.75);
             col[1] = lerp(col[1], 125.0, b_a * 0.75);
             col[2] = lerp(col[2], 235.0, b_a * 0.75);
+            if is_4l {
+                // In2.Cu amber-gold (translucent planes alpha=0.28, crisp tracks alpha=0.78)
+                let i2p = in2_pour[i] as f32 / 255.0;
+                let i2t = in2_trk[i] as f32 / 255.0;
+                col[0] = lerp(col[0], 245.0, i2p * 0.28);
+                col[1] = lerp(col[1], 158.0, i2p * 0.28);
+                col[2] = lerp(col[2], 11.0, i2p * 0.28);
+                col[0] = lerp(col[0], 251.0, i2t * 0.78);
+                col[1] = lerp(col[1], 191.0, i2t * 0.78);
+                col[2] = lerp(col[2], 36.0, i2t * 0.78);
+                // In1.Cu emerald-cyan (translucent planes alpha=0.28, crisp tracks alpha=0.78)
+                let i1p = in1_pour[i] as f32 / 255.0;
+                let i1t = in1_trk[i] as f32 / 255.0;
+                col[0] = lerp(col[0], 20.0, i1p * 0.28);
+                col[1] = lerp(col[1], 184.0, i1p * 0.28);
+                col[2] = lerp(col[2], 166.0, i1p * 0.28);
+                col[0] = lerp(col[0], 45.0, i1t * 0.78);
+                col[1] = lerp(col[1], 212.0, i1t * 0.78);
+                col[2] = lerp(col[2], 191.0, i1t * 0.78);
+            }
             // F.Cu red
             col[0] = lerp(col[0], 228.0, f_a * 0.80);
             col[1] = lerp(col[1], 68.0, f_a * 0.80);

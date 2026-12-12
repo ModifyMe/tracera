@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tracera_core::{
-    deg_to_mdeg, ipc2152_width_nm, ipc2221_clearance_nm, mm_to_nm, norm_mdeg, polygon_area_2x,
-    polygon_is_self_intersecting, rect_with_corner_radius_poly, refresh_auto_refdes, BoardOutline,
-    BoardState, CardinalDir, Component, CopperOrigin, CoreError, DesignRules, DiffPair, EvalHooks,
-    Keepout, KeepoutLayers, KeepoutShape, Layer, Net, NetClass, PadRef, PinType,
-    PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue, SilkLabel,
-    StitchConfig, TeardropConfig, TrackSegment, Via, MAX_BOARD_DIM_NM, MAX_COMPONENTS,
-    MAX_CUTOUTS, MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS, MAX_LIST_LEN,
-    MAX_NETS, MAX_OUTLINE_VERTS, MAX_PADS, MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM, MIN_RIPUP,
-    MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
+    deg_to_mdeg, imp_width_nm, ipc2152_width_nm, ipc2221_clearance_nm, mm_to_nm, norm_mdeg,
+    polygon_area_2x, polygon_is_self_intersecting, rect_with_corner_radius_poly,
+    refresh_auto_refdes, BoardOutline, BoardState, CardinalDir, Component, CopperOrigin, CoreError,
+    DesignRules, DiffPair, EvalHooks, Keepout, KeepoutLayers, KeepoutShape, Layer, Net, NetClass,
+    PadRef, PinType, PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue,
+    SilkLabel, StackupKind, StitchConfig, TeardropConfig, TrackSegment, Via, MAX_BOARD_DIM_NM,
+    MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS,
+    MAX_LIST_LEN, MAX_NETS, MAX_OUTLINE_VERTS, MAX_PADS, MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM,
+    MIN_RIPUP, MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
 };
 use tracera_fp::{
     ams1117, ch340c, configure_thermal_vias, dfn, diode_pkg, dpak, fiducial, gullwing_ic, header,
@@ -61,6 +61,7 @@ enum Val {
         drill_nm: Option<i64>,
         od_nm: Option<i64>,
         tented: Option<bool>,
+        to_layer: Option<Layer>,
     },
 }
 
@@ -813,6 +814,32 @@ impl<'a> Evaluator<'a> {
                 let nm = ipc2221_clearance_nm(voltage, coated)?;
                 Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
             }
+            "imp_width" => {
+                reject_unknown_kwargs(&kw, &["z", "z_ohm", "diff", "stackup"], "imp_width", line)?;
+                let z_ohm = pos
+                    .first()
+                    .or_else(|| kw.get("z"))
+                    .or_else(|| kw.get("z_ohm"))
+                    .ok_or_else(|| {
+                        CoreError::new(format!(
+                            "line {}: imp_width(z_ohm, diff=false) requires target impedance (ohm)",
+                            line
+                        ))
+                    })?
+                    .as_num(line, "z_ohm")?;
+                let diff = pos
+                    .get(1)
+                    .or_else(|| kw.get("diff"))
+                    .map(|v| v.as_bool(line, "diff"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let stackup = match kw.get("stackup").map(|v| v.as_str(line, "stackup")).transpose()? {
+                    Some(s) => parse_stackup_kind(s, line)?,
+                    None => self.state.stackup(),
+                };
+                let nm = imp_width_nm(stackup, z_ohm, diff)?;
+                Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
+            }
             "teardrops" => {
                 let cfg = parse_teardrop_cfg(&pos, &kw, line)?;
                 if cfg.is_none() {
@@ -859,7 +886,17 @@ impl<'a> Evaluator<'a> {
             "board" => {
                 reject_unknown_kwargs(
                     &kw,
-                    &["w", "width", "h", "height", "rules", "copper_oz", "thickness"],
+                    &[
+                        "w",
+                        "width",
+                        "h",
+                        "height",
+                        "rules",
+                        "layers",
+                        "stackup",
+                        "copper_oz",
+                        "thickness",
+                    ],
                     "board",
                     line,
                 )?;
@@ -885,11 +922,8 @@ impl<'a> Evaluator<'a> {
                         line
                     )));
                 }
-                let rules_name = kw
-                    .get("rules")
-                    .map(|v| v.as_str(line, "rules"))
-                    .transpose()?
-                    .unwrap_or("jlcpcb_2l");
+                let (rules_name, layer_count, stackup) =
+                    resolve_board_stackup_and_rules(&kw, line)?;
                 let copper_oz = kw
                     .get("copper_oz")
                     .map(|v| v.as_int(line, "copper_oz"))
@@ -914,12 +948,10 @@ impl<'a> Evaluator<'a> {
                 }
                 let rules = DesignRules::from_preset(rules_name)?.with_copper_oz(copper_oz as u8);
                 self.state.rules = Arc::new(rules);
-                self.state.outline = Some(Arc::new(BoardOutline::rect(
-                    w,
-                    h,
-                    thickness,
-                    copper_oz as u8,
-                )));
+                self.state.outline = Some(Arc::new(
+                    BoardOutline::rect(w, h, thickness, copper_oz as u8)
+                        .with_stackup(layer_count, stackup),
+                ));
                 // Turn-2 board resize dirties all DAG-placed components (center/edge/near/beside)
                 let dag_keys: Vec<String> = self.state.placement_dag.keys().cloned().collect();
                 Arc::make_mut(&mut self.state.placement_dirty).extend(dag_keys);
@@ -927,7 +959,12 @@ impl<'a> Evaluator<'a> {
                 Ok(Val::BoardRef)
             }
             "board_poly" => {
-                reject_unknown_kwargs(&kw, &["rules", "copper_oz", "thickness"], "board_poly", line)?;
+                reject_unknown_kwargs(
+                    &kw,
+                    &["rules", "layers", "stackup", "copper_oz", "thickness"],
+                    "board_poly",
+                    line,
+                )?;
                 let pts_val = pos.first().ok_or_else(|| {
                     CoreError::new(format!("line {}: board_poly([(x,y), ...]) requires vertex list", line))
                 })?;
@@ -973,11 +1010,8 @@ impl<'a> Evaluator<'a> {
                     p.x -= bb.min_x;
                     p.y -= bb.min_y;
                 }
-                let rules_name = kw
-                    .get("rules")
-                    .map(|v| v.as_str(line, "rules"))
-                    .transpose()?
-                    .unwrap_or("jlcpcb_2l");
+                let (rules_name, layer_count, stackup) =
+                    resolve_board_stackup_and_rules(&kw, line)?;
                 let copper_oz = kw
                     .get("copper_oz")
                     .map(|v| v.as_int(line, "copper_oz"))
@@ -1010,6 +1044,8 @@ impl<'a> Evaluator<'a> {
                     cutouts: Vec::new(),
                     thickness_nm: thickness,
                     copper_oz: copper_oz as u8,
+                    layer_count,
+                    stackup,
                 }));
                 let dag_keys: Vec<String> = self.state.placement_dag.keys().cloned().collect();
                 Arc::make_mut(&mut self.state.placement_dirty).extend(dag_keys);
@@ -1624,7 +1660,7 @@ impl<'a> Evaluator<'a> {
                     .map(|v| v.as_str(line, "layer"))
                     .transpose()?
                     .unwrap_or("bottom");
-                let layer = parse_layer(layer_str, line)?;
+                let layer = parse_board_layer(layer_str, self.state.layer_count(), line)?;
                 let clearance = mm_to_nm(
                     kw.get("clearance")
                         .or_else(|| kw.get("clr"))
@@ -1679,14 +1715,14 @@ impl<'a> Evaluator<'a> {
                     .map(|v| v.as_str(line, "layer"))
                     .transpose()?
                     .unwrap_or("bottom");
-                let layer = parse_layer(layer_str, line)?;
+                let layer = parse_board_layer(layer_str, self.state.layer_count(), line)?;
                 Arc::make_mut(&mut self.state.plane_intents)
                     .retain(|p| !(p.layer == layer && p.net == net_name));
                 self.state.pours_dirty = true;
                 Ok(Val::Unit)
             }
             "via" => {
-                reject_unknown_kwargs(&kw, &["drill", "dia", "od", "tented"], "via", line)?;
+                reject_unknown_kwargs(&kw, &["drill", "dia", "od", "tented", "to"], "via", line)?;
                 let x = mm_to_nm(
                     pos.first()
                         .ok_or_else(|| CoreError::new(format!("line {}: via(x, y) requires x, y", line)))?
@@ -1710,11 +1746,16 @@ impl<'a> Evaluator<'a> {
                     .get("tented")
                     .map(|v| v.as_bool(line, "tented"))
                     .transpose()?;
+                let to_layer = kw
+                    .get("to")
+                    .map(|v| parse_board_layer(v.as_str(line, "to")?, self.state.layer_count(), line))
+                    .transpose()?;
                 Ok(Val::ViaWaypoint {
                     pos: Pt::new(x, y),
                     drill_nm,
                     od_nm,
                     tented,
+                    to_layer,
                 })
             }
             "route" => {
@@ -1735,11 +1776,12 @@ impl<'a> Evaluator<'a> {
                     .ok_or_else(|| CoreError::new(format!("line {}: route(net, pts=[...]) requires net", line)))?
                     .as_str(line, "net")?
                     .to_string();
-                let mut cur_layer = parse_layer(
+                let mut cur_layer = parse_board_layer(
                     kw.get("layer")
                         .map(|v| v.as_str(line, "layer"))
                         .transpose()?
                         .unwrap_or("top"),
+                    self.state.layer_count(),
                     line,
                 )?;
                 let width = kw
@@ -1830,6 +1872,7 @@ impl<'a> Evaluator<'a> {
                             drill_nm,
                             od_nm,
                             tented,
+                            to_layer,
                         } => {
                             if let Some(a) = prev {
                                 if a != *vpt {
@@ -1863,7 +1906,7 @@ impl<'a> Evaluator<'a> {
                                 tented_bottom: tent,
                                 locked: lock,
                             });
-                            cur_layer = cur_layer.opposite();
+                            cur_layer = to_layer.unwrap_or_else(|| cur_layer.opposite());
                             prev = Some(*vpt);
                         }
                         _ => {
@@ -2053,12 +2096,30 @@ impl<'a> Evaluator<'a> {
                     .ok_or_else(|| CoreError::new(format!("line {}: keepout requires at=(x, y)", line)))?
                     .as_pt_mm(line, "at")?;
                 let layers = match kw.get("layers").map(|v| v.as_str(line, "layers")).transpose()? {
-                    Some("top") => KeepoutLayers::Top,
-                    Some("bottom") => KeepoutLayers::Bottom,
-                    Some("both") | None => KeepoutLayers::Both,
+                    Some("top") | Some("F.Cu") => KeepoutLayers::Top,
+                    Some("bottom") | Some("B.Cu") => KeepoutLayers::Bottom,
+                    Some("in1") | Some("In1.Cu") => {
+                        if self.state.layer_count() < 4 {
+                            return Err(CoreError::new(format!(
+                                "line {}: keepout layer 'in1' requires a 4-layer board",
+                                line
+                            )));
+                        }
+                        KeepoutLayers::In1
+                    }
+                    Some("in2") | Some("In2.Cu") => {
+                        if self.state.layer_count() < 4 {
+                            return Err(CoreError::new(format!(
+                                "line {}: keepout layer 'in2' requires a 4-layer board",
+                                line
+                            )));
+                        }
+                        KeepoutLayers::In2
+                    }
+                    Some("both") | Some("all") | None => KeepoutLayers::Both,
                     Some(other) => {
                         return Err(CoreError::new(format!(
-                            "line {}: unknown keepout layers '{}' (expected top|bottom|both)",
+                            "line {}: unknown keepout layers '{}' (expected top|in1|in2|bottom|both|all)",
                             line, other
                         )))
                     }
@@ -2199,12 +2260,13 @@ impl<'a> Evaluator<'a> {
                     .get("at")
                     .ok_or_else(|| CoreError::new(format!("line {}: label requires at=(x, y)", line)))?
                     .as_pt_mm(line, "at")?;
-                let layer = parse_layer(
+                let layer = parse_outer_layer(
                     kw.get("layer")
                         .map(|v| v.as_str(line, "layer"))
                         .transpose()?
                         .unwrap_or("top"),
                     line,
+                    "label",
                 )?;
                 let size_nm = mm_to_nm(
                     kw.get("size")
@@ -2691,7 +2753,7 @@ impl<'a> Evaluator<'a> {
                     .first()
                     .ok_or_else(|| CoreError::new(format!("line {}: side(\"top\"|\"bottom\")", line)))?
                     .as_str(line, "side")?;
-                comp.side = parse_layer(s, line)?;
+                comp.side = parse_outer_layer(s, line, "side")?;
                 Ok(())
             }
             "flip" => {
@@ -3379,13 +3441,137 @@ fn prune_scalar_comp(sv: &mut ScalarValue, refdes: &str) -> bool {
     }
 }
 
-fn parse_layer(s: &str, line: usize) -> Result<Layer, CoreError> {
+fn parse_stackup_kind(s: &str, line: usize) -> Result<StackupKind, CoreError> {
+    match s {
+        "7628" | "JLC04161H-7628" | "jlc04161h-7628" => Ok(StackupKind::Jlc04161h7628),
+        "3313" | "JLC04161H-3313" | "jlc04161h-3313" => Ok(StackupKind::Jlc04161h3313),
+        "2l" | "2L" | "standard_2l" => Ok(StackupKind::Standard2L),
+        other => Err(CoreError::new(format!(
+            "line {}: unknown stackup '{}' (expected \"7628\" or \"3313\")",
+            line, other
+        ))),
+    }
+}
+
+fn resolve_board_stackup_and_rules(
+    kw: &BTreeMap<String, Val>,
+    line: usize,
+) -> Result<(&str, u8, StackupKind), CoreError> {
+    let rules_kw = kw
+        .get("rules")
+        .map(|v| v.as_str(line, "rules"))
+        .transpose()?;
+    let layers_kw = kw
+        .get("layers")
+        .map(|v| v.as_int(line, "layers"))
+        .transpose()?;
+    if let Some(l) = layers_kw {
+        if l != 2 && l != 4 {
+            return Err(CoreError::new(format!(
+                "line {}: board layers must be 2 or 4 (got {})",
+                line, l
+            )));
+        }
+    }
+    let stackup_kw = kw
+        .get("stackup")
+        .map(|v| parse_stackup_kind(v.as_str(line, "stackup")?, line))
+        .transpose()?;
+    let rules_is_4l = matches!(rules_kw, Some("jlcpcb_4l") | Some("jlcpcb_4l_3313"));
+    let stackup_is_4l = matches!(
+        stackup_kw,
+        Some(StackupKind::Jlc04161h7628 | StackupKind::Jlc04161h3313)
+    );
+
+    let layer_count: u8 = if let Some(l) = layers_kw {
+        if l == 2 && (rules_is_4l || stackup_is_4l) {
+            return Err(CoreError::new(format!(
+                "line {}: layers=2 conflicts with 4-layer rules/stackup",
+                line
+            )));
+        }
+        if l == 4 && stackup_kw == Some(StackupKind::Standard2L) {
+            return Err(CoreError::new(format!(
+                "line {}: layers=4 conflicts with 2-layer stackup",
+                line
+            )));
+        }
+        l as u8
+    } else if rules_is_4l || stackup_is_4l {
+        4
+    } else {
+        2
+    };
+
+    let stackup = if let Some(sk) = stackup_kw {
+        sk
+    } else if layer_count == 4 {
+        if rules_kw == Some("jlcpcb_4l_3313") {
+            StackupKind::Jlc04161h3313
+        } else {
+            StackupKind::Jlc04161h7628
+        }
+    } else {
+        StackupKind::Standard2L
+    };
+
+    let rules_name = if let Some(r) = rules_kw {
+        r
+    } else if layer_count == 4 {
+        if stackup == StackupKind::Jlc04161h3313 {
+            "jlcpcb_4l_3313"
+        } else {
+            "jlcpcb_4l"
+        }
+    } else {
+        "jlcpcb_2l"
+    };
+
+    Ok((rules_name, layer_count, stackup))
+}
+
+fn parse_board_layer(s: &str, layer_count: u8, line: usize) -> Result<Layer, CoreError> {
     match s {
         "top" | "F.Cu" => Ok(Layer::Top),
         "bottom" | "B.Cu" => Ok(Layer::Bottom),
+        "in1" | "In1.Cu" => {
+            if layer_count >= 4 {
+                Ok(Layer::In1)
+            } else {
+                Err(CoreError::new(format!(
+                    "line {}: layer '{}' requires a 4-layer board (layers=4 or rules=\"jlcpcb_4l\")",
+                    line, s
+                )))
+            }
+        }
+        "in2" | "In2.Cu" => {
+            if layer_count >= 4 {
+                Ok(Layer::In2)
+            } else {
+                Err(CoreError::new(format!(
+                    "line {}: layer '{}' requires a 4-layer board (layers=4 or rules=\"jlcpcb_4l\")",
+                    line, s
+                )))
+            }
+        }
         other => Err(CoreError::new(format!(
-            "line {}: unknown layer '{}' (expected \"top\" or \"bottom\")",
+            "line {}: unknown layer '{}' (expected \"top\", \"in1\", \"in2\", or \"bottom\")",
             line, other
+        ))),
+    }
+}
+
+fn parse_outer_layer(s: &str, line: usize, ctx_name: &str) -> Result<Layer, CoreError> {
+    match s {
+        "top" | "F.Cu" => Ok(Layer::Top),
+        "bottom" | "B.Cu" => Ok(Layer::Bottom),
+        "in1" | "In1.Cu" | "in2" | "In2.Cu" => Err(CoreError::new(format!(
+            "line {}: {}() only allows outer layers \"top\" or \"bottom\" (got '{}')",
+            line, ctx_name, s
+        ))),
+        other => Err(CoreError::new(format!(
+            "line {}: unknown layer '{}' for {}() (expected \"top\" or \"bottom\")",
+            line, other, ctx_name
         ))),
     }
 }

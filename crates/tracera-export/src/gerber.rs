@@ -346,22 +346,27 @@ fn pad_aperture_key(w: i64, h: i64, shape: PadShape, rot_mdeg: i32) -> ApertureK
     }
 }
 
-/// Export all 9 standard Gerber RS-274X/X2 layers as `(filename, contents)` pairs.
+/// Export all standard Gerber RS-274X/X2 layers as `(filename, contents)` pairs
+/// (9 files on 2L; 11 files on 4L with `.G1L` and `.G2L` inner copper layers).
 pub fn export_gerber_set(state: &BoardState, base_name: &str) -> Result<Vec<(String, String)>, CoreError> {
     if state.outline.is_none() {
         return Err(CoreError::new("board(...) required before Gerber export"));
     }
-    Ok(vec![
-        (format!("{}.GTL", base_name), export_copper(state, Layer::Top)),
-        (format!("{}.GBL", base_name), export_copper(state, Layer::Bottom)),
-        (format!("{}.GTS", base_name), export_mask(state, Layer::Top)),
-        (format!("{}.GBS", base_name), export_mask(state, Layer::Bottom)),
-        (format!("{}.GTP", base_name), export_paste(state, Layer::Top)),
-        (format!("{}.GBP", base_name), export_paste(state, Layer::Bottom)),
-        (format!("{}.GTO", base_name), export_silk(state, Layer::Top)),
-        (format!("{}.GBO", base_name), export_silk(state, Layer::Bottom)),
-        (format!("{}.GKO", base_name), export_outline(state)),
-    ])
+    let mut files = Vec::with_capacity(if state.layer_count() >= 4 { 11 } else { 9 });
+    for &layer in state.active_layers() {
+        files.push((
+            format!("{}.{}", base_name, layer.gerber_ext()),
+            export_copper(state, layer),
+        ));
+    }
+    files.push((format!("{}.GTS", base_name), export_mask(state, Layer::Top)));
+    files.push((format!("{}.GBS", base_name), export_mask(state, Layer::Bottom)));
+    files.push((format!("{}.GTP", base_name), export_paste(state, Layer::Top)));
+    files.push((format!("{}.GBP", base_name), export_paste(state, Layer::Bottom)));
+    files.push((format!("{}.GTO", base_name), export_silk(state, Layer::Top)));
+    files.push((format!("{}.GBO", base_name), export_silk(state, Layer::Bottom)));
+    files.push((format!("{}.GKO", base_name), export_outline(state)));
+    Ok(files)
 }
 
 fn export_copper(state: &BoardState, layer: Layer) -> String {
@@ -464,10 +469,7 @@ fn export_copper(state: &BoardState, layer: Layer) -> String {
     }
 
     let mut out = String::with_capacity(ops.len() + 1024);
-    let func = match layer {
-        Layer::Top => "Copper,L1,Top",
-        Layer::Bottom => "Copper,L2,Bot",
-    };
+    let func = layer.gerber_file_function(state.layer_count());
     write_header(
         &mut out,
         func,
@@ -540,6 +542,7 @@ fn export_mask(state: &BoardState, layer: Layer) -> String {
     let func = match layer {
         Layer::Top => "Soldermask,Top",
         Layer::Bottom => "Soldermask,Bot",
+        Layer::In1 | Layer::In2 => unreachable!("soldermask is outer-layer only"),
     };
     write_header(&mut out, func, Some("Negative"), "Tracera Soldermask");
     ap.emit_definitions(&mut out);
@@ -580,6 +583,7 @@ fn export_paste(state: &BoardState, layer: Layer) -> String {
     let func = match layer {
         Layer::Top => "Paste,Top",
         Layer::Bottom => "Paste,Bot",
+        Layer::In1 | Layer::In2 => unreachable!("solder paste is outer-layer only"),
     };
     write_header(&mut out, func, Some("Positive"), "Tracera Solder Paste");
     ap.emit_definitions(&mut out);
@@ -686,6 +690,7 @@ fn export_silk(state: &BoardState, layer: Layer) -> String {
     let func = match layer {
         Layer::Top => "Legend,Top",
         Layer::Bottom => "Legend,Bot",
+        Layer::In1 | Layer::In2 => unreachable!("silkscreen is outer-layer only"),
     };
     write_header(&mut out, func, Some("Positive"), "Tracera Silkscreen");
     ap.emit_definitions(&mut out);

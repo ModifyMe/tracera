@@ -390,6 +390,7 @@ fn keepout_applies_to_comp(k: &tracera_core::Keepout, c: &Component) -> bool {
         KeepoutLayers::Both => true,
         KeepoutLayers::Top => c.side == Layer::Top || c.occupies_both_sides(),
         KeepoutLayers::Bottom => c.side == Layer::Bottom || c.occupies_both_sides(),
+        KeepoutLayers::In1 | KeepoutLayers::In2 => false,
     }
 }
 

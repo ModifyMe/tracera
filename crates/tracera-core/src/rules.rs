@@ -1,5 +1,6 @@
 //! Verified Fab Design Rules presets (§3).
 
+use crate::board::StackupKind;
 use crate::guardrails::{CoreError, MASK_BRIDGE_MARGIN_NM, NM_PER_MM, NM_PER_UM};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,10 +39,12 @@ impl DesignRules {
         match name {
             "jlcpcb_2l" => Ok(Self::jlcpcb_2l()),
             "jlcpcb_2l_tight" => Ok(Self::jlcpcb_2l_tight()),
+            "jlcpcb_4l" => Ok(Self::jlcpcb_4l()),
+            "jlcpcb_4l_3313" => Ok(Self::jlcpcb_4l_3313()),
             "pcbway_2l" => Ok(Self::pcbway_2l()),
             "oshpark_2l" => Ok(Self::oshpark_2l()),
             other => Err(CoreError::new(format!(
-                "unknown design rules preset '{}' (expected jlcpcb_2l|jlcpcb_2l_tight|pcbway_2l|oshpark_2l)",
+                "unknown design rules preset '{}' (expected jlcpcb_2l|jlcpcb_2l_tight|jlcpcb_4l|jlcpcb_4l_3313|pcbway_2l|oshpark_2l)",
                 other
             ))),
         }
@@ -83,6 +86,31 @@ impl DesignRules {
         r.min_via_annular_nm = 100 * NM_PER_UM;
         r.min_tht_annular_nm = 130 * NM_PER_UM;
         r.min_pth_to_copper_nm = 200 * NM_PER_UM;
+        r
+    }
+
+    /// JLCPCB 4-Layer standard capability (`JLC04161H-7628`: `0.09/0.10 mm` trace/space,
+    /// `0.20/0.45 mm` free via, `50 Ω = 0.31 mm`, `90 Ω diff = 0.23/0.15 mm`).
+    pub fn jlcpcb_4l() -> Self {
+        let mut r = Self::jlcpcb_2l();
+        r.name = "jlcpcb_4l".to_string();
+        r.min_trace_nm = 90 * NM_PER_UM;
+        r.min_clearance_nm = 100 * NM_PER_UM;
+        r.min_via_drill_nm = 200 * NM_PER_UM;
+        r.min_via_od_nm = 450 * NM_PER_UM;
+        r.min_via_annular_nm = 100 * NM_PER_UM;
+        r.min_tht_annular_nm = 130 * NM_PER_UM;
+        r.min_pth_to_copper_nm = 200 * NM_PER_UM;
+        r.min_drill_to_drill_diff_nm = 450 * NM_PER_UM;
+        r.min_drill_to_drill_same_nm = 250 * NM_PER_UM;
+        r
+    }
+
+    /// JLCPCB 4-Layer thin-prepreg capability (`JLC04161H-3313`: `50 Ω = 0.16 mm`,
+    /// `90 Ω diff = 0.13/0.15 mm`).
+    pub fn jlcpcb_4l_3313() -> Self {
+        let mut r = Self::jlcpcb_4l();
+        r.name = "jlcpcb_4l_3313".to_string();
         r
     }
 
@@ -210,6 +238,39 @@ pub fn ipc2221_clearance_nm(voltage_peak_v: f64, coated: bool) -> Result<i64, Co
     Ok((mm * 1_000_000.0).ceil() as i64)
 }
 
+/// Calibrated controlled-impedance outer-layer microstrip trace width (nm) for JLCPCB stackups.
+/// - `Jlc04161h7628`: `50 Ω = 0.31 mm`, `90 Ω diff = 0.23 mm` (at `0.15 mm` gap)
+/// - `Jlc04161h3313`: `50 Ω = 0.16 mm`, `90 Ω diff = 0.13 mm` (at `0.15 mm` gap)
+/// - `Standard2L`: Wheeler/IPC-2141 1.6 mm FR-4 microstrip (`50 Ω ≈ 2.90 mm`)
+///
+/// Rounded to nearest 10 µm.
+pub fn imp_width_nm(stackup: StackupKind, z_ohm: f64, diff: bool) -> Result<i64, CoreError> {
+    if !z_ohm.is_finite() {
+        return Err(CoreError::new("impedance z_ohm must be finite"));
+    }
+    let (z_min, z_max) = if diff { (60.0, 150.0) } else { (25.0, 120.0) };
+    if !(z_min..=z_max).contains(&z_ohm) {
+        return Err(CoreError::new(format!(
+            "impedance z_ohm must be in [{}, {}] ohm for {} traces",
+            z_min,
+            z_max,
+            if diff { "differential" } else { "single-ended" }
+        )));
+    }
+    // Exact JLCPCB factory-verified stackup anchors + smooth Hammerstad-Jensen exponential scaling
+    // around each anchor (w(Z) = w_ref * exp(-k * (Z - Z_ref))).
+    let w_mm = match (stackup, diff) {
+        (StackupKind::Jlc04161h7628, false) => 0.31 * (-0.032 * (z_ohm - 50.0)).exp(),
+        (StackupKind::Jlc04161h7628, true) => 0.23 * (-0.029 * (z_ohm - 90.0)).exp(),
+        (StackupKind::Jlc04161h3313, false) => 0.16 * (-0.032 * (z_ohm - 50.0)).exp(),
+        (StackupKind::Jlc04161h3313, true) => 0.13 * (-0.024 * (z_ohm - 90.0)).exp(),
+        (StackupKind::Standard2L, false) => 2.90 * (-0.032 * (z_ohm - 50.0)).exp(),
+        (StackupKind::Standard2L, true) => 1.85 * (-0.025 * (z_ohm - 90.0)).exp(),
+    };
+    let nm = (w_mm * 1_000_000.0).round() as i64;
+    Ok(((nm + 5_000) / 10_000) * 10_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +317,68 @@ mod tests {
         assert_eq!(ipc2221_clearance_nm(48.0, true).unwrap(), 130_000);
         assert_eq!(ipc2221_clearance_nm(325.0, true).unwrap(), 800_000);
         assert!(ipc2221_clearance_nm(-1.0, false).is_err());
+    }
+
+    #[test]
+    fn test_4l_layer_invariants_and_imp_width() {
+        use crate::board::{KeepoutLayers, Layer};
+
+        // Compact idx() invariant: 0..n_layers contiguous on both 2L and 4L
+        assert_eq!(Layer::Top.idx(), 0);
+        assert_eq!(Layer::Bottom.idx(), 1);
+        assert_eq!(Layer::In1.idx(), 2);
+        assert_eq!(Layer::In2.idx(), 3);
+        for i in 0..4 {
+            assert_eq!(Layer::from_idx(i).unwrap().idx(), i);
+        }
+        assert!(Layer::from_idx(4).is_none());
+
+        // Physical stackup order
+        assert_eq!(Layer::all(2), &[Layer::Top, Layer::Bottom]);
+        assert_eq!(Layer::all(4), &[Layer::Top, Layer::In1, Layer::In2, Layer::Bottom]);
+
+        // KiCad 8 IDs (B.Cu MUST be 31!)
+        assert_eq!(Layer::Top.kicad_id(), 0);
+        assert_eq!(Layer::In1.kicad_id(), 1);
+        assert_eq!(Layer::In2.kicad_id(), 2);
+        assert_eq!(Layer::Bottom.kicad_id(), 31);
+
+        // Gerber X2 file functions (4L .GBL MUST be L4,Bot; 2L stays L2,Bot)
+        assert_eq!(Layer::Top.gerber_file_function(2), "Copper,L1,Top");
+        assert_eq!(Layer::Bottom.gerber_file_function(2), "Copper,L2,Bot");
+        assert_eq!(Layer::Top.gerber_file_function(4), "Copper,L1,Top");
+        assert_eq!(Layer::In1.gerber_file_function(4), "Copper,L2,Inr");
+        assert_eq!(Layer::In2.gerber_file_function(4), "Copper,L3,Inr");
+        assert_eq!(Layer::Bottom.gerber_file_function(4), "Copper,L4,Bot");
+
+        // Z-depth monotonicity
+        let z0 = Layer::Top.z_depth_nm(StackupKind::Jlc04161h7628, 1_600_000);
+        let z1 = Layer::In1.z_depth_nm(StackupKind::Jlc04161h7628, 1_600_000);
+        let z2 = Layer::In2.z_depth_nm(StackupKind::Jlc04161h7628, 1_600_000);
+        let z3 = Layer::Bottom.z_depth_nm(StackupKind::Jlc04161h7628, 1_600_000);
+        assert_eq!(z0, 0);
+        assert_eq!(z3, 1_600_000);
+        assert!(z0 < z1 && z1 < z2 && z2 < z3);
+
+        // KeepoutLayers masks
+        assert_eq!(KeepoutLayers::Both.layer_mask(2), 0b0011);
+        assert_eq!(KeepoutLayers::Both.layer_mask(4), 0b1111);
+        assert_eq!(KeepoutLayers::In1.layer_mask(2), 0);
+        assert_eq!(KeepoutLayers::In1.layer_mask(4), 0b0100);
+
+        // JLCPCB 4L rules & impedance anchors
+        let r4 = DesignRules::from_preset("jlcpcb_4l").unwrap();
+        assert_eq!(r4.min_trace_nm, 90_000);
+        assert_eq!(r4.min_clearance_nm, 100_000);
+        assert_eq!(r4.min_via_drill_nm, 200_000);
+        assert_eq!(r4.min_via_od_nm, 450_000);
+        let r4_3313 = DesignRules::from_preset("jlcpcb_4l_3313").unwrap();
+        assert_eq!(r4_3313.name, "jlcpcb_4l_3313");
+
+        assert_eq!(imp_width_nm(StackupKind::Jlc04161h7628, 50.0, false).unwrap(), 310_000);
+        assert_eq!(imp_width_nm(StackupKind::Jlc04161h7628, 90.0, true).unwrap(), 230_000);
+        assert_eq!(imp_width_nm(StackupKind::Jlc04161h3313, 50.0, false).unwrap(), 160_000);
+        assert_eq!(imp_width_nm(StackupKind::Jlc04161h3313, 90.0, true).unwrap(), 130_000);
+        assert!(imp_width_nm(StackupKind::Jlc04161h7628, 10.0, false).is_err());
     }
 }

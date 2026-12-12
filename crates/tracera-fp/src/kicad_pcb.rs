@@ -18,7 +18,7 @@ use tracera_core::{
     rect_with_corner_radius_poly, rotate_pt, BoardOutline, BoardState, Component, CopperOrigin,
     CopperPour, CoreError, DesignRules, HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer,
     MountType, Net, NetClass, Pad, PadRef, PadShape, PinType, PlacementConstraint, PlaneIntent,
-    PourShape, Pt, RectNm, SilkLabel, SilkPrimitive, TrackSegment, Via,
+    PourShape, Pt, RectNm, SilkLabel, SilkPrimitive, StackupKind, TrackSegment, Via,
 };
 
 use crate::kicad_mod::{find_child, parse_f64, parse_mm, parse_sexpr, SExpr};
@@ -45,6 +45,8 @@ pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, Cor
 
     let mut effective_rules = rules.clone();
     let mut thickness_nm = BoardState::DEFAULT_THICKNESS_NM;
+    let mut layer_count: u8 = 2;
+    let mut stackup = StackupKind::Standard2L;
     if let Some(gen) = find_child(items, "general") {
         if let Some(th) = find_child(gen, "thickness").and_then(|v| v.get(1)) {
             if let Ok(nm) = parse_mm(th, "thickness") {
@@ -54,11 +56,57 @@ pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, Cor
             }
         }
     }
+    if let Some(layers_node) = find_child(items, "layers") {
+        for entry in &layers_node[1..] {
+            if let Some(sub) = entry.as_list() {
+                if let Some(lname) = sub.get(1).and_then(|e| e.as_atom()) {
+                    if lname == "In1.Cu" || lname == "In2.Cu" {
+                        layer_count = 4;
+                        stackup = StackupKind::Jlc04161h7628;
+                    }
+                }
+            }
+        }
+    }
     if let Some(setup) = find_child(items, "setup") {
         if let Some(pm) = find_child(setup, "pad_to_mask_clearance").and_then(|v| v.get(1)) {
             if let Ok(nm) = parse_mm(pm, "pad_to_mask_clearance") {
                 if nm >= 0 {
                     effective_rules.mask_expansion_nm = nm;
+                }
+            }
+        }
+        if let Some(su) = find_child(setup, "stackup") {
+            for entry in &su[1..] {
+                let Some(sub) = entry.as_list() else {
+                    continue;
+                };
+                if sub.first().and_then(|e| e.as_atom()) != Some("layer") {
+                    continue;
+                }
+                let lname = sub.get(1).and_then(|e| e.as_atom()).unwrap_or("");
+                if lname == "In1.Cu" || lname == "In2.Cu" {
+                    layer_count = 4;
+                    if stackup == StackupKind::Standard2L {
+                        stackup = StackupKind::Jlc04161h7628;
+                    }
+                }
+                let ltype = find_child(sub, "type")
+                    .and_then(|v| v.get(1))
+                    .and_then(|e| e.as_atom())
+                    .unwrap_or("");
+                if ltype == "prepreg" {
+                    if let Some(th) = find_child(sub, "thickness").and_then(|v| v.get(1)) {
+                        if let Ok(nm) = parse_mm(th, "prepreg thickness") {
+                            if nm > 0 && nm < 150_000 {
+                                layer_count = 4;
+                                stackup = StackupKind::Jlc04161h3313;
+                            } else if nm >= 150_000 {
+                                layer_count = 4;
+                                stackup = StackupKind::Jlc04161h7628;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -266,6 +314,8 @@ pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, Cor
         cutouts,
         thickness_nm,
         copper_oz: 1,
+        layer_count,
+        stackup,
     };
 
     // 3. Parse footprints, tracks, arcs, vias, zones, keepouts, and board labels
@@ -446,6 +496,22 @@ pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, Cor
                 }
             }
             _ => {}
+        }
+    }
+
+    // Auto-upgrade board outline to 4L if any parsed tracks/pours/plane_intents use inner layers
+    let uses_inner = tracks.iter().any(|t| !t.layer.is_outer())
+        || pours.iter().any(|p| !p.layer.is_outer())
+        || plane_intents.iter().any(|p| !p.layer.is_outer());
+    if uses_inner {
+        if let Some(out_arc) = state.outline.as_mut() {
+            let o = Arc::make_mut(out_arc);
+            if o.layer_count < 4 {
+                o.layer_count = 4;
+                if o.stackup == StackupKind::Standard2L {
+                    o.stackup = StackupKind::Jlc04161h7628;
+                }
+            }
         }
     }
 
@@ -1032,13 +1098,24 @@ fn parse_pcb_zone(
                     .map(|s| vec![s])
             })
             .unwrap_or_default();
-        let has_top = layers_list.iter().any(|&l| l == "F.Cu" || l == "*.Cu");
-        let has_bot = layers_list.iter().any(|&l| l == "B.Cu" || l == "*.Cu");
-        let klayers = match (has_top, has_bot) {
-            (true, true) => KeepoutLayers::Both,
-            (true, false) => KeepoutLayers::Top,
-            (false, true) => KeepoutLayers::Bottom,
-            _ => return Ok(()),
+        let has_wild = layers_list.contains(&"*.Cu");
+        let has_top = has_wild || layers_list.contains(&"F.Cu");
+        let has_in1 = has_wild || layers_list.contains(&"In1.Cu");
+        let has_in2 = has_wild || layers_list.contains(&"In2.Cu");
+        let has_bot = has_wild || layers_list.contains(&"B.Cu");
+        let count = (has_top as u8) + (has_in1 as u8) + (has_in2 as u8) + (has_bot as u8);
+        let klayers = if count >= 2 {
+            KeepoutLayers::Both
+        } else if has_top {
+            KeepoutLayers::Top
+        } else if has_in1 {
+            KeepoutLayers::In1
+        } else if has_in2 {
+            KeepoutLayers::In2
+        } else if has_bot {
+            KeepoutLayers::Bottom
+        } else {
+            return Ok(());
         };
         if let Some(poly) = find_child(sub, "polygon").and_then(|p| find_child(p, "pts")) {
             let pts_mm = parse_pts_mm(poly);
@@ -1196,6 +1273,8 @@ fn detect_circle_keepout(pts: &[Pt], bb: RectNm) -> Option<KeepoutShape> {
 fn parse_copper_layer(s: &str) -> Option<Layer> {
     match s {
         "F.Cu" => Some(Layer::Top),
+        "In1.Cu" => Some(Layer::In1),
+        "In2.Cu" => Some(Layer::In2),
         "B.Cu" => Some(Layer::Bottom),
         _ => None,
     }

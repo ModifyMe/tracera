@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tracera_core::{
     dist_sq128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
     point_to_segment_dist_sq, polygon_bbox, segment_to_oriented_roundrect_dist,
-    segment_to_segment_dist_sq, BoardOutline, BoardState, HoleType, KeepoutLayers, KeepoutShape,
+    segment_to_segment_dist_sq, BoardOutline, BoardState, HoleType, KeepoutShape,
     Layer, OrientedRoundRect, Pt, RectNm, Teardrop,
 };
 
@@ -272,15 +272,10 @@ fn teardrop_is_clear(
 
     // 5. Copper keepouts on same layer
     for k in state.keepouts.iter() {
-        if !k.block_copper {
-            continue;
-        }
-        let applies = match k.layers {
-            KeepoutLayers::Both => true,
-            KeepoutLayers::Top => layer == Layer::Top,
-            KeepoutLayers::Bottom => layer == Layer::Bottom,
-        };
-        if !applies || !k.shape.bbox().expand(TD_MARGIN_NM).intersects(&pbb) {
+        if !k.block_copper
+            || !k.layers.applies_to(layer)
+            || !k.shape.bbox().expand(TD_MARGIN_NM).intersects(&pbb)
+        {
             continue;
         }
         match k.shape {

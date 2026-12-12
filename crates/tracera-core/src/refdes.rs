@@ -99,6 +99,7 @@ pub fn refresh_auto_refdes(state: &mut BoardState) {
         match k.layers {
             KeepoutLayers::Top => mech_obs[0].push(bb),
             KeepoutLayers::Bottom => mech_obs[1].push(bb),
+            KeepoutLayers::In1 | KeepoutLayers::In2 => {}
             KeepoutLayers::Both => {
                 mech_obs[0].push(bb);
                 mech_obs[1].push(bb);

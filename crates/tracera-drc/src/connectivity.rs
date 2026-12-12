@@ -41,7 +41,7 @@ impl UnionFind {
 #[derive(Clone)]
 enum CopperNode {
     Pad {
-        layers: [bool; 2],
+        layers: [bool; 4],
         rect: OrientedRoundRect,
         pos: Pt,
     },
@@ -64,10 +64,7 @@ enum CopperNode {
 
 #[inline]
 fn layer_idx(l: Layer) -> usize {
-    match l {
-        Layer::Top => 0,
-        Layer::Bottom => 1,
-    }
+    l.idx()
 }
 
 fn point_in_pour(p: Pt, shape: &PourShape) -> bool {
@@ -187,7 +184,7 @@ fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
                 ..
             },
         ) => {
-            if !((la[0] && lb[0]) || (la[1] && lb[1])) {
+            if !(0..4).any(|i| la[i] && lb[i]) {
                 return false;
             }
             tracera_core::oriented_roundrect_dist(ra, rb) <= TOUCH_TOL_NM
@@ -350,6 +347,8 @@ pub fn net_connected_components(state: &BoardState, net_name: &str) -> (usize, V
             let layers = [
                 pad.occupies_layer(Layer::Top, comp.side),
                 pad.occupies_layer(Layer::Bottom, comp.side),
+                pad.occupies_layer(Layer::In1, comp.side),
+                pad.occupies_layer(Layer::In2, comp.side),
             ];
             let ni = nodes.len();
             nodes.push(CopperNode::Pad {
@@ -487,11 +486,13 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
         return raw_sum;
     };
 
-    let via_z_nm = state
+    let thickness_nm = state
         .outline
         .as_ref()
         .map(|o| o.thickness_nm)
         .unwrap_or(1_600_000);
+    let stackup = state.stackup();
+    let active_layers = state.active_layers();
     let vias: Vec<tracera_core::Via> = state
         .all_vias()
         .into_iter()
@@ -521,12 +522,14 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
         trk_ends.push((li, u, v));
     }
 
-    // Register vias on both layers
-    let mut via_nodes: Vec<(usize, usize, Pt, i64)> = Vec::with_capacity(vias.len());
+    // Register vias across all active layers (indexed by Layer::idx())
+    let mut via_nodes: Vec<([usize; 4], Pt, i64)> = Vec::with_capacity(vias.len());
     for v in &vias {
-        let vt = add_vert(0, v.pos);
-        let vb = add_vert(1, v.pos);
-        via_nodes.push((vt, vb, v.pos, v.outer_dia_nm / 2));
+        let mut v_idx = [usize::MAX; 4];
+        for &l in active_layers {
+            v_idx[l.idx()] = add_vert(l.idx(), v.pos);
+        }
+        via_nodes.push((v_idx, v.pos, v.outer_dia_nm / 2));
     }
 
     // Register pads grouped by component refdes
@@ -538,8 +541,9 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
                 continue;
             }
             let rect = comp.pad_world_oriented(pad);
-            for (li, layer) in [(0usize, Layer::Top), (1usize, Layer::Bottom)] {
+            for &layer in active_layers {
                 if pad.occupies_layer(layer, comp.side) {
+                    let li = layer.idx();
                     let vn = add_vert(li, pos);
                     comp_pad_nodes.entry(comp.refdes.clone()).or_default().push(vn);
                     pad_meta.push((vn, li, pos, rect));
@@ -595,13 +599,17 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
         }
     }
 
-    // Add via Z-barrel edges and pad-touch edges
-    for &(vt, vb, vpos, vr) in &via_nodes {
-        add_edge(vt, vb, via_z_nm);
+    // Add via Z-barrel edges (exact stackup |z_depth(a) - z_depth(b)|) and pad-touch edges
+    for &(v_idx, vpos, vr) in &via_nodes {
+        for pair in active_layers.windows(2) {
+            let za = pair[0].z_depth_nm(stackup, thickness_nm);
+            let zb = pair[1].z_depth_nm(stackup, thickness_nm);
+            add_edge(v_idx[pair[0].idx()], v_idx[pair[1].idx()], (zb - za).abs());
+        }
         let vr2 = ((vr + TOUCH_TOL_NM) as i128).pow(2);
         for (vi, &(vli, vp)) in verts.iter().enumerate() {
-            let vn = if vli == 0 { vt } else { vb };
-            if vi != vn && dist_sq128(vp, vpos) <= vr2 {
+            let vn = v_idx[vli];
+            if vn != usize::MAX && vi != vn && dist_sq128(vp, vpos) <= vr2 {
                 let w = isqrt128(dist_sq128(vp, vpos));
                 add_edge(vn, vi, w);
             }

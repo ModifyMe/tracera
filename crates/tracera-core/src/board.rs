@@ -12,21 +12,116 @@ use crate::rules::DesignRules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Layer {
-    Top,    // F.Cu
-    Bottom, // B.Cu
+    Top,    // F.Cu   — idx = 0, KiCad ID = 0
+    In1,    // In1.Cu — idx = 2, KiCad ID = 1  (4L only)
+    In2,    // In2.Cu — idx = 3, KiCad ID = 2  (4L only)
+    Bottom, // B.Cu   — idx = 1, KiCad ID = 31
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StackupKind {
+    #[default]
+    Standard2L,
+    Jlc04161h7628,
+    Jlc04161h3313,
+}
+
+impl StackupKind {
+    pub const fn layer_count(self) -> u8 {
+        match self {
+            Self::Standard2L => 2,
+            Self::Jlc04161h7628 | Self::Jlc04161h3313 => 4,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard2L => "2l",
+            Self::Jlc04161h7628 => "7628",
+            Self::Jlc04161h3313 => "3313",
+        }
+    }
+
+    /// Outer prepreg dielectric thickness in nm (`F.Cu <-> In1.Cu` and `In2.Cu <-> B.Cu`).
+    pub const fn prepreg_nm(self) -> i64 {
+        match self {
+            Self::Standard2L => 0,
+            Self::Jlc04161h7628 => 210_400,
+            Self::Jlc04161h3313 => 99_400,
+        }
+    }
+
+    /// Outer prepreg relative permittivity (`epsilon_r`).
+    pub const fn prepreg_er(self) -> f64 {
+        match self {
+            Self::Standard2L => 4.5,
+            Self::Jlc04161h7628 => 4.6,
+            Self::Jlc04161h3313 => 4.05,
+        }
+    }
+
+    /// Inner core dielectric thickness in nm (`In1.Cu <-> In2.Cu`) for nominal 1.6 mm board.
+    pub const fn core_nm(self) -> i64 {
+        match self {
+            Self::Standard2L => 1_530_000,
+            Self::Jlc04161h7628 => 1_065_000,
+            Self::Jlc04161h3313 => 1_265_000,
+        }
+    }
 }
 
 impl Layer {
+    /// Compact dense layer index (`Top=0, Bottom=1, In1=2, In2=3`) so `0..layer_count`
+    /// is contiguous on both 2L and 4L with zero 2L memory/CPU overhead.
+    #[inline]
+    pub const fn idx(self) -> usize {
+        match self {
+            Layer::Top => 0,
+            Layer::Bottom => 1,
+            Layer::In1 => 2,
+            Layer::In2 => 3,
+        }
+    }
+
+    #[inline]
+    pub const fn from_idx(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Layer::Top),
+            1 => Some(Layer::Bottom),
+            2 => Some(Layer::In1),
+            3 => Some(Layer::In2),
+            _ => None,
+        }
+    }
+
+    /// Active copper layers in physical top-to-bottom stackup order.
+    pub const fn all(layer_count: u8) -> &'static [Layer] {
+        if layer_count >= 4 {
+            &[Layer::Top, Layer::In1, Layer::In2, Layer::Bottom]
+        } else {
+            &[Layer::Top, Layer::Bottom]
+        }
+    }
+
+    #[inline]
+    pub const fn is_outer(self) -> bool {
+        matches!(self, Layer::Top | Layer::Bottom)
+    }
+
     pub fn opposite(self) -> Self {
         match self {
             Layer::Top => Layer::Bottom,
             Layer::Bottom => Layer::Top,
+            Layer::In1 => Layer::In2,
+            Layer::In2 => Layer::In1,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Layer::Top => "top",
+            Layer::In1 => "in1",
+            Layer::In2 => "in2",
             Layer::Bottom => "bottom",
         }
     }
@@ -34,7 +129,66 @@ impl Layer {
     pub fn kicad_name(self) -> &'static str {
         match self {
             Layer::Top => "F.Cu",
+            Layer::In1 => "In1.Cu",
+            Layer::In2 => "In2.Cu",
             Layer::Bottom => "B.Cu",
+        }
+    }
+
+    /// Official KiCad 8.0 copper layer numeric ID (`F.Cu=0, In1.Cu=1, In2.Cu=2, B.Cu=31`).
+    #[inline]
+    pub const fn kicad_id(self) -> u8 {
+        match self {
+            Layer::Top => 0,
+            Layer::In1 => 1,
+            Layer::In2 => 2,
+            Layer::Bottom => 31,
+        }
+    }
+
+    /// Standard JLCPCB / Protel Gerber extension without leading dot.
+    #[inline]
+    pub const fn gerber_ext(self) -> &'static str {
+        match self {
+            Layer::Top => "GTL",
+            Layer::In1 => "G1L",
+            Layer::In2 => "G2L",
+            Layer::Bottom => "GBL",
+        }
+    }
+
+    /// Gerber X2 `%TF.FileFunction,...*%` value.
+    /// On 4L, `.GBL` MUST emit `Copper,L4,Bot` (never `L2,Bot`, which collides with `In1` `L2,Inr`).
+    #[inline]
+    pub const fn gerber_file_function(self, layer_count: u8) -> &'static str {
+        match self {
+            Layer::Top => "Copper,L1,Top",
+            Layer::In1 => "Copper,L2,Inr",
+            Layer::In2 => "Copper,L3,Inr",
+            Layer::Bottom => {
+                if layer_count >= 4 {
+                    "Copper,L4,Bot"
+                } else {
+                    "Copper,L2,Bot"
+                }
+            }
+        }
+    }
+
+    /// Z-depth from top copper surface (`F.Cu = 0`) in nm for exact via Z-barrel length calculation.
+    pub fn z_depth_nm(self, stackup: StackupKind, thickness_nm: i64) -> i64 {
+        let thick = thickness_nm.max(200_000);
+        let outer_cu_nm = 35_000_i64;
+        let prepreg_depth = match stackup {
+            StackupKind::Standard2L => thick / 3,
+            StackupKind::Jlc04161h7628 => (outer_cu_nm + stackup.prepreg_nm()).min(thick / 3),
+            StackupKind::Jlc04161h3313 => (outer_cu_nm + stackup.prepreg_nm()).min(thick / 3),
+        };
+        match self {
+            Layer::Top => 0,
+            Layer::In1 => prepreg_depth,
+            Layer::In2 => (thick - prepreg_depth).max(prepreg_depth + 1),
+            Layer::Bottom => thick,
         }
     }
 }
@@ -435,8 +589,36 @@ impl KeepoutShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepoutLayers {
     Top,
+    In1,
+    In2,
     Bottom,
     Both,
+}
+
+impl KeepoutLayers {
+    #[inline]
+    pub const fn applies_to(self, layer: Layer) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Top => matches!(layer, Layer::Top),
+            Self::In1 => matches!(layer, Layer::In1),
+            Self::In2 => matches!(layer, Layer::In2),
+            Self::Bottom => matches!(layer, Layer::Bottom),
+        }
+    }
+
+    /// Bitmask indexed by `Layer::idx()` (`Top=0, Bottom=1, In1=2, In2=3`).
+    #[inline]
+    pub const fn layer_mask(self, layer_count: u8) -> u8 {
+        let all_mask = if layer_count >= 4 { 0b1111 } else { 0b0011 };
+        match self {
+            Self::Top => 1 << 0,
+            Self::Bottom => 1 << 1,
+            Self::In1 => (1 << 2) & all_mask,
+            Self::In2 => (1 << 3) & all_mask,
+            Self::Both => all_mask,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -566,6 +748,8 @@ pub struct BoardOutline {
     pub cutouts: Vec<Vec<Pt>>,
     pub thickness_nm: i64,
     pub copper_oz: u8,
+    pub layer_count: u8,
+    pub stackup: StackupKind,
 }
 
 impl BoardOutline {
@@ -579,7 +763,15 @@ impl BoardOutline {
             cutouts: Vec::new(),
             thickness_nm,
             copper_oz,
+            layer_count: 2,
+            stackup: StackupKind::Standard2L,
         }
+    }
+
+    pub fn with_stackup(mut self, layer_count: u8, stackup: StackupKind) -> Self {
+        self.layer_count = layer_count;
+        self.stackup = stackup;
+        self
     }
 
     pub fn bbox(&self) -> RectNm {
@@ -732,12 +924,35 @@ impl BoardState {
         None
     }
 
+    /// Active copper layer count (`2` or `4`).
+    pub fn layer_count(&self) -> u8 {
+        self.outline.as_ref().map(|o| o.layer_count).unwrap_or(2)
+    }
+
+    /// Configured dielectric stackup kind.
+    pub fn stackup(&self) -> StackupKind {
+        self.outline
+            .as_ref()
+            .map(|o| o.stackup)
+            .unwrap_or(StackupKind::Standard2L)
+    }
+
+    /// Active copper layers in physical top-to-bottom stackup order.
+    pub fn active_layers(&self) -> &'static [Layer] {
+        Layer::all(self.layer_count())
+    }
+
     /// Effective trace width for a net (net class override or default rules).
     pub fn net_trace_width(&self, net_name: &str) -> i64 {
+        let default_floor = if self.layer_count() >= 4 {
+            150_000
+        } else {
+            200_000
+        };
         self.nets
             .get(net_name)
             .and_then(|n| n.class.width_nm)
-            .unwrap_or(self.rules.min_trace_nm.max(200_000))
+            .unwrap_or(self.rules.min_trace_nm.max(default_floor))
     }
 
     /// Effective clearance for a net.

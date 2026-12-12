@@ -19,7 +19,7 @@ use tracera_core::{
     dist_sq128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
     point_to_segment_dist_sq, polygon_area_2x, polygon_bbox, segment_to_oriented_roundrect_dist,
     segment_to_segment_dist_sq, BoardOutline, BoardState, CopperOrigin, CopperPour, CoreError,
-    HoleType, KeepoutLayers, KeepoutShape, Layer, OrientedRoundRect, PlaneIntent, PourShape, Pt,
+    HoleType, KeepoutShape, Layer, OrientedRoundRect, PlaneIntent, PourShape, Pt,
     StitchConfig, ThermalSpoke, Via, MAX_STITCH_VIAS, POUR_GUARD_BAND_NM,
 };
 
@@ -430,15 +430,7 @@ fn build_single_pour(
 
     // Copper keepouts (e.g., NPTH mounting screw heads)
     for k in state.keepouts.iter() {
-        if !k.block_copper {
-            continue;
-        }
-        let applies = match k.layers {
-            KeepoutLayers::Both => true,
-            KeepoutLayers::Top => layer == Layer::Top,
-            KeepoutLayers::Bottom => layer == Layer::Bottom,
-        };
-        if !applies {
+        if !k.block_copper || !k.layers.applies_to(layer) {
             continue;
         }
         match k.shape {
@@ -577,19 +569,23 @@ fn build_single_pour(
     }
 }
 
-/// Insert a deterministic grid of stitching vias connecting dual-layer pours of `cfg.net`.
+/// Insert a deterministic grid of stitching vias connecting pours of `cfg.net` across any `>= 2` poured layers.
 pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, CoreError> {
-    let has_top = state
-        .pours
-        .iter()
-        .any(|p| p.net == cfg.net && p.layer == Layer::Top && !p.shapes.is_empty());
-    let has_bot = state
-        .pours
-        .iter()
-        .any(|p| p.net == cfg.net && p.layer == Layer::Bottom && !p.shapes.is_empty());
-    if !(has_top && has_bot) {
+    let mut layer_pours: Vec<(Layer, Vec<PourShape>)> = Vec::new();
+    for &layer in state.active_layers() {
+        let shapes: Vec<PourShape> = state
+            .pours
+            .iter()
+            .filter(|p| p.net == cfg.net && p.layer == layer && !p.shapes.is_empty())
+            .flat_map(|p| p.shapes.iter().cloned())
+            .collect();
+        if !shapes.is_empty() {
+            layer_pours.push((layer, shapes));
+        }
+    }
+    if layer_pours.len() < 2 {
         return Err(CoreError::new(format!(
-            "stitch_vias(\"{}\") requires copper pours on BOTH top and bottom layers",
+            "stitch_vias(\"{}\") requires copper pours on at least 2 layers",
             cfg.net
         )));
     }
@@ -603,19 +599,6 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
     let net_clr = state.net_clearance(&cfg.net).max(rules.min_clearance_nm);
     let base_clr = net_clr.max(rules.min_pth_to_copper_nm) + 100_000;
     let margin = rules.min_copper_to_edge_nm + od / 2 + 200_000;
-
-    let top_pours: Vec<PourShape> = state
-        .pours
-        .iter()
-        .filter(|p| p.net == cfg.net && p.layer == Layer::Top)
-        .flat_map(|p| p.shapes.iter().cloned())
-        .collect();
-    let bot_pours: Vec<PourShape> = state
-        .pours
-        .iter()
-        .filter(|p| p.net == cfg.net && p.layer == Layer::Bottom)
-        .flat_map(|p| p.shapes.iter().cloned())
-        .collect();
 
     let existing_vias = state.all_vias();
     let edge_req = rules.min_copper_to_edge_nm + od / 2 + 50_000;
@@ -647,16 +630,19 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
                         })
                 });
 
-            // Must sit inside both pours with full od/2 inset!
-            let in_both = clear_outline
-                && top_pours
+            // Must sit inside pours on >= 2 layers with full od/2 inset!
+            let in_pours = clear_outline
+                && layer_pours
                     .iter()
-                    .any(|s| point_in_pour_with_inset(pt, s, od / 2))
-                && bot_pours
-                    .iter()
-                    .any(|s| point_in_pour_with_inset(pt, s, od / 2));
+                    .filter(|(_, shapes)| {
+                        shapes
+                            .iter()
+                            .any(|s| point_in_pour_with_inset(pt, s, od / 2))
+                    })
+                    .count()
+                    >= 2;
 
-            if in_both {
+            if in_pours {
                 // Keepouts (both block_copper and block_vias!)
                 let clear_keepouts = state.keepouts.iter().all(|k| {
                     if !k.block_copper && !k.block_vias {

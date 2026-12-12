@@ -185,6 +185,12 @@ if os.path.isfile(zip_path):
         if not any(n.endswith("-PTH.drl") for n in names):
             errors.append("zip missing required -PTH.drl")
 
+        is_4l_zip = any(n.endswith(".G1L") for n in names) or any(n.endswith(".G2L") for n in names)
+        if is_4l_zip:
+            for ext in (".G1L", ".G2L"):
+                if not any(n.endswith(ext) for n in names):
+                    errors.append(f"4L zip missing inner copper layer {ext}")
+
         gerber_files = [n for n in names if not n.endswith(".drl")]
         drl_files = [n for n in names if n.endswith(".drl")]
 
@@ -198,6 +204,16 @@ if os.path.isfile(zip_path):
                 errors.append(f"{gname}: missing mandatory G01*")
             if "M02*" not in lines:
                 errors.append(f"{gname}: missing mandatory M02*")
+
+            # 4L vs 2L Gerber X2 FileFunction checks (prevent L2,Bot colliding with In1 L2,Inr!)
+            if gname.endswith(".G1L") and "%TF.FileFunction,Copper,L2,Inr*%" not in txt:
+                errors.append(f"{gname}: missing %TF.FileFunction,Copper,L2,Inr*%")
+            if gname.endswith(".G2L") and "%TF.FileFunction,Copper,L3,Inr*%" not in txt:
+                errors.append(f"{gname}: missing %TF.FileFunction,Copper,L3,Inr*%")
+            if gname.endswith(".GBL"):
+                exp_bot = "%TF.FileFunction,Copper,L4,Bot*%" if is_4l_zip else "%TF.FileFunction,Copper,L2,Bot*%"
+                if exp_bot not in txt:
+                    errors.append(f"{gname}: missing {exp_bot}")
 
             # Soldermask negative polarity
             if gname.endswith(".GTS") or gname.endswith(".GBS"):
