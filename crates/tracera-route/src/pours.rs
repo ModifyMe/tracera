@@ -372,7 +372,15 @@ fn build_single_pour(
                     same_net_solid_pts.push(pos);
                 }
             } else {
-                let clr = pour_clear.max(state.net_clearance(pad_net)) + POUR_GUARD_BAND_NM;
+                let mask_clr = pad
+                    .mask_expansion_nm
+                    .filter(|&m| m > rules.mask_expansion_nm)
+                    .map(|m| m + rules.min_mask_bridge_nm + 50_000)
+                    .unwrap_or(0);
+                let clr = pour_clear
+                    .max(state.net_clearance(pad_net))
+                    .max(mask_clr)
+                    + POUR_GUARD_BAND_NM;
                 clip_contours.push(inflated_oriented_rect(&rect, clr));
                 foreign_obs.push(ForeignObstacle::Pad(rect, clr));
             }

@@ -399,6 +399,12 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             }
             if let Some(mexp) = pad.mask_expansion_nm {
                 let _ = write!(extra, " (solder_mask_margin {})", fmt_nm_mm(mexp, 4));
+                if mexp > state.rules.mask_expansion_nm {
+                    // Preserve a copper-free contrast ring (e.g. around optical fiducials)
+                    // so top/bottom pours never enter the oversized soldermask aperture.
+                    let pad_clr = mexp + state.rules.min_mask_bridge_nm + 50_000;
+                    let _ = write!(extra, " (clearance {})", fmt_nm_mm(pad_clr, 4));
+                }
             }
             if !pad.thermal_relief && pad.has_copper() {
                 let _ = write!(extra, " (zone_connect 2)");
@@ -549,9 +555,19 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             KeepoutLayers::Bottom => "(layer \"B.Cu\")",
             KeepoutLayers::Both => "(layers \"F.Cu\" \"B.Cu\")",
         };
+        let is_screw_ko = ko.label.starts_with("screw_");
         let cu = if ko.block_copper { "not_allowed" } else { "allowed" };
+        let pads_ko = if ko.block_copper && !is_screw_ko {
+            "not_allowed"
+        } else {
+            "allowed"
+        };
         let vi = if ko.block_vias { "not_allowed" } else { "allowed" };
-        let fp = if ko.block_components { "not_allowed" } else { "allowed" };
+        let fp = if ko.block_components && !is_screw_ko {
+            "not_allowed"
+        } else {
+            "allowed"
+        };
         let _ = writeln!(
             out,
             "  (zone (net 0) (net_name \"\") {} (uuid \"{}\") (name \"{}\") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks {}) (vias {}) (pads {}) (copperpour {}) (footprints {})) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))",
@@ -560,7 +576,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             kicad_escape(&ko.label),
             cu,
             vi,
-            cu,
+            pads_ko,
             cu,
             fp
         );

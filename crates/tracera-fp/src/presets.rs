@@ -64,12 +64,13 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
     add_smd("B4A9", 2_400_000, 550_000, false, PinType::PwrOut);
     add_smd("B1A12", 3_200_000, 600_000, false, PinType::PwrOut);
 
-    // 4x plated shield slots (Excellon G85)
+    // 4x plated shield slots (Excellon G85; 0.20 mm annular ring/side >= 0.13 mm JLCPCB min,
+    // SH1/SH2 at y=1.50 mm gives 0.40 mm copper-to-edge >= 0.30 mm KiCad 8 / JLCPCB edge rule)
     let add_slot = |pads: &mut Vec<Pad>, id: &str, x: i64, y: i64, sl_w: i64, sl_l: i64| {
         pads.push(Pad {
             id: id.into(),
             pos: Pt::new(x, y),
-            size: (sl_w + 600_000, sl_l + 600_000),
+            size: (sl_w + 400_000, sl_l + 400_000),
             rot_mdeg: 0,
             shape: PadShape::Obround,
             hole_type: HoleType::Pth,
@@ -82,8 +83,8 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
             fine_pitch: false,
         });
     };
-    add_slot(&mut pads, "SH1", -4_320_000, 1_300_000, 600_000, 1_800_000);
-    add_slot(&mut pads, "SH2", 4_320_000, 1_300_000, 600_000, 1_800_000);
+    add_slot(&mut pads, "SH1", -4_320_000, 1_500_000, 600_000, 1_800_000);
+    add_slot(&mut pads, "SH2", 4_320_000, 1_500_000, 600_000, 1_800_000);
     add_slot(&mut pads, "SH3", -4_320_000, 5_150_000, 600_000, 1_600_000);
     add_slot(&mut pads, "SH4", 4_320_000, 5_150_000, 600_000, 1_600_000);
 
@@ -132,12 +133,12 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
     let silk = vec![
         // Side body markers clear of SH1..SH4 mask openings (>= 0.160 mm) and Edge.Cuts
         SilkPrimitive::Line {
-            a: Pt::new(-3_800_000, 2_820_000),
+            a: Pt::new(-3_800_000, 2_920_000),
             b: Pt::new(-3_800_000, 3_600_000),
             width_nm: SILK_W,
         },
         SilkPrimitive::Line {
-            a: Pt::new(3_800_000, 2_820_000),
+            a: Pt::new(3_800_000, 2_920_000),
             b: Pt::new(3_800_000, 3_600_000),
             width_nm: SILK_W,
         },
