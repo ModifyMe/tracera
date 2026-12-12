@@ -297,7 +297,7 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "help" | "-h" | "--help" => {
-            println!("tracera v1.2 — pure-Rust AI-native 2L/4L PCB engine & KiCad DRC/render oracle");
+            println!("tracera v1.3 — pure-Rust AI-native 2L/4L PCB engine & KiCad DRC/render oracle");
             println!("Usage:");
             println!("  tracera spec [--topic footprints|routing|assembly|rules] [--gbnf]");
             println!("  tracera eval [--strict] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
