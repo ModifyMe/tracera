@@ -1731,22 +1731,18 @@ pub(crate) mod tests {
     /// Compute minimum solder mask bridge (dam) width (nm) across all pairs of copper pads.
     pub(crate) fn min_mask_dam_nm(comp: &Component, rules: &DesignRules) -> i64 {
         let mut min_dam = i64::MAX;
-        for i in 0..comp.pads.len() {
-            if !comp.pads[i].has_copper() {
+        for (i, pi) in comp.pads.iter().enumerate() {
+            if !pi.has_copper() {
                 continue;
             }
-            let ei = comp.pads[i]
-                .mask_expansion_nm
-                .unwrap_or(rules.mask_expansion_nm);
-            let ri = pad_local_bbox(&comp.pads[i]).expand(ei);
-            for j in (i + 1)..comp.pads.len() {
-                if !comp.pads[j].has_copper() {
+            let ei = pi.mask_expansion_nm.unwrap_or(rules.mask_expansion_nm);
+            let ri = pad_local_bbox(pi).expand(ei);
+            for pj in &comp.pads[(i + 1)..] {
+                if !pj.has_copper() {
                     continue;
                 }
-                let ej = comp.pads[j]
-                    .mask_expansion_nm
-                    .unwrap_or(rules.mask_expansion_nm);
-                let rj = pad_local_bbox(&comp.pads[j]).expand(ej);
+                let ej = pj.mask_expansion_nm.unwrap_or(rules.mask_expansion_nm);
+                let rj = pad_local_bbox(pj).expand(ej);
                 let gx = (ri.min_x - rj.max_x).max(rj.min_x - ri.max_x).max(0);
                 let gy = (ri.min_y - rj.max_y).max(rj.min_y - ri.max_y).max(0);
                 let dam = if gx == 0 && gy == 0 {
