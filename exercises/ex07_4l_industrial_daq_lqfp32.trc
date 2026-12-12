@@ -1,0 +1,142 @@
+# Exercise 7 (Medium — 4-Layer Industrial USB-C 24V->5V/3.3V DAQ Node)
+# Demonstrates: 4L JLC04161H-7628 stackup, 24V IPC-2221 HV input + DPAK 5V + AMS1117 3V3,
+# split regional In2 power planes (5V + 3V3), USB-C + USBLC6 ESD + 90-ohm diff pair,
+# LQFP-32 MCU + 16 MHz 3225 crystal + Tactile Reset + DFN-10 SPI ADC + JST-PH + Qwiic + SWD.
+board(60, 38, rules="jlcpcb_4l", stackup="7628", thickness=1.6, copper_oz=1)
+  | corner_radius(2.5)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne", "sw", "se"])
+  | teardrops()
+
+w_usb = imp_width(90, diff=true)
+w_50  = imp_width(50)
+
+# --- 24V Industrial Power Stage (North-West) ---
+J_PWR = screw_terminal(2, pitch=5.08)
+  | pins(1="VIN_24V", 2="GND")
+  | dnp()
+  | at(13.5, 32.0)
+  | lock()
+
+D_PROT = diode("SMA", "SS34") | lcsc("C8678") | at(23.5, 32.0)
+U_5V   = dpak() | value("LM7805_DPAK") | pins(1="VIN", 2="VOUT", 3="GND") | at(34.5, 30.0) | rot(270)
+C_24V  = cap("0805", "10uF") | lcsc("C15850") | at(28.0, 27.5) | rot(90)
+C_5V   = cap("0805", "10uF") | lcsc("C15850") | at(41.5, 30.5) | rot(90)
+
+# 5V -> 3.3V clean analog/digital LDO (North-East)
+U_3V3  = ams1117() | at(48.5, 30.0) | rot(270)
+C_3V3  = cap("0805", "10uF") | lcsc("C15850") | at(54.5, 29.5) | rot(90)
+
+# --- USB-C + USBLC6 ESD Protection (West) ---
+J_USB  = usb_c("16p_m12") | nc(["SBU1", "SBU2"]) | edge("west", inset=0.0, offset=-5.0)
+R_CC1  = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 18.0)
+R_CC2  = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 10.0)
+U_ESD  = usblc6() | nc(["IO3", "IO4"]) | at(12.5, 14.0)
+C_VBUS = cap("0603", "100nF") | lcsc("C14663") | at(15.5, 16.5) | rot(90)
+
+# --- LQFP-32 MCU Core (Center) ---
+# West=1..8, South=9..16, East=17..24, North=25..32
+U1 = lqfp(32, pitch=0.8, body=7.0)
+  | value("STM32_DAQ_LQFP32")
+  | pins(
+      1="VDD1", 3="USB_DN", 4="USB_DP", 6="NRST", 8="GND1",
+      9="OSC_IN", 10="OSC_OUT", 13="SWDIO", 14="SWCLK", 16="GND2",
+      17="VDD2", 19="SPI_CS", 20="SPI_CLK", 21="SPI_MOSI", 22="SPI_MISO", 24="CLK_50R",
+      25="SDA", 26="SCL", 28="LED_RUN", 30="AIN_EN", 32="VDD3"
+    )
+  | nc(["2", "5", "7", "11", "12", "15", "18", "23", "27", "29", "31"])
+  | at(27.0, 15.0)
+
+# Local 100nF decoupling caps (< 4.5mm from LQFP-32 VDD1/VDD2/VDD3)
+C_DEC1 = cap("0603", "100nF") | lcsc("C14663") | at(19.5, 18.5)
+C_DEC2 = cap("0603", "100nF") | lcsc("C14663") | at(34.5, 11.0) | rot(90)
+C_DEC3 = cap("0603", "100nF") | lcsc("C14663") | at(24.5, 22.0)
+
+# 16 MHz 3225 crystal + load caps (South-West of U1)
+Y1     = xtal_3225() | value("16MHz") | lcsc("C13738") | at(19.5, 6.5)
+C_X1   = cap("0603", "18pF") | lcsc("C1647") | at(15.5, 6.5) | rot(90)
+C_X2   = cap("0603", "18pF") | lcsc("C1647") | at(23.5, 6.5) | rot(90)
+
+# Reset button + 10k pull-up (South-West)
+SW_RST = tact_switch() | value("RESET") | nc(["3", "4"]) | at(10.0, 4.5)
+R_RST  = res("0603", "10k") | lcsc("C25804") | at(15.5, 11.5) | rot(90)
+
+# --- DFN-10 SPI Precision ADC + Field Connectors (East) ---
+U_ADC = dfn(10, pitch=0.5, body=3.0, epad=1.6, unused="nc")
+  | value("ADS_SPI_DFN10")
+  | pins(
+      1="SPI_CS", 2="SPI_CLK", 3="SPI_MOSI", 4="SPI_MISO", 5="GND",
+      6="AIN0", 7="AIN1", 9="AIN_EN", 10="VDD",
+      epad="GND"
+    )
+  | thermal_vias(grid=(1, 1), drill=0.2, net="GND")
+  | at(42.5, 16.5)
+C_ADC = cap("0603", "100nF") | lcsc("C14663") | at(42.5, 21.0)
+
+# Field Analog JST-PH 4-pin (East-North) + Qwiic JST-SH 4-pin (East-South)
+J_AIN = jst_ph(4)
+  | pins(1="3V3", 2="AIN0", 3="AIN1", 4="GND")
+  | dnp()
+  | at(54.5, 20.0)
+  | rot(90)
+  | lock()
+
+J_I2C = jst_sh(4) | at(55.5, 10.0) | rot(90) | lock()
+R_SDA = res("0603", "4.7k") | lcsc("C23162") | at(48.5, 12.0)
+R_SCL = res("0603", "4.7k") | lcsc("C23162") | at(48.5, 9.0)
+
+# 4-pin SWD Debug Header (South) + Status LED + 50R Clock Term
+J_SWD = header(1, 4, pitch=2.54)
+  | pins(1="SWDIO", 2="SWCLK", 3="GND", 4="3V3")
+  | dnp()
+  | edge("south", inset=2.75, offset=6.0)
+
+R_LED = res("0603", "1k") | lcsc("C21190") | at(37.5, 22.0) | rot(90)
+D_LED = led("0603", "green") | lcsc("C72043") | at(34.5, 22.0) | rot(90)
+R_50R = res("0603", "49.9") | lcsc("C23182") | at(42.5, 9.0)
+
+# 3 Asymmetric Global Fiducials (>= 4.5mm from edges)
+F1 = fiducial(at=(6.0, 26.0))
+F2 = fiducial(at=(53.0, 4.5))
+F3 = fiducial(at=(29.0, 4.5))
+
+# --- Nets & IPC-2152/2221 / Controlled-Impedance Classes ---
+net("VIN_24V", [J_PWR.VIN_24V, D_PROT.A]) | class(current=2.0, voltage=24) | power_source()
+net("V_PROT",  [D_PROT.K, U_5V.VIN, C_24V.1]) | class(current=2.0, voltage=24) | power_source()
+net("VBUS",    [J_USB.VBUS, U_ESD.VBUS, C_VBUS.1]) | class(current=1.0) | power_source()
+net("5V",      [U_5V.VOUT, C_5V.1, U_3V3.VIN]) | class(current=1.5) | power_source()
+net("3V3",     [U_3V3.VOUT, C_3V3.1, U1.VDD1, U1.VDD2, U1.VDD3, C_DEC1.1, C_DEC2.1, C_DEC3.1, R_RST.1, U_ADC.VDD, C_ADC.1, J_AIN["3V3"], J_I2C["3V3"], R_SDA.1, R_SCL.1, J_SWD["3V3"]]) | class(current=1.0) | power_source()
+net("GND",     [J_PWR.GND, U_5V.GND, C_24V.2, C_5V.2, U_3V3.GND, C_3V3.2, J_USB.GND, J_USB.SHIELD, R_CC1.2, R_CC2.2, U_ESD.GND, C_VBUS.2, U1.GND1, U1.GND2, C_DEC1.2, C_DEC2.2, C_DEC3.2, Y1.GND, C_X1.2, C_X2.2, SW_RST["2"], U_ADC.GND, C_ADC.2, J_AIN.GND, J_I2C.GND, J_SWD.GND, D_LED.K, R_50R.2])
+
+net("CC1",      [J_USB.CC1, R_CC1.1])
+net("CC2",      [J_USB.CC2, R_CC2.1])
+net("USB_DP",   [J_USB.DP, U_ESD.IO1, U1.USB_DP]) | class(width=w_usb)
+net("USB_DN",   [J_USB.DN, U_ESD.IO2, U1.USB_DN]) | class(width=w_usb)
+net("NRST",     [U1.NRST, R_RST.2, SW_RST["1"]])
+net("OSC_IN",   [U1.OSC_IN, Y1.X1, C_X1.1])
+net("OSC_OUT",  [U1.OSC_OUT, Y1.X2, C_X2.1])
+net("SWDIO",    [U1.SWDIO, J_SWD.SWDIO])
+net("SWCLK",    [U1.SWCLK, J_SWD.SWCLK])
+net("SPI_CS",   [U1.SPI_CS, U_ADC.SPI_CS])
+net("SPI_CLK",  [U1.SPI_CLK, U_ADC.SPI_CLK])
+net("SPI_MOSI", [U1.SPI_MOSI, U_ADC.SPI_MOSI])
+net("SPI_MISO", [U1.SPI_MISO, U_ADC.SPI_MISO])
+net("AIN_EN",   [U1.AIN_EN, U_ADC.AIN_EN])
+net("AIN0",     [U_ADC.AIN0, J_AIN.AIN0])
+net("AIN1",     [U_ADC.AIN1, J_AIN.AIN1])
+net("CLK_50R",  [U1.CLK_50R, R_50R.1]) | class(width=w_50)
+net("SDA",      [U1.SDA, J_I2C.SDA, R_SDA.2])
+net("SCL",      [U1.SCL, J_I2C.SCL, R_SCL.2])
+net("LED_RUN",  [U1.LED_RUN, R_LED.1])
+net("LED_A",    [R_LED.2, D_LED.A])
+
+diff_pair("USB_DP", "USB_DN", max_skew=2.0)
+
+# 4L Stackup: F.Cu & B.Cu = dual signal layers, In1.Cu = solid unbroken GND plane,
+# In2.Cu = split bounded 5V island (north-center) + 3V3 power plane (south/main)
+pour("GND", layer="in1", clearance=0.20, thermal=true)
+pour("5V",  layer="in2", clearance=0.25, thermal=true, rect=(30.0, 26.0, 50.0, 36.5))
+pour("3V3", layer="in2", clearance=0.25, thermal=true, rect=(1.5, 1.5, 58.5, 24.5))
+
+legalize()
+autoroute(ripup=50, via_cost=8)
+label("4L IND DAQ v1.3", at=(30.0, 35.8), size=1.0)

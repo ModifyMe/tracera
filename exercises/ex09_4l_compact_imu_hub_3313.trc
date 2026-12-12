@@ -1,0 +1,106 @@
+# Exercise 9 (Medium — 4-Layer JLC04161H-3313 Compact Double-Sided IMU + Barometer Hub)
+# Demonstrates: 4L 3313 tight-impedance stackup (50-ohm=0.16mm, 90-ohm diff=0.13mm),
+# double-sided SMD placement (bottom-side decoupling caps via side("bottom")),
+# USB-C + USBLC6 ESD + QFN-24 MCU + DFN-8 IMU + DFN-6 Barometer + 3225 XTAL + Dual Qwiic + Tactile BOOT.
+board(44, 28, rules="jlcpcb_4l_3313", stackup="3313", thickness=1.6, copper_oz=1)
+  | corner_radius(2.0)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne", "sw", "se"])
+  | teardrops()
+
+w_usb = imp_width(90, diff=true)
+w_50  = imp_width(50)
+
+# --- USB-C + ESD + 3.3V LDO (West) ---
+J_USB = usb_c("16p_m12") | nc(["SBU1", "SBU2"]) | edge("west", inset=0.0)
+R_CC1 = res("0603", "5.1k") | lcsc("C23186") | at(10.0, 18.5)
+R_CC2 = res("0603", "5.1k") | lcsc("C23186") | at(10.0, 9.5)
+U_ESD = usblc6() | nc(["IO3", "IO4"]) | at(11.5, 14.0)
+
+U_LDO = ams1117() | at(15.5, 22.0) | rot(270)
+C_IN  = cap("0805", "10uF") | lcsc("C15850") | at(9.5, 22.0) | rot(90)
+C_OUT = cap("0805", "10uF") | lcsc("C15850") | at(22.0, 22.0) | rot(90)
+
+# --- QFN-24 MCU (Center) ---
+U1 = qfn(24, pitch=0.5, body=4.0, epad=2.4, unused="nc")
+  | value("MCU_HUB_QFN24")
+  | pins(
+      1="VDD1", 2="USB_DN", 3="USB_DP", 4="GND1", 5="BOOT",
+      7="OSC_IN", 8="OSC_OUT",
+      13="SDA", 14="SCL", 16="IMU_INT",
+      18="SPI_CLK", 19="SPI_MOSI", 20="SPI_MISO", 21="IMU_CS", 22="BARO_CS",
+      23="GND2", 24="VDD2",
+      epad="GND"
+    )
+  | thermal_vias(grid=(2, 2), drill=0.2, net="GND")
+  | at(20.5, 13.5)
+
+# Bottom-side 100nF bypass caps directly under MCU VDD1/VDD2 (double-sided SMD!)
+C_B1 = cap("0603", "100nF") | lcsc("C14663") | side("bottom") | at(16.5, 15.0)
+C_B2 = cap("0603", "100nF") | lcsc("C14663") | side("bottom") | at(20.5, 18.0)
+
+# 16 MHz 3225 Crystal + Load Caps (South of U1)
+Y1   = xtal_3225() | value("16MHz") | lcsc("C13738") | at(16.5, 6.0)
+C_X1 = cap("0603", "18pF") | lcsc("C1647") | at(12.5, 6.0) | rot(90)
+C_X2 = cap("0603", "18pF") | lcsc("C1647") | at(20.5, 6.0) | rot(90)
+
+# Tactile BOOT button (South-East) + pull-up
+SW_BOOT = tact_switch() | value("BOOT") | nc(["3", "4"]) | at(27.5, 5.5)
+R_BOOT  = res("0603", "10k") | lcsc("C25804") | at(24.0, 9.0) | rot(90)
+
+# --- DFN-8 6-DOF IMU + DFN-6 Barometer (North-East) ---
+U_IMU = dfn(8, pitch=0.5, body=3.0, epad=1.4, unused="nc")
+  | value("ICM42688_DFN8")
+  | pins(1="SPI_CLK", 2="SPI_MOSI", 3="SPI_MISO", 4="IMU_CS", 5="IMU_INT", 6="GND", 8="VDD", epad="GND")
+  | thermal_vias(grid=(1, 1), drill=0.2, net="GND")
+  | at(29.0, 21.0)
+C_IMU = cap("0603", "100nF") | lcsc("C14663") | side("bottom") | at(29.0, 17.5)
+
+U_BARO = dfn(6, pitch=0.5, body=2.5, epad=0.0, unused="nc")
+  | value("BMP390_DFN6")
+  | pins(1="SPI_CLK", 2="SPI_MOSI", 3="SPI_MISO", 4="BARO_CS", 5="GND", 6="VDD")
+  | at(35.0, 21.0)
+C_BARO = cap("0603", "100nF") | lcsc("C14663") | side("bottom") | at(35.0, 21.0)
+
+# --- Dual Qwiic Connectors (East) + I2C Pullups + LED ---
+J_Q1  = jst_sh(4) | at(39.8, 17.0) | rot(90) | lock()
+J_Q2  = jst_sh(4) | at(39.8, 9.5)  | rot(90) | lock()
+R_SDA = res("0603", "4.7k") | lcsc("C23162") | at(32.5, 14.5)
+R_SCL = res("0603", "4.7k") | lcsc("C23162") | at(32.5, 11.5)
+R_LED = res("0603", "1k") | lcsc("C21190") | at(34.5, 5.5) | rot(90)
+D_LED = led("0603", "green") | lcsc("C72043") | at(37.0, 5.5) | rot(90)
+
+# 3 Asymmetric Fiducials (>= 4.5mm from edges)
+F1 = fiducial(at=(6.5, 4.5))
+F2 = fiducial(at=(38.5, 23.5))
+F3 = fiducial(at=(26.0, 23.5))
+
+# --- Nets ---
+net("VBUS",     [J_USB.VBUS, U_ESD.VBUS, U_LDO.VIN, C_IN.1]) | class(current=1.0) | power_source()
+net("3V3",      [U_LDO.VOUT, C_OUT.1, U1.VDD1, U1.VDD2, C_B1.1, C_B2.1, R_BOOT.1, U_IMU.VDD, C_IMU.1, U_BARO.VDD, C_BARO.1, J_Q1["3V3"], J_Q2["3V3"], R_SDA.1, R_SCL.1, R_LED.1]) | class(current=0.8) | power_source()
+net("GND",      [J_USB.GND, J_USB.SHIELD, R_CC1.2, R_CC2.2, U_ESD.GND, U_LDO.GND, C_IN.2, C_OUT.2, U1.GND, U1.GND1, U1.GND2, C_B1.2, C_B2.2, Y1.GND, C_X1.2, C_X2.2, SW_BOOT["2"], U_IMU.GND, C_IMU.2, U_BARO.GND, C_BARO.2, J_Q1.GND, J_Q2.GND, D_LED.K])
+net("CC1",      [J_USB.CC1, R_CC1.1])
+net("CC2",      [J_USB.CC2, R_CC2.1])
+net("USB_DP",   [J_USB.DP, U_ESD.IO1, U1.USB_DP]) | class(width=w_usb)
+net("USB_DN",   [J_USB.DN, U_ESD.IO2, U1.USB_DN]) | class(width=w_usb)
+net("BOOT",     [U1.BOOT, R_BOOT.2, SW_BOOT["1"]])
+net("OSC_IN",   [U1.OSC_IN, Y1.X1, C_X1.1])
+net("OSC_OUT",  [U1.OSC_OUT, Y1.X2, C_X2.1])
+net("SPI_CLK",  [U1.SPI_CLK, U_IMU.SPI_CLK, U_BARO.SPI_CLK]) | class(width=w_50)
+net("SPI_MOSI", [U1.SPI_MOSI, U_IMU.SPI_MOSI, U_BARO.SPI_MOSI])
+net("SPI_MISO", [U1.SPI_MISO, U_IMU.SPI_MISO, U_BARO.SPI_MISO])
+net("IMU_CS",   [U1.IMU_CS, U_IMU.IMU_CS])
+net("IMU_INT",  [U1.IMU_INT, U_IMU.IMU_INT])
+net("BARO_CS",  [U1.BARO_CS, U_BARO.BARO_CS])
+net("SDA",      [U1.SDA, J_Q1.SDA, J_Q2.SDA, R_SDA.2])
+net("SCL",      [U1.SCL, J_Q1.SCL, J_Q2.SCL, R_SCL.2])
+net("LED_A",    [R_LED.2, D_LED.A])
+
+diff_pair("USB_DP", "USB_DN", max_skew=2.0)
+
+# 4L 3313 Stackup: F.Cu & B.Cu = dual signal layers, In1.Cu = solid GND, In2.Cu = solid 3V3
+pour("GND", layer="in1", clearance=0.18, thermal=true)
+pour("3V3", layer="in2", clearance=0.18, thermal=true)
+
+legalize()
+autoroute(ripup=50, via_cost=8)
+label("4L 3313 IMU HUB", at=(22.0, 26.2), size=1.0)
