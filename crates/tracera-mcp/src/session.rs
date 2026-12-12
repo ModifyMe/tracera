@@ -202,7 +202,7 @@ impl Session {
     ) -> Result<SessionEvalResult, CoreError> {
         let trimmed = src.trim();
         if trimmed.starts_with("(kicad_pcb") {
-            return self.eval_kicad_with_rules(trimmed, None, None, strict, targets, view);
+            return self.eval_kicad_with_dru(trimmed, None, None, None, strict, targets, view);
         }
         #[cfg(feature = "native")]
         if let Some(path_str) = parse_import_kicad_file_call(trimmed) {
@@ -211,9 +211,12 @@ impl Session {
                 .map_err(|e| CoreError::new(format!("failed to read {}: {}", path_str, e)))?;
             let pro_path = safe.with_extension("kicad_pro");
             let pro_src = std::fs::read_to_string(&pro_path).ok();
-            return self.eval_kicad_with_rules(
+            let dru_path = safe.with_extension("kicad_dru");
+            let dru_src = std::fs::read_to_string(&dru_path).ok();
+            return self.eval_kicad_with_dru(
                 &ksrc,
                 pro_src.as_deref(),
+                dru_src.as_deref(),
                 None,
                 strict,
                 targets,
@@ -241,25 +244,58 @@ impl Session {
         targets: &[ExportTarget],
         view: RenderView,
     ) -> Result<SessionEvalResult, CoreError> {
+        self.eval_kicad_with_dru(
+            kicad_src,
+            pro_src,
+            None,
+            rules_preset,
+            strict,
+            targets,
+            view,
+        )
+    }
+
+    /// Load a KiCad 6/7/8/9 `.kicad_pcb` with optional sibling `.kicad_pro` and `.kicad_dru` custom rules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_kicad_with_dru(
+        &mut self,
+        kicad_src: &str,
+        pro_src: Option<&str>,
+        dru_src: Option<&str>,
+        rules_preset: Option<&str>,
+        strict: bool,
+        targets: &[ExportTarget],
+        view: RenderView,
+    ) -> Result<SessionEvalResult, CoreError> {
         let prev = self.state.clone();
         let mut rules = match rules_preset {
             Some(name) => tracera_core::DesignRules::from_preset(name)?,
             None => self.state.rules.as_ref().clone(),
         };
+        let mut notes = vec!["imported KiCad .kicad_pcb".to_string()];
         if rules_preset.is_none() {
             if let Some(pro) = pro_src {
                 tracera_fp::apply_kicad_pro_rules(pro, &mut rules);
             }
+            if let Some(dru) = dru_src {
+                notes.extend(tracera_fp::apply_kicad_dru_rules(dru, &mut rules));
+            }
         }
-        let mut candidate = tracera_fp::parse_kicad_pcb(kicad_src, &rules)?;
+        let (mut candidate, parse_notes) = tracera_fp::parse_kicad_pcb_with_notes(kicad_src, &rules)?;
+        notes.extend(parse_notes);
         let mut hooks = EngineHooks;
         let report = hooks.verify(&mut candidate)?;
         let outcome = EvalOutcome {
             moved: Vec::new(),
-            notes: vec!["imported KiCad .kicad_pcb".to_string()],
+            notes,
             route_summary: None,
         };
         self.commit_and_export(prev, candidate, outcome, report, strict, targets, view)
+    }
+
+    /// Decompile the current `BoardState` into clean, executable `Tracera-Pipe` `.trc` DSL.
+    pub fn decompile_trc(&self) -> String {
+        tracera_fp::decompile_board_to_trc(&self.state)
     }
 
     #[cfg(feature = "native")]
