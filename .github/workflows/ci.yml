@@ -87,32 +87,38 @@ jobs:
           path: ci-kicad-artifacts
 
       - name: Run kicad-cli pcb drc --refill-zones --exit-code-violations
+        shell: sh
         run: |
-          set -euo pipefail
+          set -eu
           kicad-cli --version
-          shopt -s nullglob
-          pcbs=(ci-kicad-artifacts/*.kicad_pcb)
-          if [ ${#pcbs[@]} -eq 0 ]; then
-            echo "::error::No .kicad_pcb files found in ci-kicad-artifacts/"
-            exit 1
-          fi
           mkdir -p drc-reports
-          for pcb in "${pcbs[@]}"; do
+          found=0
+          failed=0
+          for pcb in ci-kicad-artifacts/*.kicad_pcb; do
+            [ -f "$pcb" ] || continue
+            found=$((found + 1))
             base="$(basename "$pcb" .kicad_pcb)"
             pro="${pcb%.kicad_pcb}.kicad_pro"
             if [ ! -f "$pro" ]; then
               echo "::error::Missing companion .kicad_pro for $pcb"
-              exit 1
+              failed=1
+              continue
             fi
             rpt="drc-reports/${base}.drc.rpt"
             echo "=== KiCad 8 DRC: ${base} ==="
             if ! kicad-cli pcb drc --refill-zones --severity-error --exit-code-violations --output "$rpt" "$pcb"; then
               echo "::error::KiCad 8 DRC failed for ${base}:"
               cat "$rpt"
-              exit 1
+              failed=1
+            else
+              echo "PASS: ${base}"
             fi
-            echo "PASS: ${base}"
           done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::No .kicad_pcb files found in ci-kicad-artifacts/"
+            exit 1
+          fi
+          exit "$failed"
 
       - name: Upload KiCad DRC reports on failure
         if: failure()
