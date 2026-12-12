@@ -335,11 +335,17 @@ PY
     cp "$run1/${name}.kicad_pro" "$EXPORT_KICAD_DIR/${name}.kicad_pro"
   fi
 
-  # Optional external tool 1: kicad-cli DRC with zone refill
+  # Optional external tool 1: kicad-cli DRC with zone refill (KiCad 8.0 / 8.0.x / 9.0)
   if [[ $HAS_KICAD_CLI -eq 1 ]]; then
     drc_rpt="$TMPDIR/${name}.drc.rpt"
-    if ! kicad-cli pcb drc --refill-zones --severity-error --exit-code-violations --output "$drc_rpt" "$run1/${name}.kicad_pcb"; then
-      echo "FAIL [$rel]: kicad-cli pcb drc --refill-zones reported errors:" >&2
+    refill_args=()
+    if kicad-cli pcb drc --help 2>&1 | grep -q -- "--refill-zones"; then
+      refill_args=(--refill-zones)
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import sys, pcbnew; b = pcbnew.LoadBoard(sys.argv[1]); pcbnew.ZONE_FILLER(b).Fill(b.Zones()); b.Save(sys.argv[1])' "$run1/${name}.kicad_pcb" 2>/dev/null || true
+    fi
+    if ! kicad-cli pcb drc "${refill_args[@]}" --severity-error --exit-code-violations --output "$drc_rpt" "$run1/${name}.kicad_pcb"; then
+      echo "FAIL [$rel]: kicad-cli pcb drc reported errors:" >&2
       [[ -f "$drc_rpt" ]] && cat "$drc_rpt" >&2
       exit 1
     fi

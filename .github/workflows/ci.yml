@@ -86,11 +86,15 @@ jobs:
           name: kicad8-boards
           path: ci-kicad-artifacts
 
-      - name: Run kicad-cli pcb drc --refill-zones --exit-code-violations
+      - name: Run kicad-cli pcb drc --exit-code-violations
         shell: sh
         run: |
           set -eu
           kicad-cli --version
+          REFILL_FLAG=""
+          if kicad-cli pcb drc --help 2>&1 | grep -q -- "--refill-zones"; then
+            REFILL_FLAG="--refill-zones"
+          fi
           mkdir -p drc-reports
           found=0
           failed=0
@@ -104,11 +108,14 @@ jobs:
               failed=1
               continue
             fi
+            if [ -z "$REFILL_FLAG" ] && command -v python3 >/dev/null 2>&1; then
+              python3 -c 'import sys, pcbnew; b = pcbnew.LoadBoard(sys.argv[1]); pcbnew.ZONE_FILLER(b).Fill(b.Zones()); b.Save(sys.argv[1])' "$pcb" || true
+            fi
             rpt="drc-reports/${base}.drc.rpt"
             echo "=== KiCad 8 DRC: ${base} ==="
-            if ! kicad-cli pcb drc --refill-zones --severity-error --exit-code-violations --output "$rpt" "$pcb"; then
+            if ! kicad-cli pcb drc $REFILL_FLAG --severity-error --exit-code-violations --output "$rpt" "$pcb"; then
               echo "::error::KiCad 8 DRC failed for ${base}:"
-              cat "$rpt"
+              [ -f "$rpt" ] && cat "$rpt"
               failed=1
             else
               echo "PASS: ${base}"
