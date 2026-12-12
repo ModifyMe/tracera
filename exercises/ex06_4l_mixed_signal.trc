@@ -1,0 +1,115 @@
+# Exercise 6 (Flagship 4-Layer Mixed-Signal PCB): JLCPCB JLC04161H-7628
+# 4L Stackup: F.Cu (Signals + Controlled Impedance) | In1.Cu (Solid GND Plane) | In2.Cu (Solid 3V3 Power Plane) | B.Cu (Signals + Stitched GND)
+# USB-C + AMS1117 3.3V LDO + QFN-24 MCU (2x2 thermal vias) + 16 MHz 3225 Crystal + DFN-10 ADC/Sensor + Qwiic I2C + SWD + 50/90 ohm imp_width
+board(50, 32, rules="jlcpcb_4l", stackup="7628", thickness=1.6, copper_oz=1)
+  | corner_radius(2.5)
+  | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw", "ne", "sw", "se"])
+  | teardrops()
+
+# Controlled-impedance trace widths from JLC04161H-7628 stackup
+w_usb = imp_width(90, diff=true)
+w_50 = imp_width(50)
+
+# USB-C 16-pin receptacle flush to west edge + 5.1k CC1/CC2 pulldowns
+J1 = usb_c("16p_m12") | nc(["SBU1", "SBU2"]) | edge("west", inset=0.0)
+R1 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 19.25)
+R2 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 12.25)
+
+# 3.3V LDO (rot 270: VIN west facing USB-C, VOUT tab east) + 10uF bulk caps
+U2 = ams1117() | at(16.0, 25.0) | rot(270)
+C1 = cap("0805", "10uF") | lcsc("C15850") | at(9.875, 23.5) | rot(90)
+C2 = cap("0805", "10uF") | lcsc("C15850") | at(22.5, 25.0) | rot(90)
+
+# QFN-24 Mixed-Signal MCU with 2x2 0.20mm JLCPCB 4L thermal vias inside 2.4mm ePad
+# West=USB+VDD1, South=SWD+Crystal, East=I2C+50ohm CLK_OUT, North=SPI DFN-10
+U1 = qfn(24, pitch=0.5, body=4.0, epad=2.4, unused="nc")
+  | value("MCU_MIXED_QFN24")
+  | pins(
+      1="VDD1", 2="USB_DN", 3="USB_DP", 4="GND1",
+      7="OSC_IN", 8="OSC_OUT", 10="SWDIO", 11="SWCLK",
+      13="CLK_50R", 15="SDA", 16="SCL",
+      19="SPI_CLK", 20="SPI_MOSI", 21="SPI_MISO", 22="SPI_CS", 23="GND2", 24="VDD2",
+      epad="GND"
+    )
+  | thermal_vias(grid=(2, 2), drill=0.2, net="GND")
+  | at(23.5, 16.0)
+
+# Local 100nF decoupling caps (< 4.5mm from U1.VDD1 & U1.VDD2 -> solid vias to In1 GND & In2 3V3)
+C3 = cap("0603", "100nF") | lcsc("C14663") | at(18.5, 19.0)
+C4 = cap("0603", "100nF") | lcsc("C14663") | at(21.25, 21.0) | rot(270)
+
+# 16 MHz 3225 crystal + 18pF load caps right beside U1.OSC_IN / U1.OSC_OUT (south-west of U1)
+Y1 = xtal_3225() | value("16MHz") | lcsc("C13738") | at(18.0, 9.75)
+C6 = cap("0603", "18pF") | lcsc("C1647") | at(14.0, 9.75) | rot(90)
+C7 = cap("0603", "18pF") | lcsc("C1647") | at(22.0, 9.75) | rot(90)
+
+# 2-sided DFN-10 SPI Mixed-Signal ADC/Sensor with 1x1 thermal via + local 100nF cap
+U3 = dfn(10, pitch=0.5, body=3.0, epad=1.6, unused="nc")
+  | value("ADC_DFN10")
+  | lcsc("C179173")
+  | pins(
+      1="SPI_CS", 2="SPI_MISO", 5="GND",
+      6="SPI_MOSI", 7="SPI_CLK", 10="VCC",
+      epad="GND"
+    )
+  | thermal_vias(grid=(1, 1), drill=0.2, net="GND")
+  | at(33.0, 23.5)
+C5 = cap("0603", "100nF") | lcsc("C14663") | at(38.0, 24.5)
+
+# Qwiic / STEMMA QT 4-pin JST-SH I2C connector on east edge + 4.7k I2C pull-ups
+J2 = jst_sh(4) | at(45.8, 16.0) | rot(90) | lock()
+R3 = res("0603", "4.7k") | lcsc("C23162") | at(38.5, 13.0) | rot(90)
+R4 = res("0603", "4.7k") | lcsc("C23162") | at(36.0, 19.0) | rot(270)
+
+# 4-pin SWD debug header along south-east edge (DNP for SMD-only PCBA)
+J3 = header(1, 4, pitch=2.54)
+  | pins(1="SWDIO", 2="SWCLK", 3="GND", 4="3V3")
+  | dnp()
+  | edge("south", inset=2.75, offset=6.0)
+
+# Power LED (green) + 50-ohm controlled-impedance clock termination resistor
+R5 = res("0603", "1k") | lcsc("C21190") | at(41.25, 23.5) | rot(90)
+D1 = led("0603", "green") | lcsc("C72043") | at(44.0, 23.5) | rot(90)
+R6 = res("0603", "49.9") | lcsc("C23182") | at(31.5, 11.5)
+
+# 3 Asymmetric global optical fiducials (>= 4.5mm from all board edges)
+F1 = fiducial(at=(10.5, 5.5))
+F2 = fiducial(at=(43.5, 5.5))
+F3 = fiducial(at=(8.0, 27.5))
+
+# Nets & Controlled-Impedance / IPC-2152 Classes
+net("VBUS",     [J1.VBUS, U2.VIN, C1.1]) | class(current=2.0, voltage=24) | power_source()
+net("3V3",      [U2.VOUT, C2.1, U1.VDD1, U1.VDD2, C3.1, C4.1, U3.VCC, C5.1, J2["3V3"], R3.1, R4.1, R5.1, J3["3V3"]]) | class(current=1.0) | power_source()
+net("GND",      [J1.GND, J1.SHIELD, R1.2, R2.2, U2.GND, C1.2, C2.2, U1.GND, U1.GND1, U1.GND2, C3.2, C4.2, Y1.GND, C6.2, C7.2, U3.GND, C5.2, J2.GND, J3.GND, D1.K, R6.2])
+net("CC1",      [J1.CC1, R1.1])
+net("CC2",      [J1.CC2, R2.1])
+net("USB_DP",   [J1.DP, U1.USB_DP]) | class(width=w_usb)
+net("USB_DN",   [J1.DN, U1.USB_DN]) | class(width=w_usb)
+net("OSC_IN",   [U1.OSC_IN, Y1.X1, C6.1])
+net("OSC_OUT",  [U1.OSC_OUT, Y1.X2, C7.1])
+net("CLK_50R",  [U1.CLK_50R, R6.1]) | class(width=w_50)
+net("SPI_CS",   [U1.SPI_CS, U3.SPI_CS])
+net("SPI_MISO", [U1.SPI_MISO, U3.SPI_MISO])
+net("SPI_CLK",  [U1.SPI_CLK, U3.SPI_CLK])
+net("SPI_MOSI", [U1.SPI_MOSI, U3.SPI_MOSI])
+net("SDA",      [U1.SDA, J2.SDA, R3.2])
+net("SCL",      [U1.SCL, J2.SCL, R4.2])
+net("SWDIO",    [U1.SWDIO, J3.SWDIO])
+net("SWCLK",    [U1.SWCLK, J3.SWCLK])
+net("LED_PWR",  [R5.2, D1.A])
+
+diff_pair("USB_DP", "USB_DN", max_skew=2.0)
+
+# Dedicated inner planes declared BEFORE autoroute():
+# - In1.Cu = solid unbroken GND reference directly beneath F.Cu controlled-impedance traces
+# - In2.Cu = solid 3V3 power plane directly above B.Cu
+pour("GND", layer="in1", clearance=0.20, thermal=true)
+pour("3V3", layer="in2", clearance=0.20, thermal=true)
+
+legalize()
+autoroute(ripup=45, via_cost=8)
+
+# Bottom GND pour for EMI shielding + stitched vias connecting In1.Cu <-> B.Cu
+pour("GND", layer="bottom", clearance=0.20, thermal=true)
+stitch_vias("GND", pitch=6.0)
+label("4L MIXED SIGNAL v1.2", at=(32.0, 29.6), size=1.0)

@@ -654,10 +654,11 @@ impl Session {
             EvalStatus::FailVerify => format!("FAIL_VERIFY (tx_undo={})", res.undo_tag),
         };
         let mut s = format!(
-            "{} | {}x{}mm (2L {}) | parts={} nets={} | ERC={} DRC={} UNROUTED={} | tracks={}mm vias={}",
+            "{} | {}x{}mm ({}L {}) | parts={} nets={} | ERC={} DRC={} UNROUTED={} | tracks={}mm vias={}",
             status_head,
             fmt_nm_mm(bb.width(), 1),
             fmt_nm_mm(bb.height(), 1),
+            self.state.layer_count(),
             self.state.rules.name,
             self.state.components.len(),
             self.state.nets.len(),
@@ -804,6 +805,8 @@ impl Session {
         root.insert("clean".into(), Json::Bool(rep.is_clean()));
         root.insert("width_mm".into(), Json::Str(fmt_nm_mm(bb.width(), 2)));
         root.insert("height_mm".into(), Json::Str(fmt_nm_mm(bb.height(), 2)));
+        root.insert("layers".into(), Json::Int(self.state.layer_count() as i64));
+        root.insert("stackup".into(), Json::Str(self.state.stackup().as_str().into()));
         root.insert("rules".into(), Json::Str(self.state.rules.name.clone()));
         root.insert("parts".into(), Json::Int(self.state.components.len() as i64));
         root.insert("nets".into(), Json::Int(self.state.nets.len() as i64));
@@ -1031,9 +1034,10 @@ impl Session {
             .map(|o| o.bbox())
             .unwrap_or_default();
         let mut out = format!(
-            "board={}x{}mm rules={} parts={} nets={} tracks={}mm vias={} pours={} | ERC={} DRC={} UNROUTED={}",
+            "board={}x{}mm layers={} rules={} parts={} nets={} tracks={}mm vias={} pours={} | ERC={} DRC={} UNROUTED={}",
             fmt_nm_mm(bb.width(), 1),
             fmt_nm_mm(bb.height(), 1),
+            self.state.layer_count(),
             self.state.rules.name,
             self.state.components.len(),
             self.state.nets.len(),
@@ -1065,8 +1069,8 @@ fn parse_import_kicad_file_call(trimmed: &str) -> Option<String> {
 }
 
 pub fn core_spec_text() -> &'static str {
-    r#"# Tracera-Pipe Core Reference (<750 tok, 2L PCB DSL, units=mm, origin=bottom-left)
-board(w, h, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
+    r#"# Tracera-Pipe Core Reference (<750 tok, 2L/4L PCB DSL, units=mm, origin=bottom-left)
+board(w, h, rules="jlcpcb_2l"|"jlcpcb_4l", layers=2|4, stackup="7628"|"3313", thickness=1.6, copper_oz=1)
   | corner_radius(r) | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw","ne"])
   | cutout(w, h, at=(x,y)) | teardrops()
 Parts: res|cap|ind|led|diode("0402"|"0603"|"0805"|"1206", val)  # led/diode:.A/.K, cap:.P/.N
@@ -1081,12 +1085,12 @@ Part ops: | value(s) | lcsc(s) | mpn(s) | dnp() | lock() | side("top"|"bottom") 
   | cpl_rot(deg) | cpl_offset(x,y) | ref(name)
 Nets: net("3V3", [J1["3V3"], U1.VDD, C1.1]) | class(width=0.35, current=1.0, voltage=24) | power_source()
   net_add(n, [...]), net_remove(n, [...]), diff_pair(p, n, max_skew=2.0)
-Pours & Routing (declare pour BEFORE autoroute!):
+Pours & Routing (declare pour BEFORE autoroute!; layers: top|in1|in2|bottom):
   pour("GND", layer="bottom", clearance=0.25, thermal=true), unpour("GND", layer="bottom")
   legalize(), autoroute(ripup=25, via_cost=8, grid=0.125), stitch_vias("GND", pitch=5.0)
-  route(net, layer="top", width=0.35, tag="t1", pts=[U1.VDD, via(x,y), C1.1], lock=true)
+  route(net, layer="top", width=0.35, tag="t1", pts=[U1.VDD, via(x,y,to="in2"), C1.1], lock=true)
   unroute(net?), remove(R1), keepout(w, h, at=(x,y)), label(text, at=(x,y), size=1.0)
-Helpers: def f(x) = ..., range(n), str(x), mil(x), ipc_width(a), ipc_clearance(v)
+Helpers: def f(x) = ..., range(n), str(x), mil(x), ipc_width(a), ipc_clearance(v), imp_width(z, diff=false)
 Example:
   board(25, 20) | corner_radius(1.5)
   J1 = header(1, 4) | pins(1="3V3", 2="GND") | dnp() | edge("south", inset=2.5)
@@ -1101,13 +1105,13 @@ pub fn topic_spec_text(topic: &str) -> &'static str {
             "Footprints: res/cap/ind/led/diode (0402|0603|0805|1206|1210|2512|SOD-123), sot23(3|5|6), sot223, soic/ssop/tssop, qfn (4-sided), dfn (2-sided, even pins), header, testpoint, fiducial, hole.\nPresets: usb_c(\"16p_m12\") [C165948, 4x G85 slots, 2x NPTH pegs, VBUS/GND/DP/DN/CC1/CC2/SBU1/SBU2/SHIELD], jst_sh(4) [C160404], ch340c() [C84681], ams1117() [C6186]."
         }
         "routing" => {
-            "2L Plane-Preserving Routing: Declare pour(\"GND\", layer=\"bottom\") BEFORE autoroute() so F.Cu routes signals and B.Cu stays short jumpers (only 1 full-board pour per layer). Auto fine-pitch neckdown, octilinear smoothing, diff_pair trombone meandering, solid vias, 4-spoke thermal reliefs. Enable drilled-junction teardrops via board(...) | teardrops(length=0.5, width=0.9, max_len=1.0). Use route(net, layer, width, tag, pts=[U1.VDD, via(x,y), C1.1], lock=true) for locked traces."
+            "2L/4L Plane-Preserving & PathFinder Routing: Declare pours BEFORE autoroute() (2L: pour(\"GND\", layer=\"bottom\"); 4L: pour(\"GND\", layer=\"in1\") + pour(\"3V3\", layer=\"in2\")) so dedicated planes stay unbroken (only 1 full-board pour per layer). Through-vias tie solid to inner planes; THT keeps 4-spoke thermals; SMD pads never cut In1/In2. 3-phase router: Phase 1 fast strict-legal pass; Phase 2 PathFinder negotiated congestion if unrouted > 0; Phase 3 strict-legal DRC-clean finalization. Auto fine-pitch neckdown, octilinear smoothing, diff_pair meandering, teardrops (board(...) | teardrops()), stitch_vias across any >=2 poured layers. Manual 4L layer jump: via(x, y, to=\"in1\"|\"in2\"|\"bottom\")."
         }
         "assembly" => {
             "JLCPCB PCBA: Use lcsc(\"C14663\") for LCSC codes (distinct from mpn()). Mark THT headers/debug parts dnp() to omit from bom.csv/cpl.csv. Override pick-and-place orientation/centroid with cpl_rot(deg) and cpl_offset(x, y). Place >=3 asymmetric fiducials >=3.85mm from board edges on fine-pitch PCBA."
         }
         "rules" => {
-            "Fab Presets: jlcpcb_2l (0.15mm trace/space, 0.30/0.60mm via, 0.30mm edge), jlcpcb_2l_tight (0.127mm trace/space, 0.30/0.50mm via), pcbway_2l, oshpark_2l (0.152mm, 0.254/0.508mm via, 0.381mm edge). copper_oz=2 bumps min trace/space to 0.20mm.\nIPC Helpers: | class(current=2.0, temp_rise=10, voltage=48, coated=false) computes IPC-2152 width (oz^-0.65) and IPC-2221 clearance (Bare B2 default; coated=true >30V emits safety warning). Standalone: ipc_width(a, temp_rise=10, oz=1), ipc_clearance(v, coated=false)."
+            "Fab Presets: jlcpcb_2l (0.15mm trace/space, 0.30/0.60mm via, 0.30mm edge), jlcpcb_2l_tight (0.127mm, 0.30/0.50mm via), pcbway_2l, oshpark_2l (0.152mm, 0.254/0.508mm via, 0.381mm edge). 4L Presets: jlcpcb_4l (JLC04161H-7628: 0.09/0.10mm trace/space, 0.20/0.45mm via, 50ohm=0.31mm, 90ohm diff=0.23/0.15mm) and jlcpcb_4l_3313 / stackup=\"3313\" (JLC04161H-3313: 50ohm=0.16mm, 90ohm diff=0.13/0.15mm). copper_oz=2 bumps min trace/space to 0.20mm.\nIPC & Impedance Helpers: | class(current=2.0, temp_rise=10, voltage=48, coated=false) computes IPC-2152 width (oz^-0.65) and IPC-2221 clearance (Bare B2 default). Standalone: ipc_width(a, temp_rise=10, oz=1), ipc_clearance(v, coated=false), imp_width(z_ohm, diff=false)."
         }
         _ => core_spec_text(),
     }

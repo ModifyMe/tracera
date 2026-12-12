@@ -316,7 +316,7 @@ fn tool_schemas() -> Json {
                 ("code", prop("string", "Tracera-Pipe script")),
                 ("strict", prop("boolean", "Gate fab exports (.zip/.drl/.csv) on clean ERC/DRC (default true)")),
                 ("out", str_arr("Output paths (.zip, .kicad_pcb, bom.csv, cpl.csv, .png, .svg)")),
-                ("view", prop("string", "PNG view: both|layers|top|bottom")),
+                ("view", prop("string", "PNG view: both|layers|top|bottom|in1|in2")),
             ],
             &["code"],
         ),
@@ -346,7 +346,7 @@ fn tool_schemas() -> Json {
             "Batch export Gerbers (.zip), KiCad 8 (.kicad_pcb), BOM/CPL (.csv), PNG, or SVG.",
             vec![
                 ("paths", str_arr("Output file paths")),
-                ("view", prop("string", "PNG view: both|layers|top|bottom")),
+                ("view", prop("string", "PNG view: both|layers|top|bottom|in1|in2")),
                 ("strict", prop("boolean", "Refuse fab exports if ERC/DRC/unrouted > 0 (default true)")),
             ],
             &["paths"],

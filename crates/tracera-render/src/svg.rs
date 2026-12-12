@@ -114,10 +114,28 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
         );
     }
 
-    // Copper pours (Bottom first, then Top; outer + holes via SVG fill-rule="evenodd")
-    for &layer in &[Layer::Bottom, Layer::Top] {
-        let fill_col = if layer == Layer::Top { "#dc2626" } else { "#2563eb" };
-        let spoke_col = if layer == Layer::Top { "#e44c48" } else { "#3b82f6" };
+    let draw_layers: &[Layer] = if state.layer_count() >= 4 {
+        &[Layer::Bottom, Layer::In2, Layer::In1, Layer::Top]
+    } else {
+        &[Layer::Bottom, Layer::Top]
+    };
+    let layer_fill_col = |layer: Layer| match layer {
+        Layer::Top => "#dc2626",
+        Layer::In1 => "#14b8a6",
+        Layer::In2 => "#f59e0b",
+        Layer::Bottom => "#2563eb",
+    };
+    let layer_trk_col = |layer: Layer| match layer {
+        Layer::Top => "#e44c48",
+        Layer::In1 => "#2dd4bf",
+        Layer::In2 => "#fbbf24",
+        Layer::Bottom => "#3b82f6",
+    };
+
+    // Copper pours (Bottom -> In2 -> In1 -> Top; outer + holes via SVG fill-rule="evenodd")
+    for &layer in draw_layers {
+        let fill_col = layer_fill_col(layer);
+        let spoke_col = layer_trk_col(layer);
         for pour in state.pours.iter().filter(|p| p.layer == layer) {
             for shape in &pour.shapes {
                 if shape.outer.len() < 3 {
@@ -170,8 +188,8 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
     }
 
     // Drilled-junction teardrops
-    for &layer in &[Layer::Bottom, Layer::Top] {
-        let col = if layer == Layer::Top { "#e44c48" } else { "#3b82f6" };
+    for &layer in draw_layers {
+        let col = layer_trk_col(layer);
         for td in state.teardrops.iter().filter(|t| t.layer == layer) {
             let mut tpts = String::new();
             for p in &td.poly {
@@ -187,9 +205,9 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
         }
     }
 
-    // Bottom tracks (blue) & Top tracks (red)
-    for &layer in &[Layer::Bottom, Layer::Top] {
-        let col = if layer == Layer::Top { "#e44c48" } else { "#3b82f6" };
+    // Copper tracks (Bottom -> In2 -> In1 -> Top)
+    for &layer in draw_layers {
+        let col = layer_trk_col(layer);
         for trk in state.tracks.iter().filter(|t| t.layer == layer) {
             let (x1, y1) = map(trk.a);
             let (x2, y2) = map(trk.b);

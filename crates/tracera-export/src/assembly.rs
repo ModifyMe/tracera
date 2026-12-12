@@ -90,8 +90,8 @@ pub fn export_cpl_csv(state: &BoardState) -> Result<String, CoreError> {
             comp.is_bottom(),
         );
         let layer_str = match comp.side {
-            Layer::Top => "Top",
             Layer::Bottom => "Bottom",
+            _ => "Top",
         };
         // Bottom-side JLCPCB rotation mirroring convention:
         // local_to_board applies X-mirror M_x then R(theta); flipping the PCB L/R (M_x)

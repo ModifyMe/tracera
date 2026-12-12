@@ -331,11 +331,7 @@ fn keepout_to_geom_dist_nm(shape: &KeepoutShape, geom: &CopperGeom) -> i64 {
 }
 
 fn keepout_applies_to_layer(layers: KeepoutLayers, layer: Layer) -> bool {
-    match layers {
-        KeepoutLayers::Both => true,
-        KeepoutLayers::Top => layer == Layer::Top,
-        KeepoutLayers::Bottom => layer == Layer::Bottom,
-    }
+    layers.applies_to(layer)
 }
 
 pub fn verify_board(state: &BoardState) -> VerifyReport {
@@ -595,7 +591,7 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             if pad.has_copper() {
                 let rect = comp.pad_world_oriented(pad);
                 let bbox = rect.bbox();
-                for layer in [Layer::Top, Layer::Bottom] {
+                for &layer in state.active_layers() {
                     if pad.occupies_layer(layer, comp.side) {
                         items.push(CopperItem {
                             layer,
@@ -702,7 +698,7 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         let r = v.outer_dia_nm / 2;
         let bbox = RectNm::new(v.pos.x - r, v.pos.y - r, v.pos.x + r, v.pos.y + r);
         let clr = state.net_clearance(&v.net);
-        for layer in [Layer::Top, Layer::Bottom] {
+        for &layer in state.active_layers() {
             items.push(CopperItem {
                 layer,
                 net: v.net.clone(),
@@ -759,7 +755,7 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         });
     }
 
-    // 4. Pairwise foreign-net copper clearance via deterministic SpatialHash
+    // 4. Pairwise foreign-net copper clearance via per-layer deterministic SpatialHashes
     let max_clr = items
         .iter()
         .map(|i| i.clearance_nm)
@@ -767,9 +763,15 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         .unwrap_or(rules.min_clearance_nm)
         .max(rules.min_clearance_nm);
 
-    let mut grid = SpatialHash::new(board_bb, DEFAULT_CELL_NM);
+    let n_layers = state.layer_count() as usize;
+    let mut grids: Vec<SpatialHash> = (0..n_layers)
+        .map(|_| SpatialHash::new(board_bb, DEFAULT_CELL_NM))
+        .collect();
     for (idx, it) in items.iter().enumerate() {
-        grid.insert(idx as u32, it.bbox);
+        let li = it.layer.idx();
+        if li < n_layers {
+            grids[li].insert(idx as u32, it.bbox);
+        }
     }
     let mut candidates = Vec::new();
     let mut epochs = Vec::new();
@@ -777,9 +779,13 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
 
     for i in 0..items.len() {
         let a = &items[i];
+        let li = a.layer.idx();
+        if li >= n_layers {
+            continue;
+        }
         // Asymmetric HV clearance fix: expand by max(a.clearance_nm, max_clr) so j > i HV nets are NEVER missed!
         let search = a.bbox.expand(a.clearance_nm.max(max_clr) + 100_000);
-        grid.query(search, &mut candidates, &mut epochs, &mut ep);
+        grids[li].query(search, &mut candidates, &mut epochs, &mut ep);
         for &j_u32 in &candidates {
             let j = j_u32 as usize;
             if j <= i {
@@ -992,39 +998,41 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             rules.min_pth_to_copper_nm
         };
         let search = drill_bb.expand(req + 100_000);
-        grid.query(search, &mut candidates, &mut epochs, &mut ep);
-        for &idx_u32 in &candidates {
-            let it = &items[idx_u32 as usize];
-            if !drill.is_npth {
-                if it.owner_drill_idx == Some(di) {
+        for g in &grids {
+            g.query(search, &mut candidates, &mut epochs, &mut ep);
+            for &idx_u32 in &candidates {
+                let it = &items[idx_u32 as usize];
+                if !drill.is_npth {
+                    if it.owner_drill_idx == Some(di) {
+                        continue;
+                    }
+                    if !drill.net.is_empty() && drill.net == it.net {
+                        continue;
+                    }
+                }
+                if !drill_bb.expand(req).intersects(&it.bbox) {
                     continue;
                 }
-                if !drill.net.is_empty() && drill.net == it.net {
-                    continue;
-                }
-            }
-            if !drill_bb.expand(req).intersects(&it.bbox) {
-                continue;
-            }
-            let d = copper_dist_nm(&drill_geom, &it.geom);
-            if d < req {
-                let c = Pt::new((drill.p0.x + drill.p1.x) / 2, (drill.p0.y + drill.p1.y) / 2);
-                rep.drc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::DrcClearance,
-                    layer: Some(it.layer),
-                    pos: Some(c),
-                    message: format!(
-                        "{} drill wall clearance {}mm < {}mm to {}",
-                        drill.label,
-                        fmt_nm_mm(d, 3),
-                        fmt_nm_mm(req, 3),
-                        it.label
-                    ),
-                    hint: None,
-                });
-                if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
-                    return;
+                let d = copper_dist_nm(&drill_geom, &it.geom);
+                if d < req {
+                    let c = Pt::new((drill.p0.x + drill.p1.x) / 2, (drill.p0.y + drill.p1.y) / 2);
+                    rep.drc_errors.push(DrcViolation {
+                        severity: Severity::Error,
+                        kind: ViolationKind::DrcClearance,
+                        layer: Some(it.layer),
+                        pos: Some(c),
+                        message: format!(
+                            "{} drill wall clearance {}mm < {}mm to {}",
+                            drill.label,
+                            fmt_nm_mm(d, 3),
+                            fmt_nm_mm(req, 3),
+                            it.label
+                        ),
+                        hint: None,
+                    });
+                    if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
+                        return;
+                    }
                 }
             }
         }
@@ -1289,6 +1297,7 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 KeepoutLayers::Both => true,
                 KeepoutLayers::Top => ca.side == Layer::Top || ca.occupies_both_sides(),
                 KeepoutLayers::Bottom => ca.side == Layer::Bottom || ca.occupies_both_sides(),
+                KeepoutLayers::In1 | KeepoutLayers::In2 => false,
             };
             if !applies {
                 continue;
@@ -1802,28 +1811,42 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
         }
     }
 
-    // 7. Calibrated LintPlaneSplit (only when B.Cu plane exists)
-    let mut bot_plane_nets: BTreeSet<String> = state
-        .plane_intents
-        .iter()
-        .filter(|p| p.layer == Layer::Bottom)
-        .map(|p| p.net.clone())
-        .collect();
-    for p in state.pours.iter().filter(|p| p.layer == Layer::Bottom) {
-        bot_plane_nets.insert(p.net.clone());
-    }
-    if !bot_plane_nets.is_empty() {
-        let foreign_bot: Vec<&tracera_core::TrackSegment> = state
+    // 7. Calibrated LintPlaneSplit (checks dedicated reference planes: B.Cu on 2L; In1/In2/B.Cu on 4L)
+    let plane_nets_on = |layer: Layer| -> BTreeSet<String> {
+        let mut s: BTreeSet<String> = state
+            .plane_intents
+            .iter()
+            .filter(|p| p.layer == layer)
+            .map(|p| p.net.clone())
+            .collect();
+        for p in state.pours.iter().filter(|p| p.layer == layer) {
+            s.insert(p.net.clone());
+        }
+        s
+    };
+    let check_plane_layers: &[Layer] = if state.layer_count() >= 4 {
+        &[Layer::In1, Layer::In2, Layer::Bottom]
+    } else {
+        &[Layer::Bottom]
+    };
+    let in1_has_plane = state.layer_count() >= 4 && !plane_nets_on(Layer::In1).is_empty();
+    let tol2 = 5_000_i128 * 5_000_i128;
+
+    for &plane_layer in check_plane_layers {
+        let plane_nets = plane_nets_on(plane_layer);
+        if plane_nets.is_empty() {
+            continue;
+        }
+        let foreign_trks: Vec<&tracera_core::TrackSegment> = state
             .tracks
             .iter()
-            .filter(|t| t.layer == Layer::Bottom && !bot_plane_nets.contains(&t.net))
+            .filter(|t| t.layer == plane_layer && !plane_nets.contains(&t.net))
             .collect();
-        // (a) & (c): Group contiguous foreign B.Cu runs per net via connectivity
+        // (a) & (c): Group contiguous foreign runs on plane_layer per net via connectivity
         let mut by_net: BTreeMap<&str, Vec<&tracera_core::TrackSegment>> = BTreeMap::new();
-        for &t in &foreign_bot {
+        for &t in &foreign_trks {
             by_net.entry(t.net.as_str()).or_default().push(t);
         }
-        let tol2 = 5_000_i128 * 5_000_i128;
         for (net_name, segs) in by_net {
             let m = segs.len();
             let mut visited = vec![false; m];
@@ -1860,51 +1883,66 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     rep.lint_warnings.push(DrcViolation {
                         severity: Severity::Warning,
                         kind: ViolationKind::LintPlaneSplit,
-                        layer: Some(Layer::Bottom),
+                        layer: Some(plane_layer),
                         pos: Some(anchor),
                         message: format!(
-                            "B.Cu foreign track run on '{}' is {}mm (> {}mm plane-split limit)",
+                            "{} foreign track run on '{}' is {}mm (> {}mm plane-split limit)",
+                            plane_layer.kicad_name(),
                             net_name,
                             fmt_nm_mm(run_len, 2),
                             fmt_nm_mm(limit, 1)
                         ),
-                        hint: Some(
-                            "keep B.Cu jumpers short to preserve continuous bottom ground plane"
-                                .into(),
-                        ),
+                        hint: Some(format!(
+                            "keep {} jumpers short to preserve continuous reference plane",
+                            plane_layer.kicad_name()
+                        )),
                     });
                 }
             }
         }
-        // (b): Foreign B.Cu track crossing directly beneath an F.Cu diff_pair track
-        let top_diff_tracks: Vec<&tracera_core::TrackSegment> = state
-            .tracks
-            .iter()
-            .filter(|t| t.layer == Layer::Top && diff_nets.contains(&t.net))
-            .collect();
-        let mut reported_cross: BTreeSet<(String, String)> = BTreeSet::new();
-        for &tb in &foreign_bot {
-            for &tf in &top_diff_tracks {
-                if tb.net == tf.net {
-                    continue;
-                }
-                if segments_intersect(tb.a, tb.b, tf.a, tf.b) {
-                    let pair = (tb.net.clone(), tf.net.clone());
-                    if reported_cross.insert(pair) {
-                        rep.lint_warnings.push(DrcViolation {
-                            severity: Severity::Warning,
-                            kind: ViolationKind::LintPlaneSplit,
-                            layer: Some(Layer::Bottom),
-                            pos: Some(Pt::new((tb.a.x + tb.b.x) / 2, (tb.a.y + tb.b.y) / 2)),
-                            message: format!(
-                                "B.Cu track '{}' splits reference plane directly beneath F.Cu diff_pair '{}'",
-                                tb.net, tf.net
-                            ),
-                            hint: Some(
-                                "reroute B.Cu jumper away from beneath differential pair traces"
-                                    .into(),
-                            ),
-                        });
+        // (b): Foreign plane_layer track crossing directly adjacent to an outer diff_pair track
+        // - 2L: B.Cu beneath F.Cu diff pairs
+        // - 4L: In1.Cu beneath F.Cu diff pairs; In2.Cu above B.Cu diff pairs (B.Cu fallback if In1 unpoured)
+        let adj_signal_layer = match plane_layer {
+            Layer::In1 => Some(Layer::Top),
+            Layer::In2 => Some(Layer::Bottom),
+            Layer::Bottom if !in1_has_plane => Some(Layer::Top),
+            _ => None,
+        };
+        if let Some(sig_layer) = adj_signal_layer {
+            let diff_tracks: Vec<&tracera_core::TrackSegment> = state
+                .tracks
+                .iter()
+                .filter(|t| t.layer == sig_layer && diff_nets.contains(&t.net))
+                .collect();
+            let mut reported_cross: BTreeSet<(String, String)> = BTreeSet::new();
+            for &tb in &foreign_trks {
+                for &tf in &diff_tracks {
+                    if tb.net == tf.net {
+                        continue;
+                    }
+                    if segments_intersect(tb.a, tb.b, tf.a, tf.b) {
+                        let pair = (tb.net.clone(), tf.net.clone());
+                        if reported_cross.insert(pair) {
+                            rep.lint_warnings.push(DrcViolation {
+                                severity: Severity::Warning,
+                                kind: ViolationKind::LintPlaneSplit,
+                                layer: Some(plane_layer),
+                                pos: Some(Pt::new((tb.a.x + tb.b.x) / 2, (tb.a.y + tb.b.y) / 2)),
+                                message: format!(
+                                    "{} track '{}' splits reference plane directly adjacent to {} diff_pair '{}'",
+                                    plane_layer.kicad_name(),
+                                    tb.net,
+                                    sig_layer.kicad_name(),
+                                    tf.net
+                                ),
+                                hint: Some(format!(
+                                    "reroute {} jumper away from {} differential pair traces",
+                                    plane_layer.kicad_name(),
+                                    sig_layer.kicad_name()
+                                )),
+                            });
+                        }
                     }
                 }
             }
@@ -2005,7 +2043,7 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
     // 10. Acid-trap lint: flag acute (< 60 deg) same-net track junctions in open copper
     //     (vertices buried strictly inside a same-net pad or via have no external acute copper notch).
     let tracks = state.tracks.as_ref();
-    let mut pads_by_net: BTreeMap<&str, Vec<([bool; 2], OrientedRoundRect)>> = BTreeMap::new();
+    let mut pads_by_net: BTreeMap<&str, Vec<([bool; 4], OrientedRoundRect)>> = BTreeMap::new();
     for (net_name, net) in state.nets.iter() {
         let mut v = Vec::new();
         for pr in &net.pads {
@@ -2015,6 +2053,8 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                         [
                             pad.occupies_layer(Layer::Top, comp.side),
                             pad.occupies_layer(Layer::Bottom, comp.side),
+                            pad.occupies_layer(Layer::In1, comp.side),
+                            pad.occupies_layer(Layer::In2, comp.side),
                         ],
                         comp.pad_world_oriented(pad),
                     ));
@@ -2025,7 +2065,7 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
     }
     for i in 0..tracks.len() {
         let a = &tracks[i];
-        let li = if a.layer == Layer::Top { 0 } else { 1 };
+        let li = a.layer.idx();
         for b in &tracks[(i + 1)..] {
             if a.layer != b.layer || a.net != b.net {
                 continue;
@@ -2093,7 +2133,7 @@ fn check_stubs(
 
     for (net_name, segs) in tracks_by_net {
         // Collect same-net pads, vias, pours
-        let mut net_pads: Vec<(String, [bool; 2], OrientedRoundRect)> = Vec::new();
+        let mut net_pads: Vec<(String, [bool; 4], OrientedRoundRect)> = Vec::new();
         if let Some(net) = state.nets.get(net_name) {
             for pr in &net.pads {
                 if let Some((comp, pad, _)) = state.resolve_pad(pr) {
@@ -2103,6 +2143,8 @@ fn check_stubs(
                             [
                                 pad.occupies_layer(Layer::Top, comp.side),
                                 pad.occupies_layer(Layer::Bottom, comp.side),
+                                pad.occupies_layer(Layer::In1, comp.side),
+                                pad.occupies_layer(Layer::In2, comp.side),
                             ],
                             comp.pad_world_oriented(pad),
                         ));
@@ -2117,7 +2159,7 @@ fn check_stubs(
 
         // 1. Dead-end dangling track vertices
         for (si, s) in segs.iter().enumerate() {
-            let li = if s.layer == Layer::Top { 0 } else { 1 };
+            let li = s.layer.idx();
             let hw = s.width_nm / 2;
             for pt in [s.a, s.b] {
                 // Does pt touch another same-net track on same layer (endpoint or interior)?
@@ -2183,11 +2225,14 @@ fn check_stubs(
                     edges.push((u, v, isqrt128(dist_sq128(s.a, s.b))));
                 }
             }
-            // Link vias across layers
+            // Link vias across all active copper layers
+            let active_layers = state.active_layers();
             for v in &net_vias {
-                let vt = get_v(Layer::Top, v.pos);
-                let vb = get_v(Layer::Bottom, v.pos);
-                edges.push((vt, vb, 0));
+                for pair in active_layers.windows(2) {
+                    let va = get_v(pair[0], v.pos);
+                    let vb = get_v(pair[1], v.pos);
+                    edges.push((va, vb, 0));
+                }
             }
             let nv = verts.len();
             let mut adj: Vec<Vec<(usize, i64)>> = vec![Vec::new(); nv];
@@ -2198,7 +2243,7 @@ fn check_stubs(
             // Identify which component (if any) each vertex touches
             let mut v_comp: Vec<Option<String>> = vec![None; nv];
             for (vi, &(vl, vp)) in verts.iter().enumerate() {
-                let li = if vl == Layer::Top { 0 } else { 1 };
+                let li = vl.idx();
                 for (refdes, layers, rect) in &net_pads {
                     if layers[li] && point_to_oriented_roundrect_dist(vp, rect) <= 50_000 {
                         v_comp[vi] = Some(refdes.clone());

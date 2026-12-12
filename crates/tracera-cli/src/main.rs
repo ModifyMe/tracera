@@ -229,13 +229,13 @@ fn run() -> Result<ExitCode, String> {
             }
         }
         "help" | "-h" | "--help" => {
-            println!("tracera v0.1.0 — pure-Rust AI-native 2-layer PCB engine & KiCad DRC/render oracle");
+            println!("tracera v1.2 — pure-Rust AI-native 2L/4L PCB engine & KiCad DRC/render oracle");
             println!("Usage:");
             println!("  tracera spec [--topic footprints|routing|assembly|rules] [--gbnf]");
             println!("  tracera eval [--strict] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
-            println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom]");
+            println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom|in1|in2]");
             println!("               [--draw blueprint.svg] [board.trc|board.kicad_pcb]");
-            println!("  tracera render [--rules <preset>] [board.trc|board.kicad_pcb] [out.png] [--view both|layers|top|bottom]");
+            println!("  tracera render [--rules <preset>] [board.trc|board.kicad_pcb] [out.png] [--view both|layers|top|bottom|in1|in2]");
             println!("  tracera draw [--rules <preset>] [board.trc|board.kicad_pcb] [out.svg]");
             println!("  tracera inspect [--json] [--rules <preset>] [--view parts|nets] [--part U1] [--net 3V3] [--topic <t>] [board.trc|board.kicad_pcb]");
             println!("  tracera lint [--json] [--rules <preset>] [board.trc|board.kicad_pcb]");

@@ -170,6 +170,10 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     let _ = writeln!(out, "  (paper \"A4\")");
     let _ = writeln!(out, "  (layers");
     let _ = writeln!(out, "    (0 \"F.Cu\" signal)");
+    if outline.layer_count >= 4 {
+        let _ = writeln!(out, "    (1 \"In1.Cu\" signal)");
+        let _ = writeln!(out, "    (2 \"In2.Cu\" signal)");
+    }
     let _ = writeln!(out, "    (31 \"B.Cu\" signal)");
     let _ = writeln!(out, "    (36 \"B.Paste\" user)");
     let _ = writeln!(out, "    (37 \"F.Paste\" user)");
@@ -181,11 +185,54 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     let _ = writeln!(out, "    (46 \"B.CrtYd\" user)");
     let _ = writeln!(out, "    (47 \"F.CrtYd\" user)");
     let _ = writeln!(out, "  )");
-    let _ = writeln!(
-        out,
-        "  (setup (pad_to_mask_clearance {}))",
-        fmt_nm_mm(state.rules.mask_expansion_nm, 4)
-    );
+    if outline.layer_count >= 4 {
+        let outer_cu = if outline.copper_oz >= 2 { "0.07" } else { "0.035" };
+        let prepreg_mm = fmt_nm_mm(outline.stackup.prepreg_nm(), 4);
+        let prepreg_er = outline.stackup.prepreg_er();
+        let core_mm = fmt_nm_mm(outline.stackup.core_nm(), 3);
+        let _ = writeln!(out, "  (setup");
+        let _ = writeln!(out, "    (stackup");
+        let _ = writeln!(out, "      (layer \"F.SilkS\" (type \"Top Silk Screen\"))");
+        let _ = writeln!(out, "      (layer \"F.Paste\" (type \"Top Solder Paste\"))");
+        let _ = writeln!(out, "      (layer \"F.Mask\" (type \"Top Solder Mask\") (thickness 0.01))");
+        let _ = writeln!(out, "      (layer \"F.Cu\" (type \"copper\") (thickness {}))", outer_cu);
+        let _ = writeln!(
+            out,
+            "      (layer \"dielectric 1\" (type \"prepreg\") (thickness {}) (material \"FR4\") (epsilon_r {}) (loss_tangent 0.02))",
+            prepreg_mm, prepreg_er
+        );
+        let _ = writeln!(out, "      (layer \"In1.Cu\" (type \"copper\") (thickness 0.0152))");
+        let _ = writeln!(
+            out,
+            "      (layer \"dielectric 2\" (type \"core\") (thickness {}) (material \"FR4\") (epsilon_r 4.6) (loss_tangent 0.02))",
+            core_mm
+        );
+        let _ = writeln!(out, "      (layer \"In2.Cu\" (type \"copper\") (thickness 0.0152))");
+        let _ = writeln!(
+            out,
+            "      (layer \"dielectric 3\" (type \"prepreg\") (thickness {}) (material \"FR4\") (epsilon_r {}) (loss_tangent 0.02))",
+            prepreg_mm, prepreg_er
+        );
+        let _ = writeln!(out, "      (layer \"B.Cu\" (type \"copper\") (thickness {}))", outer_cu);
+        let _ = writeln!(out, "      (layer \"B.Mask\" (type \"Bottom Solder Mask\") (thickness 0.01))");
+        let _ = writeln!(out, "      (layer \"B.Paste\" (type \"Bottom Solder Paste\"))");
+        let _ = writeln!(out, "      (layer \"B.SilkS\" (type \"Bottom Silk Screen\"))");
+        let _ = writeln!(out, "      (copper_finish \"HAL lead-free\")");
+        let _ = writeln!(out, "      (dielectric_constraints no)");
+        let _ = writeln!(out, "    )");
+        let _ = writeln!(
+            out,
+            "    (pad_to_mask_clearance {})",
+            fmt_nm_mm(state.rules.mask_expansion_nm, 4)
+        );
+        let _ = writeln!(out, "  )");
+    } else {
+        let _ = writeln!(
+            out,
+            "  (setup (pad_to_mask_clearance {}))",
+            fmt_nm_mm(state.rules.mask_expansion_nm, 4)
+        );
+    }
 
     // Mandatory net-0 empty sentinel
     let _ = writeln!(out, "  (net 0 \"\")");
@@ -552,8 +599,16 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     for (ki, ko) in state.keepouts.iter().enumerate() {
         let layers_clause = match ko.layers {
             KeepoutLayers::Top => "(layer \"F.Cu\")",
+            KeepoutLayers::In1 => "(layer \"In1.Cu\")",
+            KeepoutLayers::In2 => "(layer \"In2.Cu\")",
             KeepoutLayers::Bottom => "(layer \"B.Cu\")",
-            KeepoutLayers::Both => "(layers \"F.Cu\" \"B.Cu\")",
+            KeepoutLayers::Both => {
+                if outline.layer_count >= 4 {
+                    "(layers \"F.Cu\" \"In1.Cu\" \"In2.Cu\" \"B.Cu\")"
+                } else {
+                    "(layers \"F.Cu\" \"B.Cu\")"
+                }
+            }
         };
         let is_screw_ko = ko.label.starts_with("screw_");
         let cu = if ko.block_copper { "not_allowed" } else { "allowed" };
