@@ -9,8 +9,8 @@ use tracera_core::CoreError;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const ALLOWED_EXTS: &[&str] = &[
-    "png", "svg", "kicad_pcb", "kicad_pro", "zip", "gtl", "gbl", "gts", "gbs", "gto", "gbo",
-    "gtp", "gbp", "gko", "drl", "csv",
+    "png", "svg", "gltf", "step", "stp", "kicad_pcb", "kicad_pro", "zip", "gtl", "gbl", "gts",
+    "gbs", "gto", "gbo", "gtp", "gbp", "gko", "drl", "csv",
 ];
 
 /// Validate an output path against `root` (when sandboxing is enabled) and allowed extensions.

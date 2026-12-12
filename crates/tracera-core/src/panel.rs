@@ -1,0 +1,767 @@
+//! Deterministic multi-board panelization expander (V-Score & Mouse-Bites).
+//!
+//! Tiles a verified single-board `BoardState` across `cols × rows` with optional breakaway
+//! tooling rails (4× corner `3.0 mm` NPTH tooling holes + 3× asymmetric `1.0 mm` panel fiducials),
+//! full-span V-score cut lines (`PanelStyle::VScore`), or routed comb slots + breakaway tabs with
+//! `0.5 mm` NPTH mouse-bite drill perforation clusters (`PanelStyle::MouseBite`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::board::{
+    BoardOutline, BoardState, Component, CopperPour, HoleType, Keepout, KeepoutShape, Layer,
+    MountType, Net, Pad, PadRef, PadShape, PanelConfig, PanelStyle, PinType, PlaneIntent,
+    PourShape, SilkLabel, Teardrop, ThermalSpoke, TrackSegment, Via,
+};
+use crate::geom_exact::{check_coord_nm, rect_with_corner_radius_poly, Pt, RectNm};
+use crate::guardrails::{CoreError, NM_PER_MM};
+use crate::refdes::refresh_auto_refdes;
+
+const TOOLING_HOLE_DIA_NM: i64 = 3_000_000; // 3.0 mm NPTH
+const FIDUCIAL_CU_DIA_NM: i64 = 1_000_000; // 1.0 mm Cu pad
+const FIDUCIAL_MASK_EXP_NM: i64 = 500_000; // 2.0 mm mask opening
+const MOUSEBITE_DRILL_NM: i64 = 500_000; // 0.5 mm NPTH
+const MOUSEBITE_PITCH_NM: i64 = 800_000; // 0.8 mm center-to-center (0.3 mm web)
+
+/// Expand `state` according to `state.panel` into a fab-ready panelized `BoardState`.
+/// If `state.panel` is `None`, returns `Ok(state.clone())` untouched.
+pub fn expand_panel(state: &BoardState) -> Result<BoardState, CoreError> {
+    let Some(cfg) = state.panel else {
+        return Ok(state.clone());
+    };
+    expand_panel_with(state, cfg)
+}
+
+/// Expand `state` using an explicit `PanelConfig` (ignores `state.panel`).
+pub fn expand_panel_with(state: &BoardState, cfg: PanelConfig) -> Result<BoardState, CoreError> {
+    if cfg.cols == 0 || cfg.rows == 0 {
+        return Err(CoreError::new("panelize cols and rows must both be >= 1"));
+    }
+    if cfg.cols.saturating_mul(cfg.rows) > 64 {
+        return Err(CoreError::new("panelize total board count exceeds 64"));
+    }
+    if cfg.rail_nm < 0 || cfg.gap_nm < 0 {
+        return Err(CoreError::new("panelize rail and gap must be non-negative"));
+    }
+    if cfg.style == PanelStyle::MouseBite && cfg.gap_nm < NM_PER_MM {
+        return Err(CoreError::new(
+            "panelize style=\"mousebite\" requires gap >= 1.0 mm for routing bit clearance",
+        ));
+    }
+
+    let outline = state
+        .outline
+        .as_ref()
+        .ok_or_else(|| CoreError::new("board(...) required before panelize(...)"))?;
+    let bb = outline.bbox();
+    let bw = bb.width();
+    let bh = bb.height();
+    if bw <= 0 || bh <= 0 {
+        return Err(CoreError::new("invalid board outline dimensions for panelize"));
+    }
+
+    // Ensure auto-refdes labels are materialized once on the source board before tiling.
+    let has_non_mech = state
+        .components
+        .values()
+        .any(|c| c.mount_type != MountType::Mech);
+    let has_auto = state.labels.iter().any(|l| l.auto_refdes.is_some());
+    let src_labels: Vec<SilkLabel> = if has_non_mech && !has_auto {
+        let mut tmp = state.clone();
+        refresh_auto_refdes(&mut tmp);
+        tmp.labels.as_ref().clone()
+    } else {
+        state.labels.as_ref().clone()
+    };
+
+    let cols = cfg.cols as i64;
+    let rows = cfg.rows as i64;
+    let rail = cfg.rail_nm;
+    let gap = cfg.gap_nm;
+
+    // For MouseBite with rails, add a `gap` routing channel between outer rails and outer boards.
+    let edge_gap = if cfg.style == PanelStyle::MouseBite && rail > 0 {
+        gap
+    } else {
+        0
+    };
+
+    let panel_w = 2 * rail + 2 * edge_gap + cols * bw + (cols - 1) * gap;
+    let panel_h = 2 * rail + 2 * edge_gap + rows * bh + (rows - 1) * gap;
+    check_coord_nm(panel_w)?;
+    check_coord_nm(panel_h)?;
+
+    let tile_ox = |c: usize| -> i64 { rail + edge_gap + (c as i64) * (bw + gap) };
+    let tile_oy = |r: usize| -> i64 { rail + edge_gap + (r as i64) * (bh + gap) };
+
+    let mut out = BoardState::new();
+    out.rules = Arc::clone(&state.rules);
+    out.teardrops_cfg = state.teardrops_cfg;
+    out.panel = None; // Idempotent: expanded panel will not double-expand.
+
+    let mut comps: BTreeMap<String, Component> = BTreeMap::new();
+    let mut nets: BTreeMap<String, Net> = BTreeMap::new();
+    let mut plane_intents: Vec<PlaneIntent> = Vec::new();
+    let mut tracks: Vec<TrackSegment> = Vec::new();
+    let mut vias: Vec<Via> = Vec::new();
+    let mut teardrops: Vec<Teardrop> = Vec::new();
+    let mut pours: Vec<CopperPour> = Vec::new();
+    let mut keepouts: Vec<Keepout> = Vec::new();
+    let mut labels: Vec<SilkLabel> = Vec::new();
+    let mut cutouts: Vec<Vec<Pt>> = Vec::new();
+
+    for r in 0..cfg.rows {
+        for c in 0..cfg.cols {
+            let ox = tile_ox(c);
+            let oy = tile_oy(r);
+            let delta = Pt::new(ox - bb.min_x, oy - bb.min_y);
+            let prefix = format!("P{}x{}_", c + 1, r + 1);
+            let tile_rect = RectNm::new(ox, oy, ox + bw, oy + bh);
+
+            // Tile board cutouts
+            for cut in &outline.cutouts {
+                cutouts.push(cut.iter().map(|p| p.add(delta)).collect());
+            }
+
+            // Tile components
+            for comp in state.components.values() {
+                let mut tc = comp.clone();
+                let new_ref = format!("{}{}", prefix, comp.refdes);
+                tc.refdes = new_ref.clone();
+                tc.pos = tc.pos.add(delta);
+                for tv in &mut tc.thermal_vias {
+                    if !tv.net.is_empty() {
+                        tv.net = format!("{}{}", prefix, tv.net);
+                    }
+                }
+                comps.insert(new_ref, tc);
+            }
+
+            // Tile nets (isolated per tile so KiCad sees each sub-board as independent)
+            for net in state.nets.values() {
+                let new_name = format!("{}{}", prefix, net.name);
+                let mut tn = net.clone();
+                tn.name = new_name.clone();
+                tn.pads = net
+                    .pads
+                    .iter()
+                    .map(|pr| PadRef::new(format!("{}{}", prefix, pr.refdes), pr.pad_id.clone()))
+                    .collect();
+                nets.insert(new_name, tn);
+            }
+
+            // Tile plane intents (bounded to each tile so KiCad zone refill stays inside each sub-board!)
+            for intent in state.plane_intents.iter() {
+                let mut ti = intent.clone();
+                ti.net = format!("{}{}", prefix, intent.net);
+                ti.bounds = Some(match intent.bounds {
+                    Some(b) => {
+                        let tb = RectNm::new(
+                            b.min_x + delta.x,
+                            b.min_y + delta.y,
+                            b.max_x + delta.x,
+                            b.max_y + delta.y,
+                        );
+                        RectNm::new(
+                            tb.min_x.max(tile_rect.min_x),
+                            tb.min_y.max(tile_rect.min_y),
+                            tb.max_x.min(tile_rect.max_x),
+                            tb.max_y.min(tile_rect.max_y),
+                        )
+                    }
+                    None => tile_rect,
+                });
+                plane_intents.push(ti);
+            }
+
+            // Tile tracks
+            for trk in state.tracks.iter() {
+                let mut tt = trk.clone();
+                tt.a = tt.a.add(delta);
+                tt.b = tt.b.add(delta);
+                tt.net = format!("{}{}", prefix, trk.net);
+                tracks.push(tt);
+            }
+
+            // Tile vias
+            for v in state.vias.iter() {
+                let mut tv = v.clone();
+                tv.pos = tv.pos.add(delta);
+                tv.net = format!("{}{}", prefix, v.net);
+                vias.push(tv);
+            }
+
+            // Tile teardrops
+            for td in state.teardrops.iter() {
+                teardrops.push(Teardrop {
+                    layer: td.layer,
+                    net: format!("{}{}", prefix, td.net),
+                    poly: [
+                        td.poly[0].add(delta),
+                        td.poly[1].add(delta),
+                        td.poly[2].add(delta),
+                        td.poly[3].add(delta),
+                        td.poly[4].add(delta),
+                    ],
+                });
+            }
+
+            // Tile materialized pours
+            for pour in state.pours.iter() {
+                let shapes = pour
+                    .shapes
+                    .iter()
+                    .map(|sh| PourShape {
+                        outer: sh.outer.iter().map(|p| p.add(delta)).collect(),
+                        holes: sh
+                            .holes
+                            .iter()
+                            .map(|h| h.iter().map(|p| p.add(delta)).collect())
+                            .collect(),
+                    })
+                    .collect();
+                let spokes = pour
+                    .spokes
+                    .iter()
+                    .map(|sp| ThermalSpoke {
+                        layer: sp.layer,
+                        a: sp.a.add(delta),
+                        b: sp.b.add(delta),
+                        width_nm: sp.width_nm,
+                        net: format!("{}{}", prefix, sp.net),
+                    })
+                    .collect();
+                pours.push(CopperPour {
+                    net: format!("{}{}", prefix, pour.net),
+                    layer: pour.layer,
+                    clearance_nm: pour.clearance_nm,
+                    shapes,
+                    spokes,
+                });
+            }
+
+            // Tile keepouts
+            for ko in state.keepouts.iter() {
+                let shape = match ko.shape {
+                    KeepoutShape::Rect(r) => KeepoutShape::Rect(RectNm::new(
+                        r.min_x + delta.x,
+                        r.min_y + delta.y,
+                        r.max_x + delta.x,
+                        r.max_y + delta.y,
+                    )),
+                    KeepoutShape::Circle { center, radius_nm } => KeepoutShape::Circle {
+                        center: center.add(delta),
+                        radius_nm,
+                    },
+                };
+                keepouts.push(Keepout {
+                    label: format!("{}{}", prefix, ko.label),
+                    shape,
+                    layers: ko.layers,
+                    block_copper: ko.block_copper,
+                    block_vias: ko.block_vias,
+                    block_components: ko.block_components,
+                });
+            }
+
+            // Tile silkscreen labels (keep printed refdes text concise, bind auto_refdes to tiled refdes)
+            for lbl in &src_labels {
+                labels.push(SilkLabel {
+                    text: lbl.text.clone(),
+                    pos: lbl.pos.add(delta),
+                    layer: lbl.layer,
+                    size_nm: lbl.size_nm,
+                    stroke_nm: lbl.stroke_nm,
+                    rot_mdeg: lbl.rot_mdeg,
+                    auto_refdes: lbl.auto_refdes.as_ref().map(|r| format!("{}{}", prefix, r)),
+                });
+            }
+        }
+    }
+
+    // Add breakaway tooling rail features (4× corner 3.0 mm tooling holes + 3× asymmetric fiducials)
+    if rail >= 3_600_000 {
+        let half_r = rail / 2;
+        let hole_pts = [
+            Pt::new(half_r, half_r),
+            Pt::new(panel_w - half_r, half_r),
+            Pt::new(half_r, panel_h - half_r),
+            Pt::new(panel_w - half_r, panel_h - half_r),
+        ];
+        for (idx, pos) in hole_pts.into_iter().enumerate() {
+            let rname = format!("PANEL_TH{}", idx + 1);
+            comps.insert(
+                rname.clone(),
+                make_npth_mech(&rname, "ToolingHole_3.0mm", pos, vec![(Pt::new(0, 0), TOOLING_HOLE_DIA_NM)]),
+            );
+        }
+
+        // 3 asymmetric panel fiducials placed safely along bottom & top rails, clear of corner holes
+        let fid_offset = (rail + 4 * NM_PER_MM).min(panel_w / 3).max(rail + 1_500_000);
+        let fid_pts = [
+            Pt::new(fid_offset, half_r),
+            Pt::new(panel_w - fid_offset, half_r),
+            Pt::new(fid_offset, panel_h - half_r),
+        ];
+        for (idx, pos) in fid_pts.into_iter().enumerate() {
+            let rname = format!("PANEL_FID{}", idx + 1);
+            comps.insert(rname.clone(), make_panel_fiducial(&rname, pos));
+        }
+    }
+
+    // Panel separation geometry: V-Score cut lines vs Mouse-Bite routed slots + NPTH perforation clusters
+    let mut vscore_lines: Vec<(Pt, Pt)> = Vec::new();
+    match cfg.style {
+        PanelStyle::VScore => {
+            let mut xs: BTreeSet<i64> = BTreeSet::new();
+            let mut ys: BTreeSet<i64> = BTreeSet::new();
+            for c in 0..cfg.cols {
+                let x0 = tile_ox(c);
+                let x1 = x0 + bw;
+                if x0 > 0 && x0 < panel_w {
+                    xs.insert(x0);
+                }
+                if x1 > 0 && x1 < panel_w {
+                    xs.insert(x1);
+                }
+            }
+            for r in 0..cfg.rows {
+                let y0 = tile_oy(r);
+                let y1 = y0 + bh;
+                if y0 > 0 && y0 < panel_h {
+                    ys.insert(y0);
+                }
+                if y1 > 0 && y1 < panel_h {
+                    ys.insert(y1);
+                }
+            }
+            for x in xs {
+                vscore_lines.push((Pt::new(x, 0), Pt::new(x, panel_h)));
+            }
+            for y in ys {
+                vscore_lines.push((Pt::new(0, y), Pt::new(panel_w, y)));
+            }
+        }
+        PanelStyle::MouseBite => {
+            // Compute centered breakaway tab X-span per column
+            let tab_w = if bw >= 6 * NM_PER_MM {
+                (bw / 4).clamp(3 * NM_PER_MM, 5 * NM_PER_MM)
+            } else {
+                (bw / 2).max(2 * NM_PER_MM).min(bw)
+            };
+            let tab_spans: Vec<(i64, i64)> = (0..cfg.cols)
+                .map(|c| {
+                    let bx0 = tile_ox(c);
+                    let tx0 = bx0 + (bw - tab_w) / 2;
+                    (tx0, tx0 + tab_w)
+                })
+                .collect();
+
+            if rail > 0 {
+                // Build `cols + 1` disjoint, strictly interior simple comb cutout polygons
+                let hy0 = |rg: usize| -> i64 { rail + (rg as i64) * (bh + gap) };
+                for cg in 0..=cfg.cols {
+                    let vx0 = rail + (cg as i64) * (bw + gap);
+                    let vx1 = vx0 + gap;
+                    let has_right = cg < cfg.cols && tab_spans[cg].0 > vx1;
+                    let has_left = cg > 0 && tab_spans[cg - 1].1 < vx0;
+
+                    let mut poly: Vec<Pt> = Vec::new();
+                    // Right boundary (bottom -> top)
+                    if has_right {
+                        let tx0 = tab_spans[cg].0;
+                        for rg in 0..=cfg.rows {
+                            let y0 = hy0(rg);
+                            let y1 = y0 + gap;
+                            poly.push(Pt::new(tx0, y0));
+                            poly.push(Pt::new(tx0, y1));
+                            if rg < cfg.rows {
+                                poly.push(Pt::new(vx1, y1));
+                                poly.push(Pt::new(vx1, hy0(rg + 1)));
+                            }
+                        }
+                    } else {
+                        poly.push(Pt::new(vx1, hy0(0)));
+                        poly.push(Pt::new(vx1, hy0(cfg.rows) + gap));
+                    }
+
+                    // Left boundary (top -> bottom)
+                    if has_left {
+                        let tx1 = tab_spans[cg - 1].1;
+                        for rg in (0..=cfg.rows).rev() {
+                            let y0 = hy0(rg);
+                            let y1 = y0 + gap;
+                            poly.push(Pt::new(tx1, y1));
+                            poly.push(Pt::new(tx1, y0));
+                            if rg > 0 {
+                                poly.push(Pt::new(vx0, y0));
+                                poly.push(Pt::new(vx0, hy0(rg - 1) + gap));
+                            }
+                        }
+                    } else {
+                        poly.push(Pt::new(vx0, hy0(cfg.rows) + gap));
+                        poly.push(Pt::new(vx0, hy0(0)));
+                    }
+
+                    cutouts.push(poly);
+                }
+
+                // Place 0.5 mm NPTH mouse-bite hole clusters along top & bottom edges of every board tab
+                for r in 0..cfg.rows {
+                    let by0 = tile_oy(r);
+                    let by1 = by0 + bh;
+                    for (c, &(tx0, tx1)) in tab_spans.iter().enumerate() {
+                        let cx = (tx0 + tx1) / 2;
+                        let holes = mousebite_local_holes(tx1 - tx0);
+                        let bot_name = format!("PANEL_MB_C{}R{}_S", c + 1, r + 1);
+                        comps.insert(
+                            bot_name.clone(),
+                            make_npth_mech(&bot_name, "MouseBite_0.5mm", Pt::new(cx, by0), holes.clone()),
+                        );
+                        let top_name = format!("PANEL_MB_C{}R{}_N", c + 1, r + 1);
+                        comps.insert(
+                            top_name.clone(),
+                            make_npth_mech(&top_name, "MouseBite_0.5mm", Pt::new(cx, by1), holes),
+                        );
+                    }
+                }
+            } else {
+                // Rail-less MouseBite: interior routed slots inset safely from outer panel perimeter
+                let inset = NM_PER_MM.min(bw / 4).min(bh / 4);
+                for c in 1..cfg.cols {
+                    let x0 = tile_ox(c) - gap;
+                    let x1 = tile_ox(c);
+                    cutouts.push(vec![
+                        Pt::new(x0, inset),
+                        Pt::new(x1, inset),
+                        Pt::new(x1, panel_h - inset),
+                        Pt::new(x0, panel_h - inset),
+                    ]);
+                }
+                for r in 1..cfg.rows {
+                    let y0 = tile_oy(r) - gap;
+                    let y1 = tile_oy(r);
+                    for (c, &(tx0, tx1)) in tab_spans.iter().enumerate() {
+                        let cx = (tx0 + tx1) / 2;
+                        let holes = mousebite_local_holes(tx1 - tx0);
+                        let s_name = format!("PANEL_MB_C{}R{}_S", c + 1, r + 1);
+                        comps.insert(
+                            s_name.clone(),
+                            make_npth_mech(&s_name, "MouseBite_0.5mm", Pt::new(cx, y1), holes.clone()),
+                        );
+                        let n_name = format!("PANEL_MB_C{}R{}_N", c + 1, r);
+                        comps.insert(
+                            n_name.clone(),
+                            make_npth_mech(&n_name, "MouseBite_0.5mm", Pt::new(cx, y0), holes),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    out.outline = Some(Arc::new(BoardOutline {
+        width_nm: panel_w,
+        height_nm: panel_h,
+        corner_radius_nm: 0,
+        outer: rect_with_corner_radius_poly(panel_w, panel_h, 0),
+        cutouts,
+        thickness_nm: outline.thickness_nm,
+        copper_oz: outline.copper_oz,
+        layer_count: outline.layer_count,
+        stackup: outline.stackup,
+        vscore_lines,
+    }));
+    out.components = Arc::new(comps);
+    out.nets = Arc::new(nets);
+    out.plane_intents = Arc::new(plane_intents);
+    out.tracks = Arc::new(tracks);
+    out.vias = Arc::new(vias);
+    out.teardrops = Arc::new(teardrops);
+    out.pours = Arc::new(pours);
+    out.pours_dirty = false;
+    out.keepouts = Arc::new(keepouts);
+    out.labels = Arc::new(labels);
+    Ok(out)
+}
+
+fn mousebite_local_holes(tab_w: i64) -> Vec<(Pt, i64)> {
+    let usable = (tab_w - 600_000).max(0);
+    let n = ((usable / MOUSEBITE_PITCH_NM) + 1).clamp(3, 7) as usize;
+    let span = ((n - 1) as i64) * MOUSEBITE_PITCH_NM;
+    let start_x = -span / 2;
+    (0..n)
+        .map(|i| (Pt::new(start_x + (i as i64) * MOUSEBITE_PITCH_NM, 0), MOUSEBITE_DRILL_NM))
+        .collect()
+}
+
+fn make_npth_mech(refdes: &str, fp: &str, pos: Pt, holes: Vec<(Pt, i64)>) -> Component {
+    let mut min_x = 0i64;
+    let mut max_x = 0i64;
+    let mut max_r = 0i64;
+    let pads: Vec<Pad> = holes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (lp, dia))| {
+            let r = dia / 2;
+            min_x = min_x.min(lp.x - r);
+            max_x = max_x.max(lp.x + r);
+            max_r = max_r.max(r);
+            Pad {
+                id: format!("H{}", idx + 1),
+                pos: lp,
+                size: (0, 0),
+                rot_mdeg: 0,
+                shape: PadShape::Circle,
+                hole_type: HoleType::Npth,
+                drill_nm: dia,
+                slot_nm: None,
+                mask_expansion_nm: None,
+                paste_apertures: Vec::new(),
+                pin_type: PinType::Nc,
+                thermal_relief: false,
+                fine_pitch: false,
+            }
+        })
+        .collect();
+    let rect = RectNm::new(min_x, -max_r, max_x, max_r);
+    Component {
+        refdes: refdes.to_string(),
+        footprint_name: fp.to_string(),
+        value: String::new(),
+        lcsc: None,
+        mpn: None,
+        mount_type: MountType::Mech,
+        dnp: true,
+        side: Layer::Top,
+        pos,
+        rot_mdeg: 0,
+        locked: true,
+        allow_edge_overhang: true,
+        edge_datum_local: Pt::new(0, 0),
+        cpl_rot_offset_mdeg: 0,
+        cpl_xy_offset_nm: Pt::new(0, 0),
+        courtyard: rect,
+        body: rect,
+        pads,
+        pin_aliases: BTreeMap::new(),
+        nc_pads: BTreeSet::new(),
+        silk: Vec::new(),
+        thermal_vias: Vec::new(),
+    }
+}
+
+fn make_panel_fiducial(refdes: &str, pos: Pt) -> Component {
+    let pad = Pad {
+        id: "1".to_string(),
+        pos: Pt::new(0, 0),
+        size: (FIDUCIAL_CU_DIA_NM, FIDUCIAL_CU_DIA_NM),
+        rot_mdeg: 0,
+        shape: PadShape::Circle,
+        hole_type: HoleType::None,
+        drill_nm: 0,
+        slot_nm: None,
+        mask_expansion_nm: Some(FIDUCIAL_MASK_EXP_NM),
+        paste_apertures: Vec::new(),
+        pin_type: PinType::Nc,
+        thermal_relief: false,
+        fine_pitch: false,
+    };
+    let r = RectNm::from_center_size(Pt::new(0, 0), 2 * NM_PER_MM, 2 * NM_PER_MM);
+    Component {
+        refdes: refdes.to_string(),
+        footprint_name: "Fiducial_1mm".to_string(),
+        value: String::new(),
+        lcsc: None,
+        mpn: None,
+        mount_type: MountType::Mech,
+        dnp: true,
+        side: Layer::Top,
+        pos,
+        rot_mdeg: 0,
+        locked: true,
+        allow_edge_overhang: false,
+        edge_datum_local: Pt::new(0, 0),
+        cpl_rot_offset_mdeg: 0,
+        cpl_xy_offset_nm: Pt::new(0, 0),
+        courtyard: r,
+        body: RectNm::from_center_size(Pt::new(0, 0), FIDUCIAL_CU_DIA_NM, FIDUCIAL_CU_DIA_NM),
+        pads: vec![pad],
+        pin_aliases: BTreeMap::new(),
+        nc_pads: BTreeSet::new(),
+        silk: Vec::new(),
+        thermal_vias: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{CopperOrigin, NetClass};
+    use crate::geom_exact::{polygon_area_2x, polygon_is_self_intersecting};
+
+    fn sample_single_board() -> BoardState {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            20 * NM_PER_MM,
+            15 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let pad1 = Pad {
+            id: "1".into(),
+            pos: Pt::new(-750_000, 0),
+            size: (800_000, 900_000),
+            rot_mdeg: 0,
+            shape: PadShape::Rect,
+            hole_type: HoleType::None,
+            drill_nm: 0,
+            slot_nm: None,
+            mask_expansion_nm: None,
+            paste_apertures: vec![RectNm::from_center_size(Pt::new(0, 0), 800_000, 900_000)],
+            pin_type: PinType::Passive,
+            thermal_relief: true,
+            fine_pitch: false,
+        };
+        let r1 = Component {
+            refdes: "R1".into(),
+            footprint_name: "0603".into(),
+            value: "10k".into(),
+            lcsc: Some("C25804".into()),
+            mpn: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(10 * NM_PER_MM, 7_500_000),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            courtyard: RectNm::from_center_size(Pt::new(0, 0), 3 * NM_PER_MM, 2 * NM_PER_MM),
+            body: RectNm::from_center_size(Pt::new(0, 0), 1_600_000, 800_000),
+            pads: vec![pad1],
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: Vec::new(),
+            thermal_vias: Vec::new(),
+        };
+        Arc::make_mut(&mut st.components).insert("R1".into(), r1);
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("R1", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(5 * NM_PER_MM, 7_500_000),
+            b: Pt::new(15 * NM_PER_MM, 7_500_000),
+            width_nm: 250_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        st
+    }
+
+    #[test]
+    fn test_expand_panel_none_is_identity() {
+        let st = sample_single_board();
+        let exp = expand_panel(&st).unwrap();
+        assert_eq!(exp.components.len(), 1);
+        assert_eq!(exp.outline.as_ref().unwrap().width_nm, 20 * NM_PER_MM);
+    }
+
+    #[test]
+    fn test_expand_panel_vscore_2x2() {
+        let mut st = sample_single_board();
+        st.panel = Some(PanelConfig {
+            cols: 2,
+            rows: 2,
+            rail_nm: 5 * NM_PER_MM,
+            gap_nm: 0,
+            style: PanelStyle::VScore,
+        });
+        let exp = expand_panel(&st).unwrap();
+        assert!(exp.panel.is_none(), "expanded panel must clear panel config");
+        let ol = exp.outline.as_ref().unwrap();
+        // 2*5 + 2*20 = 50 mm; 2*5 + 2*15 = 40 mm
+        assert_eq!(ol.width_nm, 50 * NM_PER_MM);
+        assert_eq!(ol.height_nm, 40 * NM_PER_MM);
+        // 3 vertical V-score lines (5, 25, 45) + 3 horizontal (5, 20, 35) = 6
+        assert_eq!(ol.vscore_lines.len(), 6);
+        assert!(ol.cutouts.is_empty());
+        // 4 tiled R1 + 4 tooling holes + 3 fiducials = 11
+        assert_eq!(exp.components.len(), 11);
+        assert_eq!(exp.tracks.len(), 4);
+        assert!(exp.components.contains_key("P1x1_R1"));
+        assert!(exp.components.contains_key("P2x2_R1"));
+        assert!(exp.components.contains_key("PANEL_TH4"));
+        assert!(exp.components.contains_key("PANEL_FID3"));
+    }
+
+    #[test]
+    fn test_expand_panel_mousebite_2x2_simple_cutouts_and_holes() {
+        let mut st = sample_single_board();
+        st.panel = Some(PanelConfig {
+            cols: 2,
+            rows: 2,
+            rail_nm: 5 * NM_PER_MM,
+            gap_nm: 2 * NM_PER_MM,
+            style: PanelStyle::MouseBite,
+        });
+        let exp = expand_panel(&st).unwrap();
+        let ol = exp.outline.as_ref().unwrap();
+        // 2*5 + 3*2 + 2*20 = 56 mm; 2*5 + 3*2 + 2*15 = 46 mm
+        assert_eq!(ol.width_nm, 56 * NM_PER_MM);
+        assert_eq!(ol.height_nm, 46 * NM_PER_MM);
+        assert!(ol.vscore_lines.is_empty());
+        // cols + 1 = 3 simple non-self-intersecting CCW comb cutouts strictly inside outer box
+        assert_eq!(ol.cutouts.len(), 3);
+        for (ci, cut) in ol.cutouts.iter().enumerate() {
+            assert!(
+                !polygon_is_self_intersecting(cut),
+                "mousebite cutout {} self-intersects!",
+                ci
+            );
+            assert!(polygon_area_2x(cut) > 0, "mousebite cutout {} must be CCW", ci);
+            for p in cut {
+                assert!(
+                    p.x >= 5 * NM_PER_MM && p.x <= ol.width_nm - 5 * NM_PER_MM,
+                    "cutout point outside rail X: {:?}",
+                    p
+                );
+                assert!(
+                    p.y >= 5 * NM_PER_MM && p.y <= ol.height_nm - 5 * NM_PER_MM,
+                    "cutout point outside rail Y: {:?}",
+                    p
+                );
+            }
+        }
+        // Verify 0.5 mm NPTH mouse-bite drills exist (>= 8 clusters * 5 holes = 40 holes)
+        let mb_holes: usize = exp
+            .components
+            .values()
+            .filter(|c| c.footprint_name == "MouseBite_0.5mm")
+            .map(|c| {
+                c.pads
+                    .iter()
+                    .filter(|p| p.hole_type == HoleType::Npth && p.drill_nm == 500_000)
+                    .count()
+            })
+            .sum();
+        assert!(mb_holes >= 24, "expected >= 24 mousebite 0.5mm NPTH drills, got {}", mb_holes);
+        // Verify 4x 3.0 mm tooling holes
+        let th_holes: usize = exp
+            .components
+            .values()
+            .filter(|c| c.footprint_name == "ToolingHole_3.0mm")
+            .count();
+        assert_eq!(th_holes, 4);
+    }
+}

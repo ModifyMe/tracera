@@ -326,6 +326,7 @@ pub fn parse_kicad_pcb_with_notes(
         copper_oz: 1,
         layer_count,
         stackup,
+        vscore_lines: Vec::new(),
     };
 
     // 3. Parse footprints, tracks, arcs, vias, zones, keepouts, and board labels
@@ -1542,6 +1543,7 @@ fn parse_pcb_zone(
             clearance_nm,
             thermal,
             spoke_width_nm: spoke_w,
+            bounds: None,
         });
     }
 

@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use tracera_core::{fmt_nm_mm, local_to_board, norm_mdeg, BoardState, CoreError, Layer, MountType};
+use tracera_core::{
+    expand_panel, fmt_nm_mm, local_to_board, norm_mdeg, BoardState, CoreError, Layer, MountType,
+};
 
 fn csv_escape(s: &str) -> String {
     let needs_quote = s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r');
@@ -36,9 +38,16 @@ fn natural_ref_key(s: &str) -> (String, u64, String) {
 
 /// Export JLCPCB-compatible grouped BOM CSV (excludes Mech & DNP parts).
 pub fn export_bom_csv(state: &BoardState) -> Result<String, CoreError> {
+    let expanded;
+    let st = if state.panel.is_some() {
+        expanded = expand_panel(state)?;
+        &expanded
+    } else {
+        state
+    };
     // Group by (Comment, Footprint, LCSC Part #)
     let mut groups: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
-    for comp in state.components.values() {
+    for comp in st.components.values() {
         if comp.dnp || comp.mount_type == MountType::Mech {
             continue;
         }
@@ -74,7 +83,14 @@ pub fn export_bom_csv(state: &BoardState) -> Result<String, CoreError> {
 
 /// Export JLCPCB-compatible Pick-and-Place CPL CSV (populated SMD parts only, Edge.Cuts (0,0) origin).
 pub fn export_cpl_csv(state: &BoardState) -> Result<String, CoreError> {
-    let mut rows: Vec<&tracera_core::Component> = state
+    let expanded;
+    let st = if state.panel.is_some() {
+        expanded = expand_panel(state)?;
+        &expanded
+    } else {
+        state
+    };
+    let mut rows: Vec<&tracera_core::Component> = st
         .components
         .values()
         .filter(|c| !c.dnp && c.mount_type == MountType::Smd)

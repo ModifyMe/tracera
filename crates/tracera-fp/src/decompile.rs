@@ -104,6 +104,8 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
         for ko in state.keepouts.iter() {
             let layers_s = match ko.layers {
                 KeepoutLayers::Top => "top",
+                KeepoutLayers::In1 => "in1",
+                KeepoutLayers::In2 => "in2",
                 KeepoutLayers::Bottom => "bottom",
                 KeepoutLayers::Both => "both",
             };

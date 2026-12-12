@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use tracera_core::{
-    fmt_nm_mm, norm_mdeg, rotate_pt, BoardState, CoreError, HoleType, KeepoutLayers, KeepoutShape,
-    Layer, MountType, PadShape, Pt, SilkLabel, SilkPrimitive, TeardropConfig, NM_PER_MM,
+    expand_panel, fmt_nm_mm, norm_mdeg, rotate_pt, BoardState, CoreError, HoleType, KeepoutLayers,
+    KeepoutShape, Layer, MountType, PadShape, Pt, RectNm, SilkLabel, SilkPrimitive,
+    TeardropConfig, NM_PER_MM,
 };
 
 const SHEET_OFFSET_NM: i64 = 100 * NM_PER_MM; // 100.0 mm
@@ -115,7 +116,64 @@ fn fmt_deg_kicad(mdeg: i32) -> String {
     }
 }
 
+/// Pure-integer Sutherland-Hodgman polygon clip against an axis-aligned rectangle (for bounded split pours).
+fn clip_poly_to_rect(poly: &[Pt], r: RectNm) -> Vec<Pt> {
+    fn clip_edge<F, I>(pts: &[Pt], inside: F, intersect: I) -> Vec<Pt>
+    where
+        F: Fn(Pt) -> bool,
+        I: Fn(Pt, Pt) -> Pt,
+    {
+        if pts.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(pts.len() + 2);
+        let mut prev = *pts.last().unwrap();
+        let mut prev_in = inside(prev);
+        for &curr in pts {
+            let curr_in = inside(curr);
+            if curr_in {
+                if !prev_in {
+                    out.push(intersect(prev, curr));
+                }
+                out.push(curr);
+            } else if prev_in {
+                out.push(intersect(prev, curr));
+            }
+            prev = curr;
+            prev_in = curr_in;
+        }
+        out
+    }
+    let lerp_x = |a: Pt, b: Pt, x: i64| -> Pt {
+        let dx = (b.x - a.x) as i128;
+        if dx == 0 {
+            return Pt::new(x, a.y);
+        }
+        let y = a.y as i128 + ((b.y - a.y) as i128) * ((x - a.x) as i128) / dx;
+        Pt::new(x, y as i64)
+    };
+    let lerp_y = |a: Pt, b: Pt, y: i64| -> Pt {
+        let dy = (b.y - a.y) as i128;
+        if dy == 0 {
+            return Pt::new(a.x, y);
+        }
+        let x = a.x as i128 + ((b.x - a.x) as i128) * ((y - a.y) as i128) / dy;
+        Pt::new(x as i64, y)
+    };
+    let p = clip_edge(poly, |p| p.x >= r.min_x, |a, b| lerp_x(a, b, r.min_x));
+    let p = clip_edge(&p, |p| p.x <= r.max_x, |a, b| lerp_x(a, b, r.max_x));
+    let p = clip_edge(&p, |p| p.y >= r.min_y, |a, b| lerp_y(a, b, r.min_y));
+    clip_edge(&p, |p| p.y <= r.max_y, |a, b| lerp_y(a, b, r.max_y))
+}
+
 pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
+    let expanded;
+    let state = if state.panel.is_some() {
+        expanded = expand_panel(state)?;
+        &expanded
+    } else {
+        state
+    };
     let outline = state
         .outline
         .as_ref()
@@ -181,6 +239,9 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     let _ = writeln!(out, "    (39 \"F.SilkS\" user)");
     let _ = writeln!(out, "    (40 \"B.Mask\" user)");
     let _ = writeln!(out, "    (41 \"F.Mask\" user)");
+    if !outline.vscore_lines.is_empty() {
+        let _ = writeln!(out, "    (42 \"User.Drawings\" user)");
+    }
     let _ = writeln!(out, "    (44 \"Edge.Cuts\" user)");
     let _ = writeln!(out, "    (46 \"B.CrtYd\" user)");
     let _ = writeln!(out, "    (47 \"F.CrtYd\" user)");
@@ -255,6 +316,15 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     emit_edge_poly(&outline.outer, "outer");
     for (ci, cut) in outline.cutouts.iter().enumerate() {
         emit_edge_poly(cut, &format!("cut{}", ci));
+    }
+    for (vi, &(a, b)) in outline.vscore_lines.iter().enumerate() {
+        let (x1, y1) = to_k(a);
+        let (x2, y2) = to_k(b);
+        let _ = writeln!(
+            out,
+            "  (gr_line (start {} {}) (end {} {}) (stroke (width 0.15) (type dash)) (layer \"User.Drawings\") (uuid \"{}\"))",
+            x1, y1, x2, y2, det_uuid(&format!("vscore:{}", vi))
+        );
     }
 
     // Footprints (Y-flipped local coords, board-absolute pad rotations, pre-mirrored B.Cu)
@@ -574,6 +644,13 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         } else {
             format!(" (connect_pads yes (clearance {}))", clr_s)
         };
+        let zone_poly: Vec<Pt> = match intent.bounds {
+            Some(b) => clip_poly_to_rect(&outline.outer, b),
+            None => outline.outer.clone(),
+        };
+        if zone_poly.len() < 3 {
+            continue;
+        }
         let _ = writeln!(
             out,
             "  (zone (net {}) (net_name \"{}\") (layer \"{}\") (uuid \"{}\") (hatch edge 0.5){} (min_thickness {}) (fill (thermal_gap {}) (thermal_bridge_width {}) (island_removal_mode 0))",
@@ -587,7 +664,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             fmt_nm_mm(intent.spoke_width_nm, 3)
         );
         let _ = write!(out, "    (polygon (pts");
-        for &p in &outline.outer {
+        for &p in &zone_poly {
             let (kx, ky) = to_k(p);
             let _ = write!(out, " (xy {} {})", kx, ky);
         }
@@ -695,6 +772,17 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
 /// Matching `.kicad_pro` (KiCad 8.0 `net_settings` schema v3) syncing Tracera's exact
 /// `DesignRules` clearances and custom net classes for `kicad-cli pcb drc`.
 pub fn export_kicad_pro(state: &BoardState) -> String {
+    let expanded;
+    let state = if state.panel.is_some() {
+        if let Ok(exp) = expand_panel(state) {
+            expanded = exp;
+            &expanded
+        } else {
+            state
+        }
+    } else {
+        state
+    };
     let r = &state.rules;
 
     let mut classes_json = String::new();

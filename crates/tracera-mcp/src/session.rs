@@ -16,7 +16,7 @@ use tracera_core::{
 #[cfg(feature = "native")]
 use tracera_export::{
     export_bom_csv, export_cpl_csv, export_excellon_npth, export_excellon_pth, export_gerber_set,
-    export_gerber_zip, export_kicad_pcb, export_kicad_pro,
+    export_gerber_zip, export_gltf, export_kicad_pcb, export_kicad_pro, export_step,
 };
 use tracera_lang::{eval_script, EvalOutcome};
 #[cfg(feature = "native")]
@@ -509,6 +509,9 @@ impl Session {
                 ext.as_str(),
                 "png"
                     | "svg"
+                    | "gltf"
+                    | "step"
+                    | "stp"
                     | "kicad_pcb"
                     | "kicad_pro"
                     | "zip"
@@ -567,6 +570,14 @@ impl Session {
                 "svg" => {
                     let svg = render_svg(state, Some(report))?;
                     write_atomic(&safe, svg.as_bytes())?;
+                }
+                "gltf" => {
+                    let gltf = export_gltf(state)?;
+                    write_atomic(&safe, gltf.as_bytes())?;
+                }
+                "step" | "stp" => {
+                    let step = export_step(state)?;
+                    write_atomic(&safe, step.as_bytes())?;
                 }
                 "kicad_pcb" => {
                     let pcb = export_kicad_pcb(state)?;
@@ -1129,7 +1140,8 @@ Part ops: | value(s) | lcsc(s) | mpn(s) | dnp() | lock() | side("top"|"bottom") 
 Nets: net("3V3", [J1["3V3"], U1.VDD, C1.1]) | class(width=0.35, current=1.0, voltage=24) | power_source()
   net_add(n, [...]), net_remove(n, [...]), diff_pair(p, n, max_skew=2.0)
 Pours & Routing (declare pour BEFORE autoroute!; layers: top|in1|in2|bottom):
-  pour("GND", layer="bottom", clearance=0.25, thermal=true), unpour("GND", layer="bottom")
+  pour("GND", layer="bottom", clearance=0.25, thermal=true, rect=(x1,y1,x2,y2)?), unpour("GND", layer="bottom")
+  panelize(cols=2, rows=2, rail=5.0, gap=2.0, style="vscore"|"mousebite")
   legalize(), autoroute(ripup=25, via_cost=8, grid=0.125), stitch_vias("GND", pitch=5.0)
   route(net, layer="top", width=0.35, tag="t1", pts=[U1.VDD, via(x,y,to="in2"), C1.1], lock=true)
   unroute(net?), remove(R1), keepout(w, h, at=(x,y)), label(text, at=(x,y), size=1.0)

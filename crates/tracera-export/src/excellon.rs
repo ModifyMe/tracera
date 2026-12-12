@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use tracera_core::{fmt_nm_mm, BoardState, HoleType, Pt};
+use tracera_core::{expand_panel, fmt_nm_mm, BoardState, HoleType, Pt};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum DrillHit {
@@ -70,13 +70,24 @@ fn export_drl(hits_by_dia: BTreeMap<i64, Vec<DrillHit>>, plated: bool) -> String
 }
 
 pub fn export_excellon_pth(state: &BoardState) -> String {
+    let expanded;
+    let st = if state.panel.is_some() {
+        if let Ok(exp) = expand_panel(state) {
+            expanded = exp;
+            &expanded
+        } else {
+            state
+        }
+    } else {
+        state
+    };
     let mut map: BTreeMap<i64, Vec<DrillHit>> = BTreeMap::new();
     // Vias (including component-owned thermal vias!)
-    for v in state.all_vias() {
+    for v in st.all_vias() {
         map.entry(v.drill_nm).or_default().push(DrillHit::Round(v.pos));
     }
     // Plated THT pads & plated slots (via canonical Component::pad_slot_capsule!)
-    for comp in state.components.values() {
+    for comp in st.components.values() {
         for pad in &comp.pads {
             if pad.hole_type != HoleType::Pth {
                 continue;
@@ -95,7 +106,18 @@ pub fn export_excellon_pth(state: &BoardState) -> String {
 }
 
 pub fn has_npth_drills(state: &BoardState) -> bool {
-    for comp in state.components.values() {
+    let expanded;
+    let st = if state.panel.is_some() {
+        if let Ok(exp) = expand_panel(state) {
+            expanded = exp;
+            &expanded
+        } else {
+            state
+        }
+    } else {
+        state
+    };
+    for comp in st.components.values() {
         for pad in &comp.pads {
             if pad.hole_type == HoleType::Npth && comp.pad_slot_capsule(pad).is_some() {
                 return true;
@@ -106,8 +128,19 @@ pub fn has_npth_drills(state: &BoardState) -> bool {
 }
 
 pub fn export_excellon_npth(state: &BoardState) -> String {
+    let expanded;
+    let st = if state.panel.is_some() {
+        if let Ok(exp) = expand_panel(state) {
+            expanded = exp;
+            &expanded
+        } else {
+            state
+        }
+    } else {
+        state
+    };
     let mut map: BTreeMap<i64, Vec<DrillHit>> = BTreeMap::new();
-    for comp in state.components.values() {
+    for comp in st.components.values() {
         for pad in &comp.pads {
             if pad.hole_type != HoleType::Npth {
                 continue;

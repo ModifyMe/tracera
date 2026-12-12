@@ -2921,7 +2921,7 @@ mod tests {
         assert_eq!(len, 10 * NM_PER_MM);
 
         // And also verify DiffPair + PlaneIntent types compile cleanly
-        let _ = (DiffPair { net_p: "USB_DP".into(), net_n: "USB_DN".into(), max_skew_nm: 500_000 }, PlaneIntent { net: "GND".into(), layer: Layer::Bottom, clearance_nm: 200_000, thermal: true, spoke_width_nm: 250_000 });
+        let _ = (DiffPair { net_p: "USB_DP".into(), net_n: "USB_DN".into(), max_skew_nm: 500_000 }, PlaneIntent { net: "GND".into(), layer: Layer::Bottom, clearance_nm: 200_000, thermal: true, spoke_width_nm: 250_000, bounds: None });
     }
 
     #[test]
@@ -3005,6 +3005,7 @@ mod tests {
             clearance_nm: 200_000,
             thermal: true,
             spoke_width_nm: 250_000,
+            bounds: None,
         });
         // 4-pad fine-pitch SMD IC with 3V3 power pin and NO nearby cap (> 9mm)
         let mut fp_pad = make_smd_pad("1", Pt::new(-1_000_000, 0), 300_000, 600_000);

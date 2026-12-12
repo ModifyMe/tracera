@@ -4,16 +4,23 @@
 //! - Standard Deflate (method 8, level 4) + IEEE CRC32.
 
 use miniz_oxide::deflate::compress_to_vec;
-use tracera_core::{BoardState, CoreError};
+use tracera_core::{expand_panel, BoardState, CoreError};
 
 use crate::excellon::{export_excellon_npth, export_excellon_pth, has_npth_drills};
 use crate::gerber::export_gerber_set;
 
 pub fn export_gerber_zip(state: &BoardState, base_name: &str) -> Result<Vec<u8>, CoreError> {
-    let mut files = export_gerber_set(state, base_name)?;
-    files.push((format!("{}-PTH.drl", base_name), export_excellon_pth(state)));
-    if has_npth_drills(state) {
-        files.push((format!("{}-NPTH.drl", base_name), export_excellon_npth(state)));
+    let expanded;
+    let st = if state.panel.is_some() {
+        expanded = expand_panel(state)?;
+        &expanded
+    } else {
+        state
+    };
+    let mut files = export_gerber_set(st, base_name)?;
+    files.push((format!("{}-PTH.drl", base_name), export_excellon_pth(st)));
+    if has_npth_drills(st) {
+        files.push((format!("{}-NPTH.drl", base_name), export_excellon_npth(st)));
     }
     // Deterministic lexicographical sort!
     files.sort_by(|a, b| a.0.cmp(&b.0));

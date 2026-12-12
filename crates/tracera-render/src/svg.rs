@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use tracera_core::{
-    fmt_nm_mm, local_to_board, norm_mdeg, BoardState, CoreError, HoleType, Layer, MountType,
-    PadShape, Pt, SilkLabel, SilkPrimitive, VerifyReport, NM_PER_MM,
+    expand_panel, fmt_nm_mm, local_to_board, norm_mdeg, BoardState, CoreError, HoleType, Layer,
+    MountType, PadShape, Pt, SilkLabel, SilkPrimitive, VerifyReport, NM_PER_MM,
 };
 
 fn resolve_labels(state: &BoardState) -> Vec<SilkLabel> {
@@ -23,6 +23,13 @@ fn resolve_labels(state: &BoardState) -> Vec<SilkLabel> {
 }
 
 pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<String, CoreError> {
+    let expanded;
+    let (state, report) = if state.panel.is_some() {
+        expanded = expand_panel(state)?;
+        (&expanded, None)
+    } else {
+        (state, report)
+    };
     let outline = state
         .outline
         .as_ref()
@@ -111,6 +118,15 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
             s,
             "<polygon points=\"{}\" fill=\"#0f1218\" stroke=\"#d8e848\" stroke-width=\"1.4\"/>",
             cpts.trim()
+        );
+    }
+    for &(a, b) in &outline.vscore_lines {
+        let (x1, y1) = map(a);
+        let (x2, y2) = map(b);
+        let _ = writeln!(
+            s,
+            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"#facc15\" stroke-width=\"1.2\" stroke-dasharray=\"6,4\"/>",
+            x1, y1, x2, y2
         );
     }
 

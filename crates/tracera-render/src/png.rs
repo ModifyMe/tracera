@@ -6,8 +6,8 @@
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use tracera_core::{
-    local_to_board, BoardState, CoreError, KeepoutShape, Layer, MountType, PadShape, Pt, RectNm,
-    SilkLabel, SilkPrimitive, VerifyReport, MAX_PNG_BOARD_DIM, MIN_PNG_DIM, NM_PER_MM,
+    expand_panel, local_to_board, BoardState, CoreError, KeepoutShape, Layer, MountType, PadShape,
+    Pt, RectNm, SilkLabel, SilkPrimitive, VerifyReport, MAX_PNG_BOARD_DIM, MIN_PNG_DIM, NM_PER_MM,
 };
 
 use crate::font::{glyph_strokes, layout_text_segments};
@@ -94,6 +94,13 @@ pub fn render_png(
     report: Option<&VerifyReport>,
     view: RenderView,
 ) -> Result<Vec<u8>, CoreError> {
+    let expanded;
+    let (state, report) = if state.panel.is_some() {
+        expanded = expand_panel(state)?;
+        (&expanded, None)
+    } else {
+        (state, report)
+    };
     let outline = state
         .outline
         .as_ref()
@@ -386,6 +393,22 @@ fn render_realistic_side(
             col[c] = lerp(bg[c], col[c], b_a);
             col[c] = lerp(col[c], hole_dark[c], dr_a);
             rgb[i * 3 + c] = col[c].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    if !outline.vscore_lines.is_empty() {
+        let mut vs_cov = vec![0u8; n];
+        for &(a, b) in &outline.vscore_lines {
+            draw_capsule_sdf(a, b, 50_000, &tf, &mut vs_cov);
+        }
+        let vs_col = [235.0_f32, 224.0, 90.0];
+        for i in 0..n {
+            let a = (vs_cov[i] as f32) / 255.0;
+            if a > 0.0 {
+                for c in 0..3 {
+                    let cur = rgb[i * 3 + c] as f32;
+                    rgb[i * 3 + c] = lerp(cur, vs_col[c], a * 0.85).round().clamp(0.0, 255.0) as u8;
+                }
+            }
         }
     }
     rgb
@@ -733,6 +756,9 @@ fn render_layers_overlay(
     stroke_poly(&outline.outer);
     for cut in &outline.cutouts {
         stroke_poly(cut);
+    }
+    for &(a, b) in &outline.vscore_lines {
+        draw_capsule_sdf(a, b, 45_000, &tf, &mut outline_cov);
     }
 
     // Component refdes & user labels (readable non-mirrored in layers overlay)

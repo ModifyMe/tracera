@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use tracera_core::{
-    fmt_nm_mm, local_to_board, norm_mdeg, polygon_area_2x, polygon_bbox, rotate_pt, BoardState,
-    Component, CoreError, HoleType, Layer, MountType, Pad, PadShape, PourShape, Pt, SilkLabel,
-    SilkPrimitive,
+    expand_panel, fmt_nm_mm, local_to_board, norm_mdeg, polygon_area_2x, polygon_bbox, rotate_pt,
+    BoardState, Component, CoreError, HoleType, Layer, MountType, Pad, PadShape, PourShape, Pt,
+    SilkLabel, SilkPrimitive,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -352,20 +352,27 @@ pub fn export_gerber_set(state: &BoardState, base_name: &str) -> Result<Vec<(Str
     if state.outline.is_none() {
         return Err(CoreError::new("board(...) required before Gerber export"));
     }
-    let mut files = Vec::with_capacity(if state.layer_count() >= 4 { 11 } else { 9 });
-    for &layer in state.active_layers() {
+    let expanded;
+    let st = if state.panel.is_some() {
+        expanded = expand_panel(state)?;
+        &expanded
+    } else {
+        state
+    };
+    let mut files = Vec::with_capacity(if st.layer_count() >= 4 { 11 } else { 9 });
+    for &layer in st.active_layers() {
         files.push((
             format!("{}.{}", base_name, layer.gerber_ext()),
-            export_copper(state, layer),
+            export_copper(st, layer),
         ));
     }
-    files.push((format!("{}.GTS", base_name), export_mask(state, Layer::Top)));
-    files.push((format!("{}.GBS", base_name), export_mask(state, Layer::Bottom)));
-    files.push((format!("{}.GTP", base_name), export_paste(state, Layer::Top)));
-    files.push((format!("{}.GBP", base_name), export_paste(state, Layer::Bottom)));
-    files.push((format!("{}.GTO", base_name), export_silk(state, Layer::Top)));
-    files.push((format!("{}.GBO", base_name), export_silk(state, Layer::Bottom)));
-    files.push((format!("{}.GKO", base_name), export_outline(state)));
+    files.push((format!("{}.GTS", base_name), export_mask(st, Layer::Top)));
+    files.push((format!("{}.GBS", base_name), export_mask(st, Layer::Bottom)));
+    files.push((format!("{}.GTP", base_name), export_paste(st, Layer::Top)));
+    files.push((format!("{}.GBP", base_name), export_paste(st, Layer::Bottom)));
+    files.push((format!("{}.GTO", base_name), export_silk(st, Layer::Top)));
+    files.push((format!("{}.GBO", base_name), export_silk(st, Layer::Bottom)));
+    files.push((format!("{}.GKO", base_name), export_outline(st)));
     Ok(files)
 }
 
@@ -725,6 +732,13 @@ fn export_outline(state: &BoardState) -> String {
     emit_closed(&outline.outer);
     for cut in &outline.cutouts {
         emit_closed(cut);
+    }
+    if !outline.vscore_lines.is_empty() {
+        let _ = writeln!(out, "G04 V-Score Cut Lines*");
+        for &(a, b) in &outline.vscore_lines {
+            let _ = writeln!(out, "{}D02*", fmt_xy(a));
+            let _ = writeln!(out, "{}D01*", fmt_xy(b));
+        }
     }
     let _ = writeln!(out, "M02*");
     out
