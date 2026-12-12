@@ -14,18 +14,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tracera_core::{
-    dist_sq128, mm_to_nm, norm_mdeg, point_in_polygon, polygon_area_2x, polygon_bbox,
-    rect_with_corner_radius_poly, rotate_pt, BoardOutline, BoardState, Component, CopperOrigin,
-    CopperPour, CoreError, DesignRules, HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer,
-    MountType, Net, NetClass, Pad, PadRef, PadShape, PinType, PlacementConstraint, PlaneIntent,
-    PourShape, Pt, RectNm, SilkLabel, SilkPrimitive, StackupKind, TrackSegment, Via,
+    dist_sq128, fmt_nm_mm, isqrt128, mm_to_nm, norm_mdeg, point_in_polygon, polygon_area_2x,
+    polygon_bbox, rect_with_corner_radius_poly, rotate_pt, BoardOutline, BoardState, Component,
+    CopperOrigin, CopperPour, CoreError, DesignRules, HoleType, Keepout, KeepoutLayers,
+    KeepoutShape, Layer, MountType, Net, NetClass, Pad, PadRef, PadShape, PinType,
+    PlacementConstraint, PlaneIntent, PourShape, Pt, RectNm, SilkLabel, SilkPrimitive, StackupKind,
+    TrackSegment, Via,
 };
 
-use crate::kicad_mod::{find_child, parse_f64, parse_mm, parse_sexpr, SExpr};
+use crate::kicad_mod::{find_child, parse_f64, parse_mm, parse_sexpr, parse_sexprs, SExpr};
 use crate::parametric::{auto_detect_fine_pitch, pad_local_bbox, CRTYD_MARGIN, SILK_W};
 
 /// Parse a KiCad 6/7/8/9 (`.kicad_pcb`) S-expression file into a Tracera `BoardState`.
 pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, CoreError> {
+    parse_kicad_pcb_with_notes(src, rules).map(|(state, _)| state)
+}
+
+/// Parse a KiCad 6/7/8/9 (`.kicad_pcb`) S-expression file into a Tracera `BoardState`,
+/// also returning human-readable diagnostic notes (e.g., blind/micro via warnings).
+pub fn parse_kicad_pcb_with_notes(
+    src: &str,
+    rules: &DesignRules,
+) -> Result<(BoardState, Vec<String>), CoreError> {
     let root = parse_sexpr(src).map_err(|e| {
         CoreError::new(e.msg.replacen("kicad_mod:", "kicad_pcb:", 1))
     })?;
@@ -332,6 +342,7 @@ pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, Cor
     let mut plane_intents: Vec<PlaneIntent> = Vec::new();
     let mut keepouts: Vec<Keepout> = Vec::new();
     let mut labels: Vec<SilkLabel> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     let mut auto_ref_counter = 1usize;
     let mut any_unfilled_zone = false;
 
@@ -438,6 +449,39 @@ pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, Cor
                 let Some((vx, vy)) = parse_xy_child(sub, "at") else {
                     continue;
                 };
+                let pos = to_pt(vx, vy)?;
+                let via_kind = sub
+                    .get(1)
+                    .and_then(|e| e.as_atom())
+                    .filter(|&k| k == "blind" || k == "micro");
+                let via_layers: Vec<&str> = find_child(sub, "layers")
+                    .map(|l| l[1..].iter().filter_map(|e| e.as_atom()).collect())
+                    .unwrap_or_default();
+                let non_through_layers = !via_layers.is_empty()
+                    && via_layers
+                        .iter()
+                        .any(|&l| l != "F.Cu" && l != "B.Cu" && l != "*.Cu");
+                if let Some(kind) = via_kind {
+                    let layer_desc = if via_layers.is_empty() {
+                        "unspecified layers".to_string()
+                    } else {
+                        via_layers.join("-")
+                    };
+                    notes.push(format!(
+                        "kicad_pcb: {} via at ({}, {})mm ({}) imported as through-via (2L engine)",
+                        kind,
+                        fmt_nm_mm(pos.x, 2),
+                        fmt_nm_mm(pos.y, 2),
+                        layer_desc
+                    ));
+                } else if non_through_layers {
+                    notes.push(format!(
+                        "kicad_pcb: non-through via at ({}, {})mm ({}) imported as through-via (2L engine)",
+                        fmt_nm_mm(pos.x, 2),
+                        fmt_nm_mm(pos.y, 2),
+                        via_layers.join("-")
+                    ));
+                }
                 let od = find_child(sub, "size")
                     .and_then(|v| v.get(1))
                     .and_then(|e| parse_mm(e, "via size").ok())
@@ -448,7 +492,7 @@ pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, Cor
                     .unwrap_or(effective_rules.min_via_drill_nm);
                 let net_name = resolve_net_child(sub, &net_id_map);
                 vias.push(Via {
-                    pos: to_pt(vx, vy)?,
+                    pos,
                     drill_nm: drill,
                     outer_dia_nm: od,
                     net: net_name,
@@ -535,7 +579,7 @@ pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, Cor
     state.labels = Arc::new(labels);
     state.pours_dirty = any_unfilled_zone;
 
-    Ok(state)
+    Ok((state, notes))
 }
 
 /// Optional helper: apply design rule limits from a companion KiCad 8 `.kicad_pro` JSON file.
@@ -574,6 +618,293 @@ pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
     if let Some(v) = extract_mm("min_silk_clearance") {
         rules.min_silk_to_mask_nm = v;
     }
+}
+
+/// Strip `#` line comments outside double-quoted strings for KiCad `.kicad_dru` files
+/// (while leaving `;` comments for `parse_sexprs` and preserving `#` inside quoted names).
+fn strip_dru_hash_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_str = false;
+    let mut esc = false;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if c == '#' {
+            for nc in chars.by_ref() {
+                if nc == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parse a KiCad `.kicad_dru` length value with optional unit suffix (`mm`, `mil`, `in`, `um`, `th`).
+/// Accepts either a single token (`"0.2mm"`, `"8mil"`, `"0.01in"`, `"0.2"`) or a pair (`"0.2"`, `"mm"`).
+fn parse_dru_dim_nm(atom: &str, unit_atom: Option<&str>) -> Option<i64> {
+    let s = atom.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num_s, unit_s) = if let Some(u) = unit_atom {
+        (s, u.trim())
+    } else if let Some(v) = s.strip_suffix("mm") {
+        (v.trim(), "mm")
+    } else if let Some(v) = s.strip_suffix("mil") {
+        (v.trim(), "mil")
+    } else if let Some(v) = s.strip_suffix("th") {
+        (v.trim(), "mil")
+    } else if let Some(v) = s.strip_suffix("in") {
+        (v.trim(), "in")
+    } else if let Some(v) = s.strip_suffix("um") {
+        (v.trim(), "um")
+    } else if let Some(v) = s.strip_suffix("µm") {
+        (v.trim(), "um")
+    } else {
+        (s, "mm")
+    };
+    let val: f64 = num_s.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let nm = match unit_s {
+        "mm" | "" => mm_to_nm(val).ok()?,
+        "mil" | "th" => {
+            let n = (val * 25_400.0).round();
+            if n.abs() > 1e12 {
+                return None;
+            }
+            n as i64
+        }
+        "in" => {
+            let n = (val * 25_400_000.0).round();
+            if n.abs() > 1e12 {
+                return None;
+            }
+            n as i64
+        }
+        "um" | "µm" => {
+            let n = (val * 1_000.0).round();
+            if n.abs() > 1e12 {
+                return None;
+            }
+            n as i64
+        }
+        _ => return None,
+    };
+    Some(nm)
+}
+
+/// Apply custom DRC rules from a KiCad `.kicad_dru` S-expression file onto `DesignRules`.
+///
+/// Supports `(version 1)`, unconditional `(rule "name" (constraint <type> (min <val>)) ...)`
+/// with `mm`, `mil`, `in`, and `um` unit suffixes for `clearance`, `track_width`, `via_diameter`,
+/// `via_drill`, `hole_clearance`, `edge_clearance`, `annular_width`, `silk_clearance`,
+/// `solder_mask_bridge` (plus `hole_to_hole`, `solder_mask_expansion`, `text_thickness`, `text_height`).
+/// Returns human-readable notes describing applied rules and any skipped conditional/unsupported rules.
+pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<String> {
+    let mut notes = Vec::new();
+    let cleaned = strip_dru_hash_comments(dru_src);
+    let exprs = match parse_sexprs(&cleaned) {
+        Ok(e) => e,
+        Err(e) => {
+            notes.push(format!(
+                "dru: parse error ({})",
+                e.msg.replacen("kicad_mod:", "kicad_dru:", 1)
+            ));
+            return notes;
+        }
+    };
+
+    // Collect rules with (priority, source_order, node_slice) so higher-priority rules apply last.
+    let mut parsed_rules: Vec<(i64, usize, &[SExpr])> = Vec::new();
+    for (idx, expr) in exprs.iter().enumerate() {
+        let Some(list) = expr.as_list() else {
+            continue;
+        };
+        let Some(tag) = list.first().and_then(|e| e.as_atom()) else {
+            continue;
+        };
+        match tag {
+            "version" => {
+                if let Some(v) = list.get(1).and_then(|e| e.as_atom()) {
+                    if v != "1" {
+                        notes.push(format!("dru: unexpected version '{}' (expected 1)", v));
+                    }
+                }
+            }
+            "rule" => {
+                let prio = find_child(list, "priority")
+                    .and_then(|p| p.get(1))
+                    .and_then(|e| e.as_atom())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                parsed_rules.push((prio, idx, list));
+            }
+            _ => {}
+        }
+    }
+
+    parsed_rules.sort_by_key(|&(prio, idx, _)| (prio, idx));
+
+    for (_, _, rule_node) in parsed_rules {
+        let rule_name = rule_node
+            .get(1)
+            .and_then(|e| e.as_atom())
+            .unwrap_or("unnamed");
+
+        if let Some(sev) = find_child(rule_node, "severity")
+            .and_then(|s| s.get(1))
+            .and_then(|e| e.as_atom())
+        {
+            if matches!(sev, "ignore" | "exclusion") {
+                notes.push(format!(
+                    "dru: skipped rule '{}' (severity '{}')",
+                    rule_name, sev
+                ));
+                continue;
+            }
+        }
+
+        if let Some(cond) = find_child(rule_node, "condition")
+            .and_then(|c| c.get(1))
+            .and_then(|e| e.as_atom())
+        {
+            if !cond.trim().is_empty() {
+                notes.push(format!(
+                    "dru: unsupported conditional rule '{}' skipped (condition: \"{}\")",
+                    rule_name, cond
+                ));
+                continue;
+            }
+        }
+
+        if let Some(layer_spec) = find_child(rule_node, "layer")
+            .and_then(|l| l.get(1))
+            .and_then(|e| e.as_atom())
+        {
+            if !matches!(layer_spec, "*" | "*.Cu" | "outer") {
+                notes.push(format!(
+                    "dru: unsupported layer-scoped rule '{}' skipped (layer: \"{}\")",
+                    rule_name, layer_spec
+                ));
+                continue;
+            }
+        }
+
+        for child in &rule_node[2..] {
+            let Some(cnode) = child.as_list() else {
+                continue;
+            };
+            if cnode.first().and_then(|e| e.as_atom()) != Some("constraint") {
+                continue;
+            }
+            let Some(ctype) = cnode.get(1).and_then(|e| e.as_atom()) else {
+                continue;
+            };
+            let min_val = find_child(cnode, "min").and_then(|m| {
+                let first = m.get(1)?.as_atom()?;
+                let second = m.get(2).and_then(|e| e.as_atom());
+                parse_dru_dim_nm(first, second)
+            });
+            let Some(val_nm) = min_val else {
+                notes.push(format!(
+                    "dru: rule '{}' constraint '{}' has no supported (min ...) value",
+                    rule_name, ctype
+                ));
+                continue;
+            };
+
+            let applied = match ctype {
+                "clearance" => {
+                    rules.min_clearance_nm = val_nm;
+                    true
+                }
+                "track_width" => {
+                    rules.min_trace_nm = val_nm;
+                    true
+                }
+                "via_diameter" => {
+                    rules.min_via_od_nm = val_nm;
+                    true
+                }
+                "via_drill" => {
+                    rules.min_via_drill_nm = val_nm;
+                    true
+                }
+                "hole_clearance" => {
+                    rules.min_pth_to_copper_nm = val_nm;
+                    rules.min_npth_to_copper_nm = val_nm;
+                    true
+                }
+                "edge_clearance" | "copper_edge_clearance" => {
+                    rules.min_copper_to_edge_nm = val_nm;
+                    true
+                }
+                "annular_width" => {
+                    rules.min_via_annular_nm = val_nm;
+                    rules.min_tht_annular_nm = val_nm;
+                    true
+                }
+                "silk_clearance" => {
+                    rules.min_silk_to_mask_nm = val_nm;
+                    true
+                }
+                "solder_mask_bridge" => {
+                    rules.min_mask_bridge_nm = val_nm;
+                    true
+                }
+                "hole_to_hole" => {
+                    rules.min_drill_to_drill_diff_nm = val_nm;
+                    true
+                }
+                "solder_mask_expansion" => {
+                    rules.mask_expansion_nm = val_nm;
+                    true
+                }
+                "text_thickness" => {
+                    rules.min_silk_width_nm = val_nm;
+                    true
+                }
+                "text_height" => {
+                    rules.min_silk_height_nm = val_nm;
+                    true
+                }
+                _ => {
+                    notes.push(format!(
+                        "dru: unsupported constraint '{}' in rule '{}'",
+                        ctype, rule_name
+                    ));
+                    false
+                }
+            };
+            if applied {
+                notes.push(format!(
+                    "dru: rule '{}' applied {} >= {}mm",
+                    rule_name,
+                    ctype,
+                    fmt_nm_mm(val_nm, 4)
+                ));
+            }
+        }
+    }
+
+    notes
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -732,7 +1063,7 @@ fn parse_pcb_footprint(
                 }
 
                 let (pkx, pky, kprot) = parse_at_xyr(node, "at").unwrap_or((0.0, 0.0, 0));
-                let pos = to_local_pt(pkx, pky)?;
+                let mut pos = to_local_pt(pkx, pky)?;
                 // KiCad `.kicad_pcb` stores pad rotation as BOARD-ABSOLUTE visual CCW!
                 let local_rot = if is_bottom {
                     norm_mdeg(frot - kprot)
@@ -740,7 +1071,7 @@ fn parse_pcb_footprint(
                     norm_mdeg(kprot - frot)
                 };
 
-                let (sw, sh) = find_child(node, "size")
+                let (mut sw, mut sh) = find_child(node, "size")
                     .filter(|s| s.len() >= 3)
                     .map(|s| {
                         (
@@ -749,6 +1080,34 @@ fn parse_pcb_footprint(
                         )
                     })
                     .unwrap_or((500_000, 500_000));
+
+                if pshape == "custom" {
+                    if let Some((eff_w, eff_h, shift_pad)) =
+                        compute_custom_pad_bbox(node, sw, sh)?
+                    {
+                        sw = eff_w;
+                        sh = eff_h;
+                        if shift_pad != Pt::new(0, 0) {
+                            let rot_rel = norm_mdeg(kprot - frot);
+                            let v = rotate_pt(shift_pad, rot_rel);
+                            let delta_local = if is_bottom {
+                                Pt::new(-v.x, v.y)
+                            } else {
+                                v
+                            };
+                            pos = pos.add(delta_local);
+                        }
+                    }
+                } else if pshape == "trapezoid" {
+                    if let Some((dx_mm, dy_mm)) = parse_xy_child(node, "rect_delta") {
+                        let dx_nm = mm_to_nm(dx_mm)?.abs();
+                        let dy_nm = mm_to_nm(dy_mm)?.abs();
+                        // KiCad PAD::BuildPadPolygon / specctra_export.cpp:
+                        // corners are (±(size.x/2 + delta.y/2), ±(size.y/2 + delta.x/2)).
+                        sw += dy_nm;
+                        sh += dx_nm;
+                    }
+                }
 
                 let mut drill_nm = 0i64;
                 let mut slot_nm = None;
@@ -1186,7 +1545,7 @@ fn parse_pcb_zone(
         });
     }
 
-    let mut shapes = Vec::new();
+    let mut raw_polys: Vec<Vec<Pt>> = Vec::new();
     for item in &sub[1..] {
         let Some(node) = item.as_list() else {
             continue;
@@ -1214,18 +1573,13 @@ fn parse_pcb_zone(
             if poly.len() >= 2 && poly.first() == poly.last() {
                 poly.pop();
             }
-            if poly.len() >= 3 {
-                if polygon_area_2x(&poly) < 0 {
-                    poly.reverse();
-                }
-                shapes.push(PourShape {
-                    outer: poly,
-                    holes: Vec::new(),
-                });
+            if poly.len() >= 3 && polygon_area_2x(&poly) != 0 {
+                raw_polys.push(poly);
             }
         }
     }
 
+    let shapes = reconstruct_pour_shapes(raw_polys);
     if shapes.is_empty() {
         *any_unfilled_zone = true;
     } else {
@@ -1238,6 +1592,202 @@ fn parse_pcb_zone(
         });
     }
     Ok(())
+}
+
+/// Reconstruct `PourShape { outer, holes }` hierarchy from unordered KiCad `(filled_polygon ...)`
+/// contours by descending-area containment nesting (even depth = CCW outer, odd depth = CW hole).
+fn reconstruct_pour_shapes(raw_polys: Vec<Vec<Pt>>) -> Vec<PourShape> {
+    if raw_polys.is_empty() {
+        return Vec::new();
+    }
+    let mut entries: Vec<(i128, RectNm, Vec<Pt>)> = raw_polys
+        .into_iter()
+        .filter_map(|poly| {
+            let area = polygon_area_2x(&poly).abs();
+            if area == 0 || poly.len() < 3 {
+                return None;
+            }
+            let bb = polygon_bbox(&poly);
+            Some((area, bb, poly))
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| {
+            (a.1.min_x, a.1.min_y, a.1.max_x, a.1.max_y)
+                .cmp(&(b.1.min_x, b.1.min_y, b.1.max_x, b.1.max_y))
+        })
+    });
+
+    let n = entries.len();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut depth: Vec<usize> = vec![0; n];
+    for i in 0..n {
+        let probe = entries[i].2[0];
+        let mut enclosing = None;
+        for (j, (_, bb_j, poly_j)) in entries[..i].iter().enumerate() {
+            if bb_j.contains_pt(probe) && point_in_polygon(probe, poly_j) {
+                enclosing = Some(j);
+            }
+        }
+        parent[i] = enclosing;
+        if let Some(p) = enclosing {
+            depth[i] = depth[p] + 1;
+        }
+    }
+
+    let mut shapes: Vec<PourShape> = Vec::new();
+    let mut shape_idx: Vec<Option<usize>> = vec![None; n];
+    for (i, (_, _, mut poly)) in entries.into_iter().enumerate() {
+        if depth[i].is_multiple_of(2) {
+            if polygon_area_2x(&poly) < 0 {
+                poly.reverse();
+            }
+            let idx = shapes.len();
+            shapes.push(PourShape {
+                outer: poly,
+                holes: Vec::new(),
+            });
+            shape_idx[i] = Some(idx);
+        } else if let Some(p) = parent[i] {
+            if let Some(sidx) = shape_idx[p] {
+                if polygon_area_2x(&poly) > 0 {
+                    poly.reverse();
+                }
+                shapes[sidx].holes.push(poly);
+            }
+        }
+    }
+    shapes
+}
+
+/// Compute exact copper bounding box (width, height, center offset in pad-local Y-up coords)
+/// for a KiCad `(pad "..." smd custom ... (primitives ...))` pad across anchor + all primitives.
+fn compute_custom_pad_bbox(
+    pad_node: &[SExpr],
+    anchor_w: i64,
+    anchor_h: i64,
+) -> Result<Option<(i64, i64, Pt)>, CoreError> {
+    let mut acc: Option<RectNm> = if anchor_w > 0 && anchor_h > 0 {
+        Some(RectNm::from_center_size(Pt::new(0, 0), anchor_w, anchor_h))
+    } else {
+        None
+    };
+    let mut union_rect = |r: RectNm| {
+        acc = Some(match acc {
+            Some(cur) => cur.union(&r),
+            None => r,
+        });
+    };
+
+    if let Some(prims) = find_child(pad_node, "primitives") {
+        for item in &prims[1..] {
+            let Some(pnode) = item.as_list() else {
+                continue;
+            };
+            let Some(tag) = pnode.first().and_then(|e| e.as_atom()) else {
+                continue;
+            };
+            let half_w = parse_prim_stroke_w(pnode) / 2;
+            match tag {
+                "gr_poly" => {
+                    if let Some(pts_node) = find_child(pnode, "pts") {
+                        let pts_mm = parse_pts_mm(pts_node);
+                        let mut pts = Vec::with_capacity(pts_mm.len());
+                        for (x, y) in pts_mm {
+                            pts.push(Pt::new(mm_to_nm(x)?, -mm_to_nm(y)?));
+                        }
+                        if let Some(bb) = pts_bbox(&pts) {
+                            union_rect(bb.expand(half_w));
+                        }
+                    }
+                }
+                "gr_line" => {
+                    if let (Some((x1, y1)), Some((x2, y2))) = (
+                        parse_xy_child(pnode, "start"),
+                        parse_xy_child(pnode, "end"),
+                    ) {
+                        let p1 = Pt::new(mm_to_nm(x1)?, -mm_to_nm(y1)?);
+                        let p2 = Pt::new(mm_to_nm(x2)?, -mm_to_nm(y2)?);
+                        let bb = RectNm::new(
+                            p1.x.min(p2.x),
+                            p1.y.min(p2.y),
+                            p1.x.max(p2.x),
+                            p1.y.max(p2.y),
+                        );
+                        union_rect(bb.expand(half_w));
+                    }
+                }
+                "gr_rect" => {
+                    if let (Some((x1, y1)), Some((x2, y2))) = (
+                        parse_xy_child(pnode, "start"),
+                        parse_xy_child(pnode, "end"),
+                    ) {
+                        let p1 = Pt::new(mm_to_nm(x1)?, -mm_to_nm(y1)?);
+                        let p2 = Pt::new(mm_to_nm(x2)?, -mm_to_nm(y2)?);
+                        let bb = RectNm::new(
+                            p1.x.min(p2.x),
+                            p1.y.min(p2.y),
+                            p1.x.max(p2.x),
+                            p1.y.max(p2.y),
+                        );
+                        union_rect(bb.expand(half_w));
+                    }
+                }
+                "gr_circle" => {
+                    if let (Some((cx, cy)), Some((ex, ey))) = (
+                        parse_xy_child(pnode, "center"),
+                        parse_xy_child(pnode, "end"),
+                    ) {
+                        let c = Pt::new(mm_to_nm(cx)?, -mm_to_nm(cy)?);
+                        let e = Pt::new(mm_to_nm(ex)?, -mm_to_nm(ey)?);
+                        let r = isqrt128(dist_sq128(c, e)) + half_w;
+                        union_rect(RectNm::new(c.x - r, c.y - r, c.x + r, c.y + r));
+                    }
+                }
+                "gr_arc" => {
+                    if let (Some(s), Some(m), Some(e)) = (
+                        parse_xy_child(pnode, "start"),
+                        parse_xy_child(pnode, "mid"),
+                        parse_xy_child(pnode, "end"),
+                    ) {
+                        let pts_mm = linearize_arc_3pt(s, m, e, 8);
+                        let mut pts = Vec::with_capacity(pts_mm.len());
+                        for (x, y) in pts_mm {
+                            pts.push(Pt::new(mm_to_nm(x)?, -mm_to_nm(y)?));
+                        }
+                        if let Some(bb) = pts_bbox(&pts) {
+                            union_rect(bb.expand(half_w));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(acc.and_then(|bb| {
+        let w = bb.width();
+        let h = bb.height();
+        if w > 0 && h > 0 {
+            Some((w, h, bb.center()))
+        } else {
+            None
+        }
+    }))
+}
+
+fn parse_prim_stroke_w(node: &[SExpr]) -> i64 {
+    find_child(node, "stroke")
+        .and_then(|st| find_child(st, "width"))
+        .and_then(|w| w.get(1))
+        .and_then(|e| parse_mm(e, "prim stroke width").ok())
+        .or_else(|| {
+            find_child(node, "width")
+                .and_then(|w| w.get(1))
+                .and_then(|e| parse_mm(e, "prim width").ok())
+        })
+        .unwrap_or(0)
+        .max(0)
 }
 
 /// Detect whether a keepout polygon (e.g., an exported 16/24/32-gon screw-head keepout)

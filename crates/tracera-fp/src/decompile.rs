@@ -1,0 +1,770 @@
+//! Deterministic `BoardState` (including imported `.kicad_pcb`) → `Tracera-Pipe` `.trc` decompiler.
+//!
+//! Emits clean, valid, executable Tracera-Pipe DSL preserving board outline, cutouts, keepouts,
+//! components, nets/classes, pours, locked traces/vias, and user silkscreen labels.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use tracera_core::{
+    fmt_nm_mm, norm_mdeg, polygon_bbox, BoardState, Component, DesignRules, HoleType,
+    KeepoutLayers, KeepoutShape, Layer, MountType, Pad, PadShape, Pt, MAX_OUTLINE_VERTS,
+};
+
+use crate::parametric::{fiducial, hole, smd_chip};
+
+/// Decompile any `BoardState` into clean, deterministic, executable `Tracera-Pipe` (`.trc`) DSL.
+pub fn decompile_board_to_trc(state: &BoardState) -> String {
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(out, "# Decompiled by Tracera KiCad Oracle Pro");
+
+    // 1. Board outline + corner_radius + cutouts + teardrops
+    let rules_name = if DesignRules::from_preset(&state.rules.name).is_ok() {
+        state.rules.name.as_str()
+    } else {
+        "jlcpcb_2l"
+    };
+    if let Some(outline) = &state.outline {
+        let bb = outline.bbox();
+        let is_simple_rect = outline.corner_radius_nm == 0
+            && outline.outer.len() == 4
+            && outline.outer.iter().all(|p| {
+                (p.x == bb.min_x || p.x == bb.max_x) && (p.y == bb.min_y || p.y == bb.max_y)
+            });
+
+        if is_simple_rect || outline.corner_radius_nm > 0 || outline.outer.len() > MAX_OUTLINE_VERTS
+        {
+            let _ = write!(
+                out,
+                "board({}, {}, rules=\"{}\", thickness={}, copper_oz={})",
+                fmt_mm(bb.width()),
+                fmt_mm(bb.height()),
+                escape_str(rules_name),
+                fmt_mm(outline.thickness_nm),
+                outline.copper_oz.clamp(1, 2),
+            );
+            if outline.corner_radius_nm > 0 {
+                let _ = write!(out, " | corner_radius({})", fmt_mm(outline.corner_radius_nm));
+            }
+        } else {
+            let verts: Vec<String> = outline
+                .outer
+                .iter()
+                .map(|p| format!("({}, {})", fmt_mm(p.x - bb.min_x), fmt_mm(p.y - bb.min_y)))
+                .collect();
+            let _ = write!(
+                out,
+                "board_poly([{}], rules=\"{}\", thickness={}, copper_oz={})",
+                verts.join(", "),
+                escape_str(rules_name),
+                fmt_mm(outline.thickness_nm),
+                outline.copper_oz.clamp(1, 2),
+            );
+        }
+
+        for cut in &outline.cutouts {
+            if cut.len() < 3 {
+                continue;
+            }
+            let cbb = polygon_bbox(cut);
+            if cbb.width() >= state.rules.min_cutout_width_nm
+                && cbb.height() >= state.rules.min_cutout_width_nm
+                && cbb.min_x > bb.min_x
+                && cbb.max_x < bb.max_x
+                && cbb.min_y > bb.min_y
+                && cbb.max_y < bb.max_y
+            {
+                let c = cbb.center();
+                let _ = write!(
+                    out,
+                    " | cutout({}, {}, at=({}, {}))",
+                    fmt_mm(cbb.width()),
+                    fmt_mm(cbb.height()),
+                    fmt_mm(c.x - bb.min_x),
+                    fmt_mm(c.y - bb.min_y),
+                );
+            }
+        }
+
+        if let Some(td) = state.teardrops_cfg {
+            let _ = write!(
+                out,
+                " | teardrops(length={}, width={}, max_len={})",
+                fmt_ratio_pct(td.length_ratio_pct),
+                fmt_ratio_pct(td.width_ratio_pct),
+                fmt_mm(td.max_len_nm),
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    // 2. Keepouts
+    if !state.keepouts.is_empty() {
+        let _ = writeln!(out);
+        for ko in state.keepouts.iter() {
+            let layers_s = match ko.layers {
+                KeepoutLayers::Top => "top",
+                KeepoutLayers::Bottom => "bottom",
+                KeepoutLayers::Both => "both",
+            };
+            let mut extra = String::new();
+            if !ko.block_copper {
+                extra.push_str(", copper=false");
+            }
+            if !ko.block_vias {
+                extra.push_str(", vias=false");
+            }
+            if !ko.block_components {
+                extra.push_str(", components=false");
+            }
+            match ko.shape {
+                KeepoutShape::Rect(r) => {
+                    let c = r.center();
+                    let _ = writeln!(
+                        out,
+                        "keepout({}, {}, at=({}, {}), layers=\"{}\"{})",
+                        fmt_mm(r.width()),
+                        fmt_mm(r.height()),
+                        fmt_mm(c.x),
+                        fmt_mm(c.y),
+                        layers_s,
+                        extra,
+                    );
+                }
+                KeepoutShape::Circle { center, radius_nm } => {
+                    let _ = writeln!(
+                        out,
+                        "keepout(dia={}, at=({}, {}), layers=\"{}\"{})",
+                        fmt_mm(radius_nm * 2),
+                        fmt_mm(center.x),
+                        fmt_mm(center.y),
+                        layers_s,
+                        extra,
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Components (build deterministic refdes -> DSL var mapping)
+    let mut ref_to_var: BTreeMap<String, String> = BTreeMap::new();
+    let mut used_vars: BTreeSet<String> = BTreeSet::new();
+    for refdes in state.components.keys() {
+        let var = make_dsl_var(refdes, &mut used_vars);
+        ref_to_var.insert(refdes.clone(), var);
+    }
+
+    // Collect pads that belong to any net so we don't mark wired pads as NC
+    let mut wired_pads: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for net in state.nets.values() {
+        for pr in &net.pads {
+            wired_pads.insert((pr.refdes.as_str(), pr.pad_id.as_str()));
+        }
+    }
+
+    if !state.components.is_empty() {
+        let _ = writeln!(out);
+        for (refdes, comp) in state.components.iter() {
+            let var = &ref_to_var[refdes];
+            let (ctor, already_has_val, already_has_at, implicit_nc_1) =
+                emit_component_ctor(comp, &state.rules);
+            let _ = write!(out, "{} = {}", var, ctor);
+            if var != refdes {
+                let _ = write!(out, " | ref(\"{}\")", escape_str(refdes));
+            }
+            if !already_has_val && !comp.value.is_empty() {
+                let _ = write!(out, " | value(\"{}\")", escape_str(&comp.value));
+            }
+            if let Some(lcsc) = &comp.lcsc {
+                if !lcsc.is_empty() {
+                    let _ = write!(out, " | lcsc(\"{}\")", escape_str(lcsc));
+                }
+            }
+            if let Some(mpn) = &comp.mpn {
+                if !mpn.is_empty() {
+                    let _ = write!(out, " | mpn(\"{}\")", escape_str(mpn));
+                }
+            }
+            if comp.dnp {
+                let _ = write!(out, " | dnp()");
+            }
+            if comp.side == Layer::Bottom {
+                let _ = write!(out, " | side(\"bottom\")");
+            }
+            if !already_has_at {
+                let _ = write!(out, " | at({}, {})", fmt_mm(comp.pos.x), fmt_mm(comp.pos.y));
+            }
+            let rot = norm_mdeg(comp.rot_mdeg);
+            if rot != 0 {
+                let _ = write!(out, " | rot({})", fmt_deg(rot));
+            }
+            if comp.cpl_rot_offset_mdeg != 0 {
+                let _ = write!(out, " | cpl_rot({})", fmt_deg(comp.cpl_rot_offset_mdeg));
+            }
+            if comp.cpl_xy_offset_nm != Pt::new(0, 0) {
+                let _ = write!(
+                    out,
+                    " | cpl_offset({}, {})",
+                    fmt_mm(comp.cpl_xy_offset_nm.x),
+                    fmt_mm(comp.cpl_xy_offset_nm.y),
+                );
+            }
+            let nc_list: Vec<String> = comp
+                .nc_pads
+                .iter()
+                .filter(|pid| {
+                    !wired_pads.contains(&(refdes.as_str(), pid.as_str()))
+                        && !(implicit_nc_1 && pid.as_str() == "1")
+                        && comp.pads.iter().any(|p| p.id == **pid)
+                })
+                .map(|pid| format!("\"{}\"", escape_str(pid)))
+                .collect();
+            if !nc_list.is_empty() {
+                let _ = write!(out, " | nc([{}])", nc_list.join(", "));
+            }
+            if comp.locked {
+                let _ = write!(out, " | lock()");
+            }
+            let _ = writeln!(out);
+        }
+    }
+
+    // 4. Nets & NetClasses + DiffPairs
+    if !state.nets.is_empty() {
+        let _ = writeln!(out);
+        for net in state.nets.values() {
+            let mut pad_exprs = Vec::with_capacity(net.pads.len());
+            for pr in &net.pads {
+                let Some(var) = ref_to_var.get(&pr.refdes) else {
+                    continue;
+                };
+                if state
+                    .components
+                    .get(&pr.refdes)
+                    .is_none_or(|c| !c.pads.iter().any(|p| p.id == pr.pad_id))
+                {
+                    continue;
+                }
+                pad_exprs.push(format_pad_ref(var, &pr.pad_id));
+            }
+            let _ = write!(
+                out,
+                "net(\"{}\", [{}])",
+                escape_str(&net.name),
+                pad_exprs.join(", "),
+            );
+            let mut cls_args = Vec::new();
+            if let Some(w) = net.class.width_nm {
+                cls_args.push(format!("width={}", fmt_mm(w)));
+            }
+            if let Some(c) = net.class.clearance_nm {
+                cls_args.push(format!("clearance={}", fmt_mm(c)));
+            }
+            if let Some(vd) = net.class.via_drill_nm {
+                cls_args.push(format!("via_drill={}", fmt_mm(vd)));
+            }
+            if let Some(vo) = net.class.via_od_nm {
+                cls_args.push(format!("via_dia={}", fmt_mm(vo)));
+            }
+            if !cls_args.is_empty() {
+                let _ = write!(out, " | class({})", cls_args.join(", "));
+            }
+            if net.class.priority != 0 {
+                let _ = write!(out, " | priority({})", net.class.priority);
+            }
+            if net.power_source {
+                let _ = write!(out, " | power_source()");
+            }
+            let _ = writeln!(out);
+        }
+    }
+
+    if !state.diff_pairs.is_empty() {
+        for dp in state.diff_pairs.iter() {
+            let _ = writeln!(
+                out,
+                "diff_pair(\"{}\", \"{}\", max_skew={})",
+                escape_str(&dp.net_p),
+                escape_str(&dp.net_n),
+                fmt_mm(dp.max_skew_nm),
+            );
+        }
+    }
+
+    // 5. Pour intents
+    if !state.plane_intents.is_empty() {
+        let _ = writeln!(out);
+        for p in state.plane_intents.iter() {
+            let _ = writeln!(
+                out,
+                "pour(\"{}\", layer=\"{}\", clearance={}, thermal={}, spoke_w={})",
+                escape_str(&p.net),
+                p.layer.as_str(),
+                fmt_mm(p.clearance_nm),
+                p.thermal,
+                fmt_mm(p.spoke_width_nm),
+            );
+        }
+    }
+
+    // 6. Locked explicit routes (chained polylines for tracks + explicit vias)
+    let mut track_groups: BTreeMap<(String, Layer, i64), Vec<(Pt, Pt)>> = BTreeMap::new();
+    for tr in state.tracks.iter() {
+        if tr.a != tr.b {
+            track_groups
+                .entry((tr.net.clone(), tr.layer, tr.width_nm))
+                .or_default()
+                .push((tr.a, tr.b));
+        }
+    }
+
+    let mut all_vias = state.all_vias();
+    all_vias.sort_by(|a, b| {
+        a.net
+            .cmp(&b.net)
+            .then_with(|| (a.pos.x, a.pos.y).cmp(&(b.pos.x, b.pos.y)))
+            .then_with(|| (a.drill_nm, a.outer_dia_nm).cmp(&(b.drill_nm, b.outer_dia_nm)))
+    });
+
+    if !track_groups.is_empty() || !all_vias.is_empty() {
+        let _ = writeln!(out);
+        for ((net, layer, width_nm), segs) in track_groups {
+            let chains = chain_segments(&segs);
+            for chain in chains {
+                for chunk in split_chain(&chain, 200) {
+                    let pts_s: Vec<String> = chunk
+                        .iter()
+                        .map(|p| format!("({}, {})", fmt_mm(p.x), fmt_mm(p.y)))
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "route(\"{}\", layer=\"{}\", width={}, pts=[{}], lock=true)",
+                        escape_str(&net),
+                        layer.as_str(),
+                        fmt_mm(width_nm),
+                        pts_s.join(", "),
+                    );
+                }
+            }
+        }
+        for v in all_vias {
+            let tent_arg = if !v.tented_top && !v.tented_bottom {
+                ", tented=false"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "route(\"{}\", layer=\"top\", pts=[via({}, {}, drill={}, dia={}{})], lock=true)",
+                escape_str(&v.net),
+                fmt_mm(v.pos.x),
+                fmt_mm(v.pos.y),
+                fmt_mm(v.drill_nm),
+                fmt_mm(v.outer_dia_nm),
+                tent_arg,
+            );
+        }
+    }
+
+    // 7. User silkscreen labels (skip auto_refdes; Tracera regenerates collision-free refdes)
+    let user_labels: Vec<_> = state
+        .labels
+        .iter()
+        .filter(|l| l.auto_refdes.is_none() && !l.text.is_empty())
+        .collect();
+    if !user_labels.is_empty() {
+        let _ = writeln!(out);
+        for lbl in user_labels {
+            let rot = norm_mdeg(lbl.rot_mdeg);
+            let rot_arg = if rot != 0 {
+                format!(", rot={}", fmt_deg(rot))
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "label(\"{}\", at=({}, {}), layer=\"{}\", size={}{})",
+                escape_str(&lbl.text),
+                fmt_mm(lbl.pos.x),
+                fmt_mm(lbl.pos.y),
+                lbl.layer.as_str(),
+                fmt_mm(lbl.size_nm),
+                rot_arg,
+            );
+        }
+    }
+
+    out
+}
+
+/// Emit either a trivial builtin (`hole`, `fiducial`, `res`, `cap`) when geometry matches
+/// Tracera's exact generator, or `custom_footprint(...)` preserving exact pads & courtyard.
+/// Returns `(expr, already_has_val, already_has_at, implicit_nc_1)`.
+fn emit_component_ctor(comp: &Component, rules: &DesignRules) -> (String, bool, bool, bool) {
+    // 1. Trivial single-pad fiducial
+    if comp.mount_type == MountType::Mech && comp.pads.len() == 1 {
+        let fid_ref = fiducial(rules);
+        if pads_match_close(&comp.pads, &fid_ref.pads)
+            && comp.pads[0].mask_expansion_nm == fid_ref.pads[0].mask_expansion_nm
+            && !comp.allow_edge_overhang
+        {
+            return (
+                format!(
+                    "fiducial(at=({}, {}))",
+                    fmt_mm(comp.pos.x),
+                    fmt_mm(comp.pos.y)
+                ),
+                comp.value == "FID",
+                true,
+                true,
+            );
+        }
+    }
+
+    // 2. Trivial single-pad round hole (NPTH or PTH)
+    if comp.mount_type == MountType::Mech && comp.pads.len() == 1 {
+        let p = &comp.pads[0];
+        if p.id == "1"
+            && p.pos == Pt::new(0, 0)
+            && p.slot_nm.is_none()
+            && p.drill_nm >= 300_000
+            && p.drill_nm <= 50_000_000
+            && matches!(p.hole_type, HoleType::Npth | HoleType::Pth)
+            && !comp.allow_edge_overhang
+        {
+            let plated = p.hole_type == HoleType::Pth;
+            if let Ok(href) = hole(p.drill_nm, plated, rules) {
+                if !plated || (p.size == href.pads[0].size && p.thermal_relief == href.pads[0].thermal_relief) {
+                    return (
+                        format!("hole({}, plated={})", fmt_mm(p.drill_nm), plated),
+                        comp.value.is_empty(),
+                        false,
+                        !plated,
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Trivial 2-pad SMD resistor or capacitor matching Tracera's exact standard package
+    if comp.mount_type == MountType::Smd && comp.pads.len() == 2 && !comp.allow_edge_overhang {
+        let fp_up = comp.footprint_name.to_ascii_uppercase();
+        let kind = if fp_up.starts_with("RES_") || fp_up.starts_with("R_") {
+            Some("res")
+        } else if fp_up.starts_with("CAP_") || fp_up.starts_with("C_") {
+            Some("cap")
+        } else {
+            None
+        };
+        if let Some(k) = kind {
+            for pkg in ["0402", "0603", "0805", "1206", "1210", "2512"] {
+                if fp_up.contains(pkg) {
+                    if let Ok(ref_c) = smd_chip(k, pkg, &comp.value, rules) {
+                        if pads_match_close(&comp.pads, &ref_c.pads)
+                            && rects_close(comp.courtyard, ref_c.courtyard)
+                        {
+                            return (
+                                format!(
+                                    "{}(\"{}\", \"{}\")",
+                                    k,
+                                    pkg,
+                                    escape_str(&comp.value)
+                                ),
+                                true,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Exact lossless `custom_footprint(...)`
+    let pad_strs: Vec<String> = comp.pads.iter().map(emit_custom_pad).collect();
+    let mount_s = match comp.mount_type {
+        MountType::Smd => "smd",
+        MountType::Tht => "tht",
+        MountType::Mech => "mech",
+    };
+    let mut args = vec![
+        format!("\"{}\"", escape_str(&comp.footprint_name)),
+        format!("pads=[{}]", pad_strs.join(", ")),
+        format!(
+            "body=({}, {}, {}, {})",
+            fmt_mm(comp.body.min_x),
+            fmt_mm(comp.body.min_y),
+            fmt_mm(comp.body.max_x),
+            fmt_mm(comp.body.max_y),
+        ),
+        format!(
+            "courtyard=({}, {}, {}, {})",
+            fmt_mm(comp.courtyard.min_x),
+            fmt_mm(comp.courtyard.min_y),
+            fmt_mm(comp.courtyard.max_x),
+            fmt_mm(comp.courtyard.max_y),
+        ),
+        format!("mount=\"{}\"", mount_s),
+    ];
+    if comp.allow_edge_overhang {
+        args.push("overhang=true".to_string());
+    }
+    (
+        format!("custom_footprint({})", args.join(", ")),
+        false,
+        false,
+        false,
+    )
+}
+
+fn emit_custom_pad(p: &Pad) -> String {
+    let mut args = vec![
+        format!("\"{}\"", escape_str(&p.id)),
+        format!("at=({}, {})", fmt_mm(p.pos.x), fmt_mm(p.pos.y)),
+        format!("size=({}, {})", fmt_mm(p.size.0), fmt_mm(p.size.1)),
+    ];
+    let rot = norm_mdeg(p.rot_mdeg);
+    if rot != 0 {
+        args.push(format!("rot={}", fmt_deg(rot)));
+    }
+    match p.shape {
+        PadShape::Rect => {}
+        PadShape::Circle => args.push("shape=\"circle\"".to_string()),
+        PadShape::Obround => args.push("shape=\"oval\"".to_string()),
+        PadShape::RoundedRect { radius_nm } => {
+            args.push("shape=\"roundrect\"".to_string());
+            args.push(format!("r={}", fmt_mm(radius_nm)));
+        }
+    }
+    match p.hole_type {
+        HoleType::None => {}
+        HoleType::Pth => {
+            args.push("hole=\"pth\"".to_string());
+            if p.drill_nm > 0 {
+                args.push(format!("drill={}", fmt_mm(p.drill_nm)));
+            }
+            if let Some((sx, sy)) = p.slot_nm {
+                args.push(format!("slot=({}, {})", fmt_mm(sx), fmt_mm(sy)));
+            }
+        }
+        HoleType::Npth => {
+            args.push("hole=\"npth\"".to_string());
+            if p.drill_nm > 0 {
+                args.push(format!("drill={}", fmt_mm(p.drill_nm)));
+            }
+            if let Some((sx, sy)) = p.slot_nm {
+                args.push(format!("slot=({}, {})", fmt_mm(sx), fmt_mm(sy)));
+            }
+        }
+    }
+    if let Some(m) = p.mask_expansion_nm {
+        args.push(format!("mask={}", fmt_mm(m)));
+    }
+    if !p.thermal_relief && p.hole_type != HoleType::Npth {
+        args.push("thermal=false".to_string());
+    }
+    if p.hole_type == HoleType::None && p.paste_apertures.is_empty() {
+        args.push("paste=false".to_string());
+    }
+    format!("pad({})", args.join(", "))
+}
+
+fn pads_match_close(a: &[Pad], b: &[Pad]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(pa, pb)| {
+        pa.id == pb.id
+            && (pa.pos.x - pb.pos.x).abs() <= 10_000
+            && (pa.pos.y - pb.pos.y).abs() <= 10_000
+            && (pa.size.0 - pb.size.0).abs() <= 10_000
+            && (pa.size.1 - pb.size.1).abs() <= 10_000
+            && norm_mdeg(pa.rot_mdeg) == norm_mdeg(pb.rot_mdeg)
+            && pa.hole_type == pb.hole_type
+            && pa.shape == pb.shape
+            && (pa.drill_nm - pb.drill_nm).abs() <= 10_000
+            && pa.slot_nm == pb.slot_nm
+            && pa.thermal_relief == pb.thermal_relief
+    })
+}
+
+fn rects_close(a: tracera_core::RectNm, b: tracera_core::RectNm) -> bool {
+    (a.min_x - b.min_x).abs() <= 20_000
+        && (a.min_y - b.min_y).abs() <= 20_000
+        && (a.max_x - b.max_x).abs() <= 20_000
+        && (a.max_y - b.max_y).abs() <= 20_000
+}
+
+/// Greedily chain unordered segments sharing endpoints into contiguous polylines.
+fn chain_segments(segs: &[(Pt, Pt)]) -> Vec<Vec<Pt>> {
+    let mut used = vec![false; segs.len()];
+    let mut chains = Vec::new();
+    for start in 0..segs.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut chain = vec![segs[start].0, segs[start].1];
+        // Extend forward from tail
+        loop {
+            let tail = *chain.last().unwrap();
+            let mut found = None;
+            for (i, &(a, b)) in segs.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                if a == tail {
+                    found = Some((i, b));
+                    break;
+                } else if b == tail {
+                    found = Some((i, a));
+                    break;
+                }
+            }
+            if let Some((idx, next_pt)) = found {
+                used[idx] = true;
+                chain.push(next_pt);
+            } else {
+                break;
+            }
+        }
+        // Extend backward from head
+        loop {
+            let head = chain[0];
+            let mut found = None;
+            for (i, &(a, b)) in segs.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                if b == head {
+                    found = Some((i, a));
+                    break;
+                } else if a == head {
+                    found = Some((i, b));
+                    break;
+                }
+            }
+            if let Some((idx, prev_pt)) = found {
+                used[idx] = true;
+                chain.insert(0, prev_pt);
+            } else {
+                break;
+            }
+        }
+        chains.push(chain);
+    }
+    chains
+}
+
+fn split_chain(chain: &[Pt], max_pts: usize) -> Vec<&[Pt]> {
+    if chain.len() <= max_pts {
+        return vec![chain];
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start + 1 < chain.len() {
+        let end = (start + max_pts).min(chain.len());
+        out.push(&chain[start..end]);
+        if end == chain.len() {
+            break;
+        }
+        start = end - 1; // Overlap shared endpoint so connectivity is preserved
+    }
+    out
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    if s.is_empty() || matches!(s, "def" | "true" | "false") {
+        return false;
+    }
+    let mut chars = s.chars();
+    let first = chars.next().unwrap();
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn make_dsl_var(refdes: &str, used: &mut BTreeSet<String>) -> String {
+    if is_valid_ident(refdes) && !used.contains(refdes) {
+        used.insert(refdes.to_string());
+        return refdes.to_string();
+    }
+    let mut base = String::from("C_");
+    for c in refdes.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            base.push(c);
+        } else {
+            base.push('_');
+        }
+    }
+    let mut cand = base.clone();
+    let mut idx = 2usize;
+    while used.contains(&cand) || !is_valid_ident(&cand) {
+        cand = format!("{}_{}", base, idx);
+        idx += 1;
+    }
+    used.insert(cand.clone());
+    cand
+}
+
+fn format_pad_ref(var: &str, pad_id: &str) -> String {
+    if (!pad_id.is_empty() && pad_id.chars().all(|c| c.is_ascii_digit())) || is_valid_ident(pad_id)
+    {
+        format!("{}.{}", var, pad_id)
+    } else {
+        format!("{}[\"{}\"]", var, escape_str(pad_id))
+    }
+}
+
+fn fmt_mm(nm: i64) -> String {
+    let s = fmt_nm_mm(nm, 6);
+    if s.contains('.') {
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-" {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        s
+    }
+}
+
+fn fmt_deg(mdeg: i32) -> String {
+    let m = norm_mdeg(mdeg);
+    if m % 1000 == 0 {
+        format!("{}", m / 1000)
+    } else {
+        let s = format!("{}.{:03}", m / 1000, m % 1000);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn fmt_ratio_pct(pct: u16) -> String {
+    let whole = pct / 100;
+    let frac = pct % 100;
+    if frac == 0 {
+        format!("{}", whole)
+    } else if frac.is_multiple_of(10) {
+        format!("{}.{}", whole, frac / 10)
+    } else {
+        format!("{}.{:02}", whole, frac)
+    }
+}
+
+fn escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}

@@ -22,25 +22,45 @@ fn main() -> ExitCode {
     }
 }
 
-fn read_input_source(path: Option<String>) -> Result<(String, bool, Option<String>), String> {
+struct InputSource {
+    src: String,
+    is_kicad: bool,
+    pro_src: Option<String>,
+    dru_src: Option<String>,
+}
+
+fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
     if let Some(p) = path {
         let src = fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {}", p, e))?;
         let is_kicad = p.to_ascii_lowercase().ends_with(".kicad_pcb")
             || src.trim_start().starts_with("(kicad_pcb");
-        let pro_src = if is_kicad {
-            let pro_path = PathBuf::from(&p).with_extension("kicad_pro");
-            fs::read_to_string(&pro_path).ok()
+        let (pro_src, dru_src) = if is_kicad {
+            let pb = PathBuf::from(&p);
+            (
+                fs::read_to_string(pb.with_extension("kicad_pro")).ok(),
+                fs::read_to_string(pb.with_extension("kicad_dru")).ok(),
+            )
         } else {
-            None
+            (None, None)
         };
-        Ok((src, is_kicad, pro_src))
+        Ok(InputSource {
+            src,
+            is_kicad,
+            pro_src,
+            dru_src,
+        })
     } else {
         let mut buf = String::new();
         io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| format!("stdin read failed: {}", e))?;
         let is_kicad = buf.trim_start().starts_with("(kicad_pcb");
-        Ok((buf, is_kicad, None))
+        Ok(InputSource {
+            src: buf,
+            is_kicad,
+            pro_src: None,
+            dru_src: None,
+        })
     }
 }
 
@@ -116,13 +136,14 @@ fn run() -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
 
-            let (src, is_kicad, pro_src) = read_input_source(script_path)?;
+            let input = read_input_source(script_path)?;
             let mut session = Session::new(None);
-            let res = if is_kicad {
+            let res = if input.is_kicad {
                 session
-                    .eval_kicad_with_rules(
-                        &src,
-                        pro_src.as_deref(),
+                    .eval_kicad_with_dru(
+                        &input.src,
+                        input.pro_src.as_deref(),
+                        input.dru_src.as_deref(),
                         rules_preset.as_deref(),
                         false,
                         &[],
@@ -131,7 +152,7 @@ fn run() -> Result<ExitCode, String> {
                     .map_err(|e| e.msg)?
             } else {
                 session
-                    .eval(&src, false, &[], RenderView::Both)
+                    .eval(&input.src, false, &[], RenderView::Both)
                     .map_err(|e| e.msg)?
             };
             let is_lint = sub == "lint";
@@ -202,14 +223,15 @@ fn run() -> Result<ExitCode, String> {
                 }
             }
             reject_remaining_args(pargs)?;
-            let (src, is_kicad, pro_src) = read_input_source(script_path)?;
+            let input = read_input_source(script_path)?;
 
             let mut session = Session::new(None);
-            let res = if is_kicad {
+            let res = if input.is_kicad {
                 session
-                    .eval_kicad_with_rules(
-                        &src,
-                        pro_src.as_deref(),
+                    .eval_kicad_with_dru(
+                        &input.src,
+                        input.pro_src.as_deref(),
+                        input.dru_src.as_deref(),
                         rules_preset.as_deref(),
                         strict,
                         &targets,
@@ -218,7 +240,7 @@ fn run() -> Result<ExitCode, String> {
                     .map_err(|e| e.msg)?
             } else {
                 session
-                    .eval_targets(&src, strict, &targets, view)
+                    .eval_targets(&input.src, strict, &targets, view)
                     .map_err(|e| e.msg)?
             };
             println!("{}", session.format_eval_summary(&res, critique));
@@ -227,6 +249,52 @@ fn run() -> Result<ExitCode, String> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+        "decompile" => {
+            let out_path: Option<String> = pargs
+                .opt_value_from_str(["-o", "--out"])
+                .map_err(|e| e.to_string())?;
+            let rules_preset: Option<String> = pargs
+                .opt_value_from_str("--rules")
+                .map_err(|e| e.to_string())?;
+            let script_path: Option<String> =
+                pargs.opt_free_from_str().map_err(|e| e.to_string())?;
+            reject_remaining_args(pargs)?;
+
+            let input = read_input_source(script_path)?;
+            let mut session = Session::new(None);
+            if input.is_kicad {
+                session
+                    .eval_kicad_with_dru(
+                        &input.src,
+                        input.pro_src.as_deref(),
+                        input.dru_src.as_deref(),
+                        rules_preset.as_deref(),
+                        false,
+                        &[],
+                        RenderView::Both,
+                    )
+                    .map_err(|e| e.msg)?;
+            } else {
+                session
+                    .eval(&input.src, false, &[], RenderView::Both)
+                    .map_err(|e| e.msg)?;
+            }
+            let trc = session.decompile_trc();
+            if let Some(p) = out_path {
+                fs::write(&p, trc.as_bytes())
+                    .map_err(|e| format!("failed to write {}: {}", p, e))?;
+                println!(
+                    "OK | decompiled {} ({} bytes, parts={} nets={})",
+                    p,
+                    trc.len(),
+                    session.state.components.len(),
+                    session.state.nets.len(),
+                );
+            } else {
+                print!("{}", trc);
+            }
+            Ok(ExitCode::SUCCESS)
         }
         "help" | "-h" | "--help" => {
             println!("tracera v1.2 — pure-Rust AI-native 2L/4L PCB engine & KiCad DRC/render oracle");
@@ -237,6 +305,7 @@ fn run() -> Result<ExitCode, String> {
             println!("               [--draw blueprint.svg] [board.trc|board.kicad_pcb]");
             println!("  tracera render [--rules <preset>] [board.trc|board.kicad_pcb] [out.png] [--view both|layers|top|bottom|in1|in2]");
             println!("  tracera draw [--rules <preset>] [board.trc|board.kicad_pcb] [out.svg]");
+            println!("  tracera decompile [--rules <preset>] [-o out.trc] [board.kicad_pcb]");
             println!("  tracera inspect [--json] [--rules <preset>] [--view parts|nets] [--part U1] [--net 3V3] [--topic <t>] [board.trc|board.kicad_pcb]");
             println!("  tracera lint [--json] [--rules <preset>] [board.trc|board.kicad_pcb]");
             println!("  tracera mcp [--root <workspace_dir>] [--log <session.jsonl>]");

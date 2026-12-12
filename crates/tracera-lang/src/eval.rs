@@ -8,17 +8,19 @@ use tracera_core::{
     deg_to_mdeg, imp_width_nm, ipc2152_width_nm, ipc2221_clearance_nm, mm_to_nm, norm_mdeg,
     polygon_area_2x, polygon_is_self_intersecting, rect_with_corner_radius_poly,
     refresh_auto_refdes, BoardOutline, BoardState, CardinalDir, Component, CopperOrigin, CoreError,
-    DesignRules, DiffPair, EvalHooks, Keepout, KeepoutLayers, KeepoutShape, Layer, Net, NetClass,
-    PadRef, PinType, PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue,
-    SilkLabel, StackupKind, StitchConfig, TeardropConfig, TrackSegment, Via, MAX_BOARD_DIM_NM,
-    MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS,
-    MAX_LIST_LEN, MAX_NETS, MAX_OUTLINE_VERTS, MAX_PADS, MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM,
-    MIN_RIPUP, MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
+    DesignRules, DiffPair, EvalHooks, HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer,
+    MountType, Net, NetClass, PadRef, PadShape, PinType, PlacementConstraint, PlaneIntent, Pt,
+    RectNm, RouteConfig, ScalarValue, SilkLabel, StackupKind, StitchConfig, TeardropConfig,
+    TrackSegment, Via, MAX_BOARD_DIM_NM, MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION,
+    MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS, MAX_LIST_LEN, MAX_NETS, MAX_OUTLINE_VERTS,
+    MAX_PADS, MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM, MIN_RIPUP, MIN_VIA_COST, NM_PER_MIL,
+    NM_PER_MM,
 };
 use tracera_fp::{
-    ams1117, ch340c, configure_thermal_vias, dfn, diode_pkg, dpak, fiducial, gullwing_ic, header,
-    hole, jst_ph, jst_sh, lqfp, parse_kicad_mod, parse_kicad_pcb, qfn, screw_terminal, smd_chip,
-    sot223, sot23, tact_switch, testpoint, usb_c, usblc6, xtal_3225,
+    ams1117, ch340c, configure_thermal_vias, custom_footprint, dfn, diode_pkg, dpak, fiducial,
+    gullwing_ic, header, hole, jst_ph, jst_sh, lqfp, parse_kicad_mod, parse_kicad_netlist,
+    parse_kicad_pcb_with_notes, qfn, screw_terminal, smd_chip, sot223, sot23, tact_switch,
+    testpoint, usb_c, usblc6, xtal_3225, CustomPadSpec,
 };
 
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt, UnaryOp};
@@ -39,6 +41,14 @@ struct UserDef {
 }
 
 #[derive(Debug, Clone)]
+struct CustomPadDraft {
+    spec: CustomPadSpec,
+    mask_expansion_nm: Option<i64>,
+    thermal_relief: Option<bool>,
+    paste: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
 enum Val {
     Unit,
     Num(f64),
@@ -56,6 +66,7 @@ enum Val {
     CompRef(String),
     PadRefs(Vec<PadRef>),
     NetRef(String),
+    CustomPad(CustomPadDraft),
     ViaWaypoint {
         pos: Pt,
         drill_nm: Option<i64>,
@@ -1378,6 +1389,252 @@ impl<'a> Evaluator<'a> {
                     unused_nc,
                 })
             }
+            "pad" => {
+                reject_unknown_kwargs(
+                    &kw,
+                    &[
+                        "id", "at", "size", "rot", "shape", "r", "radius", "hole", "plated",
+                        "drill", "slot", "mask", "thermal", "paste",
+                    ],
+                    "pad",
+                    line,
+                )?;
+                let id_val = pos.first().or_else(|| kw.get("id")).ok_or_else(|| {
+                    CoreError::new(format!("line {}: pad(id, ...) requires pad id", line))
+                })?;
+                let id = match id_val {
+                    Val::Str(s) => s.clone(),
+                    Val::Num(n) => (n.round() as i64).to_string(),
+                    _ => {
+                        return Err(CoreError::new(format!(
+                            "line {}: pad id must be string or integer",
+                            line
+                        )))
+                    }
+                };
+                let at = kw
+                    .get("at")
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_pt_mm(line, "at"))
+                    .transpose()?
+                    .unwrap_or(Pt::new(0, 0));
+                let size = kw
+                    .get("size")
+                    .or_else(|| pos.get(2))
+                    .map(|v| parse_size_or_pair(v, line, "size"))
+                    .transpose()?
+                    .unwrap_or((0, 0));
+                let rot_mdeg = deg_to_mdeg(
+                    kw.get("rot")
+                        .map(|v| v.as_num(line, "rot"))
+                        .transpose()?
+                        .unwrap_or(0.0),
+                )?;
+                let drill_nm = kw
+                    .get("drill")
+                    .map(|v| mm_to_nm(v.as_num(line, "drill")?))
+                    .transpose()?
+                    .unwrap_or(0);
+                let slot_nm = kw
+                    .get("slot")
+                    .map(|v| parse_size_or_pair(v, line, "slot"))
+                    .transpose()?;
+                let hole_type = if let Some(h) = kw.get("hole") {
+                    match h.as_str(line, "hole")? {
+                        "none" | "smd" => HoleType::None,
+                        "pth" | "thru_hole" => HoleType::Pth,
+                        "npth" | "np_thru_hole" => HoleType::Npth,
+                        other => {
+                            return Err(CoreError::new(format!(
+                                "line {}: unknown pad hole type '{}' (expected none|pth|npth)",
+                                line, other
+                            )))
+                        }
+                    }
+                } else if let Some(pl) = kw.get("plated") {
+                    if pl.as_bool(line, "plated")? {
+                        HoleType::Pth
+                    } else {
+                        HoleType::Npth
+                    }
+                } else if drill_nm > 0 || slot_nm.is_some() {
+                    HoleType::Pth
+                } else {
+                    HoleType::None
+                };
+                let shape_str = kw
+                    .get("shape")
+                    .map(|v| v.as_str(line, "shape"))
+                    .transpose()?
+                    .unwrap_or("rect");
+                let shape = match shape_str {
+                    "rect" => PadShape::Rect,
+                    "circle" => PadShape::Circle,
+                    "oval" | "obround" => PadShape::Obround,
+                    "roundrect" => {
+                        let r_nm = kw
+                            .get("r")
+                            .or_else(|| kw.get("radius"))
+                            .map(|v| mm_to_nm(v.as_num(line, "radius")?))
+                            .transpose()?
+                            .unwrap_or_else(|| (size.0.min(size.1)) / 4);
+                        PadShape::RoundedRect {
+                            radius_nm: r_nm.max(0),
+                        }
+                    }
+                    other => {
+                        return Err(CoreError::new(format!(
+                            "line {}: unknown pad shape '{}' (expected rect|roundrect|circle|oval)",
+                            line, other
+                        )))
+                    }
+                };
+                let mask_expansion_nm = kw
+                    .get("mask")
+                    .map(|v| mm_to_nm(v.as_num(line, "mask")?))
+                    .transpose()?;
+                let thermal_relief = kw
+                    .get("thermal")
+                    .map(|v| v.as_bool(line, "thermal"))
+                    .transpose()?;
+                let paste = kw
+                    .get("paste")
+                    .map(|v| v.as_bool(line, "paste"))
+                    .transpose()?;
+                Ok(Val::CustomPad(CustomPadDraft {
+                    spec: CustomPadSpec {
+                        id,
+                        pos: at,
+                        size,
+                        rot_mdeg,
+                        shape,
+                        hole_type,
+                        drill_nm,
+                        slot_nm,
+                    },
+                    mask_expansion_nm,
+                    thermal_relief,
+                    paste,
+                }))
+            }
+            "custom_footprint" => {
+                reject_unknown_kwargs(
+                    &kw,
+                    &[
+                        "name",
+                        "pads",
+                        "body",
+                        "courtyard",
+                        "crtyd",
+                        "mount",
+                        "overhang",
+                        "unused",
+                        "val",
+                        "value",
+                        "lcsc",
+                        "mpn",
+                        "dnp",
+                    ],
+                    "custom_footprint",
+                    line,
+                )?;
+                let fp_name = pos
+                    .first()
+                    .or_else(|| kw.get("name"))
+                    .ok_or_else(|| {
+                        CoreError::new(format!(
+                            "line {}: custom_footprint(name, pads=[...]) requires name",
+                            line
+                        ))
+                    })?
+                    .as_str(line, "name")?;
+                let pads_val = kw.get("pads").or_else(|| pos.get(1)).ok_or_else(|| {
+                    CoreError::new(format!(
+                        "line {}: custom_footprint requires pads=[pad(...), ...]",
+                        line
+                    ))
+                })?;
+                let Val::List(pad_vals) = pads_val else {
+                    return Err(CoreError::new(format!(
+                        "line {}: custom_footprint pads must be a list of pad(...)",
+                        line
+                    )));
+                };
+                let mut drafts = Vec::with_capacity(pad_vals.len());
+                for pv in pad_vals {
+                    match pv {
+                        Val::CustomPad(d) => drafts.push(d.clone()),
+                        _ => {
+                            return Err(CoreError::new(format!(
+                                "line {}: custom_footprint pads entries must be pad(...)",
+                                line
+                            )))
+                        }
+                    }
+                }
+                let specs: Vec<CustomPadSpec> = drafts.iter().map(|d| d.spec.clone()).collect();
+                let body_rect = kw
+                    .get("body")
+                    .map(|v| parse_rect_mm(v, line, "body"))
+                    .transpose()?;
+                let mut comp =
+                    custom_footprint(fp_name, specs, body_rect, Vec::new(), &self.state.rules)?;
+                // Apply explicit per-pad overrides (mask margin, thermal relief, paste, NPTH size)
+                for (pad, draft) in comp.pads.iter_mut().zip(drafts.iter()) {
+                    if let Some(m) = draft.mask_expansion_nm {
+                        pad.mask_expansion_nm = Some(match pad.mask_expansion_nm {
+                            Some(clamped) => m.min(clamped),
+                            None => m,
+                        });
+                    }
+                    if let Some(tr) = draft.thermal_relief {
+                        pad.thermal_relief = tr;
+                    }
+                    if let Some(has_paste) = draft.paste {
+                        if !has_paste {
+                            pad.paste_apertures.clear();
+                        } else if pad.paste_apertures.is_empty()
+                            && pad.hole_type == HoleType::None
+                            && pad.size.0 > 0
+                            && pad.size.1 > 0
+                        {
+                            pad.paste_apertures
+                                .push(RectNm::from_center_size(Pt::new(0, 0), pad.size.0, pad.size.1));
+                        }
+                    }
+                    if pad.hole_type == HoleType::Npth && draft.spec.size == (0, 0) {
+                        pad.size = (0, 0);
+                    }
+                }
+                if let Some(cv) = kw.get("courtyard").or_else(|| kw.get("crtyd")) {
+                    comp.courtyard = parse_rect_mm(cv, line, "courtyard")?;
+                }
+                if let Some(mv) = kw.get("mount") {
+                    comp.mount_type = match mv.as_str(line, "mount")? {
+                        "smd" => MountType::Smd,
+                        "tht" => MountType::Tht,
+                        "mech" => MountType::Mech,
+                        other => {
+                            return Err(CoreError::new(format!(
+                                "line {}: unknown mount type '{}' (expected smd|tht|mech)",
+                                line, other
+                            )))
+                        }
+                    };
+                }
+                if let Some(ov) = kw.get("overhang") {
+                    comp.allow_edge_overhang = ov.as_bool(line, "overhang")?;
+                }
+                apply_common_comp_kwargs(&mut comp, &kw, line)?;
+                let unused_nc =
+                    kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
+                Ok(Val::CompDraft {
+                    comp: Box::new(comp),
+                    constraint: None,
+                    custom_ref: None,
+                    unused_nc,
+                })
+            }
             "import_kicad" => {
                 reject_unknown_kwargs(&kw, &["src", "rules"], "import_kicad", line)?;
                 let src = pos
@@ -1390,8 +1647,162 @@ impl<'a> Evaluator<'a> {
                 } else {
                     self.state.rules.as_ref().clone()
                 };
-                *self.state = parse_kicad_pcb(src, &rules)?;
+                let (parsed, notes) = parse_kicad_pcb_with_notes(src, &rules)?;
+                *self.state = parsed;
+                self.outcome.notes.extend(notes);
                 Ok(Val::BoardRef)
+            }
+            "import_netlist" => {
+                reject_unknown_kwargs(&kw, &["src", "strict"], "import_netlist", line)?;
+                let src = pos
+                    .first()
+                    .or_else(|| kw.get("src"))
+                    .ok_or_else(|| {
+                        CoreError::new(format!(
+                            "line {}: import_netlist(src) requires KiCad .net S-expr string",
+                            line
+                        ))
+                    })?
+                    .as_str(line, "src")?;
+                let strict = kw
+                    .get("strict")
+                    .map(|v| v.as_bool(line, "strict"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let netlist = parse_kicad_netlist(src)?;
+
+                // 1. Populate missing component metadata from netlist (non-destructive)
+                {
+                    let comps = Arc::make_mut(&mut self.state.components);
+                    for nc in &netlist.components {
+                        if let Some(comp) = comps.get_mut(&nc.refdes) {
+                            if comp.value.is_empty() && !nc.value.is_empty() {
+                                comp.value = nc.value.clone();
+                            }
+                            if comp.lcsc.is_none() && nc.lcsc.is_some() {
+                                comp.lcsc = nc.lcsc.clone();
+                            }
+                            if comp.mpn.is_none() && nc.mpn.is_some() {
+                                comp.mpn = nc.mpn.clone();
+                            }
+                            if nc.dnp {
+                                comp.dnp = true;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Wire nets onto existing components by refdes + pin
+                let mut warnings: Vec<String> = Vec::new();
+                let mut wired_nets = 0usize;
+                let mut nc_marks: Vec<(String, String)> = Vec::new();
+                let mut resolved_nets: Vec<(String, Vec<PadRef>, bool)> = Vec::new();
+
+                for nl_net in &netlist.nets {
+                    let is_nc_net = nl_net.nodes.len() == 1
+                        && (nl_net.name.starts_with("unconnected-")
+                            || nl_net.nodes[0].pintype.as_deref() == Some("no_connect"));
+                    if is_nc_net {
+                        let node = &nl_net.nodes[0];
+                        if let Some(comp) = self.state.components.get(&node.refdes) {
+                            let mut idxs = comp.resolve_pad_indices(&node.pin);
+                            if idxs.is_empty() {
+                                if let Some(ref pf) = node.pinfunction {
+                                    idxs = comp.resolve_pad_indices(pf);
+                                }
+                            }
+                            for idx in idxs {
+                                nc_marks.push((node.refdes.clone(), comp.pads[idx].id.clone()));
+                            }
+                        }
+                        continue;
+                    }
+
+                    let mut pads: Vec<PadRef> = Vec::new();
+                    let mut has_pwr_out = false;
+                    for node in &nl_net.nodes {
+                        if node.pintype.as_deref() == Some("power_out") {
+                            has_pwr_out = true;
+                        }
+                        let Some(comp) = self.state.components.get(&node.refdes) else {
+                            warnings.push(format!(
+                                "import_netlist: net '{}' references missing component '{}'",
+                                nl_net.name, node.refdes
+                            ));
+                            continue;
+                        };
+                        let mut idxs = comp.resolve_pad_indices(&node.pin);
+                        if idxs.is_empty() {
+                            if let Some(ref pf) = node.pinfunction {
+                                idxs = comp.resolve_pad_indices(pf);
+                            }
+                        }
+                        if idxs.is_empty() {
+                            warnings.push(format!(
+                                "import_netlist: net '{}' references missing pin '{}.{}'",
+                                nl_net.name, node.refdes, node.pin
+                            ));
+                            continue;
+                        }
+                        for idx in idxs {
+                            let pr = PadRef::new(node.refdes.clone(), comp.pads[idx].id.clone());
+                            if !pads.contains(&pr) {
+                                pads.push(pr);
+                            }
+                        }
+                    }
+                    if !pads.is_empty() {
+                        resolved_nets.push((nl_net.name.clone(), pads, has_pwr_out));
+                    }
+                }
+
+                if strict && !warnings.is_empty() {
+                    return Err(CoreError::new(format!(
+                        "line {}: {}",
+                        line,
+                        warnings.join("; ")
+                    )));
+                }
+
+                if !nc_marks.is_empty() {
+                    let comps = Arc::make_mut(&mut self.state.components);
+                    for (refdes, pid) in nc_marks {
+                        if let Some(comp) = comps.get_mut(&refdes) {
+                            comp.nc_pads.insert(pid);
+                        }
+                    }
+                }
+
+                {
+                    let nets = Arc::make_mut(&mut self.state.nets);
+                    for (net_name, pads, has_pwr_out) in resolved_nets {
+                        if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
+                            return Err(CoreError::new(format!(
+                                "line {}: net limit ({}) exceeded during import_netlist()",
+                                line, MAX_NETS
+                            )));
+                        }
+                        let existing = nets.get(&net_name).cloned();
+                        let net = Net {
+                            name: net_name.clone(),
+                            pads,
+                            class: existing.as_ref().map(|n| n.class.clone()).unwrap_or_default(),
+                            power_source: existing.map(|n| n.power_source).unwrap_or(false)
+                                || has_pwr_out,
+                        };
+                        nets.insert(net_name, net);
+                        wired_nets += 1;
+                    }
+                }
+
+                self.state.pours_dirty = true;
+                self.outcome.notes.push(format!(
+                    "imported netlist: {} net(s), {} warning(s)",
+                    wired_nets,
+                    warnings.len()
+                ));
+                self.outcome.notes.extend(warnings);
+                Ok(Val::Unit)
             }
             "header" => {
                 reject_unknown_kwargs(
@@ -2076,25 +2487,67 @@ impl<'a> Evaluator<'a> {
                 Ok(Val::Unit)
             }
             "keepout" => {
-                reject_unknown_kwargs(&kw, &["w", "width", "h", "height", "at", "layers"], "keepout", line)?;
-                let w = mm_to_nm(
-                    pos.first()
-                        .or_else(|| kw.get("w"))
-                        .or_else(|| kw.get("width"))
-                        .ok_or_else(|| CoreError::new(format!("line {}: keepout(w, h, at=(x,y))", line)))?
-                        .as_num(line, "w")?,
-                )?;
-                let h = mm_to_nm(
-                    pos.get(1)
-                        .or_else(|| kw.get("h"))
-                        .or_else(|| kw.get("height"))
-                        .ok_or_else(|| CoreError::new(format!("line {}: keepout(w, h, at=(x,y))", line)))?
-                        .as_num(line, "h")?,
+                reject_unknown_kwargs(
+                    &kw,
+                    &[
+                        "w",
+                        "width",
+                        "h",
+                        "height",
+                        "dia",
+                        "radius",
+                        "at",
+                        "layers",
+                        "copper",
+                        "vias",
+                        "components",
+                    ],
+                    "keepout",
+                    line,
                 )?;
                 let at = kw
                     .get("at")
                     .ok_or_else(|| CoreError::new(format!("line {}: keepout requires at=(x, y)", line)))?
                     .as_pt_mm(line, "at")?;
+                let shape = if let Some(dv) = kw.get("dia") {
+                    let dia = mm_to_nm(dv.as_num(line, "dia")?)?;
+                    if dia <= 0 {
+                        return Err(CoreError::new(format!("line {}: keepout dia must be > 0", line)));
+                    }
+                    KeepoutShape::Circle {
+                        center: at,
+                        radius_nm: dia / 2,
+                    }
+                } else if let Some(rv) = kw.get("radius") {
+                    let rad = mm_to_nm(rv.as_num(line, "radius")?)?;
+                    if rad <= 0 {
+                        return Err(CoreError::new(format!("line {}: keepout radius must be > 0", line)));
+                    }
+                    KeepoutShape::Circle {
+                        center: at,
+                        radius_nm: rad,
+                    }
+                } else {
+                    let w = mm_to_nm(
+                        pos.first()
+                            .or_else(|| kw.get("w"))
+                            .or_else(|| kw.get("width"))
+                            .ok_or_else(|| {
+                                CoreError::new(format!("line {}: keepout(w, h, at=(x,y))", line))
+                            })?
+                            .as_num(line, "w")?,
+                    )?;
+                    let h = mm_to_nm(
+                        pos.get(1)
+                            .or_else(|| kw.get("h"))
+                            .or_else(|| kw.get("height"))
+                            .ok_or_else(|| {
+                                CoreError::new(format!("line {}: keepout(w, h, at=(x,y))", line))
+                            })?
+                            .as_num(line, "h")?,
+                    )?;
+                    KeepoutShape::Rect(RectNm::from_center_size(at, w, h))
+                };
                 let layers = match kw.get("layers").map(|v| v.as_str(line, "layers")).transpose()? {
                     Some("top") | Some("F.Cu") => KeepoutLayers::Top,
                     Some("bottom") | Some("B.Cu") => KeepoutLayers::Bottom,
@@ -2124,13 +2577,28 @@ impl<'a> Evaluator<'a> {
                         )))
                     }
                 };
+                let block_copper = kw
+                    .get("copper")
+                    .map(|v| v.as_bool(line, "copper"))
+                    .transpose()?
+                    .unwrap_or(true);
+                let block_vias = kw
+                    .get("vias")
+                    .map(|v| v.as_bool(line, "vias"))
+                    .transpose()?
+                    .unwrap_or(true);
+                let block_components = kw
+                    .get("components")
+                    .map(|v| v.as_bool(line, "components"))
+                    .transpose()?
+                    .unwrap_or(true);
                 Arc::make_mut(&mut self.state.keepouts).push(Keepout {
                     label: "keepout".into(),
-                    shape: KeepoutShape::Rect(RectNm::from_center_size(at, w, h)),
+                    shape,
                     layers,
-                    block_copper: true,
-                    block_vias: true,
-                    block_components: true,
+                    block_copper,
+                    block_vias,
+                    block_components,
                 });
                 self.state.pours_dirty = true;
                 Ok(Val::Unit)
@@ -3277,6 +3745,27 @@ fn parse_size_or_pair(val: &Val, line: usize, ctx: &str) -> Result<(i64, i64), C
         }
         _ => Err(CoreError::new(format!(
             "line {}: expected number or (w, h) tuple for {}",
+            line, ctx
+        ))),
+    }
+}
+
+fn parse_rect_mm(val: &Val, line: usize, ctx: &str) -> Result<RectNm, CoreError> {
+    match val {
+        Val::Tuple(xs) if xs.len() == 2 => {
+            let w = mm_to_nm(xs[0].as_num(line, ctx)?)?;
+            let h = mm_to_nm(xs[1].as_num(line, ctx)?)?;
+            Ok(RectNm::from_center_size(Pt::new(0, 0), w.abs(), h.abs()))
+        }
+        Val::Tuple(xs) if xs.len() == 4 => {
+            let x0 = mm_to_nm(xs[0].as_num(line, ctx)?)?;
+            let y0 = mm_to_nm(xs[1].as_num(line, ctx)?)?;
+            let x1 = mm_to_nm(xs[2].as_num(line, ctx)?)?;
+            let y1 = mm_to_nm(xs[3].as_num(line, ctx)?)?;
+            Ok(RectNm::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
+        }
+        _ => Err(CoreError::new(format!(
+            "line {}: expected (w, h) or (min_x, min_y, max_x, max_y) tuple for {}",
             line, ctx
         ))),
     }

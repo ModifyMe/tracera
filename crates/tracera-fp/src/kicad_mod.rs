@@ -175,6 +175,17 @@ pub(crate) fn parse_sexpr(src: &str) -> Result<SExpr, CoreError> {
     Ok(expr)
 }
 
+/// Parse zero or more top-level S-expressions (used by `.kicad_dru` custom rule files).
+pub(crate) fn parse_sexprs(src: &str) -> Result<Vec<SExpr>, CoreError> {
+    let tokens = tokenize(src)?;
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < tokens.len() {
+        out.push(parse_expr(&tokens, &mut pos, 0)?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn parse_f64(expr: &SExpr, ctx: &str) -> Result<f64, CoreError> {
     let s = expr
         .as_atom()
