@@ -801,11 +801,21 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
                             return true;
                         }
                         let rect = c.pad_world_oriented(p);
+                        let mask_clr = p
+                            .mask_expansion_nm
+                            .filter(|&m| m > rules.mask_expansion_nm)
+                            .map(|m| {
+                                m + rules.min_mask_bridge_nm
+                                    + rules.mask_expansion_nm.max(0)
+                                    + 100_000
+                            })
+                            .unwrap_or(0);
                         let pad_clr = if pnet.is_empty() {
                             base_clr
                         } else {
                             base_clr.max(state.net_clearance(pnet))
-                        };
+                        }
+                        .max(mask_clr);
                         point_to_oriented_roundrect_dist(pt, &rect) >= od / 2 + pad_clr
                     })
                 });
@@ -881,4 +891,162 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracera_core::{BoardOutline, Component, DesignRules, HoleType, MountType, Net, NetClass, Pad, PadShape, PinType, PlaneIntent, RectNm};
+
+    #[test]
+    fn test_stitch_vias_respects_fiducial_mask_contrast_ring() {
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_6l());
+        let mut out = BoardOutline::rect(20_000_000, 20_000_000, 1_600_000, 1);
+        out.layer_count = 6;
+        st.outline = Some(Arc::new(out));
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![tracera_core::PadRef::new("J1", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        // Seed both inner GND planes via a THT pad at (3, 3)
+        let gnd_pad = Pad {
+            id: "1".into(),
+            pos: Pt::new(0, 0),
+            size: (1_500_000, 1_500_000),
+            rot_mdeg: 0,
+            shape: PadShape::Circle,
+            hole_type: HoleType::Pth,
+            drill_nm: 800_000,
+            slot_nm: None,
+            mask_expansion_nm: None,
+            paste_apertures: Vec::new(),
+            pin_type: PinType::PwrIn,
+            thermal_relief: true,
+            fine_pitch: false,
+        };
+        let j1 = Component {
+            refdes: "J1".into(),
+            footprint_name: "Header_1x1".into(),
+            value: "GND".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Tht,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(3_000_000, 3_000_000),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::from_center_size(Pt::new(0, 0), 2_000_000, 2_000_000),
+            body: RectNm::from_center_size(Pt::new(0, 0), 2_000_000, 2_000_000),
+            pads: vec![gnd_pad],
+            silk: Vec::new(),
+            pin_aliases: Default::default(),
+            nc_pads: Default::default(),
+            thermal_vias: Vec::new(),
+        };
+        Arc::make_mut(&mut st.components).insert("J1".into(), j1);
+        // Place optical fiducial (1.0mm pad, 0.5mm mask_expansion -> 0.65mm KiCad contrast clearance)
+        let fid_pos = Pt::new(10_000_000, 10_000_000);
+        let fid_pad = Pad {
+            id: "1".into(),
+            pos: Pt::new(0, 0),
+            size: (1_000_000, 1_000_000),
+            rot_mdeg: 0,
+            shape: PadShape::Circle,
+            hole_type: HoleType::None,
+            drill_nm: 0,
+            slot_nm: None,
+            mask_expansion_nm: Some(500_000),
+            paste_apertures: Vec::new(),
+            pin_type: PinType::Nc,
+            thermal_relief: false,
+            fine_pitch: false,
+        };
+        let fid = Component {
+            refdes: "FID1".into(),
+            footprint_name: "Fiducial_1mm".into(),
+            value: "FID".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Mech,
+            dnp: false,
+            side: Layer::Top,
+            pos: fid_pos,
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::from_center_size(Pt::new(0, 0), 2_500_000, 2_500_000),
+            body: RectNm::from_center_size(Pt::new(0, 0), 2_000_000, 2_000_000),
+            pads: vec![fid_pad],
+            silk: Vec::new(),
+            pin_aliases: Default::default(),
+            nc_pads: ["1".to_string()].into_iter().collect(),
+            thermal_vias: Vec::new(),
+        };
+        Arc::make_mut(&mut st.components).insert("FID1".into(), fid);
+
+        let intents = Arc::make_mut(&mut st.plane_intents);
+        intents.push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::In1,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: None,
+        });
+        intents.push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::In4,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: None,
+        });
+        materialize_pours(&mut st).unwrap();
+
+        let added = stitch_vias(
+            &mut st,
+            StitchConfig {
+                net: "GND".into(),
+                pitch_nm: 2_000_000,
+            },
+        )
+        .unwrap();
+        assert!(added > 0);
+        // Every stitched via must clear FID1's 1.0mm pad + 0.65mm KiCad contrast clearance + via radius
+        let fid_rect = st.components["FID1"].pad_world_oriented(&st.components["FID1"].pads[0]);
+        for v in st.vias.iter() {
+            let d = point_to_oriented_roundrect_dist(v.pos, &fid_rect);
+            assert!(
+                d >= v.outer_dia_nm / 2 + 650_000,
+                "stitch via at {:?} intruded into fiducial contrast ring: dist={} < {}",
+                v.pos,
+                d,
+                v.outer_dia_nm / 2 + 650_000
+            );
+        }
+    }
 }

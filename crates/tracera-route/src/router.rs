@@ -2041,11 +2041,19 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             let pos = comp.pad_world_pos(pad);
             let net = state.pad_net(&comp.refdes, &pad.id).unwrap_or("");
             let net_id = interner.get(net);
+            let mask_clr = pad
+                .mask_expansion_nm
+                .filter(|&m| m > rules.mask_expansion_nm)
+                .map(|m| {
+                    m + rules.min_mask_bridge_nm + rules.mask_expansion_nm.max(0) + 50_000
+                })
+                .unwrap_or(0);
             let net_clr = if net.is_empty() {
                 rules.min_clearance_nm
             } else {
                 state.net_clearance(net).max(rules.min_clearance_nm)
-            };
+            }
+            .max(mask_clr);
             if pad.fine_pitch {
                 fine_pitch_zones.push(pos);
             }

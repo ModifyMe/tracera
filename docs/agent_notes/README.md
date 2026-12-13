@@ -19,6 +19,9 @@ Distilled engineering invariants, mathematical proofs, fab-spec verifications, a
 | 11 | v1.2b 4L & PathFinder Architect | [11_4l_pathfinder_architect.md](11_4l_pathfinder_architect.md) | Compact `Layer::idx()`, Gerber `L4,Bot`, KiCad `In1=1`/`In2=2`/`B.Cu=31`, 4L via piercing, PathFinder Phase-3 finalization |
 | 12 | CI & Fab Verification Engineer | [12_ci_fab_verification.md](12_ci_fab_verification.md) | Dual-run SHA-256 determinism, per-layer Gerber X2 / Prim 1 parsing, `no_npth_probe`, KiCad 8 container CI, 5-target Bun/npm release |
 | 13 | Flagship Board `ex05` Designer | [13_ex05_floorplanning.md](13_ex05_floorplanning.md) | Dual-layer GND pour ordering, USB-C corridor polarity, `<5mm` decoupling, planar QFN↔DFN SPI, `0.125 mm` grid alignment (`ERC=0 DRC=0 LINT=0`) |
+| 19 | v2.1.1 AI Ergonomics | [v2_1_1_ai_ergonomics.md](v2_1_1_ai_ergonomics.md) | Single-pad auto-resolve, unknown-pad hints, universal `unused_nc()`, 1L `stitch_vias` graceful skip |
+| 20 | v2.1.1 3D HTML & LLM Bench | [v2_1_1_3d_html_and_llm_bench.md](v2_1_1_3d_html_and_llm_bench.md) | Offline WebGL `--export 3d-html`, thinking vs no-think hygiene, multi-model benchmark harness |
+| 21 | v2.1.2 Empirical LLM Loop (R4–R7) | [v2_1_2_empirical_llm_loop.md](v2_1_2_empirical_llm_loop.md) | Bidirectional trapped-pad A*, 4L/6L outer-pour & PathFinder reserve, edge THT auto-orient, flyback schematic fix, 6L 10:1 via DFM, fiducial stitch-via contrast ring, Tier 5 6L KiCad-verified pass |
 
 ## Top 12 Golden Invariants Across All Agents
 
