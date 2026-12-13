@@ -36,7 +36,7 @@ pub const MAX_NETS: usize = 500;
 pub const MAX_LABELS: usize = 1_000;
 pub const MAX_THERMAL_VIAS_PER_PART: usize = 64;
 pub const MAX_STITCH_VIAS: usize = 2_000;
-pub const MAX_LEGALIZE_ITERS: usize = 30;
+pub const MAX_LEGALIZE_ITERS: usize = 80;
 
 /// Router guardrails.
 pub const MIN_RIPUP: usize = 1;

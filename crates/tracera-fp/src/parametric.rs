@@ -994,7 +994,12 @@ pub fn configure_thermal_vias(
         .pads
         .iter()
         .position(|p| p.id == "epad")
-        .ok_or_else(|| CoreError::new("thermal_vias requires a component with an 'epad'"))?;
+        .ok_or_else(|| {
+            CoreError::new(format!(
+                "thermal_vias requires a component with an 'epad' (only qfn/dfn with epad=... support it; remove | thermal_vias(...) on '{}')",
+                comp.footprint_name
+            ))
+        })?;
     let ep_w = comp.pads[ep_idx].size.0;
     let ep_h = comp.pads[ep_idx].size.1;
     let min_pitch = drill_nm + rules.min_drill_to_drill_same_nm;

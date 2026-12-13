@@ -2001,7 +2001,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             for li in 0..n_layers {
                 if (poured_layer_mask & (1u8 << li)) != 0 {
                     let layer = Layer::from_idx(li).unwrap();
-                    layer_mult[li] = if layer.is_outer() { 6 } else { 8 };
+                    layer_mult[li] = if layer.is_outer() { 3 } else { 8 };
                 }
             }
         }
@@ -2598,10 +2598,12 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         // =========================================================================
         // PHASE 2 + PHASE 3: PathFinder Negotiated-Congestion + Strict-Legal Finalization
         // Lazily allocates `grid.occ` ONLY when Phase 1 exits with `unrouted > 0`!
+        // Guarantee Phase 2+3 has a dedicated pop budget even if Phase 1 saturated `global_pop_limit`.
         // =========================================================================
+        let pf_pop_limit = global_pop_limit.max(global_pops + 400_000).min(2_000_000);
         if unrouted > 0
             && total_iters < max_iters
-            && global_pops < global_pop_limit
+            && global_pops < pf_pop_limit
             && !watchdog.expired(ROUTER_WATCHDOG_MS)
         {
             grid.ensure_occ();
@@ -2622,7 +2624,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     &mut scratch,
                     &mut global_pops,
                     pair_pop_cap,
-                    global_pop_limit,
+                    pf_pop_limit,
                     &watchdog,
                 ) {
                     let occ_cells = rasterize_net_occ(&mut grid, &segs, &[], clr);
@@ -2642,7 +2644,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
 
             while total_iters < max_iters
                 && !ripup_set.is_empty()
-                && global_pops < global_pop_limit
+                && global_pops < pf_pop_limit
                 && !watchdog.expired(ROUTER_WATCHDOG_MS)
             {
                 total_iters += 1;
@@ -2663,7 +2665,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 // Route ripped-up nets with PathFinder soft congestion pricing (`negotiate = true`)
                 let mut pf_failed: BTreeSet<usize> = BTreeSet::new();
                 for &ni in &ripup_set {
-                    if global_pops >= global_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
+                    if global_pops >= pf_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
                         pf_failed.insert(ni);
                         continue;
                     }
@@ -2683,7 +2685,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                         &mut scratch,
                         &mut global_pops,
                         pair_pop_cap,
-                        global_pop_limit,
+                        pf_pop_limit,
                         true,
                         p_fac,
                     );
@@ -2889,9 +2891,10 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
             }
 
+            let p3_pop_limit = pf_pop_limit.max(global_pops + 150_000).min(2_200_000);
             let mut final_unrouted = 0usize;
             for ni in dirty_nets {
-                if global_pops >= global_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
+                if global_pops >= p3_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
                     final_unrouted += net_list[ni].3.len().saturating_sub(1).max(1);
                     continue;
                 }
@@ -2911,7 +2914,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     &mut scratch,
                     &mut global_pops,
                     pair_pop_cap,
-                    global_pop_limit,
+                    p3_pop_limit,
                     false,
                     0,
                 );
@@ -3993,11 +3996,9 @@ fn route_reversed_multi_terminal(
         ));
     }
 
-    // O(1) target hit lookup array
-    let tep = grid.next_target_epoch();
-    for &(li, cx, cy, _) in &target_seeds {
-        let ci = grid.idx(cx, cy);
-        grid.target_epoch[li][ci] = tep;
+    let mut src_pad_map: BTreeMap<(usize, usize, usize), Option<Pt>> = BTreeMap::new();
+    for &(li, cx, cy, maybe_pad) in &src_seeds {
+        src_pad_map.entry((li, cx, cy)).or_insert(maybe_pad);
     }
     let (tcx, tcy) = grid.pt_to_cell(target.pos);
 
@@ -4005,7 +4006,22 @@ fn route_reversed_multi_terminal(
     for sp in source_pads {
         src_bb = src_bb.union(&RectNm::new(sp.pos.x, sp.pos.y, sp.pos.x, sp.pos.y));
     }
-    let corridors = [src_bb.expand(5_000_000), ctx.board_bb];
+    let half_cap = (pair_pop_cap / 2).max(4_000);
+    // Start from the smaller seed side (typically a single trapped fine-pitch pad escaping to a
+    // larger routed net tree), with full-board fallback in both directions!
+    let passes: [(RectNm, bool, usize); 3] = if src_seeds.len() > target_seeds.len() {
+        [
+            (src_bb.expand(5_000_000), true, half_cap),
+            (ctx.board_bb, true, pair_pop_cap),
+            (ctx.board_bb, false, pair_pop_cap),
+        ]
+    } else {
+        [
+            (src_bb.expand(5_000_000), false, half_cap),
+            (ctx.board_bb, true, pair_pop_cap),
+            (ctx.board_bb, false, pair_pop_cap),
+        ]
+    };
 
     const DIRS: [(isize, isize, u32); 8] = [
         (1, 0, 10), (-1, 0, 10), (0, 1, 10), (0, -1, 10),
@@ -4015,7 +4031,10 @@ fn route_reversed_multi_terminal(
     let mut best_frontier_pt = source_pads[0].pos;
     let mut best_frontier_h = u32::MAX;
 
-    for corridor in corridors {
+    for (corridor, reverse, pass_cap) in passes {
+        if *global_pops >= global_pop_limit {
+            break;
+        }
         let min_cx = ((corridor.min_x - grid.ox).div_euclid(grid.step)).max(1) as usize;
         let max_cx = ((corridor.max_x - grid.ox).div_euclid(grid.step))
             .min(grid.cols as i64 - 2)
@@ -4025,26 +4044,72 @@ fn route_reversed_multi_terminal(
             .min(grid.rows as i64 - 2)
             .max(1) as usize;
 
+        let tep = grid.next_target_epoch();
         let search_ep = grid.next_epoch();
         // Heap key: (f, Reverse(g), layer, cy, cx) — 100% deterministic!
         let mut heap: BinaryHeap<Reverse<(u32, Reverse<u32>, usize, usize, usize)>> =
             BinaryHeap::new();
-        let mut root_pad_map: BTreeMap<(usize, usize, usize), Pt> = BTreeMap::new();
 
-        for &(li, cx, cy, maybe_pad) in &src_seeds {
-            if cx < min_cx || cx > max_cx || cy < min_cy || cy > max_cy {
+        let (gx0, gx1, gy0, gy1): (isize, isize, isize, isize);
+        if reverse {
+            let mut sx0 = isize::MAX;
+            let mut sx1 = isize::MIN;
+            let mut sy0 = isize::MAX;
+            let mut sy1 = isize::MIN;
+            for &(li, cx, cy, _) in &src_seeds {
+                if cx < min_cx || cx > max_cx || cy < min_cy || cy > max_cy {
+                    continue;
+                }
+                let ci = grid.idx(cx, cy);
+                grid.target_epoch[li][ci] = tep;
+                sx0 = sx0.min(cx as isize);
+                sx1 = sx1.max(cx as isize);
+                sy0 = sy0.min(cy as isize);
+                sy1 = sy1.max(cy as isize);
+            }
+            if sx0 > sx1 {
                 continue;
             }
-            let ci = grid.idx(cx, cy);
-            if grid.epoch[li][ci] != search_ep {
-                grid.epoch[li][ci] = search_ep;
-                grid.g_cost[li][ci] = 0;
-                grid.parent[li][ci] = u32::MAX;
-                if let Some(pp) = maybe_pad {
-                    root_pad_map.insert((li, cx, cy), pp);
+            gx0 = sx0;
+            gx1 = sx1;
+            gy0 = sy0;
+            gy1 = sy1;
+            for &(li, cx, cy, _) in &target_seeds {
+                if cx < min_cx || cx > max_cx || cy < min_cy || cy > max_cy {
+                    continue;
                 }
-                let h = octile_h(cx, cy, tcx, tcy);
-                heap.push(Reverse((h * 5 / 4, Reverse(0), li, cy, cx)));
+                let ci = grid.idx(cx, cy);
+                if grid.epoch[li][ci] != search_ep {
+                    grid.epoch[li][ci] = search_ep;
+                    grid.g_cost[li][ci] = 0;
+                    grid.parent[li][ci] = u32::MAX;
+                    let qx = (cx as isize).clamp(gx0, gx1);
+                    let qy = (cy as isize).clamp(gy0, gy1);
+                    let h = octile_h(cx, cy, qx, qy);
+                    heap.push(Reverse((h * 5 / 4, Reverse(0), li, cy, cx)));
+                }
+            }
+        } else {
+            for &(li, cx, cy, _) in &target_seeds {
+                let ci = grid.idx(cx, cy);
+                grid.target_epoch[li][ci] = tep;
+            }
+            gx0 = tcx;
+            gx1 = tcx;
+            gy0 = tcy;
+            gy1 = tcy;
+            for &(li, cx, cy, _) in &src_seeds {
+                if cx < min_cx || cx > max_cx || cy < min_cy || cy > max_cy {
+                    continue;
+                }
+                let ci = grid.idx(cx, cy);
+                if grid.epoch[li][ci] != search_ep {
+                    grid.epoch[li][ci] = search_ep;
+                    grid.g_cost[li][ci] = 0;
+                    grid.parent[li][ci] = u32::MAX;
+                    let h = octile_h(cx, cy, gx0, gy0);
+                    heap.push(Reverse((h * 5 / 4, Reverse(0), li, cy, cx)));
+                }
             }
         }
 
@@ -4058,14 +4123,19 @@ fn route_reversed_multi_terminal(
             }
             pops += 1;
             *global_pops += 1;
-            if pops > pair_pop_cap || *global_pops > global_pop_limit {
+            if pops > pass_cap || *global_pops > global_pop_limit {
                 break;
             }
             if grid.target_epoch[li][ci] == tep {
                 hit = Some((li, cx, cy));
                 break;
             }
-            let cur_h = octile_h(cx, cy, tcx, tcy);
+            let cur_h = octile_h(
+                cx,
+                cy,
+                (cx as isize).clamp(gx0, gx1),
+                (cy as isize).clamp(gy0, gy1),
+            );
             if cur_h < best_frontier_h {
                 best_frontier_h = cur_h;
                 best_frontier_pt = grid.cell_pt(cx, cy);
@@ -4128,7 +4198,12 @@ fn route_reversed_multi_terminal(
                 grid.epoch[li][nci] = search_ep;
                 grid.g_cost[li][nci] = ng;
                 grid.parent[li][nci] = ((li as u32) << 28) | (ci as u32);
-                let h = octile_h(ux, uy, tcx, tcy);
+                let h = octile_h(
+                    ux,
+                    uy,
+                    (ux as isize).clamp(gx0, gx1),
+                    (uy as isize).clamp(gy0, gy1),
+                );
                 heap.push(Reverse((ng.saturating_add(h * 5 / 4), Reverse(ng), li, uy, ux)));
             }
 
@@ -4194,7 +4269,12 @@ fn route_reversed_multi_terminal(
                 grid.epoch[oli][ci] = search_ep;
                 grid.g_cost[oli][ci] = ng_via;
                 grid.parent[oli][ci] = ((li as u32) << 28) | (ci as u32);
-                let h = octile_h(cx, cy, tcx, tcy);
+                let h = octile_h(
+                    cx,
+                    cy,
+                    (cx as isize).clamp(gx0, gx1),
+                    (cy as isize).clamp(gy0, gy1),
+                );
                 heap.push(Reverse((
                     ng_via.saturating_add(h * 5 / 4),
                     Reverse(ng_via),
@@ -4220,12 +4300,14 @@ fn route_reversed_multi_terminal(
                 cur_li = (p >> 28) as usize;
                 cur_ci = (p & 0x0FFF_FFFF) as usize;
             }
-            chain.reverse();
+            if !reverse {
+                chain.reverse();
+            }
 
             let mut segs = Vec::new();
             let mut vias = Vec::new();
             let first = chain[0];
-            if let Some(&src_pad_pt) = root_pad_map.get(&first) {
+            if let Some(&Some(src_pad_pt)) = src_pad_map.get(&first) {
                 let fp = grid.cell_pt(first.1, first.2);
                 let layer0 = Layer::from_idx(first.0).unwrap();
                 let w0 = ctx.seg_width_pts(grid, src_pad_pt, fp);

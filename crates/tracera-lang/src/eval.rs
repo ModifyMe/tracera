@@ -4233,12 +4233,18 @@ impl<'a> Evaluator<'a> {
                 for (pad_key, val) in &kw.0 {
                     let alias = val.as_str(line, "pin alias")?.to_string();
                     if !comp.pads.iter().any(|p| p.id == *pad_key) {
+                        let pre = if comp.pin_aliases.is_empty() {
+                            ""
+                        } else {
+                            " [already pre-aliased — remove | pins(...)]"
+                        };
                         return Err(CoreError::new(format!(
-                            "line {}: footprint '{}' has no physical pad '{}'{}",
+                            "line {}: footprint '{}' has no physical pad '{}'{} {}",
                             line,
                             comp.footprint_name,
                             pad_key,
-                            format_available_pads(comp)
+                            pre,
+                            format_available_pads(comp).trim_start()
                         )));
                     }
                     let entry = comp.pin_aliases.entry(alias).or_default();
@@ -7097,5 +7103,57 @@ stitch_vias("GND", pitch=5.0)
         .unwrap();
         assert_eq!(hooks2.stitch_calls, 1);
         assert!(out2.notes.iter().any(|n| n == "stitched 4 vias"));
+    }
+
+    #[test]
+    fn test_r4_edge_header_autoorient_keepout_inward_and_usbc_dm() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        let src = r#"
+board(35, 25) | mount_holes(dia=2.2, head_dia=4.0, inset=3.0, corners=["nw","ne"])
+J1 = usb_c() | edge("west", inset=0) | unused_nc()
+J2 = header(1, 6, pitch=2.54) | edge("east", inset=2.5) | unused_nc()
+J3 = header(1, 4, pitch=2.54) | edge("west", inset=2.5) | rot(180) | unused_nc()
+FID = fiducial() | at(32.0, 22.0)
+R1 = res("0603", "22") | at(15, 12)
+net("USB_DM", [J1.DM, R1.1])
+net("GND", [J1.GND, R1.2])
+legalize()
+"#;
+        eval_script(&mut st, src, &mut hooks).expect("r4 script must succeed");
+
+        // 1. USB-C DM alias resolves to A7 & B7
+        let dm_net = &st.nets["USB_DM"];
+        assert!(dm_net.pads.iter().any(|p| p.refdes == "J1" && p.pad_id == "A7"));
+        assert!(dm_net.pads.iter().any(|p| p.refdes == "J1" && p.pad_id == "B7"));
+
+        // 2. Single-row header(1, 6) on east edge auto-rotates 90° and stays near east edge
+        let j2 = &st.components["J2"];
+        assert_eq!(j2.rot_mdeg, 90_000, "J2 should auto-rotate parallel to east edge");
+        assert!(j2.pos.x >= 31_000_000, "J2 should stay near east edge, got x={}", j2.pos.x);
+
+        // 3. Explicit rot(180) is NOT overwritten
+        assert_eq!(st.components["J3"].rot_mdeg, 180_000);
+
+        // 4. Corner keepout pushes FID inward instead of pinning against board edge
+        let fid = &st.components["FID"];
+        assert!(
+            fid.pos.x < 30_500_000 || fid.pos.y < 20_500_000,
+            "FID should be pushed inward out of corner screw keepout, got {:?}",
+            fid.pos
+        );
+
+        // 5. Pre-aliased pins() error explicitly notes pre-aliasing; thermal_vias notes footprint
+        let mut st_err = BoardState::new();
+        let e1 = eval_script(&mut st_err, "board(30,20)\nU=usb_c()|pins(1=\"VBUS\")\n", &mut hooks)
+            .unwrap_err();
+        assert!(e1.msg.contains("already pre-aliased"), "got: {}", e1.msg);
+        let e2 = eval_script(
+            &mut st_err,
+            "board(30,20)\nU=ams1117()|thermal_vias(grid=(1,1))\n",
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(e2.msg.contains("SOT-223"), "got: {}", e2.msg);
     }
 }

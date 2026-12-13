@@ -174,14 +174,25 @@ fn solve_single(
         } => {
             let comp = comps.get_mut(refdes).unwrap();
             // Auto-orient overhanging edge connectors (mouth local -Y faces the chosen edge),
+            // and align single-row THT headers / screw terminals parallel to the chosen edge,
             // without overwriting an explicit non-zero user rotation.
-            if comp.allow_edge_overhang && comp.rot_mdeg == 0 {
-                comp.rot_mdeg = match side {
-                    CardinalDir::South => 0,
-                    CardinalDir::East => 90_000,
-                    CardinalDir::North => 180_000,
-                    CardinalDir::West => 270_000,
-                };
+            if comp.rot_mdeg == 0 {
+                if comp.allow_edge_overhang {
+                    comp.rot_mdeg = match side {
+                        CardinalDir::South => 0,
+                        CardinalDir::East => 90_000,
+                        CardinalDir::North => 180_000,
+                        CardinalDir::West => 270_000,
+                    };
+                } else if comp.mount_type == tracera_core::MountType::Tht && comp.pads.len() >= 2 {
+                    let row_horiz = comp.pads.iter().all(|p| p.pos.y == 0);
+                    let row_vert = comp.pads.iter().all(|p| p.pos.x == 0);
+                    if (row_horiz && matches!(side, CardinalDir::East | CardinalDir::West))
+                        || (row_vert && matches!(side, CardinalDir::North | CardinalDir::South))
+                    {
+                        comp.rot_mdeg = 90_000;
+                    }
+                }
             }
             let cx = (board_bbox.min_x + board_bbox.max_x) / 2;
             let cy = (board_bbox.min_y + board_bbox.max_y) / 2;
@@ -454,18 +465,33 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                 if ox <= 0 || oy <= 0 {
                     continue;
                 }
-                // Separate along shortest escape axis (+ 0.10 mm breathing room)
+                // Separate along shortest escape axis (+ 0.10 mm breathing room), with
+                // deterministic index tie-break for identically stacked components.
                 let (mut sx, mut sy) = if ox <= oy {
-                    let dir = if ci.pos.x <= cj.pos.x { -1 } else { 1 };
+                    let dir = if ci.pos.x < cj.pos.x || (ci.pos.x == cj.pos.x && i < j) {
+                        -1
+                    } else {
+                        1
+                    };
                     (dir * (ox + 100_000), 0)
                 } else {
-                    let dir = if ci.pos.y <= cj.pos.y { -1 } else { 1 };
+                    let dir = if ci.pos.y < cj.pos.y || (ci.pos.y == cj.pos.y && i < j) {
+                        -1
+                    } else {
+                        1
+                    };
                     (0, dir * (oy + 100_000))
                 };
                 max_overlap = max_overlap.max(ox.min(oy));
 
-                let pi = pinned.contains(ni);
-                let pj = pinned.contains(nj);
+                let axis_locked = |name: &str| -> bool {
+                    edge_lock.get(name).is_some_and(|d| match d {
+                        CardinalDir::East | CardinalDir::West => sx != 0,
+                        CardinalDir::North | CardinalDir::South => sy != 0,
+                    })
+                };
+                let pi = pinned.contains(ni) || axis_locked(ni);
+                let pj = pinned.contains(nj) || axis_locked(nj);
                 if pi && pj {
                     continue;
                 } else if pi {
@@ -517,11 +543,26 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                     }
                 }
                 let kcenter = kb.center();
+                let bcenter = board_bbox.center();
                 let (sx, sy) = if ox <= oy {
-                    let dir = if ci.pos.x < kcenter.x { -1 } else { 1 };
+                    let near_edge = (kcenter.x - bcenter.x).abs() * 4 >= board_bbox.width();
+                    let dir = if ci.pos.x == kcenter.x || near_edge {
+                        if bcenter.x >= kcenter.x { 1 } else { -1 }
+                    } else if ci.pos.x < kcenter.x {
+                        -1
+                    } else {
+                        1
+                    };
                     (dir * (ox + 100_000), 0)
                 } else {
-                    let dir = if ci.pos.y < kcenter.y { -1 } else { 1 };
+                    let near_edge = (kcenter.y - bcenter.y).abs() * 4 >= board_bbox.height();
+                    let dir = if ci.pos.y == kcenter.y || near_edge {
+                        if bcenter.y >= kcenter.y { 1 } else { -1 }
+                    } else if ci.pos.y < kcenter.y {
+                        -1
+                    } else {
+                        1
+                    };
                     (0, dir * (oy + 100_000))
                 };
                 max_overlap = max_overlap.max(ox.min(oy));

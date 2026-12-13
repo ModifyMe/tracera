@@ -114,6 +114,7 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
     aliases.insert("VBUS".into(), vec!["A4B9".into(), "B4A9".into()]);
     aliases.insert("DP".into(), vec!["A6".into(), "B6".into()]);
     aliases.insert("DN".into(), vec!["A7".into(), "B7".into()]);
+    aliases.insert("DM".into(), vec!["A7".into(), "B7".into()]);
     aliases.insert("CC1".into(), vec!["A5".into()]);
     aliases.insert("CC2".into(), vec!["B5".into()]);
     aliases.insert("SBU1".into(), vec!["A8".into()]);

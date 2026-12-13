@@ -615,10 +615,19 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
             }
             let key = (comp.refdes.as_str(), pad.id.as_str());
             if pad_to_net.binary_search_by_key(&key, |e| e.0).is_err() {
+                let alias = comp
+                    .pin_aliases
+                    .iter()
+                    .find(|(_, ids)| ids.iter().any(|id| id == &pad.id))
+                    .map(|(a, _)| a.as_str());
                 let hint = format!(
                     "connect {}.{} to a net or add `| unused_nc()` or `| nc(\"{}\")`",
                     comp.refdes, pad.id, pad.id
                 );
+                let msg_alias = match alias {
+                    Some(a) if a != pad.id => format!(" [{}]", a),
+                    _ => String::new(),
+                };
                 push_viol_target(
                     &mut rep.erc_errors,
                     Severity::Error,
@@ -630,8 +639,8 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                         None
                     },
                     format_args!(
-                        "unconnected pin {}.{} (add | unused_nc() or | nc(\"{}\"))",
-                        comp.refdes, pad.id, pad.id
+                        "unconnected pin {}.{}{} (add | unused_nc() or | nc(\"{}\"))",
+                        comp.refdes, pad.id, msg_alias, pad.id
                     ),
                     Some(&hint),
                     Some(&comp.refdes),
