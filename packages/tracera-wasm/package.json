@@ -1,6 +1,6 @@
 {
   "name": "@tracera/wasm",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Zero-dependency WebAssembly browser, edge, and Bun/Node runtime for the Tracera PCB engine",
   "license": "MIT OR Apache-2.0",
   "type": "module",

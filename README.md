@@ -39,8 +39,8 @@ Read the full, candid engineering comparison (including where KiCad still wins a
 
 ## Quick Start
 
-### 1. Precompiled Releases (`v2.0.0`)
-Download standalone binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`), npm tarballs, or `tracera-v2.0.0-wasm32-unknown-unknown.wasm` from [GitHub Releases](https://github.com/ModifyMe/tracera/releases/tag/v2.0.0), or build from source:
+### 1. Precompiled Releases (`v2.1.0`)
+Download standalone binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`), npm tarballs, or `tracera-v2.1.0-wasm32-unknown-unknown.wasm` from [GitHub Releases](https://github.com/ModifyMe/tracera/releases/tag/v2.1.0), or build from source:
 
 ```bash
 cargo build --release
