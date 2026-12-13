@@ -2453,7 +2453,11 @@ fn build_power_stage_chains(
             let a_net = ctx.pad_net(r, &a_pad).map(|s| s.to_string());
             let k_net = ctx.pad_net(r, &k_pad).map(|s| s.to_string());
             if let (Some(an), Some(kn)) = (a_net, k_net) {
-                if kn == first_vin && !BoardState::is_ground_net_name(&an) && an != first_vin {
+                if kn == first_vin
+                    && ctx.is_power_rail(&an)
+                    && !BoardState::is_ground_net_name(&an)
+                    && an != first_vin
+                {
                     claimed[ri] = true;
                     upstream_rail = an.clone();
                     series_diode = Some((r.clone(), an, kn));
@@ -2673,6 +2677,14 @@ fn build_power_stage_chains(
             let (a_pad, k_pad) = diode_anode_cathode(ctx.comp(&d_ref));
             let cx = x + 4;
             let sym = place_2pin_horizontal(ctx, &d_ref, cx, y_rail, &a_pad, &k_pad);
+            if current_rail_x.is_none() {
+                cell.wires.push(SchWire {
+                    a: (cx - 6, y_rail),
+                    b: (cx - 4, y_rail),
+                    net: an.clone(),
+                });
+                emit_rail_port_at(ctx, &mut cell, &mut emitted_ports, &an, cx - 6, y_rail, LabelDir::Left);
+            }
             connect_rail(&mut cell, &mut current_rail_x, cx - 4, &an);
             current_rail_x = Some((cx + 4, kn.clone()));
             if !emitted_ports.iter().any(|r| r == &kn) {
@@ -9696,6 +9708,74 @@ mod tests {
                     stem_mid
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_flyback_diode_not_stolen_as_power_stage_series_diode() {
+        let mut st = BoardState::new();
+        let comps = Arc::make_mut(&mut st.components);
+        comps.insert(
+            "U_LDO".into(),
+            mk_comp(
+                "U_LDO",
+                "SOT-223",
+                "AMS1117-3.3",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::PwrIn, HoleType::None),
+                    mk_pad("2", PinType::PwrOut, HoleType::None),
+                    mk_pad("3", PinType::PwrIn, HoleType::None),
+                ],
+                &[("GND", &["1"]), ("VOUT", &["2"]), ("VIN", &["3"])],
+            ),
+        );
+        comps.insert(
+            "D_FLY1".into(),
+            mk_comp(
+                "D_FLY1",
+                "DIODE_0805",
+                "SS34",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[("A", &["1"]), ("K", &["2"])],
+            ),
+        );
+        comps.insert(
+            "Q1".into(),
+            mk_comp(
+                "Q1",
+                "SOT-23-3",
+                "NMOS",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                    mk_pad("3", PinType::Passive, HoleType::None),
+                ],
+                &[("G", &["1"]), ("S", &["2"]), ("D", &["3"])],
+            ),
+        );
+        add_net(&mut st, "VBAT", &[("U_LDO", "3"), ("D_FLY1", "2")], true, Some(12_000));
+        add_net(&mut st, "3V3", &[("U_LDO", "2")], true, Some(3_300));
+        add_net(&mut st, "GND", &[("U_LDO", "1"), ("Q1", "2")], false, Some(0));
+        add_net(&mut st, "M1_OUT", &[("D_FLY1", "1"), ("Q1", "3")], false, None);
+        add_net(&mut st, "PWM1", &[("Q1", "1")], false, None);
+
+        let sheet = build_schematic(&st, None);
+        let dfly = sheet.symbols.iter().find(|s| s.refdes == "D_FLY1").expect("D_FLY1 symbol");
+        for p in &dfly.pins {
+            let connected = sheet.wires.iter().any(|w| w.a == p.tip_pos || w.b == p.tip_pos)
+                || sheet.labels.iter().any(|l| l.pos == p.tip_pos)
+                || sheet.power_ports.iter().any(|pp| pp.pos == p.tip_pos);
+            assert!(
+                connected,
+                "D_FLY1 pin {} ({:?}) at {:?} must be wired/labeled in schematic",
+                p.pad_id, p.net, p.tip_pos
+            );
         }
     }
 }

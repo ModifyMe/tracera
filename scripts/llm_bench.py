@@ -115,13 +115,80 @@ TASKS = [
         "min_nets": 10,
         "req_layers": 4,
     },
+    {
+        "id": "t5_6l_qfn48_dual_diffpair_dfm",
+        "tier": "Tier 5 (6L Dual Diff-Pair + Plugins/DFM)",
+        "name": "6-Layer QFN-48 USB-C + CAN Controller w/ Basic Parts & DFM",
+        "prompt": (
+            "Design a complete, fab-ready 6-layer PCB (52 x 36 mm, rules=\"jlcpcb_6l\", layers=6) "
+            "for an industrial USB-C + CAN microcontroller board using JLCPCB Basic Parts and DFM verification:\n"
+            "- USB-C receptacle (usb_c(\"16p_m12\")) on west edge with 2x 5.1k CC1/CC2 pull-downs "
+            "(part(\"basic:res:0603:5.1k\")) to GND and usblc6() ESD protection on USB_DP/USB_DM\n"
+            "- 3.3V LDO (ams1117()) stepping VBUS -> 3V3 with 10uF 0805 input/output caps (lcsc(\"C15850\"))\n"
+            "- QFN-48 MCU (qfn(48, pitch=0.5, body=7.0, epad=5.2, unused=\"nc\")) near center with "
+            "thermal_vias(grid=(2, 2), drill=0.3, net=\"GND\"), pins for VDD, GND, USB_DP, USB_DM, "
+            "CAN_TX, CAN_RX, XTAL_IN, XTAL_OUT, NRST, SWDIO, SWCLK, epad=\"GND\"\n"
+            "- 3225 crystal (xtal_3225()) with 2x 18pF 0603 load caps to GND (lcsc(\"C1647\"))\n"
+            "- 2x 100nF 0603 decoupling caps near MCU using part(\"basic:cap:0603:100nF\") + 10k NRST pull-up (part(\"basic:res:0603:10k\"))\n"
+            "- CAN transceiver IC (soic(8, unused=\"nc\")) with VDD/GND/TXD/RXD/CANH/CANL + local part(\"basic:cap:0603:100nF\"), "
+            "120 ohm 0603 termination resistor across CAN_H/CAN_L (lcsc(\"C22787\")), and 1x2 CAN output header (dnp()) on east edge\n"
+            "- 1x4 SWD debug header (3V3, GND, SWDIO, SWCLK, dnp()) on north or south edge\n"
+            "- 3x asymmetric fiducials >= 4.0 mm from board edges (for fine-pitch QFN-48 assembly) + 4x M2.5 mounting holes\n"
+            "- Declare BOTH diff_pair(\"USB_DP\", \"USB_DM\", max_skew=1.5, impedance=90) AND diff_pair(\"CAN_H\", \"CAN_L\", max_skew=2.0, impedance=120)\n"
+            "- 6-layer pours: GND on in1, 3V3 on in2, GND on in4 (leaving top, in3, bottom for clean routing)\n"
+            "- legalize(), autoroute(), stitch_vias(\"GND\", pitch=5.0). Must pass strictly with ERC=0, DRC=0, UNROUTED=0, DFM_ERR=0!"
+        ),
+        "min_parts": 18,
+        "min_nets": 12,
+        "req_layers": 6,
+        "plugins": ["parts", "manufacturing", "3d"],
+        "exports": ["ibom", "3d-html"],
+    },
+    {
+        "id": "t6_4l_drone_fc_compact",
+        "tier": "Tier 6 (Compact 4L Drone FC + Schematic/KiCad)",
+        "name": "Compact 36x36mm 4-Layer Drone Flight Controller",
+        "prompt": (
+            "Design a complete, fab-ready compact 4-layer Drone Flight Controller PCB "
+            "(36 x 36 mm, rules=\"jlcpcb_4l\", layers=4) with corner_radius(2.0) and standard 30.5x30.5mm M3 mounting holes "
+            "(mount_holes(dia=3.2, head_dia=5.5, inset=2.75, corners=[\"nw\",\"ne\",\"sw\",\"se\"])):\n"
+            "- USB-C receptacle (usb_c(\"16p_m12\")) on south edge with 2x 5.1k 0603 CC1/CC2 pull-downs + usblc6() ESD on USB_DP/USB_DM\n"
+            "- 5V -> 3.3V LDO (ams1117()) converting VBUS -> 3V3 with 10uF 0805 input/output caps + power LED + 1k resistor\n"
+            "- QFN-32 Flight Controller MCU (qfn(32, pitch=0.5, body=5.0, epad=3.2, unused=\"nc\")) at center with thermal_vias(grid=(2, 2)) "
+            "and pins for VDD, GND, USB_DP, USB_DM, XTAL_IN, XTAL_OUT, SPI_SCK, SPI_MOSI, SPI_MISO, IMU_CS, I2C_SDA, I2C_SCL, "
+            "M1_PWM, M2_PWM, M3_PWM, M4_PWM, SWDIO, SWCLK, epad=\"GND\"\n"
+            "- 3225 crystal (xtal_3225()) + 2x 18pF 0603 load caps + 2x 100nF 0603 MCU decoupling caps\n"
+            "- SPI IMU sensor: qfn(16, pitch=0.5, body=3.0, epad=1.6, unused=\"nc\") connected to 3V3, GND, SPI_SCK, SPI_MOSI, SPI_MISO, IMU_CS + local 100nF cap\n"
+            "- I2C Barometer: soic(8, unused=\"nc\") connected to 3V3, GND, I2C_SDA, I2C_SCL + local 100nF cap + 2x 4.7k I2C pull-ups\n"
+            "- 1x4 Motor ESC PWM header (M1_PWM, M2_PWM, M3_PWM, M4_PWM, dnp()) on north edge + 1x4 SWD header (3V3, GND, SWDIO, SWCLK, dnp()) on east or west edge\n"
+            "- Small RF/compass keepout(4.0, 4.0, at=(6.0, 18.0)) zone\n"
+            "- Declare diff_pair(\"USB_DP\", \"USB_DM\", max_skew=1.5, impedance=90)\n"
+            "- 4-layer pours: GND on in1, 3V3 on in2, GND on bottom\n"
+            "- legalize(), autoroute(), stitch_vias(\"GND\", pitch=5.0). Must pass strictly with ERC=0, DRC=0, UNROUTED=0!"
+        ),
+        "min_parts": 20,
+        "min_nets": 16,
+        "req_layers": 4,
+        "exports": ["kicad"],
+        "render_schematic": True,
+    },
 ]
 
 
-def load_system_prompt() -> str:
+def load_system_prompt(include_advanced_topics: bool = False) -> str:
     spec = subprocess.check_output([str(TRACERA_BIN), "spec"], text=True)
     fp_spec = subprocess.check_output([str(TRACERA_BIN), "spec", "--topic", "footprints"], text=True)
     ex = (ROOT / "examples" / "sensor_breakout.trc").read_text()
+    extra = ""
+    if include_advanced_topics:
+        rules_spec = subprocess.check_output([str(TRACERA_BIN), "spec", "--topic", "rules"], text=True)
+        plug_spec = subprocess.check_output([str(TRACERA_BIN), "spec", "--topic", "plugins"], text=True)
+        extra = (
+            "\n=== RULES & 4L/6L/8L STACKUPS ===\n"
+            f"{rules_spec}\n\n"
+            "=== PLUGINS & BASIC PARTS ===\n"
+            f"{plug_spec}\n"
+        )
     return (
         "You are an expert PCB design engineer writing Tracera DSL (`.trc`) code.\n"
         "Respond with a SINGLE complete, runnable `.trc` program inside a ```trc ... ``` fenced code block.\n"
@@ -130,7 +197,8 @@ def load_system_prompt() -> str:
         "=== TRACERA CORE SPEC ===\n"
         f"{spec}\n\n"
         "=== FOOTPRINTS & PINS REFERENCE ===\n"
-        f"{fp_spec}\n\n"
+        f"{fp_spec}\n"
+        f"{extra}\n"
         "=== WORKING GOLDEN EXAMPLE ===\n"
         f"```trc\n{ex}\n```\n"
     )
@@ -198,16 +266,30 @@ def classify_failure(stdout: str, stderr: str) -> list[str]:
     return cats
 
 
-def eval_trc(trc_code: str, work_dir: pathlib.Path, render_png: bool = False) -> dict:
+def eval_trc(
+    trc_code: str,
+    work_dir: pathlib.Path,
+    render_png: bool = False,
+    plugins: list[str] | None = None,
+) -> dict:
     trc_path = work_dir / "board.trc"
     trc_path.write_text(trc_code)
-    cmd = [str(TRACERA_BIN), "eval", "--strict", "--critique"]
+    plugin_flags: list[str] = []
+    if plugins:
+        plugin_flags = [
+            "--plugin-dir",
+            str(ROOT / "plugins"),
+            "--allow-plugins",
+            ",".join(plugins),
+            "--offline",
+        ]
+    cmd = [str(TRACERA_BIN), "eval", "--strict", "--critique"] + plugin_flags
     png_path = work_dir / "preview.png"
     if render_png:
         cmd += ["--render", str(png_path)]
     cmd.append(str(trc_path))
     t0 = time.perf_counter()
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
     dt_ms = (time.perf_counter() - t0) * 1000
     out = p.stdout.strip()
     err = p.stderr.strip()
@@ -215,8 +297,8 @@ def eval_trc(trc_code: str, work_dir: pathlib.Path, render_png: bool = False) ->
     # On FAIL_VERIFY (rc == 2), fetch full [Error] list via `tracera lint` (eval only shows top 3)
     if p.returncode == 2:
         pl = subprocess.run(
-            [str(TRACERA_BIN), "lint", str(trc_path)],
-            capture_output=True, text=True, timeout=30,
+            [str(TRACERA_BIN), "lint"] + plugin_flags + [str(trc_path)],
+            capture_output=True, text=True, timeout=45,
         )
         err_lines = [ln for ln in pl.stdout.splitlines() if ln.startswith("[Error]")]
         if err_lines:
@@ -321,6 +403,78 @@ def parse_worker_spec(spec: str) -> dict:
     }
 
 
+def post_verify_artifacts(
+    trc_path: pathlib.Path,
+    task: dict,
+    out_dir: pathlib.Path,
+    verify_kicad: bool = False,
+) -> list[str]:
+    """Run optional post-pass exports (ibom, 3d-html, schematic PNG, KiCad 8 + kicad-cli)."""
+    issues: list[str] = []
+    plugins = task.get("plugins") or []
+    exports = list(task.get("exports") or [])
+    if verify_kicad and "kicad" not in exports:
+        exports.append("kicad")
+    plugin_flags: list[str] = []
+    if plugins:
+        plugin_flags = [
+            "--plugin-dir",
+            str(ROOT / "plugins"),
+            "--allow-plugins",
+            ",".join(plugins),
+            "--offline",
+        ]
+    cmd = [str(TRACERA_BIN), "eval", "--strict"] + plugin_flags
+    exp_dir = out_dir / "exports"
+    exp_dir.mkdir(exist_ok=True)
+    for fmt in exports:
+        if fmt == "kicad":
+            cmd += [
+                "--kicad", str(exp_dir / "board.kicad_pcb"),
+                "--kicad-sch", str(exp_dir / "board.kicad_sch"),
+            ]
+        else:
+            cmd += ["--export", f"{fmt}:{exp_dir}"]
+    if task.get("render_schematic"):
+        cmd += ["--render", str(exp_dir / "sch.png"), "--view", "schematic"]
+    if exports or task.get("render_schematic"):
+        cmd.append(str(trc_path))
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if p.returncode != 0:
+            issues.append(f"post-pass export failed (rc={p.returncode}): {p.stderr.strip() or p.stdout.strip()[:200]}")
+            return issues
+    if verify_kicad:
+        kpcb = exp_dir / "board.kicad_pcb"
+        ksch = exp_dir / "board.kicad_sch"
+        if ksch.exists():
+            pe = subprocess.run(
+                ["kicad-cli", "sch", "erc", "--exit-code-violations", "--severity-error", "-o", str(exp_dir / "erc.rpt"), str(ksch)],
+                capture_output=True, text=True, timeout=45,
+            )
+            if pe.returncode != 0:
+                issues.append(f"kicad-cli sch erc failed (rc={pe.returncode})")
+        if kpcb.exists():
+            # KiCad 8.0.x supports --refill-zones; KiCad 9.0.x uses pcbnew ZONE_FILLER
+            help_out = subprocess.run(["kicad-cli", "pcb", "drc", "--help"], capture_output=True, text=True).stdout
+            drc_cmd = ["kicad-cli", "pcb", "drc"]
+            if "--refill-zones" in help_out:
+                drc_cmd.append("--refill-zones")
+            else:
+                subprocess.run(
+                    [
+                        "python3", "-c",
+                        "import sys, pcbnew; b = pcbnew.LoadBoard(sys.argv[1]); pcbnew.ZONE_FILLER(b).Fill(b.Zones()); b.Save(sys.argv[1])",
+                        str(kpcb),
+                    ],
+                    capture_output=True, text=True, timeout=30,
+                )
+            drc_cmd += ["--schematic-parity", "--exit-code-violations", "--severity-error", "-o", str(exp_dir / "drc.rpt"), str(kpcb)]
+            pd = subprocess.run(drc_cmd, capture_output=True, text=True, timeout=45)
+            if pd.returncode != 0:
+                issues.append(f"kicad-cli pcb drc failed (rc={pd.returncode})")
+    return issues
+
+
 def run_task(
     target_name: str,
     base_url: str,
@@ -333,6 +487,7 @@ def run_task(
     vision: bool,
     think: bool = False,
     timeout: int = 240,
+    verify_kicad: bool = False,
 ) -> dict:
     task_dir = out_root / target_name / task["id"]
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -345,6 +500,8 @@ def run_task(
     total_prompt_tok = 0
     total_comp_tok = 0
     total_llm_s = 0.0
+    prev_trc: str | None = None
+    cur_temp = 0.1
 
     for turn in range(1, max_turns + 1):
         try:
@@ -353,7 +510,7 @@ def run_task(
                 model,
                 messages,
                 max_tokens=max_tokens,
-                temperature=0.1,
+                temperature=cur_temp,
                 timeout=timeout,
                 think=think,
             )
@@ -385,11 +542,15 @@ def run_task(
             })
             continue
 
+        is_identical = prev_trc is not None and trc.strip() == prev_trc
+        prev_trc = trc.strip()
+        cur_temp = 0.35 if is_identical else 0.1
+
         turn_dir = task_dir / f"turn_{turn}"
         turn_dir.mkdir(exist_ok=True)
-        ev = eval_trc(trc, turn_dir, render_png=vision)
+        ev = eval_trc(trc, turn_dir, render_png=vision, plugins=task.get("plugins"))
 
-        # Also check structural requirements (min_parts, min_nets, req_layers)
+        # Also check structural requirements (min_parts, min_nets, req_layers, post-exports/KiCad)
         req_issues = []
         if ev["ok"]:
             if ev["parts"] < task["min_parts"]:
@@ -398,6 +559,10 @@ def run_task(
                 req_issues.append(f"only {ev['nets']} nets (need >= {task['min_nets']})")
             if ev["layers"] < task["req_layers"]:
                 req_issues.append(f"only {ev['layers']}L (need {task['req_layers']}L)")
+            if not req_issues:
+                req_issues.extend(
+                    post_verify_artifacts(turn_dir / "board.trc", task, turn_dir, verify_kicad=verify_kicad)
+                )
 
         turn_rec = {
             "turn": turn,
@@ -417,6 +582,8 @@ def run_task(
 
         # Build concise actionable feedback for next turn
         fb_lines = [f"Turn {turn} verification FAILED:"]
+        if is_identical:
+            fb_lines.append("WARNING: Your code was IDENTICAL to the previous turn! You MUST actually modify the failing lines.")
         if ev["stdout"]:
             fb_lines.append("STDOUT: " + ev["stdout"][:1800])
         if ev["stderr"]:
@@ -542,20 +709,29 @@ def main():
         help="HTTP request timeout in seconds per LLM turn (default: 240)",
     )
     ap.add_argument("--out-dir", default="/tmp/tracera_llm_bench", help="Output directory for transcripts and scorecards")
+    ap.add_argument(
+        "--verify-kicad",
+        action="store_true",
+        help="Run kicad-cli sch erc + pcb drc --refill-zones --schematic-parity on every passing board",
+    )
     args = ap.parse_args()
 
     task_map = {t["id"]: t for t in TASKS}
     workers = [parse_worker_spec(w) for w in args.worker]
+    needs_advanced = False
     for w in workers:
         for tid in w["task_ids"]:
             if tid not in task_map:
                 raise ValueError(
                     f"Unknown task id {tid!r} in --worker {w['name']!r}; valid: {', '.join(task_map.keys())}"
                 )
+            t = task_map[tid]
+            if t.get("req_layers", 2) >= 6 or t.get("plugins"):
+                needs_advanced = True
 
     out_root = pathlib.Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    sys_prompt = load_system_prompt()
+    sys_prompt = load_system_prompt(include_advanced_topics=needs_advanced)
 
     def run_worker_queue(worker: dict):
         think = worker["think"]
@@ -579,6 +755,7 @@ def main():
                     worker["vision"],
                     think=think,
                     timeout=args.timeout,
+                    verify_kicad=args.verify_kicad,
                 )
             )
         return results

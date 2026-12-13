@@ -4230,13 +4230,14 @@ impl<'a> Evaluator<'a> {
                 Ok(())
             }
             "pins" => {
+                let was_pre_aliased = !comp.pin_aliases.is_empty();
                 for (pad_key, val) in &kw.0 {
                     let alias = val.as_str(line, "pin alias")?.to_string();
                     if !comp.pads.iter().any(|p| p.id == *pad_key) {
-                        let pre = if comp.pin_aliases.is_empty() {
-                            ""
-                        } else {
+                        let pre = if was_pre_aliased {
                             " [already pre-aliased — remove | pins(...)]"
+                        } else {
+                            ""
                         };
                         return Err(CoreError::new(format!(
                             "line {}: footprint '{}' has no physical pad '{}'{} {}",
@@ -4452,6 +4453,7 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &["gap", "dist", "dir", "side"], "beside", line)?;
                 let target_ref = match pos.first() {
                     Some(Val::CompRef(r)) => r.clone(),
+                    Some(Val::PadRefs(prs)) if !prs.is_empty() => prs[0].refdes.clone(),
                     _ => {
                         return Err(CoreError::new(format!(
                             "line {}: beside(comp, gap=..., dir=...) requires component",
@@ -4501,6 +4503,7 @@ impl<'a> Evaluator<'a> {
                 };
                 let target_ref = match kw.get("to") {
                     Some(Val::CompRef(r)) => r.clone(),
+                    Some(Val::PadRefs(prs)) if !prs.is_empty() => prs[0].refdes.clone(),
                     _ => {
                         return Err(CoreError::new(format!(
                             "line {}: align() requires to=<component>",
@@ -7143,11 +7146,18 @@ legalize()
             fid.pos
         );
 
-        // 5. Pre-aliased pins() error explicitly notes pre-aliasing; thermal_vias notes footprint
+        // 5. Pre-aliased pins() error explicitly notes pre-aliasing; non-pre-aliased does NOT; thermal_vias notes footprint
         let mut st_err = BoardState::new();
         let e1 = eval_script(&mut st_err, "board(30,20)\nU=usb_c()|pins(1=\"VBUS\")\n", &mut hooks)
             .unwrap_err();
         assert!(e1.msg.contains("already pre-aliased"), "got: {}", e1.msg);
+        let e1b = eval_script(
+            &mut st_err,
+            "board(30,20)\nU=lqfp(32)|pins(1=\"VDD\", epad=\"GND\")\n",
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(!e1b.msg.contains("already pre-aliased"), "got: {}", e1b.msg);
         let e2 = eval_script(
             &mut st_err,
             "board(30,20)\nU=ams1117()|thermal_vias(grid=(1,1))\n",
@@ -7155,5 +7165,14 @@ legalize()
         )
         .unwrap_err();
         assert!(e2.msg.contains("SOT-223"), "got: {}", e2.msg);
+
+        // 6. beside() and align() accept PadRef/PadRefs as well as CompRef
+        let mut st_rel = BoardState::new();
+        eval_script(
+            &mut st_rel,
+            "board(30,20)\nU1=ams1117()|at(15,10)\nR1=res(\"0603\",\"1k\")|beside(U1.VOUT,gap=1.0,dir=\"east\")\nR2=res(\"0603\",\"1k\")|at(10,15)|align(\"x\",to=U1.VIN)\nlegalize()\n",
+            &mut hooks,
+        )
+        .expect("beside/align with PadRef must succeed");
     }
 }
