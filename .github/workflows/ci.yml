@@ -195,14 +195,7 @@ jobs:
               echo "::error::KiCad 8 PCB DRC failed for ${base}:"
               [ -f "$drc_json" ] && cat "$drc_json"
               failed=1
-            elif command -v python3 >/dev/null 2>&1 && ! python3 -c '
-import json, sys
-d = json.load(open(sys.argv[1]))
-u = d.get("unconnected_items", [])
-if u:
-    print(f"Unconnected items ({len(u)}):", u[:5])
-    sys.exit(1)
-' "$drc_json"; then
+            elif command -v python3 >/dev/null 2>&1 && ! python3 -c 'import json, sys; u = json.load(open(sys.argv[1])).get("unconnected_items", []); sys.exit(1 if u else 0)' "$drc_json"; then
               echo "::error::KiCad 8 PCB DRC found unconnected items for ${base}"
               failed=1
             else
