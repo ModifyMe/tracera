@@ -571,6 +571,7 @@ fn draw_symbol(cv: &mut Canvas, sym: &SchSymbol) {
         SymbolStyle::Capacitor => draw_capacitor(cv, sym, cx, cy),
         SymbolStyle::Inductor => draw_inductor(cv, sym, cx, cy),
         SymbolStyle::Diode | SymbolStyle::Led => draw_diode(cv, sym, cx, cy, sym.style == SymbolStyle::Led),
+        SymbolStyle::Mosfet => draw_mosfet(cv, sym, cx, cy),
         SymbolStyle::Crystal => draw_crystal(cv, sym, cx, cy),
         SymbolStyle::Switch => draw_switch(cv, sym, cx, cy),
         SymbolStyle::TestPoint => draw_testpoint(cv, sym, cx, cy),
@@ -829,6 +830,36 @@ fn draw_diode(cv: &mut Canvas, sym: &SchSymbol, cx: f64, cy: f64, is_led: bool) 
     }
 }
 
+#[inline(never)]
+fn draw_mosfet(cv: &mut Canvas, sym: &SchSymbol, cx: f64, cy: f64) {
+    draw_pin_leads(cv, sym);
+    let xg = cx - 1.40;
+    let xch = cx - 0.50;
+    let xd = cx + 2.54;
+    // Gate horizontal continuation + vertical gate plate
+    cv.line_mm(cx - 2.54, cy, xg, cy, R_LINE_MED, RGB_PIN);
+    cv.line_mm(xg, cy - 1.78, xg, cy + 1.78, R_LINE_HEAVY, RGB_NAVY);
+    // 3-dash vertical N-channel semiconductor bar
+    cv.line_mm(xch, cy - 2.03, xch, cy - 1.02, R_LINE_HEAVY, RGB_NAVY);
+    cv.line_mm(xch, cy - 0.51, xch, cy + 0.51, R_LINE_HEAVY, RGB_NAVY);
+    cv.line_mm(xch, cy + 1.02, xch, cy + 2.03, R_LINE_HEAVY, RGB_NAVY);
+    // Drain & Source arms + internal body tie to Source
+    cv.line_mm(xch, cy - 1.52, xd, cy - 1.52, R_LINE_WIRE, RGB_NAVY);
+    cv.line_mm(xd, cy - 1.52, xd, cy - 2.54, R_LINE_WIRE, RGB_NAVY);
+    cv.line_mm(xch, cy + 1.52, xd, cy + 1.52, R_LINE_WIRE, RGB_NAVY);
+    cv.line_mm(xd, cy + 1.52, xd, cy + 2.54, R_LINE_WIRE, RGB_NAVY);
+    cv.line_mm(xch, cy, xd, cy, R_LINE_MED, RGB_NAVY);
+    cv.line_mm(xd, cy, xd, cy + 1.52, R_LINE_MED, RGB_NAVY);
+    cv.fill_circle_mm(xd, cy + 1.52, 0.28, RGB_NAVY);
+    // N-channel inward body arrow pointing left toward channel
+    let arrow = [
+        (xch + 0.05, cy),
+        (xch + 1.25, cy - 0.55),
+        (xch + 1.25, cy + 0.55),
+    ];
+    cv.fill_triangle_mm(arrow, RGB_NAVY);
+}
+
 fn draw_crystal(cv: &mut Canvas, sym: &SchSymbol, cx: f64, cy: f64) {
     let step = 1.27;
     for p in &sym.pins {
@@ -1077,18 +1108,19 @@ fn draw_badge_pill(cv: &mut Canvas, x: f64, y: f64, w: f64, h: f64, text: &str) 
 fn draw_erc_marker(cv: &mut Canvas, mk: &SchErcMarker) {
     let cx = step_to_mm(mk.pos.0);
     let cy = step_to_mm(mk.pos.1);
-    let is_err = mk.severity == Severity::Error;
-    let (col, r, hw, tag) = if is_err {
-        (RGB_RED, 2.35, 1.40, "ERC")
+    if mk.severity == Severity::Error {
+        let r = 2.35;
+        cv.stroke_ring_mm(cx, cy, r, 1.40, RGB_RED);
+        let tw = 4.4;
+        let tx = cx + r * 0.75;
+        let ty = cy - r * 0.95 - 1.5;
+        cv.fill_rect_mm(tx, ty, tw, 1.85, RGB_RED, 1.0);
+        cv.text_mm(tx + tw * 0.5, ty + 1.35, 0.92, RGB_WHITE, true, TextAlign::Middle, "ERC");
     } else {
-        (RGB_AMBER, 2.10, 1.15, "LINT")
-    };
-    cv.stroke_ring_mm(cx, cy, r, hw, col);
-    let tw = if is_err { 4.4 } else { 5.2 };
-    let tx = cx + r * 0.75;
-    let ty = cy - r * 0.95 - 1.5;
-    cv.fill_rect_mm(tx, ty, tw, 1.85, col, 1.0);
-    cv.text_mm(tx + tw * 0.5, ty + 1.35, 0.92, RGB_WHITE, true, TextAlign::Middle, tag);
+        // Subtle amber thin ring + center dot (NO bulky LINT box obscuring adjacent labels).
+        cv.stroke_ring_mm(cx, cy, 1.45, 0.85, RGB_AMBER);
+        cv.fill_circle_mm(cx, cy, 0.35, RGB_AMBER);
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

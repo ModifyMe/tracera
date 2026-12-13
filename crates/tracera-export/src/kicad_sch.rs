@@ -251,6 +251,7 @@ fn ref_prefix_for_style(style: SymbolStyle) -> &'static str {
         SymbolStyle::Capacitor => "C",
         SymbolStyle::Inductor => "L",
         SymbolStyle::Diode | SymbolStyle::Led => "D",
+        SymbolStyle::Mosfet => "Q",
         SymbolStyle::Crystal => "Y",
         SymbolStyle::Switch => "SW",
         SymbolStyle::ConnectorBox => "J",
@@ -471,6 +472,25 @@ fn push_component_graphics(out: &mut String, sym: &SchSymbol) {
                     push_poly_raw(out, &[("-0.6", "1.6"), ("0.4", "2.6")], "none");
                 }
             }
+        }
+        SymbolStyle::Mosfet => {
+            // N-channel MOSFET in Y-up lib space: Gate left (-2.54,0), Drain top (+2.54,+2.54), Source bot (+2.54,-2.54).
+            push_poly_raw(out, &[("-2.54", "0"), ("-1.397", "0")], "none");
+            push_poly_raw(out, &[("-1.397", "1.778"), ("-1.397", "-1.778")], "none");
+            // 3-dash vertical channel
+            push_poly_raw(out, &[("-0.508", "2.032"), ("-0.508", "1.016")], "none");
+            push_poly_raw(out, &[("-0.508", "0.508"), ("-0.508", "-0.508")], "none");
+            push_poly_raw(out, &[("-0.508", "-1.016"), ("-0.508", "-2.032")], "none");
+            // Drain arm (+Y), Source arm (-Y), body tie to Source
+            push_poly_raw(out, &[("-0.508", "1.524"), ("2.54", "1.524"), ("2.54", "2.54")], "none");
+            push_poly_raw(out, &[("-0.508", "-1.524"), ("2.54", "-1.524"), ("2.54", "-2.54")], "none");
+            push_poly_raw(out, &[("-0.508", "0"), ("2.54", "0"), ("2.54", "-1.524")], "none");
+            // Inward body arrow pointing left toward channel
+            push_poly_raw(
+                out,
+                &[("-0.457", "0"), ("0.762", "0.508"), ("0.762", "-0.508"), ("-0.457", "0")],
+                "outline",
+            );
         }
         SymbolStyle::Crystal => {
             push_poly_raw(out, &[("-2.54", "0"), ("-1.27", "0")], "none");

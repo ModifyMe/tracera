@@ -371,6 +371,7 @@ fn draw_symbol(s: &mut String, sym: &SchSymbol) {
         SymbolStyle::Capacitor => draw_capacitor(s, sym, cx, cy),
         SymbolStyle::Inductor => draw_inductor(s, sym, cx, cy),
         SymbolStyle::Diode | SymbolStyle::Led => draw_diode(s, sym, cx, cy, sym.style == SymbolStyle::Led),
+        SymbolStyle::Mosfet => draw_mosfet(s, sym, cx, cy),
         SymbolStyle::Crystal => draw_crystal(s, sym, cx, cy),
         SymbolStyle::Switch => draw_switch(s, sym, cx, cy),
         SymbolStyle::TestPoint => draw_testpoint(s, sym, cx, cy),
@@ -649,6 +650,36 @@ fn draw_diode(s: &mut String, sym: &SchSymbol, cx: f64, cy: f64, is_led: bool) {
     }
 }
 
+#[inline(never)]
+fn draw_mosfet(s: &mut String, sym: &SchSymbol, cx: f64, cy: f64) {
+    draw_pin_leads(s, sym);
+    let xg = cx - 1.40;
+    let xch = cx - 0.50;
+    let xd = cx + 2.54;
+    // Gate horizontal continuation + vertical gate plate
+    push_line_mm(s, cx - 2.54, cy, xg, cy, COL_PIN, 0.26, false);
+    push_line_mm(s, xg, cy - 1.78, xg, cy + 1.78, COL_NAVY, 0.38, false);
+    // 3-dash vertical N-channel semiconductor bar
+    push_line_mm(s, xch, cy - 2.03, xch, cy - 1.02, COL_NAVY, 0.36, false);
+    push_line_mm(s, xch, cy - 0.51, xch, cy + 0.51, COL_NAVY, 0.36, false);
+    push_line_mm(s, xch, cy + 1.02, xch, cy + 2.03, COL_NAVY, 0.36, false);
+    // Drain & Source arms + internal body tie to Source
+    push_line_mm(s, xch, cy - 1.52, xd, cy - 1.52, COL_NAVY, 0.28, false);
+    push_line_mm(s, xd, cy - 1.52, xd, cy - 2.54, COL_NAVY, 0.28, false);
+    push_line_mm(s, xch, cy + 1.52, xd, cy + 1.52, COL_NAVY, 0.28, false);
+    push_line_mm(s, xd, cy + 1.52, xd, cy + 2.54, COL_NAVY, 0.28, false);
+    push_line_mm(s, xch, cy, xd, cy, COL_NAVY, 0.26, false);
+    push_line_mm(s, xd, cy, xd, cy + 1.52, COL_NAVY, 0.26, false);
+    push_circle_mm(s, xd, cy + 1.52, 0.28, COL_NAVY, "none", 0.0);
+    // N-channel inward body arrow pointing left toward channel
+    let arrow = [
+        (xch + 0.05, cy),
+        (xch + 1.25, cy - 0.55),
+        (xch + 1.25, cy + 0.55),
+    ];
+    push_poly_mm(s, &arrow, true, COL_NAVY, "none", 0.0);
+}
+
 fn draw_crystal(s: &mut String, sym: &SchSymbol, cx: f64, cy: f64) {
     let step = 1.27;
     // Pin leads for X1/X2 and optional bottom shield pads
@@ -912,18 +943,21 @@ fn draw_badge_pill(s: &mut String, x: f64, y: f64, w: f64, h: f64, text: &str) {
 fn draw_erc_marker(s: &mut String, mk: &SchErcMarker) {
     let cx = step_to_mm(mk.pos.0);
     let cy = step_to_mm(mk.pos.1);
-    let is_err = mk.severity == Severity::Error;
-    let (col, r, sw, tag) = if is_err {
-        (COL_RED, 2.35, 0.44, "ERC")
+    if mk.severity == Severity::Error {
+        let r = 2.35;
+        push_circle_mm(s, cx, cy, r, "none", COL_RED, 0.44);
+        let tw = 4.2;
+        let tx = cx + r * 0.75;
+        let ty = cy - r * 0.95 - 1.5;
+        push_rect_mm(s, tx, ty, tw, 1.85, COL_RED, "none", 0.0, 0.45, false);
+        push_text_mm(s, tx + tw * 0.5, ty + 1.32, 0.95, "#FFFFFF", true, "middle", "ERC");
     } else {
-        (COL_AMBER, 2.10, 0.36, "LINT")
-    };
-    push_circle_mm(s, cx, cy, r, "none", col, sw);
-    let tw = if is_err { 4.2 } else { 5.0 };
-    let tx = cx + r * 0.75;
-    let ty = cy - r * 0.95 - 1.5;
-    push_rect_mm(s, tx, ty, tw, 1.85, col, "none", 0.0, 0.45, false);
-    push_text_mm(s, tx + tw * 0.5, ty + 1.32, 0.95, "#FFFFFF", true, "middle", tag);
+        // Subtle amber thin ring + center dot + tiny unobtrusive tag (no bulky box obscuring labels).
+        let r = 1.45;
+        push_circle_mm(s, cx, cy, r, "none", COL_AMBER, 0.24);
+        push_circle_mm(s, cx, cy, 0.35, COL_AMBER, "none", 0.0);
+        push_text_mm(s, cx + r + 0.35, cy - r, 0.65, COL_AMBER, false, "start", "LINT");
+    }
 }
 
 // ---------------------------------------------------------------------------

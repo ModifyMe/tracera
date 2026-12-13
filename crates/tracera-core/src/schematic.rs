@@ -255,6 +255,7 @@ pub enum SymbolStyle {
     Inductor,
     Diode,
     Led,
+    Mosfet,
     Crystal,
     Switch,
     IcBox,
@@ -806,9 +807,13 @@ impl<'a> SchCtx<'a> {
 // Classification & Naming Helpers
 // ---------------------------------------------------------------------------
 
+fn strip_kicad_lib_prefix(fp: &str) -> &str {
+    fp.rsplit_once(':').map_or(fp, |(_, name)| name)
+}
+
 #[inline(never)]
 fn classify_style(comp: &Component) -> SymbolStyle {
-    let fp = comp.footprint_name.to_ascii_uppercase();
+    let fp = strip_kicad_lib_prefix(&comp.footprint_name).to_ascii_uppercase();
     let rf = comp.refdes.to_ascii_uppercase();
     let cu_count = comp.pads.iter().filter(|p| p.has_copper()).count();
 
@@ -821,11 +826,23 @@ fn classify_style(comp: &Component) -> SymbolStyle {
     if fp.starts_with("IND_") || fp.starts_with("L_") {
         return SymbolStyle::Inductor;
     }
-    if fp.starts_with("LED_") {
+    if fp.starts_with("LED_") || (cu_count == 2 && rf.starts_with("LED")) {
         return SymbolStyle::Led;
     }
     if fp.starts_with("DIODE_") || fp.starts_with("D_") {
         return SymbolStyle::Diode;
+    }
+    if cu_count == 3
+        && (rf.starts_with('Q')
+            || fp.starts_with("Q_")
+            || (fp.contains("SOT-23")
+                && !fp.contains("SOT-23-5")
+                && !fp.contains("SOT-23-6")
+                && !rf.starts_with('U')
+                && !rf.starts_with('D')
+                && !rf.starts_with('J')))
+    {
+        return SymbolStyle::Mosfet;
     }
     if fp.contains("XTAL") || fp.contains("CRYSTAL") {
         return SymbolStyle::Crystal;
@@ -902,6 +919,7 @@ fn infer_rail_mv_from_name(name: &str) -> Option<i64> {
         || up.ends_with("_PG")
         || up.ends_with("_GOOD")
         || up.ends_with("_SENSE")
+        || up.ends_with("SENSE")
     {
         return None;
     }
@@ -930,6 +948,9 @@ fn infer_rail_mv_from_name(name: &str) -> Option<i64> {
     {
         return Some(5_000);
     }
+    if up == "VBAT" || up.starts_with("VBAT_") {
+        return Some(3_700);
+    }
     if up == "3V3"
         || up == "3.3V"
         || up.ends_with("_3V3")
@@ -952,7 +973,6 @@ fn infer_rail_mv_from_name(name: &str) -> Option<i64> {
         "VIN"
             | "VOUT"
             | "V_PROT"
-            | "VBAT"
             | "VSYS"
             | "VPWR"
             | "VCC"
@@ -966,7 +986,6 @@ fn infer_rail_mv_from_name(name: &str) -> Option<i64> {
         || up.starts_with("VOUT_")
         || up.starts_with("VCC_")
         || up.starts_with("VDD_")
-        || up.starts_with("VBAT_")
         || up.starts_with("VPWR_")
         || up.starts_with("AVDD_")
         || up.starts_with("DVDD_")
@@ -1020,9 +1039,15 @@ fn format_rating_text(comp: &Component) -> Option<String> {
 }
 
 fn compact_pkg_name(fp: &str) -> String {
+    let fp = strip_kicad_lib_prefix(fp);
     for prefix in ["RES_", "CAP_", "IND_", "LED_", "DIODE_"] {
         if let Some(rest) = fp.strip_prefix(prefix) {
-            return rest.to_string();
+            return rest.split('_').next().unwrap_or(rest).to_string();
+        }
+    }
+    for prefix in ["R_", "C_", "L_", "D_"] {
+        if let Some(rest) = fp.strip_prefix(prefix) {
+            return rest.split('_').next().unwrap_or(rest).to_string();
         }
     }
     if fp.starts_with("USB_C_Receptacle_") {
@@ -1060,6 +1085,129 @@ fn comp_alias_pads(comp: &Component, target_upper: &str) -> Vec<String> {
     Vec::new()
 }
 
+fn contains_any_kw(s: &str, kws: &[&str]) -> bool {
+    kws.iter().any(|k| s.contains(k))
+}
+
+const SENSOR_KWS: &[&str] = &[
+    "IMU", "ICM", "BMI", "MPU", "SPA06", "BMP", "BME", "IST8310", "QMC", "HMC", "VL53", "TOF",
+    "FLOW", "PMW", "MAG", "BARO", "ADC", "AMP", "INA", "ADS", "SENS",
+];
+
+const MCU_KWS: &[&str] = &[
+    "ESP32", "STM32", "RP2040", "NRF5", "ATMEGA", "ATTINY", "SAMD", "MCU", "WROOM",
+];
+
+#[inline(never)]
+fn is_sensor_ic(ctx: &SchCtx<'_>, refdes: &str) -> bool {
+    let comp = ctx.comp(refdes);
+    let rf = refdes.to_ascii_uppercase();
+    let val = comp.value.to_ascii_uppercase();
+    let fp = comp.footprint_name.to_ascii_uppercase();
+    if contains_any_kw(&rf, SENSOR_KWS)
+        || contains_any_kw(&val, SENSOR_KWS)
+        || contains_any_kw(&fp, SENSOR_KWS)
+    {
+        return true;
+    }
+    // For compact non-MCU breakout/sensor ICs (<= 16 copper pads), also check connected nets.
+    let cu_count = comp.pads.iter().filter(|p| p.has_copper()).count();
+    if cu_count <= 16 && !contains_any_kw(&val, MCU_KWS) && !contains_any_kw(&fp, MCU_KWS) {
+        if let Some(ci) = ctx.comp_idx(refdes) {
+            for (_, net) in &ctx.comp_pad_nets[ci] {
+                let nu = net.to_ascii_uppercase();
+                if contains_any_kw(&nu, &["IMU", "MAG", "FLOW", "BARO", "TOF", "SENS", "AIN"]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detect regulator/power-stage rails `(vin, vout, gnd)` via explicit `VIN`/`VOUT` aliases
+/// OR general topology (3..=8 pin non-sensor/non-MCU/non-driver IC with >=2 distinct power rails + GND).
+#[inline(never)]
+fn regulator_rails(ctx: &SchCtx<'_>, refdes: &str) -> Option<(String, String, Option<String>)> {
+    if ctx.style(refdes) != SymbolStyle::IcBox {
+        return None;
+    }
+    let comp = ctx.comp(refdes);
+    let gnd = comp
+        .pads
+        .iter()
+        .filter(|p| p.has_copper())
+        .find_map(|p| ctx.pad_net(refdes, &p.id).filter(|n| BoardState::is_ground_net_name(n)))
+        .map(|s| s.to_string());
+
+    // Path 1: Explicit VIN & VOUT pin aliases (preserves 100% of native Tracera boards).
+    let vin_alias = comp_alias_pads(comp, "VIN")
+        .iter()
+        .find_map(|p| ctx.pad_net(refdes, p))
+        .map(|s| s.to_string());
+    let vout_alias = comp_alias_pads(comp, "VOUT")
+        .iter()
+        .find_map(|p| ctx.pad_net(refdes, p))
+        .map(|s| s.to_string());
+    if let (Some(vi), Some(vo)) = (vin_alias, vout_alias) {
+        return Some((vi, vo, gnd));
+    }
+
+    // Path 2: Topology-based detection for imported KiCad LDOs / chargers / DC-DC converters.
+    let cu_count = comp.pads.iter().filter(|p| p.has_copper()).count();
+    if !(3..=8).contains(&cu_count) || gnd.is_none() {
+        return None;
+    }
+    let fp = strip_kicad_lib_prefix(&comp.footprint_name).to_ascii_uppercase();
+    let val = comp.value.to_ascii_uppercase();
+    let rf = refdes.to_ascii_uppercase();
+    if fp.contains("USBLC")
+        || rf.contains("ESD")
+        || val.contains("ESD")
+        || rf.contains("DRV")
+        || val.contains("DRV")
+        || contains_any_kw(&val, MCU_KWS)
+        || contains_any_kw(&fp, MCU_KWS)
+        || is_sensor_ic(ctx, refdes)
+    {
+        return None;
+    }
+    let reg_pkg = rf.starts_with('U')
+        || fp.contains("SOT-23")
+        || fp.contains("SOT23")
+        || fp.contains("SOT-223")
+        || fp.contains("SOT223")
+        || fp.contains("DPAK")
+        || fp.contains("DFN")
+        || fp.contains("SOIC")
+        || fp.contains("TO-252")
+        || fp.contains("TO-263")
+        || fp.contains("TSOT");
+    if !reg_pkg {
+        return None;
+    }
+
+    let mut rails: Vec<(i64, String)> = Vec::new();
+    for p in comp.pads.iter().filter(|p| p.has_copper()) {
+        if let Some(n) = ctx.pad_net(refdes, &p.id) {
+            if ctx.is_power_rail(n) && !rails.iter().any(|(_, k)| k == n) {
+                rails.push((ctx.rail_mv(n), n.to_string()));
+            }
+        }
+    }
+    if rails.len() < 2 {
+        return None;
+    }
+    // Highest rail_mv = input (Left), lowest rail_mv = output (Right).
+    insertion_sort_by(&mut rails, cmp_rail_summary);
+    let vi = rails.first().unwrap().1.clone();
+    let vo = rails.last().unwrap().1.clone();
+    if vi == vo {
+        return None;
+    }
+    Some((vi, vo, gnd))
+}
+
 fn is_regulator(ctx: &SchCtx<'_>, refdes: &str) -> bool {
     if ctx.style(refdes) != SymbolStyle::IcBox {
         return false;
@@ -1069,9 +1217,10 @@ fn is_regulator(ctx: &SchCtx<'_>, refdes: &str) -> bool {
     if fp_low.contains("ams1117") {
         return true;
     }
-    let has_vin = !comp_alias_pads(comp, "VIN").is_empty();
-    let has_vout = !comp_alias_pads(comp, "VOUT").is_empty();
-    has_vin && has_vout
+    if !comp_alias_pads(comp, "VIN").is_empty() && !comp_alias_pads(comp, "VOUT").is_empty() {
+        return true;
+    }
+    regulator_rails(ctx, refdes).is_some()
 }
 
 fn comp_two_pin_nets<'a>(ctx: &'a SchCtx<'a>, refdes: &str) -> Option<(String, Option<&'a str>, String, Option<&'a str>)> {
@@ -1091,27 +1240,45 @@ fn comp_two_pin_nets<'a>(ctx: &'a SchCtx<'a>, refdes: &str) -> Option<(String, O
 }
 
 fn diode_anode_cathode(comp: &Component) -> (String, String) {
-    let a = comp_alias_pads(comp, "A")
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| {
+    let a_alias = comp_alias_pads(comp, "A").into_iter().next();
+    let k_alias = comp_alias_pads(comp, "K").into_iter().next();
+    if a_alias.is_some() || k_alias.is_some() {
+        let a = a_alias.unwrap_or_else(|| {
             comp.pads
                 .iter()
-                .find(|p| p.has_copper())
+                .find(|p| p.has_copper() && k_alias.as_deref() != Some(p.id.as_str()))
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| "1".into())
         });
-    let k = comp_alias_pads(comp, "K")
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| {
+        let k = k_alias.unwrap_or_else(|| {
             comp.pads
                 .iter()
-                .filter(|p| p.has_copper() && p.id != a)
+                .find(|p| p.has_copper() && p.id != a)
                 .map(|p| p.id.clone())
-                .next()
                 .unwrap_or_else(|| "2".into())
         });
+        return (a, k);
+    }
+    // KiCad standard Diode_SMD/Diode_THT footprints (D_SOD-123, D_SMA, etc.) use pad 1 = K, pad 2 = A!
+    let fp = strip_kicad_lib_prefix(&comp.footprint_name).to_ascii_uppercase();
+    if fp.starts_with("D_")
+        && comp.pads.iter().any(|p| p.has_copper() && p.id == "1")
+        && comp.pads.iter().any(|p| p.has_copper() && p.id == "2")
+    {
+        return ("2".into(), "1".into());
+    }
+    let a = comp
+        .pads
+        .iter()
+        .find(|p| p.has_copper())
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "1".into());
+    let k = comp
+        .pads
+        .iter()
+        .find(|p| p.has_copper() && p.id != a)
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "2".into());
     (a, k)
 }
 
@@ -1207,8 +1374,8 @@ impl LocalCell {
                 let extra = (txt_w - r.width()).max(0);
                 r.max_x += extra;
             } else if sym.vertical {
-                // Text placed to the right of vertical 2-pin body
-                r.max_x = r.max_x.max(sym.pos.0 + 2 + txt_w);
+                // Text placed to the right of vertical 2-pin / MOSFET body
+                r.max_x = r.max_x.max(r.max_x.max(sym.pos.0) + 2 + txt_w);
                 r.min_x -= 2;
                 r.min_y -= 2;
                 r.max_y += 2;
@@ -1416,6 +1583,46 @@ fn place_2pin_horizontal(
     ctx.make_symbol(comp, style, false, (cx, cy), body_rect, pins)
 }
 
+#[inline(never)]
+fn place_mosfet(
+    ctx: &mut SchCtx<'_>,
+    refdes: &str,
+    cx: i32,
+    cy: i32,
+    gate_pad_id: &str,
+    drain_pad_id: &str,
+    source_pad_id: &str,
+) -> SchSymbol {
+    let comp = ctx.comp(refdes);
+    let mut pins = Vec::with_capacity(3);
+    for (pad_id, default_disp, side, tip, body) in [
+        (gate_pad_id, "G", PinSide::Left, (cx - 4, cy), (cx - 2, cy)),
+        (drain_pad_id, "D", PinSide::Top, (cx + 2, cy - 4), (cx + 2, cy - 2)),
+        (source_pad_id, "S", PinSide::Bottom, (cx + 2, cy + 4), (cx + 2, cy + 2)),
+    ] {
+        if let Some(pad) = comp.pads.iter().find(|p| p.id == pad_id) {
+            let net = ctx.pad_net(refdes, pad_id).map(|s| s.to_string());
+            let (pin_type, is_nc) = ctx.effective_pin_type(comp, pad, net.as_deref());
+            let mut disp = pad_display_name(comp, &pad.id);
+            if disp == pad.id {
+                disp = default_disp.to_string();
+            }
+            pins.push(SchPin {
+                pad_id: pad.id.clone(),
+                display_name: disp,
+                pin_type,
+                side,
+                tip_pos: tip,
+                body_pos: body,
+                net: if is_nc { None } else { net },
+                is_nc,
+            });
+        }
+    }
+    let body_rect = SchRect::new(cx - 2, cy - 2, cx + 2, cy + 2);
+    ctx.make_symbol(comp, SymbolStyle::Mosfet, true, (cx, cy), body_rect, pins)
+}
+
 struct RawPin {
     pad_id: String,
     display: String,
@@ -1572,6 +1779,7 @@ fn emit_box_symbol(
         // Left: Power-In (sorted voltage desc, grouped by net) -> Ctrl/Clk -> Input bus -> GND
         // Right: Power-Out (including DPAK/regulator TAB & VOUT!) -> Output/Comms bus -> Misc -> NC
         let is_reg = is_regulator(ctx, refdes);
+        let reg_rails = regulator_rails(ctx, refdes);
         let vout_pads = comp_alias_pads(comp, "VOUT");
         let mut l_pwr = Vec::new();
         let mut l_ctrl = Vec::new();
@@ -1589,6 +1797,9 @@ fn emit_box_symbol(
             }
             let d = p.display.to_ascii_uppercase();
             let net_s = p.net.as_deref().unwrap_or("");
+            let is_topo_vout = reg_rails
+                .as_ref()
+                .is_some_and(|(vi, vo, _)| vi != vo && vo == net_s);
             if BoardState::is_ground_net_name(net_s)
                 || d.starts_with("GND")
                 || d.starts_with("VSS")
@@ -1601,6 +1812,7 @@ fn emit_box_symbol(
                 || d == "VREG"
                 || vout_pads.iter().any(|id| id == &p.pad_id)
                 || (is_reg && (d == "TAB" || p.pin_type == PinType::PwrOut))
+                || is_topo_vout
             {
                 r_pout.push(p);
             } else if ctx.is_power_rail(net_s)
@@ -2058,25 +2270,31 @@ fn build_macro_cells(ctx: &mut SchCtx<'_>) -> Vec<LocalCell> {
     // ---- PASS 1: PowerStageChain ----
     build_power_stage_chains(ctx, &all_refs, &mut claimed, &mut cells);
 
-    // ---- PASS 2: CrystalCell ----
+    // ---- PASS 2: MosfetDriverCell ----
+    build_mosfet_driver_cells(ctx, &all_refs, &mut claimed, &mut cells);
+
+    // ---- PASS 3: CrystalCell ----
     build_crystal_cells(ctx, &all_refs, &mut claimed, &mut cells);
 
-    // ---- PASS 3: ButtonPullCell ----
+    // ---- PASS 4: ButtonPullCell ----
     build_button_pull_cells(ctx, &all_refs, &mut claimed, &mut cells);
 
-    // ---- PASS 4: LedChainCell ----
+    // ---- PASS 5: LedChainCell ----
     build_led_chain_cells(ctx, &all_refs, &mut claimed, &mut cells);
 
-    // ---- PASS 5: SeriesBridgeCell (BEFORE PullBankCell!) ----
+    // ---- PASS 6: SeriesBridgeCell (BEFORE Divider/RC & PullBankCell!) ----
     build_series_bridge_cells(ctx, &all_refs, &mut claimed, &mut cells);
 
-    // ---- PASS 6: DecouplingLadderCell (6-tier Parent IC Resolver) ----
+    // ---- PASS 7: VoltageDividerCell & RcFilterCell ----
+    build_divider_and_rc_cells(ctx, &all_refs, &mut claimed, &mut cells);
+
+    // ---- PASS 8: DecouplingLadderCell (6-tier Parent IC Resolver) ----
     build_decoupling_ladder_cells(ctx, &all_refs, &mut claimed, &mut cells);
 
-    // ---- PASS 7: PullBankCell (k >= 1) ----
+    // ---- PASS 9: PullBankCell (k >= 1) ----
     build_pull_bank_cells(ctx, &all_refs, &mut claimed, &mut cells);
 
-    // ---- PASS 8: StandaloneCell ----
+    // ---- PASS 10: StandaloneCell ----
     build_standalone_cells(ctx, &all_refs, &mut claimed, &mut cells);
 
     for cell in &mut cells {
@@ -2153,28 +2371,13 @@ fn build_power_stage_chains(
         gnd: Option<String>,
     }
 
-    // Seed ONLY from regulators having VIN & VOUT aliases.
+    // Seed from regulators with explicit VIN/VOUT aliases OR topology-detected power stages.
     let mut regs: Vec<RegStage> = Vec::new();
     for (ri, r) in all_refs.iter().enumerate() {
-        if claimed[ri] || !is_regulator(ctx, r) {
+        if claimed[ri] {
             continue;
         }
-        let comp = ctx.comp(r);
-        let vin = comp_alias_pads(comp, "VIN")
-            .iter()
-            .find_map(|p| ctx.pad_net(r, p))
-            .map(|s| s.to_string());
-        let vout = comp_alias_pads(comp, "VOUT")
-            .iter()
-            .find_map(|p| ctx.pad_net(r, p))
-            .map(|s| s.to_string());
-        let gnd = comp
-            .pads
-            .iter()
-            .filter(|p| p.has_copper())
-            .find_map(|p| ctx.pad_net(r, &p.id).filter(|n| BoardState::is_ground_net_name(n)))
-            .map(|s| s.to_string());
-        if let (Some(vi), Some(vo)) = (vin, vout) {
+        if let Some((vi, vo, gnd)) = regulator_rails(ctx, r) {
             regs.push(RegStage {
                 ri,
                 refdes: r.clone(),
@@ -2560,7 +2763,7 @@ fn build_power_stage_chains(
             x = cx + 12;
         }
 
-        // 5. Regulator stages + output bulk caps
+        // 5. Regulator stages + optional bias resistor + output bulk caps + battery pads
         for (idx, stage) in chain.iter().enumerate() {
             let reg_ref = &stage.refdes;
             let vi = &stage.vin;
@@ -2569,48 +2772,70 @@ fn build_power_stage_chains(
                 .gnd
                 .as_deref()
                 .filter(|&g| chain_gnd.as_deref() == Some(g));
+
+            // Optional degree-2 bias/programming resistor attached to this regulator (e.g. PROG -> R1 -> GND).
+            let mut bias_res: Option<(String, String, String, String, String)> = None;
+            {
+                let reg_comp = ctx.comp(reg_ref);
+                let mut sig_nets: Vec<String> = Vec::new();
+                for p in reg_comp.pads.iter().filter(|p| p.has_copper()) {
+                    if let Some(n) = ctx.pad_net(reg_ref, &p.id) {
+                        if !BoardState::is_ground_net_name(n)
+                            && !ctx.is_power_rail(n)
+                            && ctx.net_degree(n) == 2
+                            && !sig_nets.iter().any(|s| s == n)
+                        {
+                            sig_nets.push(n.to_string());
+                        }
+                    }
+                }
+                'find_bias: for bn in &sig_nets {
+                    for (ri, r) in all_refs.iter().enumerate() {
+                        if claimed[ri] || ctx.style(r) != SymbolStyle::Resistor {
+                            continue;
+                        }
+                        if let Some((p0, n0, p1, n1)) = comp_two_pin_nets(ctx, r) {
+                            if n0 == Some(bn.as_str()) && n1.is_some_and(BoardState::is_ground_net_name) {
+                                claimed[ri] = true;
+                                bias_res = Some((r.clone(), bn.clone(), p0, p1, n1.unwrap().to_string()));
+                                break 'find_bias;
+                            } else if n1 == Some(bn.as_str())
+                                && n0.is_some_and(BoardState::is_ground_net_name)
+                            {
+                                claimed[ri] = true;
+                                bias_res = Some((r.clone(), bn.clone(), p1, p0, n0.unwrap().to_string()));
+                                break 'find_bias;
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut suppress: Vec<&str> = vec![vi.as_str(), vo.as_str()];
             if let Some(sg) = stage_chain_gnd {
                 suppress.push(sg);
+            }
+            if let Some((_, ref bn, _, _, _)) = bias_res {
+                suppress.push(bn.as_str());
             }
             let sym = emit_box_symbol(ctx, &mut cell, reg_ref, x + 4, y_rail - 2, false, &suppress);
 
             // Connect VIN (left), VOUT (right), and chain-matching ground net onto the shared bus
             // (any distinct ground net is wired via wire_box_side's staggered outer lanes).
             // Check p.side explicitly so a shorted regulator (vi == vo) NEVER wires through the body!
+            let mut vin_tip_x = sym.body_rect.min_x - 4;
+            let mut vin_first_y = y_rail;
+            let mut vin_count = 0usize;
             let mut vout_tip_x = sym.body_rect.max_x + 4;
             let mut vout_count = 0usize;
+            let mut bias_tip: Option<(i32, i32)> = None;
             for p in &sym.pins {
                 if p.side == PinSide::Left && p.net.as_deref() == Some(vi.as_str()) {
-                    if p.tip_pos.1 != y_rail {
-                        cell.wires.push(SchWire {
-                            a: p.tip_pos,
-                            b: (p.tip_pos.0, y_rail),
-                            net: vi.clone(),
-                        });
+                    if vin_count == 0 {
+                        vin_tip_x = p.tip_pos.0;
+                        vin_first_y = p.tip_pos.1;
                     }
-                    let had_upstream = current_rail_x
-                        .as_ref()
-                        .is_some_and(|(px, pr)| pr == vi && p.tip_pos.0 > *px);
-                    connect_rail(&mut cell, &mut current_rail_x, p.tip_pos.0, vi);
-                    if !emitted_ports.iter().any(|r| r == vi) {
-                        if !had_upstream {
-                            cell.wires.push(SchWire {
-                                a: (p.tip_pos.0 - 2, y_rail),
-                                b: (p.tip_pos.0, y_rail),
-                                net: vi.clone(),
-                            });
-                        }
-                        emit_rail_port_at(
-                            ctx,
-                            &mut cell,
-                            &mut emitted_ports,
-                            vi,
-                            p.tip_pos.0 - 2,
-                            y_rail,
-                            LabelDir::Left,
-                        );
-                    }
+                    vin_count += 1;
                 } else if p.side == PinSide::Right && p.net.as_deref() == Some(vo.as_str()) {
                     vout_tip_x = p.tip_pos.0;
                     vout_count += 1;
@@ -2621,7 +2846,12 @@ fn build_power_stage_chains(
                             net: vo.clone(),
                         });
                     }
-                } else if let Some(gn) = stage_chain_gnd.filter(|&g| p.net.as_deref() == Some(g)) {
+                } else if let Some((_, ref bn, _, _, _)) = bias_res {
+                    if p.net.as_deref() == Some(bn.as_str()) {
+                        bias_tip = Some(p.tip_pos);
+                    }
+                }
+                if let Some(gn) = stage_chain_gnd.filter(|&g| p.net.as_deref() == Some(g)) {
                     let gx = if p.side == PinSide::Left {
                         p.tip_pos.0 - 2
                     } else {
@@ -2639,6 +2869,42 @@ fn build_power_stage_chains(
                     });
                     gnd_x_min = gnd_x_min.min(gx);
                     gnd_x_max = gnd_x_max.max(gx);
+                }
+            }
+            if vin_count > 0 {
+                let in_bus_x = if vin_count >= 2 {
+                    vin_tip_x - 2
+                } else {
+                    vin_tip_x
+                };
+                if vin_first_y != y_rail {
+                    cell.wires.push(SchWire {
+                        a: (in_bus_x, vin_first_y),
+                        b: (in_bus_x, y_rail),
+                        net: vi.clone(),
+                    });
+                }
+                let had_upstream = current_rail_x
+                    .as_ref()
+                    .is_some_and(|(px, pr)| pr == vi && in_bus_x > *px);
+                connect_rail(&mut cell, &mut current_rail_x, in_bus_x, vi);
+                if !emitted_ports.iter().any(|r| r == vi) {
+                    if !had_upstream {
+                        cell.wires.push(SchWire {
+                            a: (in_bus_x - 2, y_rail),
+                            b: (in_bus_x, y_rail),
+                            net: vi.clone(),
+                        });
+                    }
+                    emit_rail_port_at(
+                        ctx,
+                        &mut cell,
+                        &mut emitted_ports,
+                        vi,
+                        in_bus_x - 2,
+                        y_rail,
+                        LabelDir::Left,
+                    );
                 }
             }
             // If regulator has multiple VOUT pins (ams1117 2 & 4), wire_box_side tied them at tip_x + 2.
@@ -2662,6 +2928,64 @@ fn build_power_stage_chains(
             }
             current_rail_x = Some((port_x, vo.clone()));
             x = sym.body_rect.max_x + 10;
+
+            // Optional directly wired regulator bias resistor (e.g. PROG -> R1 -> GND)
+            if let (Some((r_ref, bnet, top_p, bot_p, bgnd)), Some(btip)) = (bias_res, bias_tip) {
+                let rx = port_x + 4;
+                let rcy = (btip.1 + 4).max(16);
+                let rsym = place_2pin_vertical(ctx, &r_ref, rx, rcy, &top_p, &bot_p);
+                cell.wires.push(SchWire {
+                    a: btip,
+                    b: (rx, btip.1),
+                    net: bnet.clone(),
+                });
+                if btip.1 != rcy - 4 {
+                    cell.wires.push(SchWire {
+                        a: (rx, btip.1),
+                        b: (rx, rcy - 4),
+                        net: bnet.clone(),
+                    });
+                }
+                // Explicit label on bias net for KiCad --schematic-parity!
+                cell.wires.push(SchWire {
+                    a: (rx, btip.1),
+                    b: (rx + 2, btip.1),
+                    net: bnet.clone(),
+                });
+                cell.labels.push(SchLabel {
+                    pos: (rx + 2, btip.1),
+                    text: bnet.clone(),
+                    dir: LabelDir::Right,
+                    cross_ref: None,
+                    badge: ctx.net_badge(&bnet),
+                });
+                let shared = chain_gnd.as_deref() == Some(bgnd.as_str()) && rcy + 4 <= y_gnd;
+                if shared {
+                    cell.wires.push(SchWire {
+                        a: (rx, rcy + 4),
+                        b: (rx, y_gnd),
+                        net: bgnd,
+                    });
+                    gnd_x_min = gnd_x_min.min(rx);
+                    gnd_x_max = gnd_x_max.max(rx);
+                } else {
+                    cell.wires.push(SchWire {
+                        a: (rx, rcy + 4),
+                        b: (rx, rcy + 6),
+                        net: bgnd.clone(),
+                    });
+                    let pref = ctx.next_pwr_ref();
+                    cell.power_ports.push(SchPowerPort {
+                        refdes: pref,
+                        net: bgnd,
+                        pos: (rx, rcy + 6),
+                        is_gnd: true,
+                        up: false,
+                    });
+                }
+                cell.symbols.push(rsym);
+                x = x.max(rx + 12);
+            }
 
             // Output bulk cap
             if let Some((cap_ref, cap_gnd)) = &stage_out_caps[idx] {
@@ -2707,6 +3031,113 @@ fn build_power_stage_chains(
                 cell.symbols.push(sym);
                 x = cx + 12;
             }
+
+            // Optional 1-pin battery pads on stage.vout (e.g. PBp on VBAT + PBn on GND)
+            let is_batt_pad = |r: &str| -> bool {
+                if ctx.style(r) != SymbolStyle::TestPoint {
+                    return false;
+                }
+                let c = ctx.comp(r);
+                let rf = r.to_ascii_uppercase();
+                let val = c.value.to_ascii_uppercase();
+                val.contains("BATT") || rf.starts_with("PB") || rf.contains("BAT")
+            };
+            let mut batt_pos_pad: Option<(usize, String)> = None;
+            for (ri, r) in all_refs.iter().enumerate() {
+                if claimed[ri] || !is_batt_pad(r) {
+                    continue;
+                }
+                if let Some(pad) = ctx.comp(r).pads.iter().find(|p| p.has_copper()) {
+                    if ctx.pad_net(r, &pad.id) == Some(vo.as_str()) {
+                        batt_pos_pad = Some((ri, r.clone()));
+                        break;
+                    }
+                }
+            }
+            if let Some((pri, pref_bat)) = batt_pos_pad {
+                claimed[pri] = true;
+                let mut batt_neg_pad: Option<(String, String)> = None;
+                if let Some(ref cg) = chain_gnd {
+                    for (ri, r) in all_refs.iter().enumerate() {
+                        if claimed[ri] || !is_batt_pad(r) {
+                            continue;
+                        }
+                        if let Some(pad) = ctx.comp(r).pads.iter().find(|p| p.has_copper()) {
+                            if ctx.pad_net(r, &pad.id) == Some(cg.as_str()) {
+                                claimed[ri] = true;
+                                batt_neg_pad = Some((r.clone(), cg.clone()));
+                                break;
+                            }
+                        }
+                    }
+                }
+                let bx = x + 4;
+                let tap_x = bx - 2;
+                // Place PBp tapped downward from y_rail
+                {
+                    let comp = ctx.comp(&pref_bat);
+                    let pad = comp.pads.iter().find(|p| p.has_copper()).unwrap();
+                    let (pt, is_nc) = ctx.effective_pin_type(comp, pad, Some(vo.as_str()));
+                    let tip = (tap_x, y_rail + 4);
+                    let psym = ctx.make_symbol(
+                        comp,
+                        SymbolStyle::TestPoint,
+                        false,
+                        (bx, y_rail + 4),
+                        SchRect::new(bx - 1, y_rail + 3, bx + 1, y_rail + 5),
+                        vec![SchPin {
+                            pad_id: pad.id.clone(),
+                            display_name: pad_display_name(comp, &pad.id),
+                            pin_type: pt,
+                            side: PinSide::Left,
+                            tip_pos: tip,
+                            body_pos: (bx - 1, y_rail + 4),
+                            net: if is_nc { None } else { Some(vo.clone()) },
+                            is_nc,
+                        }],
+                    );
+                    connect_rail(&mut cell, &mut current_rail_x, tap_x, vo);
+                    cell.wires.push(SchWire {
+                        a: (tap_x, y_rail),
+                        b: tip,
+                        net: vo.clone(),
+                    });
+                    cell.symbols.push(psym);
+                }
+                // Place companion PBn tapped upward from y_gnd
+                if let Some((nref_bat, ngnd)) = batt_neg_pad {
+                    let comp = ctx.comp(&nref_bat);
+                    let pad = comp.pads.iter().find(|p| p.has_copper()).unwrap();
+                    let (pt, is_nc) = ctx.effective_pin_type(comp, pad, Some(ngnd.as_str()));
+                    let tip = (tap_x, y_gnd - 4);
+                    let nsym = ctx.make_symbol(
+                        comp,
+                        SymbolStyle::TestPoint,
+                        false,
+                        (bx, y_gnd - 4),
+                        SchRect::new(bx - 1, y_gnd - 5, bx + 1, y_gnd - 3),
+                        vec![SchPin {
+                            pad_id: pad.id.clone(),
+                            display_name: pad_display_name(comp, &pad.id),
+                            pin_type: pt,
+                            side: PinSide::Left,
+                            tip_pos: tip,
+                            body_pos: (bx - 1, y_gnd - 4),
+                            net: if is_nc { None } else { Some(ngnd.clone()) },
+                            is_nc,
+                        }],
+                    );
+                    cell.wires.push(SchWire {
+                        a: tip,
+                        b: (tap_x, y_gnd),
+                        net: ngnd,
+                    });
+                    gnd_x_min = gnd_x_min.min(tap_x);
+                    gnd_x_max = gnd_x_max.max(tap_x);
+                    cell.symbols.push(nsym);
+                }
+                x = bx + 14;
+            }
         }
 
         // Shared ground bus under power chain into ONE clean ground triangle matching chain_gnd!
@@ -2740,6 +3171,540 @@ fn build_power_stage_chains(
             }
         }
 
+        cells.push(cell);
+    }
+}
+
+/// Direct-wired low-side MOSFET / transistor driver channel macro-cell:
+/// `[PWM] -> (R_ser?) -+- Q(G/D/S) -[DRAIN]-+- D_flyback(cathode-up) -+- [VBAT]`
+/// `                   +- R_pd -> [GND]      +- M/J load             -+`
+#[inline(never)]
+fn build_mosfet_driver_cells(
+    ctx: &mut SchCtx<'_>,
+    all_refs: &[String],
+    claimed: &mut [bool],
+    cells: &mut Vec<LocalCell>,
+) {
+    let mut built: Vec<(LocalCell, bool)> = Vec::new();
+
+    for (qi, q_ref) in all_refs.iter().enumerate() {
+        if claimed[qi] {
+            continue;
+        }
+        let comp = ctx.comp(q_ref);
+        let cu_pads: Vec<&Pad> = comp.pads.iter().filter(|p| p.has_copper()).collect();
+        if cu_pads.len() != 3 {
+            continue;
+        }
+        let rf = q_ref.to_ascii_uppercase();
+        let fp = strip_kicad_lib_prefix(&comp.footprint_name).to_ascii_uppercase();
+        let is_q = ctx.style(q_ref) == SymbolStyle::Mosfet
+            || rf.starts_with('Q')
+            || (fp.contains("SOT-23") && !rf.starts_with('U') && !rf.starts_with('D'));
+        if !is_q {
+            continue;
+        }
+
+        // Require 1 ground pin (Source) and 2 distinct non-power, non-ground pins (Gate, Drain).
+        let mut src_pad: Option<(String, String)> = None;
+        let mut sig_pads: Vec<(String, String)> = Vec::new();
+        for p in &cu_pads {
+            let Some(n) = ctx.pad_net(q_ref, &p.id) else {
+                continue;
+            };
+            if BoardState::is_ground_net_name(n) {
+                if src_pad.is_none() {
+                    src_pad = Some((p.id.clone(), n.to_string()));
+                }
+            } else if !ctx.is_power_rail(n) {
+                sig_pads.push((p.id.clone(), n.to_string()));
+            }
+        }
+        let Some((s_pad, gnd_net)) = src_pad else {
+            continue;
+        };
+        if sig_pads.len() != 2 || sig_pads[0].1 == sig_pads[1].1 {
+            continue;
+        }
+
+        // Helper: check if net has an unclaimed flyback diode or 2-pin load to a power rail.
+        let has_drain_load = |net: &str, claimed: &[bool]| -> bool {
+            for (ri, r) in all_refs.iter().enumerate() {
+                if claimed[ri] {
+                    continue;
+                }
+                let st = ctx.style(r);
+                let is_cand = st == SymbolStyle::Diode
+                    || ((st == SymbolStyle::ConnectorBox || st == SymbolStyle::Inductor)
+                        && ctx.comp(r).pads.iter().filter(|p| p.has_copper()).count() == 2);
+                if !is_cand {
+                    continue;
+                }
+                if let Some((_, n0, _, n1)) = comp_two_pin_nets(ctx, r) {
+                    if (n0 == Some(net) && n1.is_some_and(|x| ctx.is_power_rail(x)))
+                        || (n1 == Some(net) && n0.is_some_and(|x| ctx.is_power_rail(x)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        // Determine which of sig_pads[0]/sig_pads[1] is Gate vs Drain.
+        let g_aliases = comp_alias_pads(comp, "G");
+        let d_aliases = comp_alias_pads(comp, "D");
+        let (g_idx, d_idx) = if g_aliases.iter().any(|id| id == &sig_pads[0].0)
+            || d_aliases.iter().any(|id| id == &sig_pads[1].0)
+        {
+            (0, 1)
+        } else if g_aliases.iter().any(|id| id == &sig_pads[1].0)
+            || d_aliases.iter().any(|id| id == &sig_pads[0].0)
+        {
+            (1, 0)
+        } else if has_drain_load(&sig_pads[1].1, claimed) && !has_drain_load(&sig_pads[0].1, claimed)
+        {
+            (0, 1)
+        } else if has_drain_load(&sig_pads[0].1, claimed) && !has_drain_load(&sig_pads[1].1, claimed)
+        {
+            (1, 0)
+        } else if sig_pads[0].0 == "1" {
+            (0, 1)
+        } else if sig_pads[1].0 == "1" {
+            (1, 0)
+        } else {
+            (0, 1)
+        };
+
+        let (g_pad, gate_net) = sig_pads[g_idx].clone();
+        let (d_pad, drain_net) = sig_pads[d_idx].clone();
+        claimed[qi] = true;
+
+        // 1. Optional gate pulldown resistor (gate_net <-> ground)
+        let mut gate_pd: Option<(String, String, String, String)> = None;
+        for (ri, r) in all_refs.iter().enumerate() {
+            if claimed[ri] || ctx.style(r) != SymbolStyle::Resistor {
+                continue;
+            }
+            if let Some((p0, n0, p1, n1)) = comp_two_pin_nets(ctx, r) {
+                if n0 == Some(gate_net.as_str()) && n1.is_some_and(BoardState::is_ground_net_name) {
+                    claimed[ri] = true;
+                    gate_pd = Some((r.clone(), p0, p1, n1.unwrap().to_string()));
+                    break;
+                } else if n1 == Some(gate_net.as_str())
+                    && n0.is_some_and(BoardState::is_ground_net_name)
+                {
+                    claimed[ri] = true;
+                    gate_pd = Some((r.clone(), p1, p0, n0.unwrap().to_string()));
+                    break;
+                }
+            }
+        }
+
+        // 2. Optional series gate resistor (driver_net <-> gate_net when gate_net is local degree <= 3)
+        let mut gate_ser: Option<(String, String, String, String)> = None;
+        if ctx.net_degree(&gate_net) <= 3 {
+            for (ri, r) in all_refs.iter().enumerate() {
+                if claimed[ri] || ctx.style(r) != SymbolStyle::Resistor {
+                    continue;
+                }
+                if let Some((p0, n0, p1, n1)) = comp_two_pin_nets(ctx, r) {
+                    let is_sig = |n: &str| !BoardState::is_ground_net_name(n) && !ctx.is_power_rail(n);
+                    if n0 == Some(gate_net.as_str())
+                        && n1.is_some_and(|n| is_sig(n) && n != gate_net.as_str())
+                    {
+                        claimed[ri] = true;
+                        gate_ser = Some((r.clone(), p1, p0, n1.unwrap().to_string()));
+                        break;
+                    } else if n1 == Some(gate_net.as_str())
+                        && n0.is_some_and(|n| is_sig(n) && n != gate_net.as_str())
+                    {
+                        claimed[ri] = true;
+                        gate_ser = Some((r.clone(), p0, p1, n0.unwrap().to_string()));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Optional flyback diode (drain_net <-> supply_rail, cathode on supply_rail)
+        let mut flyback_d: Option<(String, String, String, String)> = None;
+        for (ri, r) in all_refs.iter().enumerate() {
+            if claimed[ri] || ctx.style(r) != SymbolStyle::Diode {
+                continue;
+            }
+            if let Some((p0, n0, p1, n1)) = comp_two_pin_nets(ctx, r) {
+                if n0 == Some(drain_net.as_str()) && n1.is_some_and(|n| ctx.is_power_rail(n)) {
+                    claimed[ri] = true;
+                    flyback_d = Some((r.clone(), p1, p0, n1.unwrap().to_string()));
+                    break;
+                } else if n1 == Some(drain_net.as_str()) && n0.is_some_and(|n| ctx.is_power_rail(n))
+                {
+                    claimed[ri] = true;
+                    flyback_d = Some((r.clone(), p0, p1, n0.unwrap().to_string()));
+                    break;
+                }
+            }
+        }
+
+        // 4. Optional 2-pin load / motor connector (M*/J*/L*/K* bridging drain_net <-> supply_rail)
+        let mut load_conn: Option<(String, String, String, String)> = None;
+        for (ri, r) in all_refs.iter().enumerate() {
+            if claimed[ri] {
+                continue;
+            }
+            let st = ctx.style(r);
+            let r_up = r.to_ascii_uppercase();
+            let cu_len = ctx.comp(r).pads.iter().filter(|p| p.has_copper()).count();
+            let is_load_kind = cu_len == 2
+                && (st == SymbolStyle::ConnectorBox
+                    || st == SymbolStyle::Inductor
+                    || r_up.starts_with('M')
+                    || r_up.starts_with('J')
+                    || r_up.starts_with('K'));
+            if !is_load_kind {
+                continue;
+            }
+            if let Some((p0, n0, p1, n1)) = comp_two_pin_nets(ctx, r) {
+                let want_rail = flyback_d.as_ref().map(|(_, _, _, rail)| rail.as_str());
+                let rail_ok = |cand: &str| {
+                    ctx.is_power_rail(cand) && want_rail.is_none_or(|w| w == cand)
+                };
+                if n0 == Some(drain_net.as_str()) && n1.is_some_and(rail_ok) {
+                    claimed[ri] = true;
+                    load_conn = Some((r.clone(), p1, p0, n1.unwrap().to_string()));
+                    break;
+                } else if n1 == Some(drain_net.as_str()) && n0.is_some_and(rail_ok) {
+                    claimed[ri] = true;
+                    load_conn = Some((r.clone(), p0, p1, n0.unwrap().to_string()));
+                    break;
+                }
+            }
+        }
+
+        let explicit_zone = comp
+            .sch_group
+            .as_deref()
+            .and_then(ZoneKind::from_group_hint);
+        let mut cell = LocalCell::new(
+            explicit_zone.unwrap_or(ZoneKind::InterfacesDebug),
+            format!("15_mosfet_{}", q_ref),
+            None,
+        );
+
+        let y_rail = 6;
+        let load_cy = 12;
+        let y_drain = 20;
+        let q_cy = 24;
+        let y_gnd = if gate_pd.is_some() { 36 } else { 30 };
+
+        let mut x_cursor = 4;
+        // Optional series gate resistor (horizontal on y = q_cy)
+        if let Some((r_ref, left_p, right_p, drv_net)) = gate_ser {
+            let r_cx = x_cursor + 6;
+            let rsym = place_2pin_horizontal(ctx, &r_ref, r_cx, q_cy, &left_p, &right_p);
+            cell.symbols.push(rsym);
+            cell.wires.push(SchWire {
+                a: (x_cursor, q_cy),
+                b: (r_cx - 4, q_cy),
+                net: drv_net.clone(),
+            });
+            cell.labels.push(SchLabel {
+                pos: (x_cursor, q_cy),
+                text: drv_net.clone(),
+                dir: LabelDir::Left,
+                cross_ref: None,
+                badge: ctx.net_badge(&drv_net),
+            });
+            x_cursor = r_cx + 4;
+            // Tap gate_net label on wire between R_ser and Q gate
+            let lbl_x = x_cursor + 2;
+            cell.wires.push(SchWire {
+                a: (x_cursor, q_cy),
+                b: (lbl_x, q_cy),
+                net: gate_net.clone(),
+            });
+            cell.wires.push(SchWire {
+                a: (lbl_x, q_cy),
+                b: (lbl_x, q_cy - 2),
+                net: gate_net.clone(),
+            });
+            cell.labels.push(SchLabel {
+                pos: (lbl_x, q_cy - 2),
+                text: gate_net.clone(),
+                dir: LabelDir::Left,
+                cross_ref: None,
+                badge: ctx.net_badge(&gate_net),
+            });
+            x_cursor = lbl_x;
+        } else {
+            // Direct gate net label entering from the left
+            cell.labels.push(SchLabel {
+                pos: (x_cursor, q_cy),
+                text: gate_net.clone(),
+                dir: LabelDir::Left,
+                cross_ref: None,
+                badge: ctx.net_badge(&gate_net),
+            });
+        }
+
+        let mut gnd_x_min = i32::MAX;
+        let mut gnd_x_max = i32::MIN;
+
+        // Optional vertical gate pulldown resistor hanging off gate wire
+        if let Some((r_ref, top_p, bot_p, pd_gnd)) = gate_pd {
+            let x_pd = x_cursor + 4;
+            let pd_cy = q_cy + 6; // top tip = 26, bot tip = 34, y_gnd = 36
+            let rsym = place_2pin_vertical(ctx, &r_ref, x_pd, pd_cy, &top_p, &bot_p);
+            cell.symbols.push(rsym);
+            cell.wires.push(SchWire {
+                a: (x_cursor, q_cy),
+                b: (x_pd, q_cy),
+                net: gate_net.clone(),
+            });
+            cell.wires.push(SchWire {
+                a: (x_pd, q_cy),
+                b: (x_pd, pd_cy - 4),
+                net: gate_net.clone(),
+            });
+            if pd_gnd == gnd_net {
+                cell.wires.push(SchWire {
+                    a: (x_pd, pd_cy + 4),
+                    b: (x_pd, y_gnd),
+                    net: pd_gnd,
+                });
+                gnd_x_min = gnd_x_min.min(x_pd);
+                gnd_x_max = gnd_x_max.max(x_pd);
+            } else {
+                cell.wires.push(SchWire {
+                    a: (x_pd, pd_cy + 4),
+                    b: (x_pd, pd_cy + 6),
+                    net: pd_gnd.clone(),
+                });
+                let pref = ctx.next_pwr_ref();
+                cell.power_ports.push(SchPowerPort {
+                    refdes: pref,
+                    net: pd_gnd,
+                    pos: (x_pd, pd_cy + 6),
+                    is_gnd: true,
+                    up: false,
+                });
+            }
+            x_cursor = x_pd;
+        }
+
+        // Place N-channel MOSFET symbol Q
+        let q_cx = x_cursor + 10;
+        let q_sym = place_mosfet(ctx, q_ref, q_cx, q_cy, &g_pad, &d_pad, &s_pad);
+        cell.symbols.push(q_sym);
+        // Gate wire into Q.G at (q_cx - 4, q_cy)
+        cell.wires.push(SchWire {
+            a: (x_cursor, q_cy),
+            b: (q_cx - 4, q_cy),
+            net: gate_net.clone(),
+        });
+        // Source wire from Q.S at (q_cx + 2, q_cy + 4) down to y_gnd
+        let x_d = q_cx + 2;
+        cell.wires.push(SchWire {
+            a: (x_d, q_cy + 4),
+            b: (x_d, y_gnd),
+            net: gnd_net.clone(),
+        });
+        gnd_x_min = gnd_x_min.min(x_d);
+        gnd_x_max = gnd_x_max.max(x_d);
+
+        // Drain node at (x_d, y_drain): ALWAYS emit SchLabel(drain_net) for KiCad --schematic-parity!
+        cell.wires.push(SchWire {
+            a: (x_d, y_drain),
+            b: (x_d - 2, y_drain),
+            net: drain_net.clone(),
+        });
+        cell.labels.push(SchLabel {
+            pos: (x_d - 2, y_drain),
+            text: drain_net.clone(),
+            dir: LabelDir::Left,
+            cross_ref: None,
+            badge: ctx.net_badge(&drain_net),
+        });
+
+        let supply_rail = flyback_d
+            .as_ref()
+            .map(|(_, _, _, r)| r.clone())
+            .or_else(|| load_conn.as_ref().map(|(_, _, _, r)| r.clone()));
+
+        // Flyback diode (vertical, cathode UP to supply_rail, anode DOWN to drain_net)
+        let mut has_flyback = false;
+        if let Some((d_ref, k_pad, a_pad, d_rail)) = flyback_d {
+            has_flyback = true;
+            let mut dsym = place_2pin_vertical(ctx, &d_ref, x_d, load_cy, &k_pad, &a_pad);
+            // Guarantee cathode-up rendering across SVG/PNG/KiCad even on alias-less KiCad D_* footprints.
+            for p in &mut dsym.pins {
+                if p.side == PinSide::Top && p.display_name == p.pad_id {
+                    p.display_name = "K".into();
+                } else if p.side == PinSide::Bottom && p.display_name == p.pad_id {
+                    p.display_name = "A".into();
+                }
+            }
+            cell.symbols.push(dsym);
+            cell.wires.push(SchWire {
+                a: (x_d, y_rail),
+                b: (x_d, load_cy - 4),
+                net: d_rail,
+            });
+            cell.wires.push(SchWire {
+                a: (x_d, load_cy + 4),
+                b: (x_d, y_drain),
+                net: drain_net.clone(),
+            });
+        }
+
+        // Optional 2-pin load / motor connector in parallel with flyback diode
+        let mut rail_max_x = x_d;
+        if let Some((l_ref, p_pad, n_pad, l_rail)) = load_conn {
+            let l_wire_x = if has_flyback { x_d + 14 } else { x_d + 4 };
+            rail_max_x = l_wire_x;
+            if ctx.style(&l_ref) == SymbolStyle::Inductor {
+                let lsym = place_2pin_vertical(ctx, &l_ref, l_wire_x, load_cy, &p_pad, &n_pad);
+                cell.symbols.push(lsym);
+                cell.wires.push(SchWire {
+                    a: (l_wire_x, y_rail),
+                    b: (l_wire_x, load_cy - 4),
+                    net: l_rail.clone(),
+                });
+                cell.wires.push(SchWire {
+                    a: (l_wire_x, load_cy + 4),
+                    b: (l_wire_x, y_drain),
+                    net: drain_net.clone(),
+                });
+            } else {
+                // Compact 2-pin ConnectorBox (Left pins: top = supply rail, bottom = drain net)
+                let box_x = l_wire_x + 6;
+                let box_y = load_cy - 2;
+                let comp = ctx.comp(&l_ref);
+                let mut lpins = Vec::with_capacity(2);
+                for (idx, (pid, net_s)) in [(&p_pad, &l_rail), (&n_pad, &drain_net)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let Some(pad) = comp.pads.iter().find(|p| p.id == *pid) {
+                        let (pt, is_nc) = ctx.effective_pin_type(comp, pad, Some(net_s.as_str()));
+                        let py = box_y + 2 + (idx as i32) * 2;
+                        lpins.push(SchPin {
+                            pad_id: pad.id.clone(),
+                            display_name: pad_display_name(comp, &pad.id),
+                            pin_type: pt,
+                            side: PinSide::Left,
+                            tip_pos: (box_x - 4, py),
+                            body_pos: (box_x, py),
+                            net: if is_nc { None } else { Some(net_s.clone()) },
+                            is_nc,
+                        });
+                    }
+                }
+                let max_d = lpins.iter().map(|p| p.display_name.len()).max().unwrap_or(1);
+                let bw = ceil_100mil((text_width_steps(max_d, 115) + 4).max(8));
+                let body_rect = SchRect::new(box_x, box_y, box_x + bw, box_y + 6);
+                let pos = (ceil_100mil(box_x + bw / 2), box_y + 3);
+                let lsym = ctx.make_symbol(comp, SymbolStyle::ConnectorBox, false, pos, body_rect, lpins);
+                cell.symbols.push(lsym);
+                // Wire P pin up to y_rail, N pin down to y_drain
+                let py_top = box_y + 2;
+                let py_bot = box_y + 4;
+                cell.wires.push(SchWire {
+                    a: (l_wire_x, py_top),
+                    b: (box_x - 4, py_top),
+                    net: l_rail.clone(),
+                });
+                cell.wires.push(SchWire {
+                    a: (l_wire_x, y_rail),
+                    b: (l_wire_x, py_top),
+                    net: l_rail.clone(),
+                });
+                cell.wires.push(SchWire {
+                    a: (l_wire_x, py_bot),
+                    b: (box_x - 4, py_bot),
+                    net: drain_net.clone(),
+                });
+                cell.wires.push(SchWire {
+                    a: (l_wire_x, py_bot),
+                    b: (l_wire_x, y_drain),
+                    net: drain_net.clone(),
+                });
+            }
+            // Horizontal drain node tie (x_d, y_drain) -> (l_wire_x, y_drain)
+            cell.wires.push(SchWire {
+                a: (x_d, y_drain),
+                b: (l_wire_x, y_drain),
+                net: drain_net.clone(),
+            });
+            // Horizontal top supply rail bus (x_d, y_rail) -> (l_wire_x, y_rail)
+            if has_flyback {
+                cell.wires.push(SchWire {
+                    a: (x_d, y_rail),
+                    b: (l_wire_x, y_rail),
+                    net: l_rail,
+                });
+            }
+        }
+
+        // Single upward supply rail power port at top of channel
+        if let Some(srail) = supply_rail {
+            let port_x = if has_flyback { x_d } else { rail_max_x };
+            cell.wires.push(SchWire {
+                a: (port_x, y_rail),
+                b: (port_x, y_rail - 2),
+                net: srail.clone(),
+            });
+            let pref = ctx.next_pwr_ref();
+            cell.power_ports.push(SchPowerPort {
+                refdes: pref,
+                net: srail,
+                pos: (port_x, y_rail - 2),
+                is_gnd: false,
+                up: true,
+            });
+        }
+
+        // Shared bottom ground bus into ONE clean GND symbol
+        if gnd_x_min < gnd_x_max {
+            cell.wires.push(SchWire {
+                a: (gnd_x_min, y_gnd),
+                b: (gnd_x_max, y_gnd),
+                net: gnd_net.clone(),
+            });
+        }
+        let gx = if gnd_x_min == gnd_x_max {
+            gnd_x_min
+        } else {
+            ceil_100mil((gnd_x_min + gnd_x_max) / 2).clamp(gnd_x_min, gnd_x_max)
+        };
+        cell.wires.push(SchWire {
+            a: (gx, y_gnd),
+            b: (gx, y_gnd + 2),
+            net: gnd_net.clone(),
+        });
+        let pref = ctx.next_pwr_ref();
+        cell.power_ports.push(SchPowerPort {
+            refdes: pref,
+            net: gnd_net,
+            pos: (gx, y_gnd + 2),
+            is_gnd: true,
+            up: false,
+        });
+
+        built.push((cell, explicit_zone.is_some()));
+    }
+
+    // Place <= 2 MOSFET channels in PowerSupply, or > 2 (e.g. 4-channel motor drivers) in InterfacesDebug.
+    let default_zone = if built.len() <= 2 {
+        ZoneKind::PowerSupply
+    } else {
+        ZoneKind::InterfacesDebug
+    };
+    for (mut cell, has_explicit) in built {
+        if !has_explicit {
+            cell.zone = default_zone;
+        }
         cells.push(cell);
     }
 }
@@ -3709,6 +4674,327 @@ fn build_series_bridge_cells(
     }
 }
 
+fn is_signal_net(ctx: &SchCtx<'_>, n: &str) -> bool {
+    !BoardState::is_ground_net_name(n) && !ctx.is_power_rail(n)
+}
+
+/// Direct-wired `VoltageDividerCell` (`R_top + R_bot + optional C_filt`) and
+/// `RcFilterCell` (`R_pull + C_filt` on a low-degree signal net such as `EN` reset).
+#[inline(never)]
+fn build_divider_and_rc_cells(
+    ctx: &mut SchCtx<'_>,
+    all_refs: &[String],
+    claimed: &mut [bool],
+    cells: &mut Vec<LocalCell>,
+) {
+    // ---- Part A: VoltageDividerCell (R_top: supply/input <-> mid, R_bot: mid <-> GND, optional C_filt: mid <-> GND) ----
+    for (ti, r_top) in all_refs.iter().enumerate() {
+        if claimed[ti] || ctx.style(r_top) != SymbolStyle::Resistor {
+            continue;
+        }
+        let Some((tp0, tn0, tp1, tn1)) = comp_two_pin_nets(ctx, r_top) else {
+            continue;
+        };
+        let (Some(na), Some(nb)) = (tn0, tn1) else {
+            continue;
+        };
+        if na == nb || BoardState::is_ground_net_name(na) || BoardState::is_ground_net_name(nb) {
+            continue;
+        }
+        // Prefer power rail as top_net and signal as mid_net; if both are signals, try both orientations.
+        let mut cands: Vec<(&str, &str, String, String)> = Vec::new();
+        if ctx.is_power_rail(na) && is_signal_net(ctx, nb) {
+            cands.push((na, nb, tp0, tp1));
+        } else if ctx.is_power_rail(nb) && is_signal_net(ctx, na) {
+            cands.push((nb, na, tp1, tp0));
+        } else if is_signal_net(ctx, na) && is_signal_net(ctx, nb) {
+            cands.push((na, nb, tp0.clone(), tp1.clone()));
+            cands.push((nb, na, tp1, tp0));
+        } else {
+            continue;
+        }
+
+        struct DivMatch {
+            top_net: String,
+            mid_net: String,
+            top_p: String,
+            mid_p: String,
+            bi: usize,
+            r_bot: String,
+            bot_top_p: String,
+            bot_gnd_p: String,
+            gnd_net: String,
+        }
+        let mut matched_div: Option<DivMatch> = None;
+        'cand_loop: for (top_n, mid_n, top_p, mid_p) in cands {
+            for (bi, r_bot) in all_refs.iter().enumerate() {
+                if bi == ti || claimed[bi] || ctx.style(r_bot) != SymbolStyle::Resistor {
+                    continue;
+                }
+                if let Some((bp0, bn0, bp1, bn1)) = comp_two_pin_nets(ctx, r_bot) {
+                    if bn0 == Some(mid_n) && bn1.is_some_and(BoardState::is_ground_net_name) {
+                        matched_div = Some(DivMatch {
+                            top_net: top_n.to_string(),
+                            mid_net: mid_n.to_string(),
+                            top_p,
+                            mid_p,
+                            bi,
+                            r_bot: r_bot.clone(),
+                            bot_top_p: bp0,
+                            bot_gnd_p: bp1,
+                            gnd_net: bn1.unwrap().to_string(),
+                        });
+                        break 'cand_loop;
+                    } else if bn1 == Some(mid_n) && bn0.is_some_and(BoardState::is_ground_net_name) {
+                        matched_div = Some(DivMatch {
+                            top_net: top_n.to_string(),
+                            mid_net: mid_n.to_string(),
+                            top_p,
+                            mid_p,
+                            bi,
+                            r_bot: r_bot.clone(),
+                            bot_top_p: bp1,
+                            bot_gnd_p: bp0,
+                            gnd_net: bn0.unwrap().to_string(),
+                        });
+                        break 'cand_loop;
+                    }
+                }
+            }
+        }
+
+        let Some(DivMatch {
+            top_net,
+            mid_net,
+            top_p,
+            mid_p,
+            bi,
+            r_bot,
+            bot_top_p,
+            bot_gnd_p,
+            gnd_net,
+        }) = matched_div
+        else {
+            continue;
+        };
+        claimed[ti] = true;
+        claimed[bi] = true;
+
+        // Optional filter cap bridging mid_net <-> ground
+        let mut c_filt: Option<(String, String, String, String)> = None;
+        for (ci, c_ref) in all_refs.iter().enumerate() {
+            if claimed[ci] || ctx.style(c_ref) != SymbolStyle::Capacitor {
+                continue;
+            }
+            if let Some((cp0, cn0, cp1, cn1)) = comp_two_pin_nets(ctx, c_ref) {
+                if cn0 == Some(mid_net.as_str()) && cn1.is_some_and(BoardState::is_ground_net_name) {
+                    claimed[ci] = true;
+                    c_filt = Some((c_ref.clone(), cp0, cp1, cn1.unwrap().to_string()));
+                    break;
+                } else if cn1 == Some(mid_net.as_str())
+                    && cn0.is_some_and(BoardState::is_ground_net_name)
+                {
+                    claimed[ci] = true;
+                    c_filt = Some((c_ref.clone(), cp1, cp0, cn0.unwrap().to_string()));
+                    break;
+                }
+            }
+        }
+
+        let mid_up = mid_net.to_ascii_uppercase();
+        let zone = ctx
+            .comp(r_top)
+            .sch_group
+            .as_deref()
+            .and_then(ZoneKind::from_group_hint)
+            .or_else(|| {
+                if mid_up.contains("SENSE") || mid_up.contains("ADC") || mid_up.contains("AIN") {
+                    Some(ZoneKind::AnalogSensors)
+                } else {
+                    attached_ic_zone(ctx, &mid_net)
+                }
+            })
+            .unwrap_or(ZoneKind::PowerSupply);
+
+        let mut cell = LocalCell::new(zone, format!("32_div_{}", r_top), None);
+        let x_r = 6;
+        let top_cy = 10;
+        let y_mid = 16;
+        let bot_cy = 22;
+        let y_gnd = 28;
+
+        let tsym = place_2pin_vertical(ctx, r_top, x_r, top_cy, &top_p, &mid_p);
+        let bsym = place_2pin_vertical(ctx, &r_bot, x_r, bot_cy, &bot_top_p, &bot_gnd_p);
+        cell.symbols.push(tsym);
+        cell.symbols.push(bsym);
+        attach_vertical_terminal(ctx, &mut cell, (x_r, top_cy - 4), true, Some(&top_net));
+        cell.wires.push(SchWire {
+            a: (x_r, top_cy + 4),
+            b: (x_r, bot_cy - 4),
+            net: mid_net.clone(),
+        });
+
+        if let Some((c_ref, ct_p, cb_p, cap_gnd)) = c_filt {
+            let x_c = x_r + 12;
+            let csym = place_2pin_vertical(ctx, &c_ref, x_c, bot_cy, &ct_p, &cb_p);
+            cell.symbols.push(csym);
+            cell.wires.push(SchWire {
+                a: (x_r, y_mid),
+                b: (x_c + 2, y_mid),
+                net: mid_net.clone(),
+            });
+            cell.wires.push(SchWire {
+                a: (x_c, y_mid),
+                b: (x_c, bot_cy - 4),
+                net: mid_net.clone(),
+            });
+            cell.labels.push(SchLabel {
+                pos: (x_c + 2, y_mid),
+                text: mid_net.clone(),
+                dir: LabelDir::Right,
+                cross_ref: None,
+                badge: ctx.net_badge(&mid_net),
+            });
+            if cap_gnd == gnd_net {
+                cell.wires.push(SchWire {
+                    a: (x_r, bot_cy + 4),
+                    b: (x_r, y_gnd),
+                    net: gnd_net.clone(),
+                });
+                cell.wires.push(SchWire {
+                    a: (x_c, bot_cy + 4),
+                    b: (x_c, y_gnd),
+                    net: gnd_net.clone(),
+                });
+                cell.wires.push(SchWire {
+                    a: (x_r, y_gnd),
+                    b: (x_c, y_gnd),
+                    net: gnd_net.clone(),
+                });
+                let gx = ceil_100mil((x_r + x_c) / 2);
+                cell.wires.push(SchWire {
+                    a: (gx, y_gnd),
+                    b: (gx, y_gnd + 2),
+                    net: gnd_net.clone(),
+                });
+                let pref = ctx.next_pwr_ref();
+                cell.power_ports.push(SchPowerPort {
+                    refdes: pref,
+                    net: gnd_net,
+                    pos: (gx, y_gnd + 2),
+                    is_gnd: true,
+                    up: false,
+                });
+            } else {
+                attach_vertical_terminal(ctx, &mut cell, (x_r, bot_cy + 4), false, Some(&gnd_net));
+                attach_vertical_terminal(ctx, &mut cell, (x_c, bot_cy + 4), false, Some(&cap_gnd));
+            }
+        } else {
+            cell.wires.push(SchWire {
+                a: (x_r, y_mid),
+                b: (x_r + 4, y_mid),
+                net: mid_net.clone(),
+            });
+            cell.labels.push(SchLabel {
+                pos: (x_r + 4, y_mid),
+                text: mid_net.clone(),
+                dir: LabelDir::Right,
+                cross_ref: None,
+                badge: ctx.net_badge(&mid_net),
+            });
+            attach_vertical_terminal(ctx, &mut cell, (x_r, bot_cy + 4), false, Some(&gnd_net));
+        }
+
+        cells.push(cell);
+    }
+
+    // ---- Part B: RcFilterCell (R_pull: power_rail <-> mid, C_filt: mid <-> GND, degree(mid) <= 4) ----
+    for (ri, r_pull) in all_refs.iter().enumerate() {
+        if claimed[ri] || ctx.style(r_pull) != SymbolStyle::Resistor {
+            continue;
+        }
+        let Some((rp0, rn0, rp1, rn1)) = comp_two_pin_nets(ctx, r_pull) else {
+            continue;
+        };
+        let (rail, mid_net, rail_p, mid_p) = if rn0.is_some_and(|n| ctx.is_power_rail(n))
+            && rn1.is_some_and(|n| is_signal_net(ctx, n))
+        {
+            (rn0.unwrap().to_string(), rn1.unwrap().to_string(), rp0, rp1)
+        } else if rn1.is_some_and(|n| ctx.is_power_rail(n))
+            && rn0.is_some_and(|n| is_signal_net(ctx, n))
+        {
+            (rn1.unwrap().to_string(), rn0.unwrap().to_string(), rp1, rp0)
+        } else {
+            continue;
+        };
+        if ctx.net_degree(&mid_net) > 4 {
+            continue;
+        }
+
+        let mut matched_c: Option<(usize, String, String, String, String)> = None;
+        for (ci, c_ref) in all_refs.iter().enumerate() {
+            if claimed[ci] || ctx.style(c_ref) != SymbolStyle::Capacitor {
+                continue;
+            }
+            if let Some((cp0, cn0, cp1, cn1)) = comp_two_pin_nets(ctx, c_ref) {
+                if cn0 == Some(mid_net.as_str()) && cn1.is_some_and(BoardState::is_ground_net_name) {
+                    matched_c = Some((ci, c_ref.clone(), cp0, cp1, cn1.unwrap().to_string()));
+                    break;
+                } else if cn1 == Some(mid_net.as_str())
+                    && cn0.is_some_and(BoardState::is_ground_net_name)
+                {
+                    matched_c = Some((ci, c_ref.clone(), cp1, cp0, cn0.unwrap().to_string()));
+                    break;
+                }
+            }
+        }
+        let Some((ci, c_ref, ct_p, cb_p, gnd_net)) = matched_c else {
+            continue;
+        };
+        claimed[ri] = true;
+        claimed[ci] = true;
+
+        let zone = ctx
+            .comp(r_pull)
+            .sch_group
+            .as_deref()
+            .and_then(ZoneKind::from_group_hint)
+            .or_else(|| attached_ic_zone(ctx, &mid_net))
+            .unwrap_or(ZoneKind::McuCore);
+        let mut cell = LocalCell::new(zone, format!("35_rc_{}", r_pull), None);
+        let cx = 6;
+        let r_cy = 10;
+        let y_mid = 16;
+        let c_cy = 22;
+
+        let rsym = place_2pin_vertical(ctx, r_pull, cx, r_cy, &rail_p, &mid_p);
+        let csym = place_2pin_vertical(ctx, &c_ref, cx, c_cy, &ct_p, &cb_p);
+        cell.symbols.push(rsym);
+        cell.symbols.push(csym);
+        attach_vertical_terminal(ctx, &mut cell, (cx, r_cy - 4), true, Some(&rail));
+        cell.wires.push(SchWire {
+            a: (cx, r_cy + 4),
+            b: (cx, c_cy - 4),
+            net: mid_net.clone(),
+        });
+        cell.wires.push(SchWire {
+            a: (cx, y_mid),
+            b: (cx + 4, y_mid),
+            net: mid_net.clone(),
+        });
+        cell.labels.push(SchLabel {
+            pos: (cx + 4, y_mid),
+            text: mid_net.clone(),
+            dir: LabelDir::Right,
+            cross_ref: None,
+            badge: ctx.net_badge(&mid_net),
+        });
+        attach_vertical_terminal(ctx, &mut cell, (cx, c_cy + 4), false, Some(&gnd_net));
+
+        cells.push(cell);
+    }
+}
+
 struct DecCapItem {
     cap_ref: String,
     top_pad: String,
@@ -3751,6 +5037,11 @@ fn build_decoupling_ladder_cells(
         }
         let comp = ctx.comp(r);
         if is_regulator(ctx, r) {
+            if let Some((_, vo, _)) = regulator_rails(ctx, r) {
+                if !reg_vout_map.iter().any(|(k, _)| k == &vo) {
+                    reg_vout_map.push((vo, r.clone()));
+                }
+            }
             for pid in comp_alias_pads(comp, "VOUT") {
                 if let Some(n) = ctx.pad_net(r, &pid) {
                     if !reg_vout_map.iter().any(|(k, _)| k == n) {
@@ -4118,6 +5409,8 @@ fn build_pull_bank_cells(
             (ZoneKind::InterfacesDebug, "i2c".to_string())
         } else if sig_up.contains("50R") || sig_up.contains("CLK") || sig_up.contains("FLT") {
             (ZoneKind::McuCore, sig_up)
+        } else if let Some(ic_z) = attached_ic_zone(ctx, &sig) {
+            (ic_z, sig_up)
         } else {
             (ZoneKind::InterfacesDebug, sig_up)
         };
@@ -4314,6 +5607,70 @@ fn build_standalone_cells(
                     });
                 }
             }
+            SymbolStyle::Mosfet => {
+                let comp = ctx.comp(r);
+                let cu: Vec<String> = comp
+                    .pads
+                    .iter()
+                    .filter(|p| p.has_copper())
+                    .map(|p| p.id.clone())
+                    .collect();
+                if cu.len() == 3 {
+                    let g_pad = comp_alias_pads(comp, "G")
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| cu[0].clone());
+                    let s_pad = comp_alias_pads(comp, "S")
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| {
+                            cu.iter()
+                                .find(|p| *p != &g_pad && ctx.pad_net(r, p).is_some_and(BoardState::is_ground_net_name))
+                                .or_else(|| cu.iter().find(|p| *p != &g_pad))
+                                .cloned()
+                                .unwrap_or_else(|| cu[1].clone())
+                        });
+                    let d_pad = comp_alias_pads(comp, "D")
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| {
+                            cu.iter()
+                                .find(|p| *p != &g_pad && *p != &s_pad)
+                                .cloned()
+                                .unwrap_or_else(|| cu[2].clone())
+                        });
+                    let q_sym = place_mosfet(ctx, r, 10, 10, &g_pad, &d_pad, &s_pad);
+                    for p in &q_sym.pins {
+                        if p.is_nc || p.net.is_none() {
+                            cell.no_connects.push(SchNoConnect { pos: p.tip_pos });
+                            continue;
+                        }
+                        let n = p.net.as_deref().unwrap();
+                        match p.side {
+                            PinSide::Top => attach_vertical_terminal(ctx, &mut cell, p.tip_pos, true, Some(n)),
+                            PinSide::Bottom => attach_vertical_terminal(ctx, &mut cell, p.tip_pos, false, Some(n)),
+                            _ => {
+                                let ep = (p.tip_pos.0 - 2, p.tip_pos.1);
+                                cell.wires.push(SchWire {
+                                    a: p.tip_pos,
+                                    b: ep,
+                                    net: n.to_string(),
+                                });
+                                cell.labels.push(SchLabel {
+                                    pos: ep,
+                                    text: n.to_string(),
+                                    dir: LabelDir::Left,
+                                    cross_ref: None,
+                                    badge: ctx.net_badge(n),
+                                });
+                            }
+                        }
+                    }
+                    cell.symbols.push(q_sym);
+                } else {
+                    emit_box_symbol(ctx, &mut cell, r, 0, 0, false, &[]);
+                }
+            }
             _ if ctx.comp(r).pads.iter().filter(|p| p.has_copper()).count() > 2 => {
                 emit_box_symbol(ctx, &mut cell, r, 0, 0, false, &[]);
             }
@@ -4410,20 +5767,35 @@ fn classify_ic_zone(ctx: &SchCtx<'_>, refdes: &str) -> ZoneKind {
     if fp.contains("USBLC") || rf.contains("ESD") || val.contains("ESD") {
         return ZoneKind::UsbEsd;
     }
-    if rf.contains("ADC")
-        || rf.contains("AMP")
-        || rf.contains("IMU")
-        || rf.contains("BARO")
-        || rf.contains("SENS")
-        || val.contains("ADC")
-        || val.contains("INA")
-        || val.contains("ICM")
-        || val.contains("BMP")
-        || val.contains("BME")
-    {
+    if is_sensor_ic(ctx, refdes) {
         return ZoneKind::AnalogSensors;
     }
     ZoneKind::McuCore
+}
+
+/// Resolve the zone of an IC attached to `net`, preferring specialized peripheral zones
+/// (`PowerSupply`, `UsbEsd`, `AnalogSensors`) over `McuCore` when a signal bridges MCU <-> peripheral.
+#[inline(never)]
+fn attached_ic_zone(ctx: &SchCtx<'_>, net: &str) -> Option<ZoneKind> {
+    let mut fallback_mcu = false;
+    for (ci, r) in ctx.included.iter().enumerate() {
+        if ctx.styles[ci] != SymbolStyle::IcBox {
+            continue;
+        }
+        if !ctx.comp_pad_nets[ci].iter().any(|(_, n)| n == net) {
+            continue;
+        }
+        let z = classify_ic_zone(ctx, r);
+        if z != ZoneKind::McuCore {
+            return Some(z);
+        }
+        fallback_mcu = true;
+    }
+    if fallback_mcu {
+        Some(ZoneKind::McuCore)
+    } else {
+        None
+    }
 }
 
 #[inline(never)]
@@ -4443,7 +5815,19 @@ fn classify_standalone_zone(ctx: &SchCtx<'_>, refdes: &str, style: SymbolStyle) 
             }
         }
         SymbolStyle::Crystal | SymbolStyle::Switch => ZoneKind::McuCore,
-        _ => ZoneKind::InterfacesDebug,
+        _ => {
+            // Assign passive / testpoint support parts to the same zone as their attached IC.
+            if let Some(ci) = ctx.comp_idx(refdes) {
+                for (_, n) in &ctx.comp_pad_nets[ci] {
+                    if !BoardState::is_ground_net_name(n) && !ctx.is_power_rail(n) {
+                        if let Some(z) = attached_ic_zone(ctx, n) {
+                            return z;
+                        }
+                    }
+                }
+            }
+            ZoneKind::InterfacesDebug
+        }
     }
 }
 
@@ -4473,6 +5857,81 @@ fn cmp_local_cell(a: &LocalCell, b: &LocalCell) -> Ordering {
         .then_with(|| a.sort_key.cmp(&b.sort_key))
 }
 
+/// Shared deterministic 2D top-left candidate bin-packer for axis-aligned rectangles.
+/// Used by BOTH `pack_zone` (eliminating vertical voids beside tall MCUs) and `try_pack_2d`.
+#[inline(never)]
+fn pack_rects_2d(
+    sizes: &[(i32, i32)],
+    order: &[usize],
+    usable: SchRect,
+    gap: i32,
+    forbidden: Option<SchRect>,
+) -> Option<Vec<(i32, i32)>> {
+    let mut placed_rects: Vec<SchRect> = Vec::with_capacity(sizes.len());
+    let mut chosen: Vec<(i32, i32)> = vec![(0, 0); sizes.len()];
+    let mut cands: Vec<(i32, i32)> = vec![(usable.min_x, usable.min_y)];
+
+    for &idx in order {
+        let (zw, zh) = sizes[idx];
+        let mut best: Option<(i32, i32)> = None;
+
+        for &(cx, cy) in &cands {
+            let r = SchRect::new(cx, cy, cx + zw, cy + zh);
+            if r.max_x > usable.max_x || r.max_y > usable.max_y {
+                continue;
+            }
+            if forbidden.is_some_and(|fb| r.intersects(&fb)) {
+                continue;
+            }
+            let mut ok = true;
+            for pr in &placed_rects {
+                let padded = SchRect::new(
+                    pr.min_x - gap,
+                    pr.min_y - gap,
+                    pr.max_x + gap,
+                    pr.max_y + gap,
+                );
+                if r.intersects(&padded) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if best.is_none_or(|(bx, by)| (cy, cx) < (by, bx)) {
+                best = Some((cx, cy));
+            }
+        }
+
+        let (bx, by) = best?;
+        chosen[idx] = (bx, by);
+        let placed = SchRect::new(bx, by, bx + zw, by + zh);
+        let right_x = ceil_100mil(placed.max_x + gap);
+        let below_y = ceil_100mil(placed.max_y + gap);
+        let mut push_cand = |pt: (i32, i32)| {
+            if pt.0 >= usable.min_x
+                && pt.0 < usable.max_x
+                && pt.1 >= usable.min_y
+                && pt.1 < usable.max_y
+                && !cands.contains(&pt)
+            {
+                cands.push(pt);
+            }
+        };
+        push_cand((right_x, placed.min_y));
+        push_cand((placed.min_x, below_y));
+        push_cand((usable.min_x, below_y));
+        for pr in &placed_rects {
+            push_cand((ceil_100mil(pr.max_x + gap), below_y));
+            push_cand((right_x, ceil_100mil(pr.max_y + gap)));
+        }
+        placed_rects.push(placed);
+    }
+
+    Some(chosen)
+}
+
 #[inline(never)]
 fn pack_zone(kind: ZoneKind, mut cells: Vec<LocalCell>, max_row_w: i32) -> PackedZone {
     // Keep decoupling ladders sorted right after their parent IC.
@@ -4481,31 +5940,30 @@ fn pack_zone(kind: ZoneKind, mut cells: Vec<LocalCell>, max_row_w: i32) -> Packe
     let pad_x = 2;
     let header_h = 4;
     let pad_b = 2;
-    let gap_x = 4;
-    let gap_y = 4;
+    let gap = 4;
 
-    let mut cur_x = pad_x;
-    let mut cur_y = header_h;
-    let mut row_h = 0;
+    let sizes: Vec<(i32, i32)> = cells
+        .iter()
+        .map(|c| (c.bbox.width(), c.bbox.height()))
+        .collect();
+    let max_cell_w = sizes.iter().map(|(w, _)| *w).max().unwrap_or(0);
+    let eff_max_x = ceil_100mil(max_row_w.max(pad_x + max_cell_w));
+    let usable = SchRect::new(pad_x, header_h, eff_max_x, 1_000_000);
+    let order: Vec<usize> = (0..cells.len()).collect();
+
     let mut max_x = pad_x;
-
-    for cell in &mut cells {
-        let cw = cell.bbox.width();
-        let ch = cell.bbox.height();
-        if cur_x > pad_x && cur_x + cw > max_row_w {
-            cur_x = pad_x;
-            cur_y = ceil_100mil(cur_y + row_h + gap_y);
-            row_h = 0;
+    let mut max_y = header_h;
+    if let Some(chosen) = pack_rects_2d(&sizes, &order, usable, gap, None) {
+        for (cell, (dx, dy)) in cells.iter_mut().zip(chosen) {
+            cell.translate(dx, dy);
+            max_x = max_x.max(cell.bbox.max_x);
+            max_y = max_y.max(cell.bbox.max_y);
         }
-        cell.translate(cur_x, cur_y);
-        cur_x = ceil_100mil(cur_x + cw + gap_x);
-        max_x = max_x.max(cell.bbox.max_x);
-        row_h = row_h.max(ch);
     }
 
     let title_min_w = text_width_steps(kind.title().len() + 2, 130) + pad_x * 2;
     let total_w = ceil_100mil((max_x + pad_x).max(title_min_w));
-    let total_h = ceil_100mil(cur_y + row_h + pad_b);
+    let total_h = ceil_100mil(max_y + pad_b);
     PackedZone {
         kind,
         rect: SchRect::new(0, 0, total_w, total_h),
@@ -4529,65 +5987,13 @@ fn try_pack_2d(
         title_block.max_x,
         title_block.max_y,
     );
-    let mut placed_rects: Vec<SchRect> = Vec::with_capacity(packed.len());
-    let mut chosen: Vec<(i32, i32)> = vec![(0, 0); packed.len()];
-    let mut cands: Vec<(i32, i32)> = vec![(usable.min_x, usable.min_y)];
-
-    for &idx in order {
-        let zw = packed[idx].rect.width();
-        let zh = packed[idx].rect.height();
-        let mut best: Option<(i32, i32)> = None;
-
-        for &(cx, cy) in &cands {
-            let r = SchRect::new(cx, cy, cx + zw, cy + zh);
-            if r.max_x > usable.max_x || r.max_y > usable.max_y || r.intersects(&tb_padded) {
-                continue;
-            }
-            let mut ok = true;
-            for pr in &placed_rects {
-                let padded = SchRect::new(
-                    pr.min_x - zone_gap,
-                    pr.min_y - zone_gap,
-                    pr.max_x + zone_gap,
-                    pr.max_y + zone_gap,
-                );
-                if r.intersects(&padded) {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            if best.is_none_or(|(bx, by)| (cy, cx) < (by, bx)) {
-                best = Some((cx, cy));
-            }
-        }
-
-        let Some((bx, by)) = best else {
-            return false;
-        };
-        chosen[idx] = (bx, by);
-        let placed = SchRect::new(bx, by, bx + zw, by + zh);
-        let right_x = ceil_100mil(placed.max_x + zone_gap);
-        let below_y = ceil_100mil(placed.max_y + zone_gap);
-        for pt in [(right_x, placed.min_y), (placed.min_x, below_y), (usable.min_x, below_y)] {
-            if !cands.contains(&pt) {
-                cands.push(pt);
-            }
-        }
-        for pr in &placed_rects {
-            let p1 = (ceil_100mil(pr.max_x + zone_gap), below_y);
-            let p2 = (right_x, ceil_100mil(pr.max_y + zone_gap));
-            if !cands.contains(&p1) {
-                cands.push(p1);
-            }
-            if !cands.contains(&p2) {
-                cands.push(p2);
-            }
-        }
-        placed_rects.push(placed);
-    }
+    let sizes: Vec<(i32, i32)> = packed
+        .iter()
+        .map(|pz| (pz.rect.width(), pz.rect.height()))
+        .collect();
+    let Some(chosen) = pack_rects_2d(&sizes, order, usable, zone_gap, Some(tb_padded)) else {
+        return false;
+    };
 
     for (idx, pz) in packed.iter_mut().enumerate() {
         let (dx, dy) = chosen[idx];
@@ -5003,10 +6409,41 @@ fn find_net_pos(sheet: &SchematicSheet, net: &str) -> Option<(i32, i32)> {
     sheet.power_ports.iter().find(|pp| pp.net == net).map(|pp| pp.pos)
 }
 
+/// True ONLY for schematic-relevant electrical/circuit/BOM violations;
+/// filters out pure physical PCB layout violations (`Drc*`, `LintViaInPad`, `LintAcidTrap`,
+/// `LintStub`, `LintPlaneSplit`, `LintMissingFiducial`, `LintDiffPairSkew`, `LintDecouplingLoop`).
+fn is_schematic_relevant_violation(kind: ViolationKind) -> bool {
+    matches!(
+        kind,
+        ViolationKind::ErcShort
+            | ViolationKind::ErcUnconnectedPin
+            | ViolationKind::ErcSinglePinNet
+            | ViolationKind::ErcPowerConflict
+            | ViolationKind::ErcMissingPowerSource
+            | ViolationKind::ErcDuplicateRefdes
+            | ViolationKind::LintLcscInMpn
+            | ViolationKind::LintHighVoltageCoated
+            | ViolationKind::CircuitPowerDomainShort
+            | ViolationKind::CircuitUsbCcShort
+            | ViolationKind::CircuitUsbCcPulldown
+            | ViolationKind::CircuitLedCurrentLimit
+            | ViolationKind::CircuitLedPolarity
+            | ViolationKind::CircuitI2cPullup
+            | ViolationKind::CircuitXtalLoadCaps
+            | ViolationKind::CircuitVoltageDerating
+            | ViolationKind::CircuitIcDecouplingPresence
+            | ViolationKind::CircuitSwitchRailShort
+            | ViolationKind::CircuitRegulatorBypass
+    )
+}
+
 #[inline(never)]
 fn resolve_erc_markers(sheet: &mut SchematicSheet, report: &VerifyReport) {
     let mut markers = Vec::new();
     let resolve_one = |v: &crate::verify::DrcViolation, code: &str, markers: &mut Vec<SchErcMarker>| {
+        if !is_schematic_relevant_violation(v.kind) {
+            return;
+        }
         let mut pos = None;
         if let (Some(r), Some(p)) = (&v.refdes, &v.pad_id) {
             pos = find_pin_pos(sheet, r, p);
@@ -5221,7 +6658,12 @@ pub fn build_schematic(state: &BoardState, report: Option<&VerifyReport>) -> Sch
     let lint_warnings = report.map_or(0, |r| r.lint_warnings.len());
     let mut top_diagnostics = Vec::new();
     if let Some(rep) = report {
-        for v in rep.erc_errors.iter().chain(rep.lint_warnings.iter()).take(5) {
+        for v in rep
+            .erc_errors
+            .iter()
+            .chain(rep.lint_warnings.iter().filter(|v| is_schematic_relevant_violation(v.kind)))
+            .take(5)
+        {
             let tag = if v.severity == Severity::Error {
                 "ERR"
             } else {
@@ -6666,6 +8108,229 @@ mod tests {
                 .any(|w| w.net == "LED_A" && (w.a == led_lbl.pos || w.b == led_lbl.pos)),
             "LED_A label must sit on a wire endpoint"
         );
+    }
+
+    #[test]
+    fn test_kicad_footprints_topo_psu_mosfet_divider_rc_sensors_and_marker_filter() {
+        let mut st = BoardState::new();
+        let comps = Arc::make_mut(&mut st.components);
+
+        // 1. Topology-detected 2-stage power chain (NO VIN/VOUT aliases!): U3 (VBUS->VBAT) -> U2 (VBAT->3V3)
+        //    plus PROG bias resistor R1, bulk caps C1/C2, and 1-pin battery pads PBp/PBn!
+        comps.insert(
+            "U3".into(),
+            mk_comp(
+                "U3",
+                "SOT-23-5",
+                "TP4054",
+                MountType::Smd,
+                (1..=5).map(|i| mk_pad(&i.to_string(), PinType::Passive, HoleType::None)).collect(),
+                &[],
+            ),
+        );
+        comps.insert(
+            "U2".into(),
+            mk_comp(
+                "U2",
+                "SOT-23-5",
+                "TLV75733",
+                MountType::Smd,
+                (1..=5).map(|i| mk_pad(&i.to_string(), PinType::Passive, HoleType::None)).collect(),
+                &[],
+            ),
+        );
+        comps.insert(
+            "R1".into(),
+            mk_comp("R1", "R_0402_1005Metric", "3.3k", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]),
+        );
+        comps.insert(
+            "C1".into(),
+            mk_comp("C1", "C_0603_1608Metric", "10u", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]),
+        );
+        comps.insert(
+            "C2".into(),
+            mk_comp("C2", "C_0603_1608Metric", "22u", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]),
+        );
+        comps.insert(
+            "PBp".into(),
+            mk_comp("PBp", "", "PAD_BATT", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None)], &[]),
+        );
+        comps.insert(
+            "PBn".into(),
+            mk_comp("PBn", "", "PAD_BATT", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None)], &[]),
+        );
+
+        // 2. MCU (U1) + RC reset filter (R4 + C6 on EN) + Voltage divider (R8 + R9 + C7 on VBATSENSE)
+        comps.insert(
+            "U1".into(),
+            mk_comp(
+                "U1",
+                "ESP32-S3-WROOM-1",
+                "ESP32-S3",
+                MountType::Smd,
+                (1..=12).map(|i| mk_pad(&i.to_string(), PinType::Passive, HoleType::None)).collect(),
+                &[],
+            ),
+        );
+        comps.insert("R4".into(), mk_comp("R4", "R_0402_1005Metric", "10k", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]));
+        comps.insert("C6".into(), mk_comp("C6", "C_0402_1005Metric", "1u", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]));
+        comps.insert("R8".into(), mk_comp("R8", "R_0402_1005Metric", "100k", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]));
+        comps.insert("R9".into(), mk_comp("R9", "R_0402_1005Metric", "100k", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]));
+        comps.insert("C7".into(), mk_comp("C7", "C_0402_1005Metric", "100n", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]));
+
+        // 3. MOSFET driver channel: Q1 (SOT-23) + R10 (gate pulldown) + D1 (D_SOD-123 flyback) + M1 (MOTOR_8520)
+        comps.insert(
+            "Q1".into(),
+            mk_comp("Q1", "SOT-23", "AO3400A", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None), mk_pad("3", PinType::Passive, HoleType::None)], &[]),
+        );
+        comps.insert("R10".into(), mk_comp("R10", "R_0402_1005Metric", "100k", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]));
+        comps.insert("D1".into(), mk_comp("D1", "D_SOD-123", "B5819W", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]));
+        comps.insert(
+            "M1".into(),
+            mk_comp(
+                "M1",
+                "",
+                "MOTOR_8520",
+                MountType::Smd,
+                vec![
+                    mk_pad("P", PinType::Passive, HoleType::None),
+                    mk_pad("N", PinType::Passive, HoleType::None),
+                    mk_pad("H", PinType::Nc, HoleType::Npth),
+                ],
+                &[],
+            ),
+        );
+
+        // 4. Sensor IC (U6 IST8310) + degree-2 support cap (C12 on MAGC1) + pull-up (R14 on FLOWINT)
+        comps.insert(
+            "U6".into(),
+            mk_comp("U6", "LGA-16", "IST8310", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None), mk_pad("3", PinType::Passive, HoleType::None), mk_pad("4", PinType::Passive, HoleType::None)], &[]),
+        );
+        comps.insert("C12".into(), mk_comp("C12", "C_0603_1608Metric", "10u", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]));
+        comps.insert("R14".into(), mk_comp("R14", "R_0402_1005Metric", "10k", MountType::Smd, vec![mk_pad("1", PinType::Passive, HoleType::None), mk_pad("2", PinType::Passive, HoleType::None)], &[]));
+        comps.insert(
+            "J1".into(),
+            mk_comp("J1", "USB_C_Receptacle_HRO", "USB-C", MountType::Smd, vec![mk_pad("A4", PinType::Passive, HoleType::None), mk_pad("A1", PinType::Passive, HoleType::None)], &[]),
+        );
+
+        add_net(&mut st, "VBUS", &[("J1", "A4"), ("U3", "4")], true, None);
+        add_net(&mut st, "VBAT", &[("U3", "3"), ("U2", "1"), ("U2", "3"), ("C1", "1"), ("PBp", "1"), ("R8", "2"), ("D1", "1"), ("M1", "P")], true, None);
+        add_net(&mut st, "3V3", &[("U2", "5"), ("C2", "1"), ("U1", "2"), ("R4", "2"), ("U6", "1"), ("R14", "1")], true, None);
+        add_net(
+            &mut st,
+            "GND",
+            &[
+                ("J1", "A1"), ("U3", "2"), ("U2", "2"), ("R1", "2"), ("C1", "2"), ("C2", "2"), ("PBn", "1"),
+                ("U1", "1"), ("C6", "2"), ("R9", "2"), ("C7", "2"), ("Q1", "2"), ("R10", "2"), ("U6", "2"), ("C12", "2"),
+            ],
+            false,
+            None,
+        );
+        add_net(&mut st, "PROG", &[("U3", "5"), ("R1", "1")], false, None);
+        add_net(&mut st, "EN", &[("U1", "3"), ("R4", "1"), ("C6", "1")], false, None);
+        add_net(&mut st, "VBATSENSE", &[("U1", "4"), ("R8", "1"), ("R9", "1"), ("C7", "1")], false, None);
+        add_net(&mut st, "PWM1", &[("U1", "5"), ("Q1", "1"), ("R10", "1")], false, None);
+        add_net(&mut st, "M1N", &[("Q1", "3"), ("D1", "2"), ("M1", "N")], false, None);
+        add_net(&mut st, "MAGC1", &[("U6", "3"), ("C12", "1")], false, None);
+        add_net(&mut st, "FLOWINT", &[("U6", "4"), ("R14", "2"), ("U1", "6")], false, None);
+
+        // Verify marker filtering: include physical PCB lint/DRC + genuine schematic ERC/lint
+        let mut rep = VerifyReport::default();
+        rep.erc_errors.push(
+            DrcViolation::erc(ViolationKind::ErcSinglePinNet, "net FLOWMOT has 1 pad", None)
+                .with_target(Some("U6".into()), Some("4".into()), Some("FLOWINT".into())),
+        );
+        rep.lint_warnings.push(
+            DrcViolation::lint(ViolationKind::LintViaInPad, "via in pad U1.1", None, None)
+                .with_target(Some("U1".into()), Some("1".into()), None),
+        );
+        rep.lint_warnings.push(
+            DrcViolation::lint(ViolationKind::DrcClearance, "clearance U1.2", None, None)
+                .with_target(Some("U1".into()), Some("2".into()), None),
+        );
+        rep.lint_warnings.push(
+            DrcViolation::lint(ViolationKind::CircuitI2cPullup, "check I2C pullup on U6", None, None)
+                .with_target(Some("U6".into()), None, None),
+        );
+
+        let sheet = build_schematic(&st, Some(&rep));
+
+        // 1. KiCad footprint compaction & styles
+        let r1 = sheet.symbols.iter().find(|s| s.refdes == "R1").unwrap();
+        assert_eq!(r1.style, SymbolStyle::Resistor);
+        assert!(r1.pkg_lcsc_text.starts_with("0402"), "got {}", r1.pkg_lcsc_text);
+        let q1 = sheet.symbols.iter().find(|s| s.refdes == "Q1").unwrap();
+        assert_eq!(q1.style, SymbolStyle::Mosfet);
+        assert_eq!(q1.pins.len(), 3);
+        let d1 = sheet.symbols.iter().find(|s| s.refdes == "D1").unwrap();
+        assert_eq!(d1.style, SymbolStyle::Diode);
+        assert_eq!(
+            d1.pins.iter().find(|p| p.side == PinSide::Top).unwrap().display_name,
+            "K",
+            "flyback diode D1 must be cathode-up"
+        );
+
+        // 2. Topology power chain: U3 -> U2 left-to-right, PROG labeled, PBp/PBn wired in POWER SUPPLY
+        let u3 = sheet.symbols.iter().find(|s| s.refdes == "U3").unwrap();
+        let u2 = sheet.symbols.iter().find(|s| s.refdes == "U2").unwrap();
+        assert!(u3.pos.0 < u2.pos.0, "U3 (VBUS->VBAT) must be left of U2 (VBAT->3V3)");
+        let pwr_zone = sheet.zones.iter().find(|z| z.title == "POWER SUPPLY").unwrap();
+        assert!(pwr_zone.rect.contains_pt(u3.pos.0, u3.pos.1));
+        assert!(pwr_zone.rect.contains_pt(u2.pos.0, u2.pos.1));
+        assert!(pwr_zone.rect.contains_pt(r1.pos.0, r1.pos.1));
+        let pbp = sheet.symbols.iter().find(|s| s.refdes == "PBp").unwrap();
+        assert!(pwr_zone.rect.contains_pt(pbp.pos.0, pbp.pos.1));
+        assert!(sheet.labels.iter().any(|l| l.text == "PROG"));
+
+        // 3. MOSFET driver direct wiring + parity labels PWM1 & M1N
+        assert!(sheet.labels.iter().any(|l| l.text == "PWM1"));
+        assert!(sheet.labels.iter().any(|l| l.text == "M1N"));
+        let m1 = sheet.symbols.iter().find(|s| s.refdes == "M1").unwrap();
+        assert_eq!(m1.pins.len(), 2, "NPTH pad on M1 must be skipped");
+
+        // 4. Voltage divider (R8+R9+C7) & RC filter (R4+C6) directly wired with labels
+        assert!(sheet.labels.iter().any(|l| l.text == "VBATSENSE"));
+        assert!(sheet.labels.iter().any(|l| l.text == "EN"));
+        let r8 = sheet.symbols.iter().find(|s| s.refdes == "R8").unwrap();
+        let r9 = sheet.symbols.iter().find(|s| s.refdes == "R9").unwrap();
+        assert_eq!(r8.pos.0, r9.pos.0, "Voltage divider R8 & R9 must stack vertically");
+        assert!(r8.pos.1 < r9.pos.1);
+
+        // 5. Sensor IC (U6) and its support parts (C12, R14) placed in ANALOG / SENSORS
+        let sens_zone = sheet.zones.iter().find(|z| z.title == "ANALOG / SENSORS").unwrap();
+        for r in ["U6", "C12", "R14"] {
+            let sym = sheet.symbols.iter().find(|s| s.refdes == r).unwrap();
+            assert!(
+                sens_zone.rect.contains_pt(sym.pos.0, sym.pos.1),
+                "{} should be in ANALOG / SENSORS",
+                r
+            );
+        }
+
+        // 6. Marker filtering: physical LintViaInPad & DrcClearance dropped; ERC & CircuitI2cPullup kept!
+        assert_eq!(sheet.title_block.erc_errors, 1);
+        assert_eq!(sheet.erc_markers.len(), 2);
+        assert!(sheet.erc_markers.iter().any(|m| m.kind == ViolationKind::ErcSinglePinNet));
+        assert!(sheet.erc_markers.iter().any(|m| m.kind == ViolationKind::CircuitI2cPullup));
+        assert!(!sheet.erc_markers.iter().any(|m| matches!(m.kind, ViolationKind::LintViaInPad | ViolationKind::DrcClearance)));
+
+        // 7. Zero different-net wire shorts and zero zone overlaps!
+        let mut pt_net: BTreeMap<(i32, i32), &str> = BTreeMap::new();
+        for w in &sheet.wires {
+            for pt in [w.a, w.b] {
+                if let Some(&prev) = pt_net.get(&pt) {
+                    assert_eq!(prev, w.net.as_str(), "different-net wire short at {:?}", pt);
+                } else {
+                    pt_net.insert(pt, w.net.as_str());
+                }
+            }
+        }
+        for i in 0..sheet.zones.len() {
+            assert!(!sheet.zones[i].rect.intersects(&sheet.title_block_rect));
+            for j in (i + 1)..sheet.zones.len() {
+                assert!(!sheet.zones[i].rect.intersects(&sheet.zones[j].rect));
+            }
+        }
     }
 }
 
