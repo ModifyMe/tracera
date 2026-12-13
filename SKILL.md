@@ -1,11 +1,11 @@
 ---
 name: tracera
-description: Design, place, route, verify (ERC/DRC/SI/PI), render, and export fab-ready 2-layer PCBs in milliseconds using Tracera (a ~1.8 MB pure-Rust headless PCB engine — CLI, 4-tool MCP server, and Bun/TS SDK). Use whenever a task involves 2-layer PCB layout, Gerber X2/RS-274X, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 8 export, IPC-2152/2221 sizing, or zero-GPU PCB preview rendering.
+description: Design, place, route, verify (ERC/DRC/SI/PI), render, panelize, and export fab-ready 2-layer & 4-layer PCBs and 3D glTF/STEP models in milliseconds using Tracera v1.3 (a ~1.96 MB pure-Rust headless PCB engine — CLI, 4-tool MCP server, Bun/TS SDK, and WASM). Use whenever a task involves 2L/4L PCB layout, Gerber X2/RS-274X, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6/7/8/9 .kicad_pcb/.kicad_pro/.kicad_dru/.net import/export/decompile, 3D glTF/STEP, panelization, IPC-2152/2221 sizing, or zero-GPU PCB rendering.
 ---
 
-# Tracera — Headless 2-Layer PCB Design Skill
+# Tracera v1.3 — Headless 2-Layer & 4-Layer PCB Design Skill
 
-Tracera is a single-binary pure-Rust 2-layer PCB engine built for AI agents. It evaluates a compact declarative pipe DSL (`Tracera-Pipe`) into exact `i64`/`i128` nanometer geometry, runs 2-layer plane-preserving A\* routing + octilinear smoothing + 45°-chamfered diff-pair trombone meandering + drilled-junction teardrops + integer `i_overlay` copper pours + exact-nm ERC/DRC/SI/PI verification, renders zero-GPU PNG/SVG previews, and exports byte-deterministic Gerber X2 ZIP, Excellon (`G85` slots), JLCPCB BOM/CPL, and KiCad 8.0 (`.kicad_pcb` + v3 `.kicad_pro`) in `5–40 ms`.
+Tracera is a single-binary pure-Rust **2-layer & 4-layer** PCB engine built for AI agents. It evaluates a compact declarative pipe DSL (`Tracera-Pipe`) into exact `i64`/`i128` nanometer geometry, runs 2L/4L plane-preserving A\* + 3-phase PathFinder negotiated-congestion routing + octilinear smoothing + 45°-chamfered diff-pair trombone meandering + drilled-junction teardrops + integer `i_overlay` full & split regional copper pours + exact-nm ERC/DRC/SI/PI verification, renders zero-GPU 2L/4L PNG/SVG previews, and exports byte-deterministic 9-file 2L / 11-file 4L Gerber X2 ZIP, Excellon (`G85` slots), JLCPCB BOM/CPL, KiCad 8.0 (`.kicad_pcb` + v3 `.kicad_pro`), V-score/mouse-bite panels, and zero-dep **glTF 2.0 + STEP AP214 3D** models in milliseconds.
 
 ## 1. Interfaces
 

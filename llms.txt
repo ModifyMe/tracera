@@ -1,7 +1,8 @@
-# Tracera — LLM Entry Point (llms.txt)
+# Tracera v1.3 — LLM Entry Point (llms.txt)
 
-> Tracera is a ~1.8 MB pure-Rust, zero-GPU, AI-native headless 2-layer PCB design engine.
-> Evaluates Tracera-Pipe DSL into exact nanometer geometry, runs 2L plane-preserving A* routing + diff-pair meandering + teardrops + integer copper pours + exact ERC/DRC, renders PNG/SVG previews, and exports fab-ready Gerber X2 ZIP, Excellon 2 (`G85` slots), JLCPCB BOM/CPL CSV, and KiCad 8.0 (`.kicad_pcb` + `.kicad_pro`) in 5–40 ms.
+> Tracera is a ~1.96 MB pure-Rust, zero-GPU, AI-native headless 2-layer & 4-layer PCB design engine (+ 467 KB gzipped WASM).
+> Evaluates Tracera-Pipe DSL into exact nanometer geometry, runs 2L/4L plane-preserving A* + 3-phase PathFinder routing + diff-pair meandering + teardrops + integer full & split regional copper pours + exact ERC/DRC, renders 2L/4L PNG/SVG previews, and exports fab-ready 2L/4L Gerber X2 ZIP, Excellon 2 (`G85` slots), JLCPCB BOM/CPL CSV, KiCad 8.0 (`.kicad_pcb` + `.kicad_pro`), V-score/mouse-bite panels, and zero-dep glTF 2.0 + STEP AP214 3D models.
+> Also acts as a bidirectional KiCad 6/7/8/9 oracle (`.kicad_pcb` + `.kicad_pro` + `.kicad_dru` + `.kicad_mod` + `.net` reader, plus `tracera decompile` `.kicad_pcb` -> `.trc`).
 
 ## Key Files
 - [README.md](README.md): Overview, benchmarks, quick start (Rust CLI, Bun/TS SDK, MCP)
