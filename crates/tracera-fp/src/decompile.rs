@@ -8,7 +8,7 @@ use std::fmt::Write;
 
 use tracera_core::{
     fmt_nm_mm, norm_mdeg, polygon_bbox, BoardState, Component, DesignRules, HoleType,
-    KeepoutLayers, KeepoutShape, Layer, MountType, Pad, PadShape, Pt, StackupKind,
+    KeepoutLayers, KeepoutShape, Layer, MountType, Pad, PadShape, Pt, StackupKind, ViaKind,
     MAX_OUTLINE_VERTS,
 };
 
@@ -30,8 +30,25 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
         .unwrap_or((0, 0));
     let rules_name = if DesignRules::from_preset(&state.rules.name).is_ok() {
         state.rules.name.as_str()
-    } else if state.outline.as_ref().is_some_and(|o| o.layer_count >= 4) {
-        "jlcpcb_4l"
+    } else if let Some(o) = state.outline.as_ref() {
+        match o.layer_count {
+            8.. => "jlcpcb_8l",
+            6..=7 => {
+                if o.stackup == StackupKind::Jlc06161h2116 {
+                    "jlcpcb_6l_2116"
+                } else {
+                    "jlcpcb_6l"
+                }
+            }
+            4..=5 => {
+                if o.stackup == StackupKind::Jlc04161h3313 {
+                    "jlcpcb_4l_3313"
+                } else {
+                    "jlcpcb_4l"
+                }
+            }
+            _ => "jlcpcb_2l",
+        }
     } else {
         "jlcpcb_2l"
     };
@@ -44,7 +61,11 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
             });
         let stackup_arg = if outline.layer_count >= 4 {
             let su = if outline.stackup == StackupKind::Standard2L {
-                "7628"
+                match outline.layer_count {
+                    8.. => "8l_3313",
+                    6..=7 => "6l_3313",
+                    _ => "7628",
+                }
             } else {
                 outline.stackup.as_str()
             };
@@ -124,13 +145,36 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
     // 2. Keepouts
     if !state.keepouts.is_empty() {
         let _ = writeln!(out);
+        let lc = state.layer_count();
         for ko in state.keepouts.iter() {
-            let layers_s = match ko.layers {
-                KeepoutLayers::Top => "top",
-                KeepoutLayers::In1 => "in1",
-                KeepoutLayers::In2 => "in2",
-                KeepoutLayers::Bottom => "bottom",
-                KeepoutLayers::Both => "both",
+            let layers_expr = match ko.layers {
+                KeepoutLayers::Top => "\"top\"".to_string(),
+                KeepoutLayers::In1 => "\"in1\"".to_string(),
+                KeepoutLayers::In2 => "\"in2\"".to_string(),
+                KeepoutLayers::In3 => "\"in3\"".to_string(),
+                KeepoutLayers::In4 => "\"in4\"".to_string(),
+                KeepoutLayers::In5 => "\"in5\"".to_string(),
+                KeepoutLayers::In6 => "\"in6\"".to_string(),
+                KeepoutLayers::Bottom => "\"bottom\"".to_string(),
+                KeepoutLayers::Both => "\"both\"".to_string(),
+                KeepoutLayers::Mask(mask) => {
+                    let active = Layer::all(lc);
+                    let mut names: Vec<&str> = Vec::new();
+                    for &l in active {
+                        if (mask & (1u8 << l.idx())) != 0 {
+                            names.push(l.as_str());
+                        }
+                    }
+                    if names.is_empty() || names.len() == active.len() {
+                        "\"both\"".to_string()
+                    } else if names.len() == 1 {
+                        format!("\"{}\"", names[0])
+                    } else {
+                        let quoted: Vec<String> =
+                            names.iter().map(|s| format!("\"{}\"", s)).collect();
+                        format!("[{}]", quoted.join(", "))
+                    }
+                }
             };
             let mut extra = String::new();
             if !ko.block_copper {
@@ -147,23 +191,23 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                     let c = r.center();
                     let _ = writeln!(
                         out,
-                        "keepout({}, {}, at=({}, {}), layers=\"{}\"{})",
+                        "keepout({}, {}, at=({}, {}), layers={}{})",
                         fmt_mm(r.width()),
                         fmt_mm(r.height()),
                         fmt_mm(c.x - ox),
                         fmt_mm(c.y - oy),
-                        layers_s,
+                        layers_expr,
                         extra,
                     );
                 }
                 KeepoutShape::Circle { center, radius_nm } => {
                     let _ = writeln!(
                         out,
-                        "keepout(dia={}, at=({}, {}), layers=\"{}\"{})",
+                        "keepout(dia={}, at=({}, {}), layers={}{})",
                         fmt_mm(radius_nm * 2),
                         fmt_mm(center.x - ox),
                         fmt_mm(center.y - oy),
-                        layers_s,
+                        layers_expr,
                         extra,
                     );
                 }
@@ -262,6 +306,11 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                     fmt_mm(comp.cpl_xy_offset_nm.x),
                     fmt_mm(comp.cpl_xy_offset_nm.y),
                 );
+            }
+            if let Some(h_nm) = comp.height_nm {
+                if h_nm > 0 {
+                    let _ = write!(out, " | height({})", fmt_mm(h_nm));
+                }
             }
             let nc_list: Vec<String> = comp
                 .nc_pads
@@ -395,6 +444,7 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
         a.net
             .cmp(&b.net)
             .then_with(|| (a.pos.x, a.pos.y).cmp(&(b.pos.x, b.pos.y)))
+            .then_with(|| (a.start_layer, a.end_layer).cmp(&(b.start_layer, b.end_layer)))
             .then_with(|| (a.drill_nm, a.outer_dia_nm).cmp(&(b.drill_nm, b.outer_dia_nm)))
     });
 
@@ -420,25 +470,41 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
             }
         }
         for v in all_vias {
-            let tent_arg = if v.tented_top && v.tented_bottom {
-                String::new()
-            } else if !v.tented_top && !v.tented_bottom {
-                ", tented=false".to_string()
+            let mut extra = String::new();
+            let route_layer = if v.kind != ViaKind::Through {
+                let _ = write!(
+                    extra,
+                    ", span=(\"{}\", \"{}\"), kind=\"{}\"",
+                    v.start_layer.as_str(),
+                    v.end_layer.as_str(),
+                    v.kind.as_str(),
+                );
+                v.start_layer.as_str()
             } else {
-                format!(
+                "top"
+            };
+            if v.filled_capped {
+                extra.push_str(", filled_capped=true");
+            }
+            if !v.tented_top && !v.tented_bottom {
+                extra.push_str(", tented=false");
+            } else if !(v.tented_top && v.tented_bottom) {
+                let _ = write!(
+                    extra,
                     ", tented_top={}, tented_bottom={}",
                     v.tented_top, v.tented_bottom
-                )
-            };
+                );
+            }
             let _ = writeln!(
                 out,
-                "route(\"{}\", layer=\"top\", pts=[via({}, {}, drill={}, dia={}{})], lock=true)",
+                "route(\"{}\", layer=\"{}\", pts=[via({}, {}, drill={}, dia={}{})], lock=true)",
                 escape_str(&v.net),
+                route_layer,
                 fmt_mm(v.pos.x - ox),
                 fmt_mm(v.pos.y - oy),
                 fmt_mm(v.drill_nm),
                 fmt_mm(v.outer_dia_nm),
-                tent_arg,
+                extra,
             );
         }
     }
@@ -995,6 +1061,7 @@ mod tests {
             edge_datum_local: Pt::new(0, 0),
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
             courtyard: RectNm::from_center_size(Pt::new(0, 0), 4 * NM_PER_MM, 2 * NM_PER_MM),
             body: RectNm::from_center_size(Pt::new(0, 0), 3 * NM_PER_MM, 1_500_000),
             pads: vec![
@@ -1073,6 +1140,10 @@ mod tests {
             tented_top: false,
             tented_bottom: true,
             locked: true,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: tracera_core::ViaKind::Through,
+            filled_capped: false,
         });
         st.panel = Some(PanelConfig {
             cols: 2,
@@ -1133,6 +1204,7 @@ mod tests {
             edge_datum_local: Pt::new(0, 0),
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
             courtyard: RectNm::from_center_size(Pt::new(0, 0), 4 * NM_PER_MM, 4 * NM_PER_MM),
             body: RectNm::from_center_size(Pt::new(0, 0), 3 * NM_PER_MM, 3 * NM_PER_MM),
             pads: vec![
@@ -1242,6 +1314,79 @@ mod tests {
         assert!(
             trc.contains("| class(width=0.5, voltage=24, current=2.5)"),
             "NetClass voltage & current must be emitted: {}",
+            trc
+        );
+    }
+
+    #[test]
+    fn test_decompile_6l_8l_keepout_mask_spanned_vias_and_height() {
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_6l_2116());
+        st.outline = Some(Arc::new(
+            BoardOutline::rect(40 * NM_PER_MM, 30 * NM_PER_MM, 1_600_000, 1)
+                .with_stackup(6, StackupKind::Jlc06161h2116),
+        ));
+        let mut r1 = smd_chip("res", "0603", "10k", &st.rules).unwrap();
+        r1.refdes = "R1".into();
+        r1.pos = Pt::new(10 * NM_PER_MM, 15 * NM_PER_MM);
+        r1.height_nm = Some(2_500_000);
+        Arc::make_mut(&mut st.components).insert("R1".into(), r1);
+
+        let ko_mask = (1u8 << Layer::In1.idx()) | (1u8 << Layer::In4.idx());
+        Arc::make_mut(&mut st.keepouts).push(tracera_core::Keepout {
+            label: "ko".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                2 * NM_PER_MM,
+                2 * NM_PER_MM,
+                6 * NM_PER_MM,
+                6 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Mask(ko_mask),
+            block_copper: true,
+            block_vias: true,
+            block_components: false,
+        });
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(12 * NM_PER_MM, 15 * NM_PER_MM),
+            drill_nm: 100_000,
+            outer_dia_nm: 250_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: true,
+            tented_bottom: true,
+            locked: true,
+            start_layer: Layer::Top,
+            end_layer: Layer::In1,
+            kind: ViaKind::Micro,
+            filled_capped: true,
+        });
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(14 * NM_PER_MM, 15 * NM_PER_MM),
+            drill_nm: 150_000,
+            outer_dia_nm: 350_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: true,
+            tented_bottom: true,
+            locked: true,
+            start_layer: Layer::In2,
+            end_layer: Layer::In4,
+            kind: ViaKind::Buried,
+            filled_capped: false,
+        });
+
+        let trc = decompile_board_to_trc(&st);
+        assert!(trc.contains("rules=\"jlcpcb_6l_2116\", layers=6, stackup=\"6l_2116\""), "{}", trc);
+        assert!(trc.contains("layers=[\"in1\", \"in4\"]"), "{}", trc);
+        assert!(trc.contains("| height(2.5)"), "{}", trc);
+        assert!(
+            trc.contains("route(\"SIG\", layer=\"top\", pts=[via(12, 15, drill=0.1, dia=0.25, span=(\"top\", \"in1\"), kind=\"micro\", filled_capped=true)], lock=true)"),
+            "{}",
+            trc
+        );
+        assert!(
+            trc.contains("route(\"SIG\", layer=\"in2\", pts=[via(14, 15, drill=0.15, dia=0.35, span=(\"in2\", \"in4\"), kind=\"buried\")], lock=true)"),
+            "{}",
             trc
         );
     }

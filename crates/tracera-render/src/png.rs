@@ -35,6 +35,10 @@ pub enum RenderView {
     Layers,
     In1,
     In2,
+    In3,
+    In4,
+    In5,
+    In6,
     Schematic,
 }
 
@@ -47,12 +51,47 @@ impl RenderView {
             "layers" => Ok(Self::Layers),
             "in1" | "In1.Cu" => Ok(Self::In1),
             "in2" | "In2.Cu" => Ok(Self::In2),
+            "in3" | "In3.Cu" => Ok(Self::In3),
+            "in4" | "In4.Cu" => Ok(Self::In4),
+            "in5" | "In5.Cu" => Ok(Self::In5),
+            "in6" | "In6.Cu" => Ok(Self::In6),
             "schematic" | "sch" => Ok(Self::Schematic),
             other => Err(CoreError::new(format!(
-                "unknown render view '{}' (expected top|bottom|both|layers|in1|in2|schematic)",
+                "unknown render view '{}' (expected top|bottom|both|layers|in1|in2|in3|in4|in5|in6|schematic)",
                 other
             ))),
         }
+    }
+}
+
+const INNER_LABELS: [&str; 6] = ["IN1", "IN2", "IN3", "IN4", "IN5", "IN6"];
+const INNER_POUR_RGB: [[f32; 3]; 6] = [
+    [20.0, 184.0, 166.0],  // In1 teal
+    [245.0, 158.0, 11.0],  // In2 amber
+    [168.0, 85.0, 247.0],  // In3 violet (#a855f7)
+    [236.0, 72.0, 153.0],  // In4 rose (#ec4899)
+    [132.0, 204.0, 22.0],  // In5 lime (#84cc16)
+    [56.0, 189.0, 248.0],  // In6 sky (#38bdf8)
+];
+const INNER_TRK_RGB: [[f32; 3]; 6] = [
+    [45.0, 212.0, 191.0],  // In1 teal
+    [251.0, 191.0, 36.0],  // In2 amber
+    [192.0, 132.0, 252.0], // In3 violet
+    [244.0, 114.0, 182.0], // In4 rose
+    [163.0, 230.0, 53.0],  // In5 lime
+    [125.0, 211.0, 252.0], // In6 sky
+];
+
+#[inline]
+fn inner_slot(layer: Layer) -> Option<usize> {
+    match layer {
+        Layer::In1 => Some(0),
+        Layer::In2 => Some(1),
+        Layer::In3 => Some(2),
+        Layer::In4 => Some(3),
+        Layer::In5 => Some(4),
+        Layer::In6 => Some(5),
+        _ => None,
     }
 }
 
@@ -221,14 +260,22 @@ pub fn render_png(
             let rgb = render_layers_overlay(state, report, view_bb, board_bb, pw, ph, px_per_nm);
             Ok(encode_png_rgb(pw as u32, ph as u32, &rgb))
         }
-        RenderView::In1 => {
-            let rgb =
-                render_inner_layer(state, Layer::In1, report, view_bb, board_bb, pw, ph, px_per_nm);
-            Ok(encode_png_rgb(pw as u32, ph as u32, &rgb))
-        }
-        RenderView::In2 => {
-            let rgb =
-                render_inner_layer(state, Layer::In2, report, view_bb, board_bb, pw, ph, px_per_nm);
+        RenderView::In1
+        | RenderView::In2
+        | RenderView::In3
+        | RenderView::In4
+        | RenderView::In5
+        | RenderView::In6 => {
+            let layer = match view {
+                RenderView::In1 => Layer::In1,
+                RenderView::In2 => Layer::In2,
+                RenderView::In3 => Layer::In3,
+                RenderView::In4 => Layer::In4,
+                RenderView::In5 => Layer::In5,
+                RenderView::In6 => Layer::In6,
+                _ => unreachable!(),
+            };
+            let rgb = render_inner_layer(state, layer, report, view_bb, board_bb, pw, ph, px_per_nm);
             Ok(encode_png_rgb(pw as u32, ph as u32, &rgb))
         }
         RenderView::Schematic => crate::schematic_png::render_schematic_png(state, report),
@@ -289,8 +336,12 @@ fn render_realistic_side(
         draw_capsule_sdf(trk.a, trk.b, trk.width_nm / 2, &tf, &mut copper_cov);
     }
 
-    // 4. Vias (all board + thermal vias)
+    // 4. Vias (all board + thermal vias that span this outer layer)
+    let lc = state.layer_count();
     for v in state.all_vias() {
+        if !v.spans_layer(layer, lc) {
+            continue;
+        }
         draw_circle_sdf(v.pos, v.outer_dia_nm / 2, &tf, &mut copper_cov);
         let tented = if layer == Layer::Top {
             v.tented_top
@@ -503,7 +554,11 @@ fn render_inner_layer(
     for trk in state.tracks.iter().filter(|t| t.layer == layer) {
         draw_capsule_sdf(trk.a, trk.b, trk.width_nm / 2, &tf, &mut cu_cov);
     }
+    let lc = state.layer_count();
     for v in state.all_vias() {
+        if !v.spans_layer(layer, lc) {
+            continue;
+        }
         draw_circle_sdf(v.pos, v.outer_dia_nm / 2, &tf, &mut via_cov);
         draw_circle_sdf(v.pos, v.drill_nm / 2, &tf, &mut drill);
     }
@@ -555,11 +610,8 @@ fn render_inner_layer(
         }
     }
 
-    let (pour_rgb, cu_rgb) = if layer == Layer::In1 {
-        ([20.0_f32, 184.0, 166.0], [45.0_f32, 212.0, 191.0])
-    } else {
-        ([245.0_f32, 158.0, 11.0], [251.0_f32, 191.0, 36.0])
-    };
+    let slot = inner_slot(layer).unwrap_or(0);
+    let (pour_rgb, cu_rgb) = (INNER_POUR_RGB[slot], INNER_TRK_RGB[slot]);
     let mut rgb = vec![0u8; n * 3];
     for y in 0..h {
         let row = y * w;
@@ -632,15 +684,14 @@ fn render_layers_overlay(
 ) -> Vec<u8> {
     let tf = ViewTransform::new(view_bb, board_bb, w, h, px_per_nm, false);
     let n = w * h;
-    let is_4l = state.layer_count() >= 4;
+    let lc = state.layer_count();
+    let inner_count = (lc.saturating_sub(2) as usize).min(6);
     let mut board_cov = vec![0u8; n];
     let mut keepout_cov = vec![0u8; n];
     let mut fcu = vec![0u8; n];
     let mut bcu = vec![0u8; n];
-    let mut in1_pour = if is_4l { vec![0u8; n] } else { Vec::new() };
-    let mut in1_trk = if is_4l { vec![0u8; n] } else { Vec::new() };
-    let mut in2_pour = if is_4l { vec![0u8; n] } else { Vec::new() };
-    let mut in2_trk = if is_4l { vec![0u8; n] } else { Vec::new() };
+    let mut inner_pours: Vec<Vec<u8>> = (0..inner_count).map(|_| vec![0u8; n]).collect();
+    let mut inner_trks: Vec<Vec<u8>> = (0..inner_count).map(|_| vec![0u8; n]).collect();
     let mut via_cov = vec![0u8; n];
     let mut drill = vec![0u8; n];
     let mut crtyd_cov = vec![0u8; n];
@@ -679,9 +730,10 @@ fn render_layers_overlay(
         let dst = match pour.layer {
             Layer::Top => &mut fcu,
             Layer::Bottom => &mut bcu,
-            Layer::In1 if is_4l => &mut in1_pour,
-            Layer::In2 if is_4l => &mut in2_pour,
-            _ => continue,
+            l => match inner_slot(l) {
+                Some(k) if k < inner_count => &mut inner_pours[k],
+                _ => continue,
+            },
         };
         for s in &pour.shapes {
             let mut polys: Vec<&[Pt]> = vec![&s.outer];
@@ -700,9 +752,10 @@ fn render_layers_overlay(
         let dst = match td.layer {
             Layer::Top => &mut fcu,
             Layer::Bottom => &mut bcu,
-            Layer::In1 if is_4l => &mut in1_trk,
-            Layer::In2 if is_4l => &mut in2_trk,
-            _ => continue,
+            l => match inner_slot(l) {
+                Some(k) if k < inner_count => &mut inner_trks[k],
+                _ => continue,
+            },
         };
         let poly: &[Pt] = &td.poly;
         fill_polygons_even_odd(&[poly], &tf, dst);
@@ -712,15 +765,27 @@ fn render_layers_overlay(
         let dst = match trk.layer {
             Layer::Top => &mut fcu,
             Layer::Bottom => &mut bcu,
-            Layer::In1 if is_4l => &mut in1_trk,
-            Layer::In2 if is_4l => &mut in2_trk,
-            _ => continue,
+            l => match inner_slot(l) {
+                Some(k) if k < inner_count => &mut inner_trks[k],
+                _ => continue,
+            },
         };
         draw_capsule_sdf(trk.a, trk.b, trk.width_nm / 2, &tf, dst);
     }
     for v in state.all_vias() {
-        draw_circle_sdf(v.pos, v.outer_dia_nm / 2, &tf, &mut fcu);
-        draw_circle_sdf(v.pos, v.outer_dia_nm / 2, &tf, &mut bcu);
+        if v.spans_layer(Layer::Top, lc) {
+            draw_circle_sdf(v.pos, v.outer_dia_nm / 2, &tf, &mut fcu);
+        }
+        if v.spans_layer(Layer::Bottom, lc) {
+            draw_circle_sdf(v.pos, v.outer_dia_nm / 2, &tf, &mut bcu);
+        }
+        for k in 0..inner_count {
+            if let Some(layer) = Layer::from_idx(k + 2) {
+                if v.spans_layer(layer, lc) {
+                    draw_circle_sdf(v.pos, v.outer_dia_nm / 2, &tf, &mut inner_trks[k]);
+                }
+            }
+        }
         draw_circle_sdf(v.pos, v.outer_dia_nm / 2, &tf, &mut via_cov);
         draw_circle_sdf(v.pos, v.drill_nm / 2, &tf, &mut drill);
     }
@@ -823,25 +888,17 @@ fn render_layers_overlay(
             col[0] = lerp(col[0], 55.0, b_a * 0.75);
             col[1] = lerp(col[1], 125.0, b_a * 0.75);
             col[2] = lerp(col[2], 235.0, b_a * 0.75);
-            if is_4l {
-                // In2.Cu amber-gold (translucent planes alpha=0.28, crisp tracks alpha=0.78)
-                let i2p = in2_pour[i] as f32 / 255.0;
-                let i2t = in2_trk[i] as f32 / 255.0;
-                col[0] = lerp(col[0], 245.0, i2p * 0.28);
-                col[1] = lerp(col[1], 158.0, i2p * 0.28);
-                col[2] = lerp(col[2], 11.0, i2p * 0.28);
-                col[0] = lerp(col[0], 251.0, i2t * 0.78);
-                col[1] = lerp(col[1], 191.0, i2t * 0.78);
-                col[2] = lerp(col[2], 36.0, i2t * 0.78);
-                // In1.Cu emerald-cyan (translucent planes alpha=0.28, crisp tracks alpha=0.78)
-                let i1p = in1_pour[i] as f32 / 255.0;
-                let i1t = in1_trk[i] as f32 / 255.0;
-                col[0] = lerp(col[0], 20.0, i1p * 0.28);
-                col[1] = lerp(col[1], 184.0, i1p * 0.28);
-                col[2] = lerp(col[2], 166.0, i1p * 0.28);
-                col[0] = lerp(col[0], 45.0, i1t * 0.78);
-                col[1] = lerp(col[1], 212.0, i1t * 0.78);
-                col[2] = lerp(col[2], 191.0, i1t * 0.78);
+            for k in (0..inner_count).rev() {
+                let ip = inner_pours[k][i] as f32 / 255.0;
+                let it = inner_trks[k][i] as f32 / 255.0;
+                let pc = INNER_POUR_RGB[k];
+                let tc = INNER_TRK_RGB[k];
+                col[0] = lerp(col[0], pc[0], ip * 0.28);
+                col[1] = lerp(col[1], pc[1], ip * 0.28);
+                col[2] = lerp(col[2], pc[2], ip * 0.28);
+                col[0] = lerp(col[0], tc[0], it * 0.78);
+                col[1] = lerp(col[1], tc[1], it * 0.78);
+                col[2] = lerp(col[2], tc[2], it * 0.78);
             }
             // F.Cu red
             col[0] = lerp(col[0], 228.0, f_a * 0.80);
@@ -918,12 +975,12 @@ fn render_layers_overlay(
         y_mm += minor_step_mm;
     }
 
-    // Compact top-left legend (F.Cu, [In1, In2,] B.Cu, VIA, AIR, DRC)
-    let mut legend_items: Vec<(&str, [u8; 3])> = Vec::with_capacity(7);
+    // Compact top-left legend (F.Cu, [In1..InN,] B.Cu, VIA, AIR, DRC)
+    let mut legend_items: Vec<(&str, [u8; 3])> = Vec::with_capacity(5 + inner_count);
     legend_items.push(("F.CU", [228, 68, 64]));
-    if is_4l {
-        legend_items.push(("IN1", [45, 212, 191]));
-        legend_items.push(("IN2", [251, 191, 36]));
+    for k in 0..inner_count {
+        let tc = INNER_TRK_RGB[k];
+        legend_items.push((INNER_LABELS[k], [tc[0] as u8, tc[1] as u8, tc[2] as u8]));
     }
     legend_items.push(("B.CU", [55, 125, 235]));
     legend_items.push(("VIA", [96, 224, 160]));

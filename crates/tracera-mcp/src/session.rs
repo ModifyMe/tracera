@@ -9,16 +9,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(feature = "native")]
-use tracera_core::MAX_EXPORT_PATHS_PER_CALL;
+use tracera_core::{
+    Component, DesignRules, ModuleLoader, Severity, TransformOutput, MAX_EXPORT_PATHS_PER_CALL,
+};
 use tracera_core::{
     fmt_nm_mm, BoardState, CoreError, EvalHooks, RouteConfig, StitchConfig, VerifyMode,
     VerifyReport, MAX_CHECKPOINTS, MAX_DRC_MCP_RETURNED, MAX_UNDO_STACK,
 };
 #[cfg(feature = "native")]
 use tracera_export::{
-    export_bom_csv, export_cpl_csv, export_excellon_npth, export_excellon_pth, export_gerber_set,
-    export_gerber_zip, export_gltf, export_kicad_pcb, export_kicad_pro, export_kicad_sch,
-    export_spice, export_step,
+    export_bom_csv, export_cpl_csv, export_excellon_npth, export_excellon_pth,
+    export_excellon_span_files, export_gerber_set, export_gerber_zip, export_gltf,
+    export_kicad_pcb, export_kicad_pro, export_kicad_sch, export_spice, export_step,
 };
 use tracera_lang::{eval_script, EvalOutcome};
 #[cfg(feature = "native")]
@@ -29,14 +31,69 @@ use tracera_render::RenderView;
 
 use crate::json::Json;
 #[cfg(feature = "native")]
+use crate::plugins::{PluginHostConfig, SandboxModuleLoader, StdioPluginHost};
+#[cfg(feature = "native")]
 use crate::sandbox::{
     normalize_export_key, read_bounded_utf8_file, resolve_safe_input_file,
     resolve_safe_output_path, write_atomic, MAX_KICAD_INPUT_BYTES,
 };
 
-pub struct EngineHooks;
+pub struct EngineHooks<'a> {
+    #[cfg(feature = "native")]
+    loader: Option<SandboxModuleLoader>,
+    #[cfg(feature = "native")]
+    host: Option<&'a StdioPluginHost>,
+    #[cfg(feature = "native")]
+    rules: Arc<DesignRules>,
+    #[cfg(not(feature = "native"))]
+    _marker: std::marker::PhantomData<&'a ()>,
+}
 
-impl EvalHooks for EngineHooks {
+impl<'a> EngineHooks<'a> {
+    #[cfg(feature = "native")]
+    fn new(
+        loader: Option<SandboxModuleLoader>,
+        host: Option<&'a StdioPluginHost>,
+        rules: Arc<DesignRules>,
+    ) -> Self {
+        Self {
+            loader,
+            host,
+            rules,
+        }
+    }
+
+    #[cfg(not(feature = "native"))]
+    fn new_wasm() -> Self {
+        Self {
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+#[inline(never)]
+fn merge_plugin_drc(
+    state: &BoardState,
+    host: Option<&StdioPluginHost>,
+    report: &mut VerifyReport,
+) -> Result<(), CoreError> {
+    let Some(h) = host else {
+        return Ok(());
+    };
+    if !h.has_enabled_drc_plugins() {
+        return Ok(());
+    }
+    for v in h.run_drc_plugins(state)? {
+        match v.severity {
+            Severity::Error => report.drc_errors.push(v),
+            Severity::Warning => report.lint_warnings.push(v),
+        }
+    }
+    Ok(())
+}
+
+impl EvalHooks for EngineHooks<'_> {
     fn autoroute(&mut self, state: &mut BoardState, cfg: RouteConfig) -> Result<String, CoreError> {
         tracera_route::autoroute_board(state, cfg)
     }
@@ -53,7 +110,48 @@ impl EvalHooks for EngineHooks {
         if state.outline.is_some() && state.pours_dirty {
             self.materialize_pours(state)?;
         }
-        Ok(tracera_drc::verify_board(state))
+        #[cfg(feature = "native")]
+        let mut rep = tracera_drc::verify_board(state);
+        #[cfg(not(feature = "native"))]
+        let rep = tracera_drc::verify_board(state);
+        #[cfg(feature = "native")]
+        merge_plugin_drc(state, self.host, &mut rep)?;
+        Ok(rep)
+    }
+
+    #[cfg(feature = "native")]
+    fn load_module(&mut self, spec: &str) -> Result<String, CoreError> {
+        let Some(loader) = self.loader.as_mut() else {
+            return Err(CoreError::new("module loader not enabled"));
+        };
+        loader.load_module(spec)
+    }
+
+    #[cfg(feature = "native")]
+    fn resolve_part(&mut self, uri: &str, params: &Json) -> Result<Component, CoreError> {
+        let Some(host) = self.host else {
+            return Err(CoreError::new(format!(
+                "no part plugin enabled for '{}' (pass --plugin-dir & --allow-plugins)",
+                uri
+            )));
+        };
+        host.resolve_part(uri, params, &self.rules)
+    }
+
+    #[cfg(feature = "native")]
+    fn apply_plugin_transform(
+        &mut self,
+        state: &BoardState,
+        op: &str,
+        params: &Json,
+    ) -> Result<TransformOutput, CoreError> {
+        let Some(host) = self.host else {
+            return Err(CoreError::new(format!(
+                "no transform plugin enabled for '{}' (pass --plugin-dir & --allow-plugins)",
+                op
+            )));
+        };
+        host.apply_transform(state, op, params)
     }
 }
 
@@ -181,6 +279,9 @@ struct LastMetrics {
 pub struct Session {
     pub state: BoardState,
     pub sandbox_root: Option<PathBuf>,
+    pub base_dir: Option<PathBuf>,
+    #[cfg(feature = "native")]
+    pub plugin_config: PluginHostConfig,
     undo_stack: VecDeque<(String, BoardState, Option<LastMetrics>)>,
     checkpoints: BTreeMap<String, (BoardState, Option<LastMetrics>)>,
     auto_seq: u64,
@@ -199,9 +300,13 @@ impl Default for Session {
 
 impl Session {
     pub fn new(sandbox_root: Option<PathBuf>) -> Self {
+        let base_dir = sandbox_root.clone();
         Self {
             state: BoardState::new(),
             sandbox_root,
+            base_dir,
+            #[cfg(feature = "native")]
+            plugin_config: PluginHostConfig::default(),
             undo_stack: VecDeque::new(),
             checkpoints: BTreeMap::new(),
             auto_seq: 0,
@@ -211,6 +316,47 @@ impl Session {
             last_metrics: None,
             exported_revs: BTreeMap::new(),
         }
+    }
+
+    #[cfg(feature = "native")]
+    pub fn with_plugins(
+        sandbox_root: Option<PathBuf>,
+        base_dir: Option<PathBuf>,
+        plugin_config: PluginHostConfig,
+    ) -> Self {
+        let eff_base = base_dir.or_else(|| sandbox_root.clone());
+        Self {
+            state: BoardState::new(),
+            sandbox_root,
+            base_dir: eff_base,
+            plugin_config,
+            undo_stack: VecDeque::new(),
+            checkpoints: BTreeMap::new(),
+            auto_seq: 0,
+            cp_seq: 0,
+            state_rev: 0,
+            eval_turns: 0,
+            last_metrics: None,
+            exported_revs: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(feature = "native")]
+    fn make_plugin_host(&self) -> Option<StdioPluginHost> {
+        if self.plugin_config.allow_plugins.is_empty() {
+            return None;
+        }
+        let ws = self
+            .sandbox_root
+            .as_deref()
+            .or(self.base_dir.as_deref());
+        Some(StdioPluginHost::new(self.plugin_config.clone(), ws))
+    }
+
+    #[cfg(feature = "native")]
+    fn make_module_loader(&self) -> SandboxModuleLoader {
+        let base = self.base_dir.clone().or_else(|| self.sandbox_root.clone());
+        SandboxModuleLoader::new(base, self.plugin_config.module_dirs.clone())
     }
 
     fn push_undo(&mut self, prev: BoardState, prev_metrics: Option<LastMetrics>) -> String {
@@ -308,7 +454,16 @@ impl Session {
 
         let prev = self.state.clone();
         let mut candidate = self.state.clone();
-        let mut hooks = EngineHooks;
+        #[cfg(feature = "native")]
+        let host = self.make_plugin_host();
+        #[cfg(feature = "native")]
+        let mut hooks = EngineHooks::new(
+            Some(self.make_module_loader()),
+            host.as_ref(),
+            candidate.rules.clone(),
+        );
+        #[cfg(not(feature = "native"))]
+        let mut hooks = EngineHooks::new_wasm();
 
         let outcome = eval_script(&mut candidate, src, &mut hooks)?;
         let report = hooks.verify(&mut candidate)?;
@@ -365,7 +520,12 @@ impl Session {
         }
         let (mut candidate, parse_notes) = tracera_fp::parse_kicad_pcb_with_notes(kicad_src, &rules)?;
         notes.extend(parse_notes);
-        let mut hooks = EngineHooks;
+        #[cfg(feature = "native")]
+        let host = self.make_plugin_host();
+        #[cfg(feature = "native")]
+        let mut hooks = EngineHooks::new(None, host.as_ref(), candidate.rules.clone());
+        #[cfg(not(feature = "native"))]
+        let mut hooks = EngineHooks::new_wasm();
         let report = hooks.verify(&mut candidate)?;
         let outcome = EvalOutcome {
             moved: Vec::new(),
@@ -395,7 +555,12 @@ impl Session {
         if candidate.outline.is_some() && (summary.components > 0 || summary.nets > 0) {
             candidate.pours_dirty = true;
         }
-        let mut hooks = EngineHooks;
+        #[cfg(feature = "native")]
+        let host = self.make_plugin_host();
+        #[cfg(feature = "native")]
+        let mut hooks = EngineHooks::new(None, host.as_ref(), candidate.rules.clone());
+        #[cfg(not(feature = "native"))]
+        let mut hooks = EngineHooks::new_wasm();
         let report = hooks.verify(&mut candidate)?;
         let outcome = EvalOutcome {
             moved: Vec::new(),
@@ -507,7 +672,61 @@ impl Session {
 
     pub fn verify(&mut self) -> Result<VerifyReport, CoreError> {
         self.ensure_materialized()?;
-        Ok(tracera_drc::verify_board(&self.state))
+        #[cfg(feature = "native")]
+        let mut rep = tracera_drc::verify_board(&self.state);
+        #[cfg(not(feature = "native"))]
+        let rep = tracera_drc::verify_board(&self.state);
+        #[cfg(feature = "native")]
+        {
+            let host = self.make_plugin_host();
+            merge_plugin_drc(&self.state, host.as_ref(), &mut rep)?;
+        }
+        Ok(rep)
+    }
+
+    /// Invoke an enabled `export` plugin for `format`, writing validated artifacts into `out_dir`.
+    /// Fab-class formats (`ipc356`, `fab-drawing`, `assembly-drawing`) are gated when `strict && !report.is_clean()`.
+    #[cfg(feature = "native")]
+    #[inline(never)]
+    pub fn export_plugin_format(
+        &mut self,
+        format: &str,
+        out_dir: &Path,
+        strict: bool,
+    ) -> Result<ExportBatchResult, CoreError> {
+        if self.state.outline.is_none() {
+            return Err(CoreError::new("board(...) required for plugin export"));
+        }
+        let report = self.verify()?;
+        let is_fab_fmt = format.eq_ignore_ascii_case("ipc356")
+            || format.eq_ignore_ascii_case("fab-drawing")
+            || format.eq_ignore_ascii_case("assembly-drawing");
+        if strict && is_fab_fmt && !report.is_clean() {
+            return Ok(ExportBatchResult {
+                wrote: Vec::new(),
+                refused: vec![format!("{}:{}", format, out_dir.display())],
+            });
+        }
+        let host = self.make_plugin_host().ok_or_else(|| {
+            CoreError::new(format!(
+                "no plugins enabled for export format '{}' (pass --plugin-dir & --allow-plugins)",
+                format
+            ))
+        })?;
+        let paths = host.run_export_plugin(
+            &self.state,
+            format,
+            out_dir,
+            self.sandbox_root.as_deref(),
+        )?;
+        let mut res = ExportBatchResult::default();
+        for p in paths {
+            let s = p.to_string_lossy().into_owned();
+            let k = normalize_export_key(&s, &p, self.sandbox_root.as_deref());
+            self.exported_revs.insert(k, self.state_rev);
+            res.wrote.push(s);
+        }
+        Ok(res)
     }
 
     #[cfg(feature = "native")]
@@ -530,12 +749,14 @@ impl Session {
         strict: bool,
         precomputed_report: Option<&VerifyReport>,
     ) -> Result<ExportBatchResult, CoreError> {
-        self.ensure_materialized()?;
         let owned_rep;
         let report = match precomputed_report {
-            Some(r) => r,
+            Some(r) => {
+                self.ensure_materialized()?;
+                r
+            }
             None => {
-                owned_rep = tracera_drc::verify_board(&self.state);
+                owned_rep = self.verify()?;
                 &owned_rep
             }
         };
@@ -653,8 +874,10 @@ impl Session {
                                 }
                             }
                             "drl" => ResolvedExport::Drill,
-                            "gtl" | "gbl" | "g1l" | "g2l" | "gts" | "gbs" | "gtp" | "gbp"
-                            | "gto" | "gbo" | "gko" => ResolvedExport::GerberLayer,
+                            "gtl" | "gbl" | "g1l" | "g2l" | "g3l" | "g4l" | "g5l" | "g6l"
+                            | "gts" | "gbs" | "gtp" | "gbp" | "gto" | "gbo" | "gko" => {
+                                ResolvedExport::GerberLayer
+                            }
                             _ => {
                                 return Err(CoreError::new(format!(
                                     "unsupported export target '{}'",
@@ -776,6 +999,19 @@ impl Session {
                 ResolvedExport::Drill => {
                     let drl = if fname_lower.contains("npth") {
                         export_excellon_npth(state)
+                    } else if let Some(span_suffix) = extract_span_drl_suffix(&fname_lower) {
+                        let spans = export_excellon_span_files(state, stem);
+                        spans
+                            .into_iter()
+                            .find(|(n, _)| n.to_ascii_lowercase().ends_with(&span_suffix))
+                            .map(|(_, c)| c)
+                            .ok_or_else(|| {
+                                CoreError::new(format!(
+                                    "Drill span '{}' is not present on this {}L board",
+                                    raw,
+                                    state.layer_count()
+                                ))
+                            })?
                     } else {
                         export_excellon_pth(state)
                     };
@@ -1027,8 +1263,8 @@ impl Session {
             .unwrap_or_default();
         let viol_to_json = |v: &tracera_core::DrcViolation| -> Json {
             let mut m = BTreeMap::new();
-            m.insert("severity".into(), Json::Str(format!("{:?}", v.severity)));
-            m.insert("kind".into(), Json::Str(format!("{:?}", v.kind)));
+            m.insert("severity".into(), Json::Str(v.severity.as_str().into()));
+            m.insert("kind".into(), Json::Str(v.kind.as_str().into()));
             m.insert("message".into(), Json::Str(v.message.clone()));
             if let Some(layer) = v.layer {
                 m.insert("layer".into(), Json::Str(layer.as_str().into()));
@@ -1050,6 +1286,9 @@ impl Session {
             }
             if let Some(n) = &v.net {
                 m.insert("net".into(), Json::Str(n.clone()));
+            }
+            if let Some(pc) = &v.plugin_code {
+                m.insert("plugin_code".into(), Json::Str(pc.clone()));
             }
             Json::Obj(m)
         };
@@ -1278,7 +1517,7 @@ impl Session {
                     .pos
                     .map(|p| format!(" @ ({},{})", fmt_nm_mm(p.x, 2), fmt_nm_mm(p.y, 2)))
                     .unwrap_or_default();
-                out.push_str(&format!("[{:?}] {}{}\n", v.severity, v.message, loc));
+                out.push_str(&format!("[{}] {}{}\n", v.severity.as_str(), v.message, loc));
             }
             if all_v.len() > MAX_DRC_MCP_RETURNED {
                 out.push_str(&format!(
@@ -1338,8 +1577,8 @@ impl Session {
     }
 }
 
-fn arc_eq<T: std::fmt::Debug>(a: &Arc<T>, b: &Arc<T>) -> bool {
-    Arc::ptr_eq(a, b) || format!("{:?}", a.as_ref()) == format!("{:?}", b.as_ref())
+fn arc_eq<T: PartialEq>(a: &Arc<T>, b: &Arc<T>) -> bool {
+    Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
 }
 
 fn board_state_unchanged(a: &BoardState, b: &BoardState) -> bool {
@@ -1424,6 +1663,24 @@ fn parse_import_kicad_file_call(trimmed: &str) -> Option<String> {
     parse_single_str_file_call(trimmed, "import_kicad_file")
 }
 
+/// Recognize per-span drill suffixes like `-l1_l2.drl` (lowercase filename).
+#[cfg(feature = "native")]
+fn extract_span_drl_suffix(fname_lower: &str) -> Option<String> {
+    let stem = fname_lower.strip_suffix(".drl")?;
+    let idx = stem.rfind("-l")?;
+    let tail = &stem[idx + 2..];
+    let (a, b) = tail.split_once("_l")?;
+    if !a.is_empty()
+        && !b.is_empty()
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+    {
+        Some(format!("-l{}_l{}.drl", a, b))
+    } else {
+        None
+    }
+}
+
 /// Recognize `import_kicad_sch_file("path/to/sheet.kicad_sch")` in MCP `eval` calls.
 #[cfg(feature = "native")]
 fn parse_import_kicad_sch_file_call(trimmed: &str) -> Option<String> {
@@ -1479,8 +1736,15 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
             - Import: Pass raw (kicad_sch ...) directly to eval, call import_kicad_sch(src) in DSL, or import_kicad_sch_file(\"path.kicad_sch\") in MCP eval (sandboxed, 4 MiB cap).\n\
             - Pre-Layout Circuit Lints: power domain shorts, regulator VIN/VOUT bypass, USB-C CC short/5.1k pulldown, LED current-limit/polarity, I2C pull-ups, crystal load caps & shield GND, passive/explicit voltage derating, IC decoupling presence, and switch rail shorts.",
         ),
+        "plugins" | "plugin" | "modules" => Ok(
+            "Tracera Modular Plugins & Library Modules (default-deny):\n\
+            - Tier 1 (.trc Modules): use(\"id\") loads from .tracera/modules, --module-dir, $TRACERA_PATH, ~/.tracera/modules; import(\"rel.trc\") loads relative to file/workspace root (<=512 KiB, depth<=16).\n\
+            - Tier 2 (JSON-RPC 2.0 Stdio Plugins): Opt-in via --plugin-dir <dir> --allow-plugins <csv> (add --trust-workspace-plugins for ./.tracera/plugins; --allow-plugin-net / --offline control network).\n\
+            - DSL Hooks: part(\"lcsc:C14663\") / part(\"basic:res:0603:10k\") resolves external footprints; plugin(\"bga_fanout\", ref=\"U1\") applies sandboxed trc_delta transforms; enabled DRC plugins run during verify.\n\
+            - CLI: tracera plugin list|info|init|run|check; tracera eval --export <fmt>:<dir> (e.g. ipc356, fab-drawing, assembly-drawing, gltf-detailed, step-detailed, specctra-dsn).",
+        ),
         other => Err(CoreError::new(format!(
-            "unknown spec topic '{}' (expected core|footprints|routing|assembly|rules|schematic)",
+            "unknown spec topic '{}' (expected core|footprints|routing|assembly|rules|schematic|plugins)",
             other
         ))),
     }
@@ -1976,5 +2240,157 @@ net("GND", [R1.2, R2.2])
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn test_v2_plugins_topic_and_core_spec_budget() {
+        assert!(core_spec_text().len() < 2200);
+        let p = try_topic_spec_text("plugins").unwrap();
+        assert_eq!(p, try_topic_spec_text("plugin").unwrap());
+        assert_eq!(p, try_topic_spec_text("modules").unwrap());
+        assert!(p.contains("use(") && p.contains("--allow-plugins"));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_v2_8l_gerber_and_blind_span_drl_export() {
+        let dir = std::env::temp_dir().join(format!("tracera_v2_8l_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src8 = r#"
+board(24, 18, rules="jlcpcb_8l", layers=8)
+R1 = res("0603", "10k") | at(6, 9)
+R2 = res("0603", "10k") | at(18, 9)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+via(12, 9, net="GND", span=("top","in1"), kind="micro")
+pour("GND", layer="in1")
+autoroute()
+"#;
+        let mut s = Session::new(Some(dir.clone()));
+        let r = s
+            .eval(
+                src8,
+                true,
+                &[
+                    "b.g3l".into(),
+                    "b.g4l".into(),
+                    "b.g5l".into(),
+                    "b.g6l".into(),
+                    "b-L1_L2.drl".into(),
+                ],
+                RenderView::In6,
+            )
+            .unwrap();
+        assert_eq!(r.status, EvalStatus::Ok, "report={:?}", r.report);
+        assert_eq!(r.exports.wrote.len(), 5);
+        assert!(std::fs::read_to_string(dir.join("b.g6l"))
+            .unwrap()
+            .contains("Copper,L7,Inr"));
+        let drl = std::fs::read_to_string(dir.join("b-L1_L2.drl")).unwrap();
+        assert!(drl.contains("Plated,1,2,Blind"), "drl={}", drl);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn test_v2_session_tier1_modules_and_tier2_plugins_and_strict_gate() {
+        let dir = std::env::temp_dir().join(format!("tracera_v2_plug_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".tracera/modules")).unwrap();
+        std::fs::create_dir_all(dir.join("plugs/mock")).unwrap();
+        std::fs::write(dir.join(".tracera/modules/defs.trc"), "def x_pos() = 6.0\n").unwrap();
+        std::fs::write(dir.join("helper.trc"), "def y_pos() = 7.5\n").unwrap();
+
+        std::fs::write(
+            dir.join("plugs/mock/run.py"),
+            r#"import sys, json, base64
+req = json.loads(sys.stdin.readline())
+m = req["method"]
+p = req.get("params", {})
+if m == "part/resolve":
+    res = {
+        "footprint_name": "MOCK_0603",
+        "value": "10k",
+        "pads": [
+            {"id": "1", "pos": [-800000, 0], "size": [800000, 900000], "shape": "rect"},
+            {"id": "2", "pos": [800000, 0], "size": [800000, 900000], "shape": "rect"}
+        ]
+    }
+elif m == "drc/check":
+    res = {"violations": [{"severity": "warning", "code": "mock_warn", "message": "mock dfm note"}]}
+elif m == "export/generate":
+    res = {"files": [{"rel_path": "board.ipc", "content_b64": base64.b64encode(b"P  UNITS CUST 1\n999\n").decode()}]}
+elif m == "transform/apply":
+    res = {"trc_delta": "label(\"OK\", at=(10, 12), size=1.0)\n", "notes": ["added label"]}
+else:
+    res = {"ok": True}
+print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugs/mock/tracera-plugin.json"),
+            r#"{
+  "schema_version": 1,
+  "name": "mock",
+  "command": ["python3", "run.py"],
+  "capabilities": ["part", "drc", "export", "transform"],
+  "part_prefixes": ["mock:"],
+  "export_formats": ["ipc356"],
+  "transform_ops": ["add_lbl"]
+}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["mock".into()],
+            plugin_dirs: vec![dir.join("plugs")],
+            ..Default::default()
+        };
+        let mut s = Session::with_plugins(Some(dir.clone()), Some(dir.clone()), cfg);
+        let script = r#"
+use("defs")
+import("helper.trc")
+board(20, 15)
+R1 = part("mock:r10k") | at(x_pos(), y_pos())
+R2 = res("0603", "10k") | at(14, y_pos())
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+pour("GND", layer="bottom")
+plugin("add_lbl")
+autoroute()
+"#;
+        let r = s.eval(script, true, &[], RenderView::Both).unwrap();
+        assert_eq!(r.status, EvalStatus::Ok, "report={:?}", r.report);
+        assert!(r
+            .report
+            .lint_warnings
+            .iter()
+            .any(|v| v.plugin_code.as_deref() == Some("mock:mock_warn")));
+        assert!(s.state.labels.iter().any(|l| l.text == "OK"));
+
+        // Clean board allows strict ipc356 plugin export
+        let exp = s
+            .export_plugin_format("ipc356", Path::new("out_ipc"), true)
+            .unwrap();
+        assert_eq!(exp.wrote.len(), 1);
+        assert!(std::fs::read_to_string(dir.join("out_ipc/board.ipc"))
+            .unwrap()
+            .contains("UNITS CUST 1"));
+
+        // Dirty board (unrouted) MUST refuse strict ipc356 fab plugin export!
+        let _ = s
+            .eval(r#"R3 = res("0603", "1k") | at(10, 3); net_add("SIG", [R3.1])"#, false, &[], RenderView::Both)
+            .unwrap();
+        let refused = s
+            .export_plugin_format("ipc356", Path::new("out_ipc_refused"), true)
+            .unwrap();
+        assert!(refused.wrote.is_empty());
+        assert_eq!(refused.refused.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

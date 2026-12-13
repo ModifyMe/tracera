@@ -84,7 +84,7 @@ fn component_height_and_material(comp: &Component) -> (i64, usize) {
         .map(|(_, tail)| tail)
         .unwrap_or(ref_up.as_str());
 
-    if fp.contains("usb") {
+    let (default_h, mat) = if fp.contains("usb") {
         (3_200_000, MAT_CONN_SILVER)
     } else if fp.contains("jst") {
         (4_500_000, MAT_CONN_IVORY)
@@ -144,7 +144,12 @@ fn component_height_and_material(comp: &Component) -> (i64, usize) {
         (4_500_000, MAT_CONN_SILVER)
     } else {
         (1_200_000, MAT_IC_DARK)
-    }
+    };
+    let h = match comp.height_nm {
+        Some(h) if h > 0 => h,
+        _ => default_h,
+    };
+    (h, mat)
 }
 
 /// Ensure a polygon has CCW winding (positive signed area) and no consecutive duplicate vertices.
@@ -774,24 +779,39 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
             }
         }
     }
+    let lc = st.layer_count();
     for trk in st.tracks.iter() {
         let (z_nm, top) = match trk.layer {
             Layer::Top => (z_top_cu, true),
             Layer::Bottom => (z_bot_cu, false),
-            Layer::In1 | Layer::In2 => continue, // Interior copper hidden inside FR-4 substrate
+            Layer::In1
+            | Layer::In2
+            | Layer::In3
+            | Layer::In4
+            | Layer::In5
+            | Layer::In6 => continue, // Interior copper hidden inside FR-4 substrate
         };
         meshes[MAT_COPPER].push_copper_segment(trk.a, trk.b, trk.width_nm, z_nm, top);
     }
     for v in st.all_vias() {
         let r = v.outer_dia_nm / 2;
-        meshes[MAT_COPPER].push_copper_octagon(v.pos, r, z_top_cu, true);
-        meshes[MAT_COPPER].push_copper_octagon(v.pos, r, z_bot_cu, false);
+        if v.spans_layer(Layer::Top, lc) {
+            meshes[MAT_COPPER].push_copper_octagon(v.pos, r, z_top_cu, true);
+        }
+        if v.spans_layer(Layer::Bottom, lc) {
+            meshes[MAT_COPPER].push_copper_octagon(v.pos, r, z_bot_cu, false);
+        }
     }
     for pour in st.pours.iter() {
         let (z_nm, top) = match pour.layer {
             Layer::Top => (z_top_cu, true),
             Layer::Bottom => (z_bot_cu, false),
-            Layer::In1 | Layer::In2 => continue,
+            Layer::In1
+            | Layer::In2
+            | Layer::In3
+            | Layer::In4
+            | Layer::In5
+            | Layer::In6 => continue,
         };
         for sp in &pour.spokes {
             meshes[MAT_COPPER].push_copper_segment(sp.a, sp.b, sp.width_nm, z_nm, top);

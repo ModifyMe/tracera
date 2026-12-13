@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tracera_core::{
     norm_mdeg, Component, CoreError, DesignRules, HoleType, Layer, LocalThermalVia, MountType,
-    OrientedRoundRect, Pad, PadShape, PinType, Pt, RectNm, SilkPrimitive,
+    OrientedRoundRect, Pad, PadShape, PinType, Pt, RectNm, SilkPrimitive, MAX_PADS,
     MAX_THERMAL_VIAS_PER_PART, NM_PER_MM, NM_PER_UM,
 };
 
@@ -166,7 +166,9 @@ pub fn apply_adaptive_mask_clamping(pads: &mut [Pad], rules: &DesignRules) {
         }
         if min_gap < i64::MAX {
             let clamped = rules.clamped_mask_expansion(min_gap);
-            if clamped < rules.mask_expansion_nm {
+            if clamped < rules.mask_expansion_nm
+                && pads[i].mask_expansion_nm.is_none_or(|e| e > clamped)
+            {
                 pads[i].mask_expansion_nm = Some(clamped);
             }
         }
@@ -225,6 +227,7 @@ pub(crate) fn base_component(
         edge_datum_local: Pt::new(0, 0),
         cpl_rot_offset_mdeg: 0,
         cpl_xy_offset_nm: Pt::new(0, 0),
+        height_nm: None,
         courtyard,
         body,
         pads,
@@ -1363,6 +1366,7 @@ pub fn custom_footprint(
         edge_datum_local: Pt::new(0, 0),
         cpl_rot_offset_mdeg: 0,
         cpl_xy_offset_nm: Pt::new(0, 0),
+        height_nm: None,
         courtyard,
         body: body_rect,
         pads: built_pads,
@@ -1637,6 +1641,305 @@ pub fn diode_pkg(pkg: &str, val: &str, rules: &DesignRules) -> Result<Component,
     }
     comp.pin_aliases.insert("A".into(), vec!["1".into()]);
     comp.pin_aliases.insert("K".into(), vec!["2".into()]);
+    Ok(comp)
+}
+
+/// Canonical 20-letter JEDEC JEP95 BGA row alphabet (skipping I, O, Q, S, X, Z).
+const JEDEC_BGA_ROWS: &[u8; 20] = b"ABCDEFGHJKLMNPRTUVWY";
+
+#[inline(never)]
+fn jedec_row_name(idx: usize) -> String {
+    if idx < 20 {
+        let mut s = String::with_capacity(1);
+        s.push(JEDEC_BGA_ROWS[idx] as char);
+        s
+    } else {
+        let hi = idx / 20 - 1;
+        let lo = idx % 20;
+        let mut s = String::with_capacity(2);
+        s.push(JEDEC_BGA_ROWS[hi] as char);
+        s.push(JEDEC_BGA_ROWS[lo] as char);
+        s
+    }
+}
+
+#[inline(never)]
+fn parse_jedec_ball_id(s: &str, rows: usize, cols: usize) -> Result<(usize, usize), CoreError> {
+    let bytes = s.as_bytes();
+    let split = bytes
+        .iter()
+        .position(|b| !b.is_ascii_alphabetic())
+        .unwrap_or(bytes.len());
+    let row_part = &bytes[..split];
+    let col_part = &bytes[split..];
+    if row_part.is_empty()
+        || row_part.len() > 2
+        || col_part.is_empty()
+        || col_part[0] == b'0'
+        || !col_part.iter().all(|b| b.is_ascii_digit())
+    {
+        return Err(CoreError::new(format!("invalid JEDEC BGA ball id '{}'", s)));
+    }
+    let letter_idx = |b: u8| -> Option<usize> {
+        JEDEC_BGA_ROWS.iter().position(|&c| c == b)
+    };
+    let r = if row_part.len() == 1 {
+        letter_idx(row_part[0])
+    } else {
+        match (letter_idx(row_part[0]), letter_idx(row_part[1])) {
+            (Some(hi), Some(lo)) => Some((hi + 1) * 20 + lo),
+            _ => None,
+        }
+    }
+    .ok_or_else(|| {
+        CoreError::new(format!(
+            "invalid JEDEC BGA row in '{}' (letters I, O, Q, S, X, Z are forbidden)",
+            s
+        ))
+    })?;
+    let col_1based: usize = std::str::from_utf8(col_part)
+        .ok()
+        .and_then(|cs| cs.parse().ok())
+        .ok_or_else(|| CoreError::new(format!("invalid BGA column in '{}'", s)))?;
+    if r >= rows || col_1based == 0 || col_1based > cols {
+        return Err(CoreError::new(format!(
+            "BGA ball '{}' out of bounds for {}x{} array",
+            s, rows, cols
+        )));
+    }
+    Ok((r, col_1based - 1))
+}
+
+/// Parametric JEDEC JEP95 BGA footprint generator supporting NSMD/SMD solder mask,
+/// Y-up orientation (`A1` top-left at `(-half_x, +half_y)`), and single-ball or
+/// rectangular depopulation ranges (`"D4"`, `"C3:F6"`, `"Y1:AA4"`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn bga(
+    rows: usize,
+    cols: usize,
+    pitch_nm: i64,
+    ball_nm: i64,
+    pad_nm_opt: Option<i64>,
+    body_nm_opt: Option<(i64, i64)>,
+    depop: &[String],
+    smd_mask: bool,
+    rules: &DesignRules,
+) -> Result<Component, CoreError> {
+    if rows == 0 || rows > 64 || cols == 0 || cols > 64 {
+        return Err(CoreError::new(format!(
+            "bga rows ({}) and cols ({}) must be in 1..=64",
+            rows, cols
+        )));
+    }
+    let total_sites = rows.saturating_mul(cols);
+    if total_sites > MAX_PADS {
+        return Err(CoreError::new(format!(
+            "bga {}x{} ({}) exceeds MAX_PADS ({})",
+            rows, cols, total_sites, MAX_PADS
+        )));
+    }
+    if pitch_nm < 350_000 {
+        return Err(CoreError::new(format!(
+            "bga pitch {} nm must be >= 0.35 mm",
+            pitch_nm
+        )));
+    }
+    if ball_nm <= 0 || ball_nm >= pitch_nm {
+        return Err(CoreError::new(format!(
+            "bga ball diameter {} nm must be in (0, pitch {} nm)",
+            ball_nm, pitch_nm
+        )));
+    }
+
+    // Parse depopulation list (single ball "D4" or rect range "C3:F6" / "Y1:AA4")
+    let mut depop_mask = vec![false; total_sites];
+    for spec in depop {
+        if let Some((lhs, rhs)) = spec.split_once(':') {
+            if rhs.contains(':') {
+                return Err(CoreError::new(format!(
+                    "invalid BGA depop range '{}'",
+                    spec
+                )));
+            }
+            let (r0, c0) = parse_jedec_ball_id(lhs, rows, cols)?;
+            let (r1, c1) = parse_jedec_ball_id(rhs, rows, cols)?;
+            if r0 > r1 || c0 > c1 {
+                return Err(CoreError::new(format!(
+                    "inverted BGA depop range '{}' (start must precede end in JEDEC order)",
+                    spec
+                )));
+            }
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    depop_mask[r * cols + c] = true;
+                }
+            }
+        } else {
+            let (r, c) = parse_jedec_ball_id(spec, rows, cols)?;
+            depop_mask[r * cols + c] = true;
+        }
+    }
+    let depop_count = depop_mask.iter().filter(|&&d| d).count();
+    if depop_count >= total_sites {
+        return Err(CoreError::new("bga cannot depopulate 100% of balls"));
+    }
+
+    // Pad copper diameter & solder mask expansion (NSMD vs SMD)
+    let (pad_nm, mask_expansion_nm) = if smd_mask {
+        let cu = pad_nm_opt.unwrap_or_else(|| {
+            (ball_nm * 108 / 100).min(pitch_nm - rules.min_clearance_nm)
+        });
+        if cu <= 0 || cu >= pitch_nm {
+            return Err(CoreError::new(format!(
+                "bga SMD pad diameter {} nm must be in (0, pitch {} nm)",
+                cu, pitch_nm
+            )));
+        }
+        let exp = -((cu - (ball_nm * 80 / 100)) / 2).max(10_000);
+        if cu + 2 * exp <= 0 {
+            return Err(CoreError::new(
+                "bga SMD pad diameter too small for solder mask opening",
+            ));
+        }
+        (cu, Some(exp))
+    } else {
+        let cu = pad_nm_opt.unwrap_or_else(|| {
+            ((ball_nm * 80 / 100) / 10_000 * 10_000)
+                .min(pitch_nm - 150_000)
+                .max(150_000)
+        });
+        if cu <= 0 || cu >= pitch_nm {
+            return Err(CoreError::new(format!(
+                "bga NSMD pad diameter {} nm must be in (0, pitch {} nm)",
+                cu, pitch_nm
+            )));
+        }
+        (cu, None)
+    };
+
+    let paste_dia = if let Some(exp) = mask_expansion_nm {
+        (pad_nm + 2 * exp).max(pad_nm / 2).max(1)
+    } else {
+        pad_nm
+    };
+    let fine_pitch = pitch_nm < 800_000;
+    let half_x = ((cols as i64 - 1) * pitch_nm) / 2;
+    let half_y = ((rows as i64 - 1) * pitch_nm) / 2;
+
+    let mut pads = Vec::with_capacity(total_sites - depop_count);
+    for r in 0..rows {
+        let row_name = jedec_row_name(r);
+        let y = half_y - (r as i64) * pitch_nm;
+        for c in 0..cols {
+            if depop_mask[r * cols + c] {
+                continue;
+            }
+            let x = -half_x + (c as i64) * pitch_nm;
+            pads.push(Pad {
+                id: format!("{}{}", row_name, c + 1),
+                pos: Pt::new(x, y),
+                size: (pad_nm, pad_nm),
+                rot_mdeg: 0,
+                shape: PadShape::Circle,
+                hole_type: HoleType::None,
+                drill_nm: 0,
+                slot_nm: None,
+                mask_expansion_nm,
+                paste_apertures: vec![RectNm::from_center_size(
+                    Pt::new(0, 0),
+                    paste_dia,
+                    paste_dia,
+                )],
+                pin_type: PinType::Passive,
+                thermal_relief: true,
+                fine_pitch,
+            });
+        }
+    }
+
+    let (body_w, body_h) = match body_nm_opt {
+        Some((bw, bh)) => {
+            if bw <= 0 || bh <= 0 {
+                return Err(CoreError::new("bga body dimensions must be > 0"));
+            }
+            (bw, bh)
+        }
+        None => (
+            (cols as i64) * pitch_nm + 1_000_000,
+            (rows as i64) * pitch_nm + 1_000_000,
+        ),
+    };
+    let body = RectNm::from_center_size(Pt::new(0, 0), body_w, body_h);
+
+    // Silkscreen & Pin-A1 chamfer/dot strictly clear of outer ball mask edges
+    let worst_exp = mask_expansion_nm.unwrap_or(rules.mask_expansion_nm).max(0);
+    let outer_mask_x = half_x + pad_nm / 2 + worst_exp;
+    let outer_mask_y = half_y + pad_nm / 2 + worst_exp;
+    let min_clear_off = rules.min_silk_to_mask_nm + 150_000;
+    let silk_hx = (body_w / 2 + 120_000).max(outer_mask_x + min_clear_off);
+    let silk_hy = (body_h / 2 + 120_000).max(outer_mask_y + min_clear_off);
+    let dx_clear = silk_hx - outer_mask_x;
+    let dy_clear = silk_hy - outer_mask_y;
+    // Chamfer diagonal clearance: (dx + dy - chamfer) / sqrt(2) >= min_silk_to_mask + SILK_W/2
+    let diag_req = ((rules.min_silk_to_mask_nm + SILK_W / 2 + 50_000) * 142) / 100;
+    let chamfer = 400_000_i64
+        .min((dx_clear + dy_clear - diag_req).max(0))
+        .min(silk_hx / 2)
+        .min(silk_hy / 2);
+
+    let mut silk = Vec::with_capacity(6);
+    if chamfer >= 150_000 {
+        silk.push(SilkPrimitive::Line {
+            a: Pt::new(-silk_hx, silk_hy - chamfer),
+            b: Pt::new(-silk_hx + chamfer, silk_hy),
+            width_nm: SILK_W,
+        });
+        silk.push(SilkPrimitive::Line {
+            a: Pt::new(-silk_hx + chamfer, silk_hy),
+            b: Pt::new(silk_hx, silk_hy),
+            width_nm: SILK_W,
+        });
+        silk.push(SilkPrimitive::Line {
+            a: Pt::new(silk_hx, silk_hy),
+            b: Pt::new(silk_hx, -silk_hy),
+            width_nm: SILK_W,
+        });
+        silk.push(SilkPrimitive::Line {
+            a: Pt::new(silk_hx, -silk_hy),
+            b: Pt::new(-silk_hx, -silk_hy),
+            width_nm: SILK_W,
+        });
+        silk.push(SilkPrimitive::Line {
+            a: Pt::new(-silk_hx, -silk_hy),
+            b: Pt::new(-silk_hx, silk_hy - chamfer),
+            width_nm: SILK_W,
+        });
+    } else {
+        silk.extend(rect_outline_silk(RectNm::new(
+            -silk_hx, -silk_hy, silk_hx, silk_hy,
+        )));
+    }
+    let pin1_r = 160_000_i64;
+    silk.push(SilkPrimitive::Circle {
+        center: Pt::new(-silk_hx - pin1_r - 120_000, silk_hy + pin1_r + 120_000),
+        radius_nm: pin1_r,
+        width_nm: SILK_W,
+        filled: true,
+    });
+
+    let mut comp = base_component(
+        format!("BGA-{}", pads.len()),
+        "",
+        MountType::Smd,
+        body,
+        pads,
+        silk,
+        rules,
+    );
+    if let Some(sbb) = silk_bbox(&comp.silk) {
+        comp.courtyard = comp.courtyard.union(&sbb);
+    }
     Ok(comp)
 }
 
@@ -2191,5 +2494,81 @@ pub(crate) mod tests {
             "thermal via pitch {} nm must not be clamped below min_pitch 1.5 mm",
             dx
         );
+    }
+
+    #[test]
+    fn test_bga_jedec_yup_nsmd_smd_depop_and_dfm() {
+        let rules = DesignRules::jlcpcb_6l();
+
+        // 22x4 BGA exercises rows A..Y and AA, AB (skipping I, O, Q, S, X, Z)
+        let depop = vec!["D2".to_string(), "Y1:AA4".to_string()];
+        let c_nsmd = bga(22, 4, 800_000, 450_000, None, None, &depop, false, &rules).unwrap();
+        // Total sites = 88; D2 (1) + Y1:AA4 (2 rows * 4 cols = 8) = 9 depopulated -> 79 pads
+        assert_eq!(c_nsmd.pads.len(), 79);
+        assert_eq!(c_nsmd.footprint_name, "BGA-79");
+        // Verify Y-up orientation: A1 is top-left (-half_x, +half_y) and AB4 is bottom-right (+half_x, -half_y)
+        let a1 = c_nsmd.pads.iter().find(|p| p.id == "A1").unwrap();
+        let a4 = c_nsmd.pads.iter().find(|p| p.id == "A4").unwrap();
+        let ab4 = c_nsmd.pads.iter().find(|p| p.id == "AB4").unwrap();
+        assert!(a1.pos.x < 0 && a1.pos.y > 0, "A1 must be top-left: {:?}", a1.pos);
+        assert!(a4.pos.x > 0 && a4.pos.y == a1.pos.y);
+        assert!(ab4.pos.x == a4.pos.x && ab4.pos.y < 0);
+        // Row index 8 must be 'J' (skipping 'I')
+        assert!(c_nsmd.pads.iter().any(|p| p.id == "J1"));
+        assert!(!c_nsmd.pads.iter().any(|p| p.id.starts_with('I')));
+        assert!(!c_nsmd.pads.iter().any(|p| p.id == "D2" || p.id == "Y1" || p.id == "AA4"));
+        assert!(!a1.fine_pitch, "0.8 mm pitch is not fine_pitch");
+        assert_eq!(a1.size, (360_000, 360_000));
+        assert_eq!(a1.shape, PadShape::Circle);
+
+        // Compact 0.4 mm fine-pitch SMD-mask BGA: explicit negative mask_expansion_nm MUST be preserved!
+        let c_smd = bga(
+            6,
+            6,
+            400_000,
+            250_000,
+            None,
+            Some((2_400_000, 2_400_000)),
+            &["C3:D4".to_string()],
+            true,
+            &rules,
+        )
+        .unwrap();
+        assert_eq!(c_smd.pads.len(), 32);
+        let p0 = &c_smd.pads[0];
+        assert!(p0.fine_pitch, "0.4 mm pitch must set fine_pitch = true");
+        assert_eq!(p0.size, (270_000, 270_000));
+        assert_eq!(
+            p0.mask_expansion_nm,
+            Some(-35_000),
+            "apply_adaptive_mask_clamping must NEVER overwrite negative SMD mask expansion"
+        );
+        assert!(
+            min_silk_to_mask_nm(&c_smd, &rules) >= rules.min_silk_to_mask_nm,
+            "compact BGA silk-to-mask {} < {}",
+            min_silk_to_mask_nm(&c_smd, &rules),
+            rules.min_silk_to_mask_nm
+        );
+        assert!(
+            min_mask_dam_nm(&c_smd, &rules) >= rules.min_mask_bridge_nm,
+            "compact SMD BGA mask dam {} < {}",
+            min_mask_dam_nm(&c_smd, &rules),
+            rules.min_mask_bridge_nm
+        );
+        let sbb = silk_bbox(&c_smd.silk).unwrap();
+        assert!(c_smd.courtyard.min_x <= sbb.min_x && c_smd.courtyard.max_x >= sbb.max_x);
+        assert!(c_smd.courtyard.min_y <= sbb.min_y && c_smd.courtyard.max_y >= sbb.max_y);
+
+        // Validation errors
+        assert!(bga(0, 4, 800_000, 450_000, None, None, &[], false, &rules).is_err());
+        assert!(bga(65, 4, 800_000, 450_000, None, None, &[], false, &rules).is_err());
+        assert!(bga(64, 64, 800_000, 450_000, None, None, &[], false, &rules).is_err()); // 4096 > MAX_PADS
+        assert!(bga(4, 4, 300_000, 150_000, None, None, &[], false, &rules).is_err()); // pitch < 0.35mm
+        assert!(bga(4, 4, 500_000, 500_000, None, None, &[], false, &rules).is_err()); // ball >= pitch
+        assert!(bga(4, 4, 800_000, 450_000, None, None, &["I1".into()], false, &rules).is_err());
+        assert!(bga(4, 4, 800_000, 450_000, None, None, &["O1".into()], false, &rules).is_err());
+        assert!(bga(4, 4, 800_000, 450_000, None, None, &["A5".into()], false, &rules).is_err());
+        assert!(bga(22, 4, 800_000, 450_000, None, None, &["AA1:Y4".into()], false, &rules).is_err());
+        assert!(bga(2, 2, 800_000, 450_000, None, None, &["A1:B2".into()], false, &rules).is_err()); // 100% depop
     }
 }

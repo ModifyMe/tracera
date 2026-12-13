@@ -19,7 +19,7 @@ use tracera_core::{
     BoardState, Component, CopperOrigin, CopperPour, CoreError, DesignRules, HoleType, Keepout,
     KeepoutLayers, KeepoutShape, Layer, MountType, Net, NetClass, Pad, PadRef, PadShape, PinType,
     PlacementConstraint, PlaneIntent, PourShape, Pt, RectNm, SilkLabel, SilkPrimitive, StackupKind,
-    TrackSegment, Via, MAX_COORD_NM,
+    TrackSegment, Via, ViaKind, MAX_COORD_NM,
 };
 
 use crate::kicad_mod::{find_child, parse_f64, parse_mm, parse_sexpr, parse_sexprs, SExpr};
@@ -56,7 +56,7 @@ pub fn parse_kicad_pcb_with_notes(
     let mut effective_rules = rules.clone();
     let mut thickness_nm = BoardState::DEFAULT_THICKNESS_NM;
     let mut layer_count: u8 = 2;
-    let mut stackup = StackupKind::Standard2L;
+    let mut first_prepreg_nm: Option<i64> = None;
     if let Some(gen) = find_child(items, "general") {
         if let Some(th) = find_child(gen, "thickness").and_then(|v| v.get(1)) {
             if let Ok(nm) = parse_mm(th, "thickness") {
@@ -70,9 +70,8 @@ pub fn parse_kicad_pcb_with_notes(
         for entry in &layers_node[1..] {
             if let Some(sub) = entry.as_list() {
                 if let Some(lname) = sub.get(1).and_then(|e| e.as_atom()) {
-                    if lname == "In1.Cu" || lname == "In2.Cu" {
-                        layer_count = 4;
-                        stackup = StackupKind::Jlc04161h7628;
+                    if let Some(l) = parse_copper_layer(lname) {
+                        layer_count = layer_count.max(min_layers_for_layer(l));
                     }
                 }
             }
@@ -95,11 +94,8 @@ pub fn parse_kicad_pcb_with_notes(
                     continue;
                 }
                 let lname = sub.get(1).and_then(|e| e.as_atom()).unwrap_or("");
-                if lname == "In1.Cu" || lname == "In2.Cu" {
-                    layer_count = 4;
-                    if stackup == StackupKind::Standard2L {
-                        stackup = StackupKind::Jlc04161h7628;
-                    }
+                if let Some(l) = parse_copper_layer(lname) {
+                    layer_count = layer_count.max(min_layers_for_layer(l));
                 }
                 let ltype = find_child(sub, "type")
                     .and_then(|v| v.get(1))
@@ -108,12 +104,11 @@ pub fn parse_kicad_pcb_with_notes(
                 if ltype == "prepreg" {
                     if let Some(th) = find_child(sub, "thickness").and_then(|v| v.get(1)) {
                         if let Ok(nm) = parse_mm(th, "prepreg thickness") {
-                            if nm > 0 && nm < 150_000 {
-                                layer_count = 4;
-                                stackup = StackupKind::Jlc04161h3313;
-                            } else if nm >= 150_000 {
-                                layer_count = 4;
-                                stackup = StackupKind::Jlc04161h7628;
+                            if nm > 0 {
+                                if first_prepreg_nm.is_none() {
+                                    first_prepreg_nm = Some(nm);
+                                }
+                                layer_count = layer_count.max(4);
                             }
                         }
                     }
@@ -121,6 +116,7 @@ pub fn parse_kicad_pcb_with_notes(
             }
         }
     }
+    let stackup = infer_stackup_for_layers(layer_count, first_prepreg_nm);
 
     // 1. Collect net table: net_id -> net_name
     let mut net_id_map: BTreeMap<i64, String> = BTreeMap::new();
@@ -343,7 +339,7 @@ pub fn parse_kicad_pcb_with_notes(
     let mut plane_intents: Vec<PlaneIntent> = Vec::new();
     let mut keepouts: Vec<Keepout> = Vec::new();
     let mut labels: Vec<SilkLabel> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
+    let notes: Vec<String> = Vec::new();
     let mut auto_ref_counter = 1usize;
     let mut any_unfilled_zone = false;
 
@@ -451,38 +447,38 @@ pub fn parse_kicad_pcb_with_notes(
                     continue;
                 };
                 let pos = to_pt(vx, vy)?;
-                let via_kind = sub
+                let via_tok = sub
                     .get(1)
                     .and_then(|e| e.as_atom())
-                    .filter(|&k| k == "blind" || k == "micro");
-                let via_layers: Vec<&str> = find_child(sub, "layers")
-                    .map(|l| l[1..].iter().filter_map(|e| e.as_atom()).collect())
+                    .filter(|&k| matches!(k, "blind" | "buried" | "micro"));
+                let via_layers: Vec<Layer> = find_child(sub, "layers")
+                    .map(|l| {
+                        l[1..]
+                            .iter()
+                            .filter_map(|e| e.as_atom().and_then(parse_copper_layer))
+                            .collect()
+                    })
                     .unwrap_or_default();
-                let non_through_layers = !via_layers.is_empty()
-                    && via_layers
-                        .iter()
-                        .any(|&l| l != "F.Cu" && l != "B.Cu" && l != "*.Cu");
-                if let Some(kind) = via_kind {
-                    let layer_desc = if via_layers.is_empty() {
-                        "unspecified layers".to_string()
-                    } else {
-                        via_layers.join("-")
-                    };
-                    notes.push(format!(
-                        "kicad_pcb: {} via at ({}, {})mm ({}) imported as through-via (through-hole engine)",
-                        kind,
-                        fmt_nm_mm(pos.x, 2),
-                        fmt_nm_mm(pos.y, 2),
-                        layer_desc
-                    ));
-                } else if non_through_layers {
-                    notes.push(format!(
-                        "kicad_pcb: non-through via at ({}, {})mm ({}) imported as through-via (through-hole engine)",
-                        fmt_nm_mm(pos.x, 2),
-                        fmt_nm_mm(pos.y, 2),
-                        via_layers.join("-")
-                    ));
-                }
+                let (start_layer, end_layer) = if via_layers.len() >= 2 {
+                    (via_layers[0], via_layers[1])
+                } else if via_layers.len() == 1 {
+                    (via_layers[0], via_layers[0])
+                } else {
+                    (Layer::Top, Layer::Bottom)
+                };
+                let is_full_thru = matches!(
+                    (start_layer, end_layer),
+                    (Layer::Top, Layer::Bottom) | (Layer::Bottom, Layer::Top)
+                );
+                let kind = if via_tok == Some("micro") {
+                    ViaKind::Micro
+                } else if is_full_thru {
+                    ViaKind::Through
+                } else if start_layer.is_outer() || end_layer.is_outer() {
+                    ViaKind::Blind
+                } else {
+                    ViaKind::Buried
+                };
                 let od = find_child(sub, "size")
                     .and_then(|v| v.get(1))
                     .and_then(|e| parse_mm(e, "via size").ok())
@@ -501,6 +497,10 @@ pub fn parse_kicad_pcb_with_notes(
                     tented_top: true,
                     tented_bottom: true,
                     locked: true,
+                    start_layer,
+                    end_layer,
+                    kind,
+                    filled_capped: false,
                 });
             }
             "zone" => {
@@ -546,19 +546,31 @@ pub fn parse_kicad_pcb_with_notes(
         }
     }
 
-    // Auto-upgrade board outline to 4L if any parsed tracks/pours/plane_intents use inner layers
-    let uses_inner = tracks.iter().any(|t| !t.layer.is_outer())
-        || pours.iter().any(|p| !p.layer.is_outer())
-        || plane_intents.iter().any(|p| !p.layer.is_outer());
-    if uses_inner {
-        if let Some(out_arc) = state.outline.as_mut() {
-            let o = Arc::make_mut(out_arc);
-            if o.layer_count < 4 {
-                o.layer_count = 4;
-                if o.stackup == StackupKind::Standard2L {
-                    o.stackup = StackupKind::Jlc04161h7628;
-                }
-            }
+    // Auto-upgrade board outline layer_count (2/4/6/8) from max copper layer across tracks,
+    // zones, keepouts, and via spans (never downgrade).
+    let mut max_lc = layer_count;
+    for t in &tracks {
+        max_lc = max_lc.max(min_layers_for_layer(t.layer));
+    }
+    for p in &pours {
+        max_lc = max_lc.max(min_layers_for_layer(p.layer));
+    }
+    for p in &plane_intents {
+        max_lc = max_lc.max(min_layers_for_layer(p.layer));
+    }
+    for v in &vias {
+        max_lc = max_lc
+            .max(min_layers_for_layer(v.start_layer))
+            .max(min_layers_for_layer(v.end_layer));
+    }
+    for ko in &keepouts {
+        max_lc = max_lc.max(min_layers_for_keepout(ko.layers));
+    }
+    if let Some(out_arc) = state.outline.as_mut() {
+        let o = Arc::make_mut(out_arc);
+        if max_lc > o.layer_count {
+            o.layer_count = max_lc;
+            o.stackup = infer_stackup_for_layers(max_lc, first_prepreg_nm);
         }
     }
 
@@ -1436,6 +1448,7 @@ fn parse_pcb_footprint(
         edge_datum_local: Pt::new(0, 0),
         cpl_rot_offset_mdeg: 0,
         cpl_xy_offset_nm: Pt::new(0, 0),
+        height_nm: None,
         courtyard,
         body,
         pads,
@@ -1485,23 +1498,38 @@ fn parse_pcb_zone(
             })
             .unwrap_or_default();
         let has_wild = layers_list.contains(&"*.Cu");
-        let has_top = has_wild || layers_list.contains(&"F.Cu");
-        let has_in1 = has_wild || layers_list.contains(&"In1.Cu");
-        let has_in2 = has_wild || layers_list.contains(&"In2.Cu");
-        let has_bot = has_wild || layers_list.contains(&"B.Cu");
-        let count = (has_top as u8) + (has_in1 as u8) + (has_in2 as u8) + (has_bot as u8);
-        let klayers = if count >= 2 {
+        let klayers = if has_wild {
             KeepoutLayers::Both
-        } else if has_top {
-            KeepoutLayers::Top
-        } else if has_in1 {
-            KeepoutLayers::In1
-        } else if has_in2 {
-            KeepoutLayers::In2
-        } else if has_bot {
-            KeepoutLayers::Bottom
         } else {
-            return Ok(());
+            let mut mask = 0u8;
+            for &ls in &layers_list {
+                if ls == "F&B.Cu" {
+                    mask |= (1u8 << Layer::Top.idx()) | (1u8 << Layer::Bottom.idx());
+                } else if let Some(l) = parse_copper_layer(ls) {
+                    mask |= 1u8 << l.idx();
+                }
+            }
+            if mask == 0 {
+                return Ok(());
+            }
+            let all_mask = u8::MAX >> (8 - board_layer_count.clamp(2, 8));
+            if mask == all_mask {
+                KeepoutLayers::Both
+            } else if mask.count_ones() == 1 {
+                match Layer::from_idx(mask.trailing_zeros() as usize) {
+                    Some(Layer::Top) => KeepoutLayers::Top,
+                    Some(Layer::Bottom) => KeepoutLayers::Bottom,
+                    Some(Layer::In1) => KeepoutLayers::In1,
+                    Some(Layer::In2) => KeepoutLayers::In2,
+                    Some(Layer::In3) => KeepoutLayers::In3,
+                    Some(Layer::In4) => KeepoutLayers::In4,
+                    Some(Layer::In5) => KeepoutLayers::In5,
+                    Some(Layer::In6) => KeepoutLayers::In6,
+                    None => KeepoutLayers::Mask(mask),
+                }
+            } else {
+                KeepoutLayers::Mask(mask)
+            }
         };
         if let Some(poly) = find_child(sub, "polygon").and_then(|p| find_child(p, "pts")) {
             let pts_mm = parse_pts_mm(poly);
@@ -2034,8 +2062,62 @@ fn parse_copper_layer(s: &str) -> Option<Layer> {
         "F.Cu" => Some(Layer::Top),
         "In1.Cu" => Some(Layer::In1),
         "In2.Cu" => Some(Layer::In2),
+        "In3.Cu" => Some(Layer::In3),
+        "In4.Cu" => Some(Layer::In4),
+        "In5.Cu" => Some(Layer::In5),
+        "In6.Cu" => Some(Layer::In6),
         "B.Cu" => Some(Layer::Bottom),
         _ => None,
+    }
+}
+
+fn min_layers_for_layer(l: Layer) -> u8 {
+    match l {
+        Layer::Top | Layer::Bottom => 2,
+        Layer::In1 | Layer::In2 => 4,
+        Layer::In3 | Layer::In4 => 6,
+        Layer::In5 | Layer::In6 => 8,
+    }
+}
+
+fn min_layers_for_keepout(kl: KeepoutLayers) -> u8 {
+    match kl {
+        KeepoutLayers::Top | KeepoutLayers::Bottom | KeepoutLayers::Both => 2,
+        KeepoutLayers::In1 | KeepoutLayers::In2 => 4,
+        KeepoutLayers::In3 | KeepoutLayers::In4 => 6,
+        KeepoutLayers::In5 | KeepoutLayers::In6 => 8,
+        KeepoutLayers::Mask(m) => {
+            if (m & 0b1100_0000) != 0 {
+                8
+            } else if (m & 0b0011_0000) != 0 {
+                6
+            } else if (m & 0b0000_1100) != 0 {
+                4
+            } else {
+                2
+            }
+        }
+    }
+}
+
+fn infer_stackup_for_layers(layer_count: u8, prepreg_nm: Option<i64>) -> StackupKind {
+    match layer_count {
+        8.. => StackupKind::Jlc08161h3313,
+        6..=7 => {
+            if prepreg_nm.is_some_and(|nm| nm >= 108_000) {
+                StackupKind::Jlc06161h2116
+            } else {
+                StackupKind::Jlc06161h3313
+            }
+        }
+        4..=5 => {
+            if prepreg_nm.is_some_and(|nm| nm > 0 && nm < 150_000) {
+                StackupKind::Jlc04161h3313
+            } else {
+                StackupKind::Jlc04161h7628
+            }
+        }
+        _ => StackupKind::Standard2L,
     }
 }
 
@@ -2463,5 +2545,62 @@ mod tests {
         assert_eq!(r.min_via_od_nm, orig_via_od, "dimension > MAX_COORD_NM must be rejected");
         assert!(notes.iter().any(|n| n.contains("cond_list")));
         assert!(notes.iter().any(|n| n.contains("outer_only")));
+    }
+
+    #[test]
+    fn test_6l_8l_blind_buried_microvia_and_keepout_mask() {
+        let pcb = r#"(kicad_pcb (version 20240108)
+          (layers
+            (0 "F.Cu" signal)
+            (1 "In1.Cu" signal)
+            (2 "In2.Cu" signal)
+            (3 "In3.Cu" signal)
+            (4 "In4.Cu" signal)
+            (5 "In5.Cu" signal)
+            (6 "In6.Cu" signal)
+            (31 "B.Cu" signal)
+          )
+          (setup
+            (stackup
+              (layer "F.Cu" (type "copper") (thickness 0.035))
+              (layer "dielectric 1" (type "prepreg") (thickness 0.0994))
+              (layer "In1.Cu" (type "copper") (thickness 0.0152))
+            )
+          )
+          (net 0 "")
+          (net 1 "SIG")
+          (gr_rect (start 100 100) (end 130 120) (layer "Edge.Cuts"))
+          (segment (start 105 105) (end 115 105) (width 0.15) (layer "In5.Cu") (net 1))
+          (via micro (at 105 105) (size 0.25) (drill 0.1) (layers "F.Cu" "In1.Cu") (net 1))
+          (via blind (at 110 105) (size 0.35) (drill 0.15) (layers "In6.Cu" "B.Cu") (net 1))
+          (via blind (at 115 105) (size 0.35) (drill 0.15) (layers "In2.Cu" "In5.Cu") (net 1))
+          (via (at 120 105) (size 0.45) (drill 0.2) (layers "F.Cu" "B.Cu") (net 1))
+          (zone (net 0) (net_name "") (layers "In1.Cu" "In3.Cu" "In5.Cu")
+            (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+            (polygon (pts (xy 102 102) (xy 108 102) (xy 108 108) (xy 102 108)))
+          )
+        )"#;
+        let rules = DesignRules::jlcpcb_8l();
+        let st = parse_kicad_pcb(pcb, &rules).unwrap();
+        let out = st.outline.as_ref().unwrap();
+        assert_eq!(out.layer_count, 8, "prepreg must NEVER downgrade 8L to 4L");
+        assert_eq!(out.stackup, StackupKind::Jlc08161h3313);
+        assert_eq!(st.tracks.len(), 1);
+        assert_eq!(st.tracks[0].layer, Layer::In5);
+
+        assert_eq!(st.vias.len(), 4);
+        assert_eq!(st.vias[0].kind, ViaKind::Micro);
+        assert_eq!((st.vias[0].start_layer, st.vias[0].end_layer), (Layer::Top, Layer::In1));
+        assert_eq!(st.vias[1].kind, ViaKind::Blind);
+        assert_eq!((st.vias[1].start_layer, st.vias[1].end_layer), (Layer::In6, Layer::Bottom));
+        assert_eq!(st.vias[2].kind, ViaKind::Buried);
+        assert_eq!((st.vias[2].start_layer, st.vias[2].end_layer), (Layer::In2, Layer::In5));
+        assert_eq!(st.vias[3].kind, ViaKind::Through);
+
+        assert_eq!(st.keepouts.len(), 1);
+        let expected_mask = (1u8 << Layer::In1.idx())
+            | (1u8 << Layer::In3.idx())
+            | (1u8 << Layer::In5.idx());
+        assert_eq!(st.keepouts[0].layers, KeepoutLayers::Mask(expected_mask));
     }
 }

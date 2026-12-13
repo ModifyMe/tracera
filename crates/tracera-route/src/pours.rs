@@ -460,8 +460,12 @@ fn build_single_pour(
         }
     }
 
-    // Vias (ALL vias are solid-connected to same-net pours, NEVER thermal-relieved!)
+    // Vias spanning this layer (ALL spanned vias are solid-connected to same-net pours, NEVER thermal-relieved!)
+    let lc = state.layer_count();
     for v in state.all_vias() {
+        if !v.spans_layer(layer, lc) {
+            continue;
+        }
         if v.net == intent.net {
             same_net_solid_pts.push(v.pos);
         } else {
@@ -727,8 +731,9 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
 
             if in_pours {
                 // Keepouts (both block_copper and block_vias!)
+                let lc = state.layer_count();
                 let clear_keepouts = state.keepouts.iter().all(|k| {
-                    if !k.block_copper && !k.block_vias {
+                    if (!k.block_copper && !k.block_vias) || k.layers.layer_mask(lc) == 0 {
                         return true;
                     }
                     match k.shape {
@@ -853,16 +858,13 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
                     && clear_spokes
                     && clear_manual_foreign_pours
                 {
-                    added.push(Via {
-                        pos: pt,
-                        drill_nm: drill,
-                        outer_dia_nm: od,
-                        net: cfg.net.clone(),
-                        origin: CopperOrigin::Stitch,
-                        tented_top: true,
-                        tented_bottom: true,
-                        locked: false,
-                    });
+                    added.push(Via::through(
+                        pt,
+                        drill,
+                        od,
+                        cfg.net.clone(),
+                        CopperOrigin::Stitch,
+                    ));
                 }
             }
             x += cfg.pitch_nm;

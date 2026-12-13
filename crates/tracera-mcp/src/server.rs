@@ -12,15 +12,24 @@ use tracera_core::MAX_PAYLOAD_BYTES;
 use tracera_render::RenderView;
 
 use crate::json::{parse_json, Json};
+use crate::plugins::PluginHostConfig;
 use crate::session::Session;
 
 pub fn run_mcp_stdio(root: Option<PathBuf>) -> io::Result<()> {
-    run_mcp_stdio_with_log(root, None)
+    run_mcp_stdio_with_config(root, None, PluginHostConfig::default())
 }
 
 pub fn run_mcp_stdio_with_log(root: Option<PathBuf>, log_path: Option<PathBuf>) -> io::Result<()> {
+    run_mcp_stdio_with_config(root, log_path, PluginHostConfig::default())
+}
+
+pub fn run_mcp_stdio_with_config(
+    root: Option<PathBuf>,
+    log_path: Option<PathBuf>,
+    plugin_config: PluginHostConfig,
+) -> io::Result<()> {
     let sandbox = root.or_else(|| std::env::current_dir().ok());
-    let mut session = Session::new(sandbox);
+    let mut session = Session::with_plugins(sandbox.clone(), sandbox, plugin_config);
     let mut log_file = match log_path {
         Some(p) => Some(OpenOptions::new().create(true).append(true).open(p)?),
         None => None,
@@ -434,7 +443,7 @@ fn tool_schemas() -> Json {
                 ("code", prop("string", "Tracera-Pipe script")),
                 ("strict", prop("boolean", "Gate fab exports (.zip/.drl/.csv) on clean ERC/DRC (default true)")),
                 ("out", str_arr("Output paths (.zip, .kicad_pcb, .kicad_sch, .cir, bom.csv, cpl.csv, .png, .sch.png, .svg, .sch.svg, .gltf, .step)")),
-                ("view", prop("string", "View: both|layers|top|bottom|in1|in2|schematic")),
+                ("view", prop("string", "View: both|layers|top|bottom|in1..in6|schematic")),
             ],
             &["code"],
         ),
@@ -446,7 +455,7 @@ fn tool_schemas() -> Json {
                 ("part", prop("string", "Component refdes (e.g. U1)")),
                 ("net", prop("string", "Net name (e.g. 3V3)")),
                 ("lint", prop("boolean", "Return ERC/DRC/lint diagnostics with coordinates")),
-                ("topic", prop("string", "Docs topic: core|footprints|routing|assembly|rules|schematic")),
+                ("topic", prop("string", "Docs topic: core|footprints|routing|assembly|rules|schematic|plugins")),
             ],
             &[],
         ),
@@ -464,7 +473,7 @@ fn tool_schemas() -> Json {
             "Batch export Gerbers (.zip), KiCad 8 (.kicad_pcb/.kicad_sch), SPICE (.cir), BOM/CPL (.csv), PNG/SVG (board or schematic), glTF, or STEP.",
             vec![
                 ("paths", str_arr("Output file paths")),
-                ("view", prop("string", "View: both|layers|top|bottom|in1|in2|schematic")),
+                ("view", prop("string", "View: both|layers|top|bottom|in1..in6|schematic")),
                 ("strict", prop("boolean", "Refuse fab exports if ERC/DRC/unrouted > 0 (default true)")),
             ],
             &["paths"],

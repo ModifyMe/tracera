@@ -1,14 +1,25 @@
 // Zero-dependency Browser / Edge / Bun / Node TypeScript wrapper for `tracera-wasm`.
 // Uses only standard WebAssembly + TextEncoder/TextDecoder APIs (zero wasm-bindgen glue).
 
-export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2" | "schematic";
+export type RenderView =
+  | "both"
+  | "layers"
+  | "top"
+  | "bottom"
+  | "in1"
+  | "in2"
+  | "in3"
+  | "in4"
+  | "in5"
+  | "in6"
+  | "schematic";
 export type WasmSource = BufferSource | WebAssembly.Module | Response | URL | string;
 
 export interface WasmViolation {
   severity: "Error" | "Warning";
   kind: string;
   message: string;
-  layer?: "top" | "bottom" | "in1" | "in2";
+  layer?: "top" | "bottom" | "in1" | "in2" | "in3" | "in4" | "in5" | "in6";
   pos?: { x_mm: string; y_mm: string };
   hint?: string;
   refdes?: string;
@@ -117,6 +128,10 @@ const VIEW_CODES: Record<RenderView, number> = Object.assign(Object.create(null)
   in1: 4,
   in2: 5,
   schematic: 6,
+  in3: 7,
+  in4: 8,
+  in5: 9,
+  in6: 10,
 });
 
 const encoder = new TextEncoder();
@@ -125,7 +140,7 @@ const decoder = new TextDecoder("utf-8");
 function viewToCode(view: RenderView): number {
   if (!Object.prototype.hasOwnProperty.call(VIEW_CODES, view)) {
     throw new Error(
-      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1|in2|schematic)`
+      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1..in6|schematic)`
     );
   }
   return VIEW_CODES[view];

@@ -76,6 +76,7 @@ mod tests {
             edge_datum_local: Pt::new(0, 0),
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
             courtyard: RectNm::from_center_size(Pt::new(0, 0), 2 * NM_PER_MM, NM_PER_MM),
             body: RectNm::from_center_size(Pt::new(0, 0), 1_200_000, 600_000),
             pads,
@@ -168,6 +169,10 @@ mod tests {
             tented_top: false,
             tented_bottom: true,
             locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: tracera_core::ViaKind::Through,
+            filled_capped: false,
         }]);
         st.teardrops = Arc::new(vec![Teardrop {
             layer: Layer::Top,
@@ -205,6 +210,7 @@ mod tests {
                 refdes: None,
                 pad_id: None,
                 net: None,
+                plugin_code: None,
             }],
             airwires: vec![Airwire {
                 net: "SIG".into(),
@@ -331,6 +337,10 @@ mod tests {
             tented_top: false,
             tented_bottom: false,
             locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: tracera_core::ViaKind::Through,
+            filled_capped: false,
         }]);
         st.teardrops = Arc::new(vec![Teardrop {
             layer: Layer::Top,
@@ -406,6 +416,10 @@ mod tests {
             tented_top: false,
             tented_bottom: false,
             locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: tracera_core::ViaKind::Through,
+            filled_capped: false,
         }]);
 
         // Negative mask expansion must NOT panic on Top/Bottom/Both
@@ -446,6 +460,118 @@ mod tests {
         assert!(svg_4l.contains("(4L "), "SVG title must show 4L:\n{}", &svg_4l[..400]);
         assert!(svg_4l.contains("Stack: 4L "), "SVG summary must show Stack: 4L");
         assert!(!svg_4l.contains("(2L ") && !svg_4l.contains("Stack: 2L "));
+    }
+
+    #[test]
+    fn test_6l_8l_render_views_in3_to_in6_layers_overlay_and_svg_via_spans() {
+        use tracera_core::{StackupKind, ViaKind};
+
+        // RenderView::parse accepts in3..in6 and In3.Cu..In6.Cu
+        assert_eq!(RenderView::parse("in3").unwrap(), RenderView::In3);
+        assert_eq!(RenderView::parse("In3.Cu").unwrap(), RenderView::In3);
+        assert_eq!(RenderView::parse("in4").unwrap(), RenderView::In4);
+        assert_eq!(RenderView::parse("in5").unwrap(), RenderView::In5);
+        assert_eq!(RenderView::parse("in6").unwrap(), RenderView::In6);
+        assert_eq!(RenderView::parse("In6.Cu").unwrap(), RenderView::In6);
+
+        let mut ol8 = BoardOutline::rect(30 * NM_PER_MM, 20 * NM_PER_MM, 1_600_000, 1);
+        ol8.layer_count = 8;
+        ol8.stackup = StackupKind::Jlc08161h3313;
+        let mut st8 = BoardState::new();
+        st8.outline = Some(Arc::new(ol8));
+
+        // Tracks on every inner layer In1..In6
+        st8.tracks = Arc::new(vec![
+            TrackSegment {
+                layer: Layer::In1,
+                a: Pt::new(4 * NM_PER_MM, 4 * NM_PER_MM),
+                b: Pt::new(26 * NM_PER_MM, 4 * NM_PER_MM),
+                width_nm: 250_000,
+                net: "N1".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::In3,
+                a: Pt::new(4 * NM_PER_MM, 8 * NM_PER_MM),
+                b: Pt::new(26 * NM_PER_MM, 8 * NM_PER_MM),
+                width_nm: 250_000,
+                net: "N3".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::In4,
+                a: Pt::new(4 * NM_PER_MM, 10 * NM_PER_MM),
+                b: Pt::new(26 * NM_PER_MM, 10 * NM_PER_MM),
+                width_nm: 250_000,
+                net: "N4".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::In5,
+                a: Pt::new(4 * NM_PER_MM, 12 * NM_PER_MM),
+                b: Pt::new(26 * NM_PER_MM, 12 * NM_PER_MM),
+                width_nm: 250_000,
+                net: "N5".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::In6,
+                a: Pt::new(4 * NM_PER_MM, 14 * NM_PER_MM),
+                b: Pt::new(26 * NM_PER_MM, 14 * NM_PER_MM),
+                width_nm: 250_000,
+                net: "N6".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+        ]);
+
+        // Realistic Top view before vs after adding a buried In3..In4 via MUST be identical (span-gated!)
+        let top_before = render_png(&st8, None, RenderView::Top).unwrap();
+        let in3_before = render_png(&st8, None, RenderView::In3).unwrap();
+        let buried = Via {
+            pos: Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+            drill_nm: 200_000,
+            outer_dia_nm: 500_000,
+            net: "N3".into(),
+            origin: CopperOrigin::Auto,
+            tented_top: false,
+            tented_bottom: false,
+            locked: false,
+            start_layer: Layer::In3,
+            end_layer: Layer::In4,
+            kind: ViaKind::Buried,
+            filled_capped: false,
+        };
+        st8.vias = Arc::new(vec![buried]);
+        let top_after_buried = render_png(&st8, None, RenderView::Top).unwrap();
+        let in3_after_buried = render_png(&st8, None, RenderView::In3).unwrap();
+        assert_eq!(top_before, top_after_buried, "buried In3..In4 via must not draw on Top view");
+        assert_ne!(in3_before, in3_after_buried, "buried In3..In4 via must draw on In3 view");
+
+        // All In3..In6 views & Layers overlay render cleanly with distinct output
+        let in4_png = render_png(&st8, None, RenderView::In4).unwrap();
+        let in5_png = render_png(&st8, None, RenderView::In5).unwrap();
+        let in6_png = render_png(&st8, None, RenderView::In6).unwrap();
+        let layers_8l = render_png(&st8, None, RenderView::Layers).unwrap();
+        for p in [&in3_after_buried, &in4_png, &in5_png, &in6_png, &layers_8l] {
+            let (w, h) = png_dims(p);
+            assert!(w >= 64 && h >= 64);
+        }
+        assert_ne!(in3_after_buried, in5_png);
+        assert_ne!(in4_png, in6_png);
+
+        // SVG renders 8L title + all distinct inner layer colors
+        let svg8 = render_svg(&st8, None).unwrap();
+        assert!(svg8.contains("(8L "));
+        assert!(svg8.contains("Stack: 8L "));
+        assert!(svg8.contains("#c084fc"), "missing In3 violet track color");
+        assert!(svg8.contains("#f472b6"), "missing In4 rose track color");
+        assert!(svg8.contains("#a3e635"), "missing In5 lime track color");
+        assert!(svg8.contains("#7dd3fc"), "missing In6 sky track color");
     }
 
     fn make_sch_comp(

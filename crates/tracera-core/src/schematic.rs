@@ -9,6 +9,7 @@
 //! (`step * 127` hundredths of mm) with zero IEEE-754 coordinate drift.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use crate::board::{det_uuid, BoardState, Component, MountType, Pad, PinType};
 use crate::verify::{Severity, VerifyReport, ViolationKind};
@@ -426,6 +427,68 @@ impl SchematicSheet {
     }
 }
 
+/// Deterministic KiCad 8 annotated reference designator map (`refdes -> kicad_ref`).
+///
+/// KiCad 8 requires every symbol/footprint reference to end with an ASCII digit (`U1`, `J_USB1`,
+/// etc.). Reused by `build_schematic`, `.kicad_sch`, and `.kicad_pcb` exporters so
+/// `kicad-cli pcb drc --schematic-parity` sees 100% identical references across both files.
+#[inline(never)]
+pub fn kicad_ref_map(state: &BoardState) -> BTreeMap<String, String> {
+    let mut used_krefs: Vec<String> = Vec::with_capacity(state.components.len());
+    for refdes in state.components.keys() {
+        if refdes.as_bytes().last().is_some_and(|b| b.is_ascii_digit()) {
+            used_krefs.push(refdes.clone());
+        }
+    }
+    let mut map = BTreeMap::new();
+    for refdes in state.components.keys() {
+        if refdes.as_bytes().last().is_some_and(|b| b.is_ascii_digit()) {
+            map.insert(refdes.clone(), refdes.clone());
+        } else {
+            let mut n = 1usize;
+            let cand = loop {
+                let s = format!("{}{}", refdes, n);
+                if !used_krefs.iter().any(|u| u == &s) {
+                    used_krefs.push(s.clone());
+                    break s;
+                }
+                n += 1;
+            };
+            map.insert(refdes.clone(), cand);
+        }
+    }
+    map
+}
+
+/// True if `comp` is a board-only mechanical/NPTH footprint excluded from the schematic
+/// (and therefore marked `(attr board_only)` in `.kicad_pcb` for KiCad 8 `--schematic-parity`).
+///
+/// Exact single-source-of-truth rule shared by `SchCtx::new` and `.kicad_pcb` export:
+/// - Pure-NPTH / zero-copper components (no pad with `pad.has_copper()`), OR
+/// - `MountType::Mech` components with zero wired copper pads in `state.nets`.
+#[inline(never)]
+pub fn is_board_only_for_kicad(state: &BoardState, comp: &Component) -> bool {
+    if !comp.pads.iter().any(|p| p.has_copper()) {
+        return true;
+    }
+    if comp.mount_type == MountType::Mech {
+        let has_any_wired_copper_pad = state.nets.values().any(|net| {
+            net.pads.iter().any(|pr| {
+                pr.refdes == comp.refdes
+                    && comp
+                        .pads
+                        .iter()
+                        .find(|p| p.id == pr.pad_id)
+                        .is_some_and(|p| p.has_copper())
+            })
+        });
+        if !has_any_wired_copper_pad {
+            return true;
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Internal Layout Builder
 // ---------------------------------------------------------------------------
@@ -524,11 +587,7 @@ impl<'a> SchCtx<'a> {
             net_names.iter().map(|&n| (n.to_string(), 0usize)).collect();
 
         for (ci, (refdes, comp)) in state.components.iter().enumerate() {
-            let has_any_copper = comp.pads.iter().any(|p| p.has_copper());
-            if !has_any_copper {
-                continue;
-            }
-            if comp.mount_type == MountType::Mech && raw_comp_pads[ci].is_empty() {
+            if is_board_only_for_kicad(state, comp) {
                 continue;
             }
             let mut filtered_pads = Vec::new();
@@ -551,30 +610,12 @@ impl<'a> SchCtx<'a> {
             comp_pad_nets.push(filtered_pads);
         }
 
-        // 3. Sanitize KiCad 8 digit-ending refdes (deterministic without BTreeSet).
-        let mut used_krefs: Vec<String> = Vec::with_capacity(included.len());
-        for refdes in &included {
-            if refdes.as_bytes().last().is_some_and(|b| b.is_ascii_digit()) {
-                used_krefs.push(refdes.clone());
-            }
-        }
-        let mut kicad_refs = Vec::with_capacity(included.len());
-        for refdes in &included {
-            if refdes.as_bytes().last().is_some_and(|b| b.is_ascii_digit()) {
-                kicad_refs.push(refdes.clone());
-            } else {
-                let mut n = 1usize;
-                let cand = loop {
-                    let s = format!("{}{}", refdes, n);
-                    if !used_krefs.iter().any(|u| u == &s) {
-                        used_krefs.push(s.clone());
-                        break s;
-                    }
-                    n += 1;
-                };
-                kicad_refs.push(cand);
-            }
-        }
+        // 3. Sanitize KiCad 8 digit-ending refdes using the shared single-source-of-truth map.
+        let kmap = kicad_ref_map(state);
+        let kicad_refs: Vec<String> = included
+            .iter()
+            .map(|r| kmap.get(r).cloned().unwrap_or_else(|| r.clone()))
+            .collect();
 
         // 4. Compute optional net badges (diff pairs, HV/high-current, 50-ohm).
         let mut net_badges: Vec<(String, String)> = Vec::new();
@@ -3385,7 +3426,8 @@ fn build_led_chain_cells(
         if mid_is_anode {
             // Vertical stack: r_outer_net -> R -> mid_net -> LED(A->K) -> k_net
             let r_cy = 10;
-            let d_cy = 20;
+            let d_cy = 22;
+            let mid_y = 16;
             let mid_net = a_net.unwrap();
             let rsym = place_2pin_vertical(ctx, &r_ref, cx, r_cy, &r_outer_pad, &r_mid_pad);
             let dsym = place_2pin_vertical(ctx, d, cx, d_cy, &a_pad, &k_pad);
@@ -3394,14 +3436,27 @@ fn build_led_chain_cells(
             cell.wires.push(SchWire {
                 a: (cx, r_cy + 4),
                 b: (cx, d_cy - 4),
-                net: mid_net,
+                net: mid_net.clone(),
+            });
+            cell.wires.push(SchWire {
+                a: (cx, mid_y),
+                b: (cx + 2, mid_y),
+                net: mid_net.clone(),
+            });
+            cell.labels.push(SchLabel {
+                pos: (cx + 2, mid_y),
+                text: mid_net.clone(),
+                dir: LabelDir::Right,
+                cross_ref: None,
+                badge: ctx.net_badge(&mid_net),
             });
             attach_vertical_terminal(ctx, &mut cell, (cx, r_cy - 4), true, r_outer_net.as_deref());
             attach_vertical_terminal(ctx, &mut cell, (cx, d_cy + 4), false, k_net.as_deref());
         } else {
             // Vertical stack: a_net -> LED(A->K) -> mid_net -> R -> r_outer_net
             let d_cy = 10;
-            let r_cy = 20;
+            let r_cy = 22;
+            let mid_y = 16;
             let mid_net = k_net.unwrap();
             let dsym = place_2pin_vertical(ctx, d, cx, d_cy, &a_pad, &k_pad);
             let rsym = place_2pin_vertical(ctx, &r_ref, cx, r_cy, &r_mid_pad, &r_outer_pad);
@@ -3410,7 +3465,19 @@ fn build_led_chain_cells(
             cell.wires.push(SchWire {
                 a: (cx, d_cy + 4),
                 b: (cx, r_cy - 4),
-                net: mid_net,
+                net: mid_net.clone(),
+            });
+            cell.wires.push(SchWire {
+                a: (cx, mid_y),
+                b: (cx + 2, mid_y),
+                net: mid_net.clone(),
+            });
+            cell.labels.push(SchLabel {
+                pos: (cx + 2, mid_y),
+                text: mid_net.clone(),
+                dir: LabelDir::Right,
+                cross_ref: None,
+                badge: ctx.net_badge(&mid_net),
             });
             attach_vertical_terminal(ctx, &mut cell, (cx, d_cy - 4), true, a_net.as_deref());
             attach_vertical_terminal(ctx, &mut cell, (cx, r_cy + 4), false, r_outer_net.as_deref());
@@ -5264,6 +5331,7 @@ mod tests {
             edge_datum_local: Pt::new(0, 0),
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
             courtyard: RectNm::new(-1_000_000, -1_000_000, 1_000_000, 1_000_000),
             body: RectNm::new(-500_000, -500_000, 500_000, 500_000),
             pads,
@@ -6500,6 +6568,104 @@ mod tests {
                 p.tip_pos
             );
         }
+    }
+
+    #[test]
+    fn test_is_board_only_for_kicad_and_led_mid_net_label() {
+        let mut st = BoardState::new();
+        let comps = Arc::make_mut(&mut st.components);
+        // Pure NPTH mounting hole -> board_only
+        comps.insert(
+            "H1".into(),
+            mk_comp(
+                "H1",
+                "MountingHole_M3",
+                "",
+                MountType::Mech,
+                vec![mk_pad("1", PinType::Passive, HoleType::Npth)],
+                &[],
+            ),
+        );
+        // Unwired fiducial (copper pad, MountType::Mech) -> board_only
+        comps.insert(
+            "F1".into(),
+            mk_comp(
+                "F1",
+                "Fiducial_1mm",
+                "",
+                MountType::Mech,
+                vec![mk_pad("1", PinType::Passive, HoleType::None)],
+                &[],
+            ),
+        );
+        // Grounded mounting hole (copper pad, MountType::Mech, wired to GND) -> NOT board_only
+        comps.insert(
+            "H_GND".into(),
+            mk_comp(
+                "H_GND",
+                "MountingHole_M3_Pad",
+                "",
+                MountType::Mech,
+                vec![mk_pad("1", PinType::Passive, HoleType::Pth)],
+                &[],
+            ),
+        );
+        // LED + current-limiting resistor chain (mid_net = LED_A)
+        comps.insert(
+            "R_LED".into(),
+            mk_comp(
+                "R_LED",
+                "RES_0603",
+                "1k",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            ),
+        );
+        comps.insert(
+            "D_LED".into(),
+            mk_comp(
+                "D_LED",
+                "LED_0603",
+                "GRN",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[("A", &["1"]), ("K", &["2"])],
+            ),
+        );
+        add_net(&mut st, "3V3", &[("R_LED", "1")], true, Some(3_300));
+        add_net(&mut st, "LED_A", &[("R_LED", "2"), ("D_LED", "1")], false, None);
+        add_net(&mut st, "GND", &[("D_LED", "2"), ("H_GND", "1")], false, Some(0));
+
+        assert!(is_board_only_for_kicad(&st, &st.components["H1"]));
+        assert!(is_board_only_for_kicad(&st, &st.components["F1"]));
+        assert!(!is_board_only_for_kicad(&st, &st.components["H_GND"]));
+        assert!(!is_board_only_for_kicad(&st, &st.components["R_LED"]));
+        assert!(!is_board_only_for_kicad(&st, &st.components["D_LED"]));
+
+        let sheet = build_schematic(&st, None);
+        assert!(!sheet.symbols.iter().any(|s| s.refdes == "H1" || s.refdes == "F1"));
+        assert!(sheet.symbols.iter().any(|s| s.refdes == "H_GND"));
+        // LED_A mid_net MUST be explicitly labeled on the right tap for KiCad 8 --schematic-parity!
+        let led_lbl = sheet
+            .labels
+            .iter()
+            .find(|l| l.text == "LED_A")
+            .expect("build_led_chain_cells must attach explicit SchLabel for mid_net");
+        assert_eq!(led_lbl.dir, LabelDir::Right);
+        assert!(
+            sheet
+                .wires
+                .iter()
+                .any(|w| w.net == "LED_A" && (w.a == led_lbl.pos || w.b == led_lbl.pos)),
+            "LED_A label must sit on a wire endpoint"
+        );
     }
 }
 

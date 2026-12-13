@@ -1,6 +1,33 @@
-export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2" | "schematic";
-export type SpecTopic = "core" | "footprints" | "routing" | "assembly" | "rules" | "schematic";
+export type RenderView =
+  | "both"
+  | "layers"
+  | "top"
+  | "bottom"
+  | "in1"
+  | "in2"
+  | "in3"
+  | "in4"
+  | "in5"
+  | "in6"
+  | "schematic";
+export type SpecTopic =
+  | "core"
+  | "footprints"
+  | "routing"
+  | "assembly"
+  | "rules"
+  | "schematic"
+  | "plugins";
 export type TxAction = "checkpoint" | "rollback" | "undo" | "reset";
+
+export type {
+  BoardIrV1,
+  ComponentSpec,
+  PluginExportFile,
+  PluginTransformResult,
+  PluginViolation,
+  TraceraPluginManifest,
+} from "./plugin.d.ts";
 
 export interface EvalOptions {
   strict?: boolean;
@@ -24,7 +51,7 @@ export interface LintViolation {
   severity: "Error" | "Warning";
   kind: string;
   message: string;
-  layer?: "top" | "bottom" | "in1" | "in2";
+  layer?: "top" | "bottom" | "in1" | "in2" | "in3" | "in4" | "in5" | "in6";
   pos?: { x_mm: string; y_mm: string };
   hint?: string;
   refdes?: string;

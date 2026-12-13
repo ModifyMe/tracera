@@ -214,4 +214,28 @@ net("GND", [J1.GND, C1.2, R1.2])
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("v2.0 plugins spec topic and 8L inner views (in3..in6)", () => {
+    const plugSpec = getSpec("plugins");
+    expect(plugSpec).toContain("--allow-plugins");
+    expect(plugSpec).toContain("use(");
+    const dir = mkdtempSync(join(tmpdir(), "tracera-sdk-8l-"));
+    try {
+      const png = join(dir, "in6.png");
+      const src8 = `
+board(20, 15, rules="jlcpcb_8l", layers=8)
+R1 = res("0603", "10k") | at(6, 7.5)
+R2 = res("0603", "10k") | at(14, 7.5)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+pour("GND", layer="in1")
+autoroute()
+`;
+      const r = evalBoard(src8, { strict: true, render: png, view: "in6" });
+      expect(r.exitCode).toBe(0);
+      expect(readFileSync(png)[0]).toBe(0x89);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

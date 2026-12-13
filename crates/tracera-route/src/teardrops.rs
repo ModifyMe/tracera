@@ -19,6 +19,7 @@ struct Junction {
     pos: Pt,
     r: i64,
     net: String,
+    layer_mask: u8,
 }
 
 fn point_to_poly_dist(p: Pt, poly: &[Pt; 5]) -> i64 {
@@ -248,9 +249,10 @@ fn teardrop_is_clear(
         }
     }
 
-    // 4. Foreign vias (copper + drill wall)
+    // 4. Foreign vias spanning `layer` (copper + drill wall)
+    let lc = state.layer_count();
     for v in all_vias {
-        if v.net == net {
+        if v.net == net || !v.spans_layer(layer, lc) {
             continue;
         }
         let req_cu = net_clr
@@ -323,6 +325,8 @@ pub fn materialize_teardrops(state: &mut BoardState) {
         return;
     };
 
+    let lc = state.layer_count();
+    let all_layer_mask: u8 = u8::MAX >> (8 - lc.clamp(2, 8));
     let all_vias = state.all_vias();
     let mut junctions: Vec<Junction> = Vec::new();
 
@@ -332,6 +336,7 @@ pub fn materialize_teardrops(state: &mut BoardState) {
                 pos: v.pos,
                 r: v.outer_dia_nm / 2,
                 net: v.net.clone(),
+                layer_mask: v.layer_mask(lc),
             });
         }
     }
@@ -348,6 +353,7 @@ pub fn materialize_teardrops(state: &mut BoardState) {
                         pos: comp.pad_world_pos(pad),
                         r,
                         net: net.to_string(),
+                        layer_mask: all_layer_mask,
                     });
                 }
             }
@@ -360,8 +366,9 @@ pub fn materialize_teardrops(state: &mut BoardState) {
     for trk in state.tracks.iter() {
         let r_trk = trk.width_nm / 2;
         let net_clr = state.net_clearance(&trk.net);
+        let trk_bit = 1u8 << trk.layer.idx();
         for j in &junctions {
-            if j.net != trk.net || j.r <= r_trk + 20_000 {
+            if (j.layer_mask & trk_bit) == 0 || j.net != trk.net || j.r <= r_trk + 20_000 {
                 continue;
             }
             let p_far = if dist_sq128(trk.a, j.pos) <= tol2 {

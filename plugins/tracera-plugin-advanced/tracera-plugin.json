@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "name": "advanced",
+  "version": "1.0.0",
+  "description": "Official Tracera Advanced PCB Transform & Export Plugin: automatic BGA fanout (dogbone/POFV/microvia), RF CPWG ground-via fence, multi-net bus length matching, and Specctra DSN/FreeRouting SES bridge.",
+  "protocol": "jsonrpc-2.0-stdio",
+  "command": ["bun", "run", "src/index.ts"],
+  "capabilities": ["transform", "export"],
+  "transform_ops": [
+    "bga_fanout",
+    "rf_via_fence",
+    "bus_match",
+    "freerouting_import"
+  ],
+  "export_formats": ["specctra-dsn"],
+  "timeout_ms": 10000,
+  "permissions": {
+    "network": false,
+    "offline_cache": true
+  }
+}

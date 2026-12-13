@@ -1,0 +1,1210 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { applyBgaFanout } from "../src/bga_fanout.ts";
+import { applyBusMatch, computeNetLengthStats } from "../src/bus_match.ts";
+import { distPt, NM_PER_MM, pointInPolygon, pointToRectDist, pointToSegmentDist } from "../src/geom.ts";
+import { assertSafeTrcDelta, handleRequest } from "../src/index.ts";
+import { applyRfViaFence } from "../src/rf_fence.ts";
+import { applyFreeroutingImport, exportSpecctraDsn } from "../src/specctra.ts";
+import type {
+  BoardIrV1,
+  ComponentIr,
+  DesignRulesIr,
+  DielectricLayerIr,
+  LayerName,
+  PadIr,
+  PtNm,
+} from "../src/types.ts";
+
+const PLUGIN_ROOT = join(import.meta.dir, "..");
+
+function makeRules(preset: "2l" | "4l" | "6l"): DesignRulesIr {
+  if (preset === "6l") {
+    return {
+      name: "jlcpcb_6l",
+      min_trace_nm: 90_000,
+      min_clearance_nm: 90_000,
+      min_via_drill_nm: 150_000,
+      min_via_od_nm: 350_000,
+      min_via_annular_nm: 100_000,
+      min_tht_annular_nm: 130_000,
+      min_pth_to_copper_nm: 200_000,
+      min_npth_to_copper_nm: 300_000,
+      min_drill_to_drill_diff_nm: 300_000,
+      min_drill_to_drill_same_nm: 250_000,
+      min_copper_to_edge_nm: 300_000,
+      min_mask_bridge_nm: 100_000,
+      warn_mask_bridge_nm: 150_000,
+      mask_expansion_nm: 50_000,
+      min_pour_width_nm: 200_000,
+      min_slot_width_nm: 600_000,
+      min_cutout_width_nm: 1_000_000,
+      min_silk_width_nm: 150_000,
+      min_silk_height_nm: 1_000_000,
+      min_silk_to_mask_nm: 150_000,
+      min_microvia_drill_nm: 100_000,
+      min_microvia_od_nm: 200_000,
+      min_microvia_annular_nm: 50_000,
+      min_microvia_drill_to_drill_nm: 200_000,
+      max_microvia_aspect_pct: 100,
+      allow_stacked_microvias: false,
+    };
+  }
+  if (preset === "4l") {
+    return {
+      name: "jlcpcb_4l",
+      min_trace_nm: 90_000,
+      min_clearance_nm: 100_000,
+      min_via_drill_nm: 200_000,
+      min_via_od_nm: 450_000,
+      min_via_annular_nm: 100_000,
+      min_tht_annular_nm: 130_000,
+      min_pth_to_copper_nm: 200_000,
+      min_npth_to_copper_nm: 300_000,
+      min_drill_to_drill_diff_nm: 450_000,
+      min_drill_to_drill_same_nm: 250_000,
+      min_copper_to_edge_nm: 300_000,
+      min_mask_bridge_nm: 100_000,
+      warn_mask_bridge_nm: 150_000,
+      mask_expansion_nm: 50_000,
+      min_pour_width_nm: 200_000,
+      min_slot_width_nm: 600_000,
+      min_cutout_width_nm: 1_000_000,
+      min_silk_width_nm: 150_000,
+      min_silk_height_nm: 1_000_000,
+      min_silk_to_mask_nm: 150_000,
+      min_microvia_drill_nm: 100_000,
+      min_microvia_od_nm: 250_000,
+      min_microvia_annular_nm: 75_000,
+      min_microvia_drill_to_drill_nm: 200_000,
+      max_microvia_aspect_pct: 100,
+      allow_stacked_microvias: false,
+    };
+  }
+  return {
+    name: "jlcpcb_2l",
+    min_trace_nm: 150_000,
+    min_clearance_nm: 150_000,
+    min_via_drill_nm: 300_000,
+    min_via_od_nm: 600_000,
+    min_via_annular_nm: 130_000,
+    min_tht_annular_nm: 150_000,
+    min_pth_to_copper_nm: 250_000,
+    min_npth_to_copper_nm: 300_000,
+    min_drill_to_drill_diff_nm: 500_000,
+    min_drill_to_drill_same_nm: 300_000,
+    min_copper_to_edge_nm: 300_000,
+    min_mask_bridge_nm: 100_000,
+    warn_mask_bridge_nm: 150_000,
+    mask_expansion_nm: 50_000,
+    min_pour_width_nm: 200_000,
+    min_slot_width_nm: 600_000,
+    min_cutout_width_nm: 1_000_000,
+    min_silk_width_nm: 150_000,
+    min_silk_height_nm: 1_000_000,
+    min_silk_to_mask_nm: 150_000,
+    min_microvia_drill_nm: 100_000,
+    min_microvia_od_nm: 250_000,
+    min_microvia_annular_nm: 75_000,
+    min_microvia_drill_to_drill_nm: 200_000,
+    max_microvia_aspect_pct: 100,
+    allow_stacked_microvias: false,
+  };
+}
+
+function makeDielectrics(stackup: "2l" | "4l_7628" | "6l_3313" | "6l_2116"): DielectricLayerIr[] {
+  if (stackup === "6l_3313") {
+    return [
+      { thickness_nm: 99_400, er_x100: 405, is_core: false },
+      { thickness_nm: 550_000, er_x100: 460, is_core: true },
+      { thickness_nm: 165_000, er_x100: 405, is_core: false },
+      { thickness_nm: 550_000, er_x100: 460, is_core: true },
+      { thickness_nm: 99_400, er_x100: 405, is_core: false },
+    ];
+  }
+  if (stackup === "6l_2116") {
+    return [
+      { thickness_nm: 116_000, er_x100: 416, is_core: false },
+      { thickness_nm: 500_000, er_x100: 460, is_core: true },
+      { thickness_nm: 232_000, er_x100: 416, is_core: false },
+      { thickness_nm: 500_000, er_x100: 460, is_core: true },
+      { thickness_nm: 116_000, er_x100: 416, is_core: false },
+    ];
+  }
+  if (stackup === "4l_7628") {
+    return [
+      { thickness_nm: 210_400, er_x100: 460, is_core: false },
+      { thickness_nm: 1_065_000, er_x100: 460, is_core: true },
+      { thickness_nm: 210_400, er_x100: 460, is_core: false },
+    ];
+  }
+  return [{ thickness_nm: 1_530_000, er_x100: 450, is_core: true }];
+}
+
+function makeBaseBoard(
+  wMm: number,
+  hMm: number,
+  layerCount: 2 | 4 | 6,
+  stackup: "2l" | "4l_7628" | "6l_3313" | "6l_2116",
+): BoardIrV1 {
+  const w = wMm * NM_PER_MM;
+  const h = hMm * NM_PER_MM;
+  const preset = layerCount === 6 ? "6l" : layerCount === 4 ? "4l" : "2l";
+  return {
+    ir_version: 1,
+    outline: {
+      width_nm: w,
+      height_nm: h,
+      corner_radius_nm: 0,
+      thickness_nm: 1_600_000,
+      copper_oz: 1,
+      layer_count: layerCount,
+      stackup,
+      dielectrics: makeDielectrics(stackup),
+      outer: [
+        [0, 0],
+        [w, 0],
+        [w, h],
+        [0, h],
+      ],
+      cutouts: [],
+      vscore_lines: [],
+    },
+    rules: makeRules(preset),
+    components: [],
+    nets: [],
+    diff_pairs: [],
+    plane_intents: [],
+    tracks: [],
+    vias: [],
+    all_vias: [],
+    keepouts: [],
+  };
+}
+
+function makeBgaComponent(
+  refdes: string,
+  cxMm: number,
+  cyMm: number,
+  rows: number,
+  cols: number,
+  pitchMm: number,
+  padDiaMm: number,
+  side: LayerName = "top",
+): { comp: ComponentIr; nets: BoardIrV1["nets"] } {
+  const rowLetters = "ABCDEFGHJKLMNPRTUVWY";
+  const pitchNm = Math.round(pitchMm * NM_PER_MM);
+  const padDiaNm = Math.round(padDiaMm * NM_PER_MM);
+  const cx = Math.round(cxMm * NM_PER_MM);
+  const cy = Math.round(cyMm * NM_PER_MM);
+  const halfW = ((cols - 1) * pitchNm) / 2;
+  const halfH = ((rows - 1) * pitchNm) / 2;
+
+  const pads: PadIr[] = [];
+  const nets: BoardIrV1["nets"] = [];
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const id = `${rowLetters[r]}${c + 1}`;
+      const lx = Math.round(-halfW + c * pitchNm);
+      const ly = Math.round(halfH - r * pitchNm); // JEDEC Y-up: A at +halfH
+      const netName = `SIG_${id}`;
+      pads.push({
+        id,
+        pos: [lx, ly],
+        world_pos: [cx + lx, cy + ly],
+        size: [padDiaNm, padDiaNm],
+        rot_mdeg: 0,
+        world_rot_mdeg: 0,
+        shape: "circle",
+        radius_nm: 0,
+        hole_type: "none",
+        drill_nm: 0,
+        slot_nm: null,
+        mask_expansion_nm: -50_000,
+        paste_apertures: [],
+        pin_type: "bidir",
+        thermal_relief: true,
+        fine_pitch: pitchMm <= 0.65,
+        net: netName,
+      });
+      nets.push({
+        name: netName,
+        power_source: false,
+        pads: [{ refdes, pad_id: id }],
+        class: {
+          width_nm: null,
+          clearance_nm: null,
+          via_drill_nm: null,
+          via_od_nm: null,
+          priority: 0,
+          voltage_coated_warn_v: null,
+          voltage_mv: null,
+          current_ma: null,
+        },
+      });
+    }
+  }
+
+  const bodyHalfX = Math.round(halfW + pitchNm);
+  const bodyHalfY = Math.round(halfH + pitchNm);
+  const comp: ComponentIr = {
+    refdes,
+    footprint_name: `BGA_${rows}x${cols}_P${pitchMm}mm`,
+    value: "BGA_TEST",
+    lcsc: null,
+    mpn: null,
+    voltage_rating_mv: null,
+    power_rating_mw: null,
+    sch_group: null,
+    mount_type: "smd",
+    dnp: false,
+    side,
+    pos: [cx, cy],
+    rot_mdeg: 0,
+    locked: false,
+    allow_edge_overhang: false,
+    edge_datum_local: [0, 0],
+    cpl_rot_offset_mdeg: 0,
+    cpl_xy_offset_nm: [0, 0],
+    height_nm: 1_200_000,
+    courtyard: [-bodyHalfX - 250_000, -bodyHalfY - 250_000, bodyHalfX + 250_000, bodyHalfY + 250_000],
+    body: [-bodyHalfX, -bodyHalfY, bodyHalfX, bodyHalfY],
+    pads,
+    pin_aliases: {},
+    nc_pads: [],
+    silk: [],
+    thermal_vias: [],
+  };
+
+  return { comp, nets };
+}
+
+function parseEmittedVias(trcDelta: string): { x: number; y: number; net: string; line: string }[] {
+  const vias: { x: number; y: number; net: string; line: string }[] = [];
+  for (const raw of trcDelta.split("\n")) {
+    const line = raw.trim();
+    if (!line.startsWith("via(")) continue;
+    const m = /^via\((-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?),\s*net="([^"]+)"/.exec(line);
+    if (m) {
+      vias.push({
+        x: Math.round(Number(m[1]) * NM_PER_MM),
+        y: Math.round(Number(m[2]) * NM_PER_MM),
+        net: m[3]!,
+        line,
+      });
+    }
+  }
+  return vias;
+}
+
+function parseEmittedRoutes(trcDelta: string): { net: string; layer: string; widthMm: number; pts: PtNm[]; line: string }[] {
+  const routes: { net: string; layer: string; widthMm: number; pts: PtNm[]; line: string }[] = [];
+  for (const raw of trcDelta.split("\n")) {
+    const line = raw.trim();
+    if (!line.startsWith("route(")) continue;
+    const m = /^route\("([^"]+)",\s*layer="([^"]+)",\s*width=(\d+(?:\.\d+)?),\s*pts=\[(.+?)\]/.exec(line);
+    if (!m) continue;
+    const pts: PtNm[] = [];
+    const ptRe = /\((-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\)/g;
+    let pm: RegExpExecArray | null;
+    while ((pm = ptRe.exec(m[4]!)) !== null) {
+      pts.push([
+        Math.round(Number(pm[1]) * NM_PER_MM),
+        Math.round(Number(pm[2]) * NM_PER_MM),
+      ]);
+    }
+    routes.push({
+      net: m[1]!,
+      layer: m[2]!,
+      widthMm: Number(m[3]),
+      pts,
+      line,
+    });
+  }
+  return routes;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Manifest & Protocol Guardrails
+// ---------------------------------------------------------------------------
+
+describe("tracera-plugin.json manifest", () => {
+  test("matches v2.1 schema_version 1 requirements", () => {
+    const raw = readFileSync(join(PLUGIN_ROOT, "tracera-plugin.json"), "utf8");
+    const m = JSON.parse(raw);
+    expect(m.schema_version).toBe(1);
+    expect(m.name).toBe("advanced");
+    expect(m.version).toBe("1.0.0");
+    expect(m.protocol).toBe("jsonrpc-2.0-stdio");
+    expect(m.command).toEqual(["bun", "run", "src/index.ts"]);
+    expect(m.capabilities).toEqual(["transform", "export"]);
+    expect(m.transform_ops).toEqual([
+      "bga_fanout",
+      "rf_via_fence",
+      "bus_match",
+      "freerouting_import",
+    ]);
+    expect(m.export_formats).toEqual(["specctra-dsn"]);
+    expect(m.timeout_ms).toBe(10000);
+    expect(m.permissions).toEqual({ network: false, offline_cache: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Automatic BGA Fanout (`bga_fanout`)
+// ---------------------------------------------------------------------------
+
+describe("bga_fanout transform", () => {
+  test("0.8 mm pitch 4x4 BGA on 4L uses ring-0 outward escapes + 45-deg quadrant dogbone vias", () => {
+    const board = makeBaseBoard(40, 40, 4, "4l_7628");
+    const { comp, nets } = makeBgaComponent("U1", 20, 20, 4, 4, 0.8, 0.4);
+    board.components.push(comp);
+    board.nets.push(...nets);
+
+    const res = applyBgaFanout(board, { ref: "U1" });
+    assertSafeTrcDelta(res.trc_delta);
+
+    const routes = parseEmittedRoutes(res.trc_delta);
+    const vias = parseEmittedVias(res.trc_delta);
+
+    // 16 pads total: 12 on ring 0 (outward route), 4 on ring 1 (dogbone route + through via)
+    expect(routes.length).toBe(16);
+    expect(vias.length).toBe(4);
+    expect(res.notes[0]).toContain("mode=dogbone");
+
+    // Verify all 4 inner pads fanned out symmetrically into the 4 quadrants at 45 deg
+    const innerPadIds = new Set(["B2", "B3", "C2", "C3"]);
+    const quadrants = new Set<string>();
+    for (const v of vias) {
+      expect(v.line).toContain('kind="through"');
+      expect(v.line).toContain('span=("top", "bottom")');
+      const padId = v.net.replace("SIG_", "");
+      expect(innerPadIds.has(padId)).toBe(true);
+      const pad = comp.pads.find((p) => p.id === padId)!;
+      const dx = v.x - pad.world_pos[0];
+      const dy = v.y - pad.world_pos[1];
+      expect(Math.abs(dx)).toBe(400_000);
+      expect(Math.abs(dy)).toBe(400_000);
+      quadrants.add(`${Math.sign(dx)},${Math.sign(dy)}`);
+    }
+    expect(quadrants.size).toBe(4);
+  });
+
+  test("0.65 mm pitch 4x4 BGA on 6L auto-selects POFV via-in-pad (filled_capped=true, 0.15/0.30)", () => {
+    const board = makeBaseBoard(40, 40, 6, "6l_3313");
+    const { comp, nets } = makeBgaComponent("U1", 20, 20, 4, 4, 0.65, 0.32);
+    board.components.push(comp);
+    board.nets.push(...nets);
+
+    const res = applyBgaFanout(board, { ref: "U1" });
+    assertSafeTrcDelta(res.trc_delta);
+
+    const routes = parseEmittedRoutes(res.trc_delta);
+    const vias = parseEmittedVias(res.trc_delta);
+    expect(res.notes[0]).toContain("mode=vip");
+    expect(routes.length).toBe(12); // ring 0 only
+    expect(vias.length).toBe(4); // inner ring POFV via-in-pad
+
+    for (const v of vias) {
+      expect(v.line).toContain("drill=0.15");
+      expect(v.line).toContain("od=0.3");
+      expect(v.line).toContain("filled_capped=true");
+      const padId = v.net.replace("SIG_", "");
+      const pad = comp.pads.find((p) => p.id === padId)!;
+      expect(v.x).toBe(pad.world_pos[0]);
+      expect(v.y).toBe(pad.world_pos[1]);
+    }
+  });
+
+  test("0.40 mm pitch 4x4 BGA on 6L auto-selects laser microvia sized to outline.dielectrics[0] aspect ratio", () => {
+    // 6l_3313: dielectric[0] = 99.4 um, max_microvia_aspect_pct = 100 -> drill=0.10mm, od=0.20mm
+    const board3313 = makeBaseBoard(40, 40, 6, "6l_3313");
+    const bga1 = makeBgaComponent("U1", 20, 20, 4, 4, 0.4, 0.25);
+    board3313.components.push(bga1.comp);
+    board3313.nets.push(...bga1.nets);
+
+    const res1 = applyBgaFanout(board3313, { ref: "U1" });
+    assertSafeTrcDelta(res1.trc_delta);
+    const vias1 = parseEmittedVias(res1.trc_delta);
+    expect(res1.notes[0]).toContain("mode=microvia");
+    expect(vias1.length).toBe(4);
+    for (const v of vias1) {
+      expect(v.line).toContain('kind="micro"');
+      expect(v.line).toContain('span=("top", "in1")');
+      expect(v.line).toContain("drill=0.1");
+      expect(v.line).toContain("od=0.2");
+    }
+
+    // 6l_2116: dielectric[0] = 116 um, max_microvia_aspect_pct = 100 -> drill must scale up to >= 0.12mm!
+    const board2116 = makeBaseBoard(40, 40, 6, "6l_2116");
+    const bga2 = makeBgaComponent("U1", 20, 20, 4, 4, 0.4, 0.25);
+    board2116.components.push(bga2.comp);
+    board2116.nets.push(...bga2.nets);
+
+    const res2 = applyBgaFanout(board2116, { ref: "U1" });
+    assertSafeTrcDelta(res2.trc_delta);
+    const vias2 = parseEmittedVias(res2.trc_delta);
+    expect(vias2.length).toBe(4);
+    for (const v of vias2) {
+      expect(v.line).toContain('kind="micro"');
+      expect(v.line).toContain('span=("top", "in1")');
+      expect(v.line).toContain("drill=0.12");
+      expect(v.line).toContain("od=0.22");
+    }
+  });
+
+  test("respects keepout obstacles during BGA fanout", () => {
+    const board = makeBaseBoard(40, 40, 4, "4l_7628");
+    const { comp, nets } = makeBgaComponent("U1", 20, 20, 4, 4, 0.8, 0.4);
+    board.components.push(comp);
+    board.nets.push(...nets);
+    // Block top side of BGA with a large top-layer copper keepout
+    board.keepouts!.push({
+      label: "ANT_KO",
+      shape: { kind: "rect", rect: [15_000_000, 21_400_000, 25_000_000, 28_000_000] },
+      layers: "top",
+      layer_mask: 1, // top
+      block_copper: true,
+      block_vias: true,
+      block_components: false,
+    });
+
+    const res = applyBgaFanout(board, { ref: "U1" });
+    assertSafeTrcDelta(res.trc_delta);
+    const routes = parseEmittedRoutes(res.trc_delta);
+    for (const r of routes) {
+      const endPt = r.pts[r.pts.length - 1]!;
+      // No emitted route endpoint may intrude into the keepout rectangle
+      expect(pointToRectDist(endPt, [15_000_000, 21_400_000, 25_000_000, 28_000_000])).toBeGreaterThanOrEqual(
+        45_000,
+      );
+    }
+    expect(res.notes.some((n) => n.includes("Blocked"))).toBe(true);
+  });
+
+  test("6x6 (3-ring) and 5x5 (odd-grid) 0.8 mm BGAs fan out cleanly with zero via collisions", () => {
+    const board6 = makeBaseBoard(50, 50, 4, "4l_7628");
+    const bga6 = makeBgaComponent("U1", 25, 25, 6, 6, 0.8, 0.4);
+    board6.components.push(bga6.comp);
+    board6.nets.push(...bga6.nets);
+
+    const res6 = applyBgaFanout(board6, { ref: "U1" });
+    assertSafeTrcDelta(res6.trc_delta);
+    const routes6 = parseEmittedRoutes(res6.trc_delta);
+    const vias6 = parseEmittedVias(res6.trc_delta);
+    // 36 pads: 20 ring-0 escapes + 16 inner (ring 1 + ring 2) dogbone routes & vias
+    expect(routes6.length).toBe(36);
+    expect(vias6.length).toBe(16);
+    for (let i = 0; i < vias6.length; i++) {
+      for (let j = i + 1; j < vias6.length; j++) {
+        expect(distPt([vias6[i]!.x, vias6[i]!.y], [vias6[j]!.x, vias6[j]!.y])).toBeGreaterThanOrEqual(
+          750_000,
+        );
+      }
+    }
+
+    const board5 = makeBaseBoard(50, 50, 4, "4l_7628");
+    const bga5 = makeBgaComponent("U2", 25, 25, 5, 5, 0.8, 0.4);
+    board5.components.push(bga5.comp);
+    board5.nets.push(...bga5.nets);
+
+    const res5 = applyBgaFanout(board5, { ref: "U2" });
+    assertSafeTrcDelta(res5.trc_delta);
+    const vias5 = parseEmittedVias(res5.trc_delta);
+    // 25 pads: 16 ring-0 escapes + 9 inner dogbone vias
+    expect(vias5.length).toBe(9);
+    for (let i = 0; i < vias5.length; i++) {
+      for (let j = i + 1; j < vias5.length; j++) {
+        expect(distPt([vias5[i]!.x, vias5[i]!.y], [vias5[j]!.x, vias5[j]!.y])).toBeGreaterThanOrEqual(
+          750_000,
+        );
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. RF Coplanar Waveguide Ground-Via Fence (`rf_via_fence`)
+// ---------------------------------------------------------------------------
+
+describe("rf_via_fence transform", () => {
+  test("places symmetric GND via fence at w/2 + offset every spacing_mm and filters all obstacles", () => {
+    const board = makeBaseBoard(50, 30, 4, "4l_7628");
+    // Straight horizontal 50-ohm RF trace from x=5mm to x=45mm at y=15mm, w=0.30mm
+    board.tracks.push({
+      layer: "top",
+      a: [5_000_000, 15_000_000],
+      b: [45_000_000, 15_000_000],
+      width_nm: 300_000,
+      net: "RF_50",
+      origin: "manual",
+      locked: true,
+    });
+
+    // Obstacles along the fence corridor:
+    // 1. Cutout on +Y side around x=12..16mm
+    const cutout: PtNm[] = [
+      [12_000_000, 15_500_000],
+      [16_000_000, 15_500_000],
+      [16_000_000, 18_000_000],
+      [12_000_000, 18_000_000],
+    ];
+    board.outline!.cutouts.push(cutout);
+
+    // 2. Keepout on -Y side around x=20..24mm
+    const koRect: [number, number, number, number] = [20_000_000, 12_000_000, 24_000_000, 14_500_000];
+    board.keepouts!.push({
+      label: "RF_KO",
+      shape: { kind: "rect", rect: koRect },
+      layers: "both",
+      layer_mask: 0b1111,
+      block_copper: true,
+      block_vias: true,
+      block_components: false,
+    });
+
+    // 3. Foreign track crossing on -Y side at x=30mm
+    const foreignTrackA: PtNm = [30_000_000, 10_000_000];
+    const foreignTrackB: PtNm = [30_000_000, 14_200_000];
+    board.tracks.push({
+      layer: "top",
+      a: foreignTrackA,
+      b: foreignTrackB,
+      width_nm: 200_000,
+      net: "CTRL_SIG",
+      origin: "manual",
+      locked: false,
+    });
+
+    // 4. Existing GND via on +Y side at (36.5mm, 15.95mm)
+    const existingViaPos: PtNm = [36_500_000, 15_950_000];
+    board.vias.push({
+      pos: existingViaPos,
+      drill_nm: 200_000,
+      outer_dia_nm: 450_000,
+      net: "GND",
+      origin: "manual",
+      tented_top: true,
+      tented_bottom: true,
+      locked: true,
+      start_layer: "top",
+      end_layer: "bottom",
+      kind: "through",
+      filled_capped: false,
+    });
+    board.all_vias = [...board.vias];
+
+    const res = applyRfViaFence(board, {
+      net: "RF_50",
+      gnd: "GND",
+      spacing_mm: 1.5,
+      offset_mm: 0.8,
+      both_sides: true,
+    });
+    assertSafeTrcDelta(res.trc_delta);
+
+    const vias = parseEmittedVias(res.trc_delta);
+    expect(vias.length).toBeGreaterThan(30);
+
+    // Expected perpendicular distance = w/2 + offset = 0.15 + 0.8 = 0.95 mm
+    const topSide = vias.filter((v) => v.y > 15_000_000);
+    const botSide = vias.filter((v) => v.y < 15_000_000);
+    expect(topSide.length).toBeGreaterThan(15);
+    expect(botSide.length).toBeGreaterThan(15);
+
+    for (const v of vias) {
+      expect(v.net).toBe("GND");
+      expect(Math.abs(v.y - 15_000_000)).toBe(950_000);
+      // Zero obstacle violations!
+      expect(pointInPolygon([v.x, v.y], cutout)).toBe(false);
+      expect(pointToRectDist([v.x, v.y], koRect)).toBeGreaterThanOrEqual(225_000);
+      expect(pointToSegmentDist([v.x, v.y], foreignTrackA, foreignTrackB)).toBeGreaterThanOrEqual(
+        225_000 + 100_000 + 100_000,
+      );
+      expect(distPt([v.x, v.y], existingViaPos)).toBeGreaterThanOrEqual(450_000);
+    }
+
+    // Verify no newly placed same-side vias crowd each other
+    for (let i = 0; i < topSide.length; i++) {
+      for (let j = i + 1; j < topSide.length; j++) {
+        expect(distPt([topSide[i]!.x, topSide[i]!.y], [topSide[j]!.x, topSide[j]!.y])).toBeGreaterThanOrEqual(
+          1_200_000,
+        );
+      }
+    }
+  });
+
+  test("supports single-sided fence and custom blind via span", () => {
+    const board = makeBaseBoard(30, 20, 4, "4l_7628");
+    board.tracks.push({
+      layer: "top",
+      a: [5_000_000, 10_000_000],
+      b: [25_000_000, 10_000_000],
+      width_nm: 300_000,
+      net: "RF_50",
+      origin: "manual",
+      locked: true,
+    });
+
+    const res = applyRfViaFence(board, {
+      net: "RF_50",
+      both_sides: false,
+      span: ["top", "in1"],
+    });
+    assertSafeTrcDelta(res.trc_delta);
+    const vias = parseEmittedVias(res.trc_delta);
+    expect(vias.length).toBeGreaterThan(10);
+    for (const v of vias) {
+      expect(v.y).toBe(10_950_000);
+      expect(v.line).toContain('span=("top", "in1")');
+      expect(v.line).toContain('kind="blind"');
+    }
+  });
+
+  test("handles 45-degree diagonal RF trace and avoids foreign component pads", () => {
+    const board = makeBaseBoard(40, 40, 4, "4l_7628");
+    board.tracks.push({
+      layer: "top",
+      a: [10_000_000, 10_000_000],
+      b: [25_000_000, 25_000_000],
+      width_nm: 300_000,
+      net: "RF_50",
+      origin: "manual",
+      locked: true,
+    });
+    // Foreign pad sitting right on the +normal side of midpoint (17.5, 17.5)
+    const blockerPadPos: PtNm = [16_800_000, 18_200_000];
+    board.components.push({
+      refdes: "R1",
+      footprint_name: "R_0603",
+      value: "50R",
+      lcsc: null,
+      mpn: null,
+      voltage_rating_mv: null,
+      power_rating_mw: null,
+      sch_group: null,
+      mount_type: "smd",
+      dnp: false,
+      side: "top",
+      pos: blockerPadPos,
+      rot_mdeg: 0,
+      locked: false,
+      allow_edge_overhang: false,
+      edge_datum_local: [0, 0],
+      cpl_rot_offset_mdeg: 0,
+      cpl_xy_offset_nm: [0, 0],
+      height_nm: 500_000,
+      courtyard: [-1_000_000, -500_000, 1_000_000, 500_000],
+      body: [-800_000, -400_000, 800_000, 400_000],
+      pads: [
+        {
+          id: "1",
+          pos: [0, 0],
+          world_pos: blockerPadPos,
+          size: [1_000_000, 1_000_000],
+          rot_mdeg: 0,
+          world_rot_mdeg: 0,
+          shape: "rect",
+          radius_nm: 0,
+          hole_type: "none",
+          drill_nm: 0,
+          slot_nm: null,
+          mask_expansion_nm: 50_000,
+          paste_apertures: [],
+          pin_type: "passive",
+          thermal_relief: true,
+          fine_pitch: false,
+          net: "OTHER_NET",
+        },
+      ],
+      pin_aliases: {},
+      nc_pads: [],
+      silk: [],
+      thermal_vias: [],
+    });
+
+    const res = applyRfViaFence(board, { net: "RF_50", spacing_mm: 1.5, offset_mm: 0.8 });
+    assertSafeTrcDelta(res.trc_delta);
+    const vias = parseEmittedVias(res.trc_delta);
+    expect(vias.length).toBeGreaterThan(20);
+    for (const v of vias) {
+      // Exact perpendicular distance to 45-deg RF line = 0.95mm (±2 um rounding)
+      const dRf = pointToSegmentDist([v.x, v.y], [10_000_000, 10_000_000], [25_000_000, 25_000_000]);
+      expect(Math.abs(dRf - 950_000)).toBeLessThanOrEqual(2_000);
+      // Clear of foreign pad R1.1 (half-size 0.5mm + via r 0.225mm + clr 0.1mm = 0.825mm)
+      expect(distPt([v.x, v.y], blockerPadPos)).toBeGreaterThanOrEqual(825_000);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Multi-Net Bus Length Matching (`bus_match`)
+// ---------------------------------------------------------------------------
+
+describe("bus_match transform", () => {
+  test("computes Euclidean + Z-barrel length and generates 45-deg trombone meanders within tolerance", () => {
+    const board = makeBaseBoard(60, 40, 4, "4l_7628");
+
+    // SPI_CLK: 24 mm horizontal + through-via to bottom (1.6 mm Z-barrel) -> 25.6 mm total
+    board.tracks.push(
+      {
+        layer: "top",
+        a: [5_000_000, 30_000_000],
+        b: [25_000_000, 30_000_000],
+        width_nm: 150_000,
+        net: "SPI_CLK",
+        origin: "manual",
+        locked: false,
+      },
+      {
+        layer: "bottom",
+        a: [25_000_000, 30_000_000],
+        b: [29_000_000, 30_000_000],
+        width_nm: 150_000,
+        net: "SPI_CLK",
+        origin: "manual",
+        locked: false,
+      },
+    );
+    board.vias.push({
+      pos: [25_000_000, 30_000_000],
+      drill_nm: 200_000,
+      outer_dia_nm: 450_000,
+      net: "SPI_CLK",
+      origin: "manual",
+      tented_top: true,
+      tented_bottom: true,
+      locked: false,
+      start_layer: "top",
+      end_layer: "bottom",
+      kind: "through",
+      filled_capped: false,
+    });
+
+    // SPI_MOSI: 20 mm straight horizontal (5.6 mm shorter!)
+    board.tracks.push({
+      layer: "top",
+      a: [5_000_000, 20_000_000],
+      b: [25_000_000, 20_000_000],
+      width_nm: 150_000,
+      net: "SPI_MOSI",
+      origin: "manual",
+      locked: false,
+    });
+
+    // SPI_MISO: 22 mm straight horizontal (3.6 mm shorter!)
+    board.tracks.push({
+      layer: "top",
+      a: [5_000_000, 10_000_000],
+      b: [27_000_000, 10_000_000],
+      width_nm: 150_000,
+      net: "SPI_MISO",
+      origin: "manual",
+      locked: false,
+    });
+
+    const clkStats = computeNetLengthStats(board, "SPI_CLK");
+    expect(clkStats.euclideanNm).toBe(24_000_000);
+    expect(clkStats.viaZBarrelNm).toBe(1_600_000);
+    expect(clkStats.totalNm).toBe(25_600_000);
+
+    const res = applyBusMatch(board, {
+      nets: ["SPI_CLK", "SPI_MOSI", "SPI_MISO"],
+      tol_mm: 0.5,
+    });
+    assertSafeTrcDelta(res.trc_delta);
+
+    const routes = parseEmittedRoutes(res.trc_delta);
+    // SPI_CLK is longest -> untouched!
+    expect(routes.some((r) => r.net === "SPI_CLK")).toBe(false);
+
+    const mosiRoute = routes.find((r) => r.net === "SPI_MOSI");
+    const misoRoute = routes.find((r) => r.net === "SPI_MISO");
+    expect(mosiRoute).toBeDefined();
+    expect(misoRoute).toBeDefined();
+
+    // Verify endpoints preserved, 45-deg chamfers present, and matched length within 0.5 mm of 25.6 mm!
+    for (const r of [mosiRoute!, misoRoute!]) {
+      expect(r.pts.length).toBeGreaterThanOrEqual(6);
+      let polyLen = 0;
+      let has45Deg = false;
+      for (let i = 0; i + 1 < r.pts.length; i++) {
+        const dx = Math.abs(r.pts[i + 1]![0] - r.pts[i]![0]);
+        const dy = Math.abs(r.pts[i + 1]![1] - r.pts[i]![1]);
+        polyLen += Math.hypot(dx, dy);
+        if (dx > 0 && dy > 0) {
+          expect(Math.abs(dx - dy)).toBeLessThanOrEqual(2); // exact 45-deg chamfer
+          has45Deg = true;
+        }
+      }
+      expect(has45Deg).toBe(true);
+      expect(Math.abs(polyLen - 25_600_000)).toBeLessThanOrEqual(500_000);
+    }
+  });
+
+  test("flips trombone meander away from keepout obstacle on +Y side", () => {
+    const board = makeBaseBoard(50, 30, 2, "2l");
+    board.tracks.push({
+      layer: "top",
+      a: [5_000_000, 15_000_000],
+      b: [35_000_000, 15_000_000],
+      width_nm: 200_000,
+      net: "BUS_0",
+      origin: "manual",
+      locked: false,
+    });
+    // Keepout completely blocking +Y side above y=15.3mm
+    board.keepouts!.push({
+      label: "BLOCK_TOP",
+      shape: { kind: "rect", rect: [4_000_000, 15_300_000, 36_000_000, 25_000_000] },
+      layers: "top",
+      layer_mask: 1,
+      block_copper: true,
+      block_vias: true,
+      block_components: false,
+    });
+
+    const res = applyBusMatch(board, {
+      nets: ["BUS_0"],
+      target_mm: 34.0,
+      tol_mm: 0.5,
+    });
+    assertSafeTrcDelta(res.trc_delta);
+    const routes = parseEmittedRoutes(res.trc_delta);
+    expect(routes.length).toBe(1);
+    const pts = routes[0]!.pts;
+    // All meander excursions must go downward (-Y) below 15mm, never into keepout!
+    expect(pts.some((p) => p[1] < 15_000_000)).toBe(true);
+    expect(pts.every((p) => p[1] <= 15_000_000)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Specctra `.dsn` Export & FreeRouting `.ses` Import Round-Trip
+// ---------------------------------------------------------------------------
+
+describe("Specctra .dsn export and FreeRouting .ses import", () => {
+  test("exports complete valid Specctra .dsn ready for FreeRouting", () => {
+    const board = makeBaseBoard(40, 30, 4, "4l_7628");
+    const { comp, nets } = makeBgaComponent("U1", 20, 15, 2, 2, 1.0, 0.45);
+    board.components.push(comp);
+    board.nets.push(...nets);
+    board.plane_intents!.push({
+      net: "GND",
+      layer: "in1",
+      clearance_nm: 250_000,
+      thermal: true,
+      spoke_width_nm: 250_000,
+      bounds: null,
+    });
+    board.tracks.push({
+      layer: "top",
+      a: [19_500_000, 15_500_000],
+      b: [10_000_000, 15_500_000],
+      width_nm: 150_000,
+      net: "SIG_A1",
+      origin: "manual",
+      locked: true,
+    });
+
+    const exp = exportSpecctraDsn(board, { filename: "demo_board" });
+    expect(exp.files.length).toBe(1);
+    expect(exp.files[0]!.rel_path).toBe("demo_board.dsn");
+    const dsn = Buffer.from(exp.files[0]!.content_b64, "base64").toString("utf8");
+
+    expect(dsn).toContain('(pcb "demo_board.dsn"');
+    expect(dsn).toContain("(resolution um 10)");
+    expect(dsn).toContain("(layer F.Cu");
+    expect(dsn).toContain("(layer In1.Cu\n      (type power)");
+    expect(dsn).toContain("(layer In2.Cu");
+    expect(dsn).toContain("(layer B.Cu");
+    expect(dsn).toContain("(boundary\n      (path pcb 0 0 0 400000 0 400000 300000 0 300000 0 0)");
+    expect(dsn).toContain("(place U1 200000 150000 front 0)");
+    expect(dsn).toContain('(net "SIG_A1"\n      (pins U1-A1)');
+    expect(dsn).toContain("(class ");
+    expect(dsn).toContain("(wiring");
+    expect(dsn).toContain("(path F.Cu 1500 195000 155000 100000 155000)");
+  });
+
+  test("imports FreeRouting .ses wires and vias back into exact route() and via() trc_delta", () => {
+    const board = makeBaseBoard(40, 30, 4, "4l_7628");
+    const ses = `
+(session "demo_board.ses"
+  (base_design "demo_board.dsn")
+  (placement
+    (resolution um 10)
+  )
+  (was_is)
+  (routes
+    (resolution um 10)
+    (parser
+      (string_quote ")
+      (space_in_quoted_tokens on)
+    )
+    (library_out
+      (padstack "Via[0-3]_450:200_um"
+        (shape (circle F.Cu 4500))
+        (shape (circle In1.Cu 4500))
+        (shape (circle In2.Cu 4500))
+        (shape (circle B.Cu 4500))
+        (attach off)
+      )
+      (padstack "Via[0-1]_250:100_um"
+        (shape (circle F.Cu 2500))
+        (shape (circle In1.Cu 2500))
+        (attach off)
+      )
+    )
+    (network_out
+      (net "SPI_MOSI"
+        (wire
+          (path F.Cu 1500
+            100000 120000
+            150000 120000
+            175000 145000
+          )
+        )
+        (via "Via[0-3]_450:200_um" 175000 145000)
+        (wire
+          (path B.Cu 1500
+            175000 145000
+            220000 145000
+          )
+        )
+      )
+      (net "SPI_CLK"
+        (wire
+          (path In2.Cu 2000
+            80000 200000
+            160000 200000
+          )
+        )
+        (via "Via[0-1]_250:100_um" 160000 200000)
+      )
+    )
+  )
+)
+`;
+
+    const res = applyFreeroutingImport(board, { ses });
+    assertSafeTrcDelta(res.trc_delta);
+
+    const routes = parseEmittedRoutes(res.trc_delta);
+    const vias = parseEmittedVias(res.trc_delta);
+    expect(routes.length).toBe(3);
+    expect(vias.length).toBe(2);
+
+    // Deterministic ASCII net ordering: SPI_CLK before SPI_MOSI
+    expect(routes[0]!.net).toBe("SPI_CLK");
+    expect(routes[0]!.layer).toBe("in2");
+    expect(routes[0]!.widthMm).toBe(0.2);
+    expect(routes[0]!.pts).toEqual([
+      [8_000_000, 20_000_000],
+      [16_000_000, 20_000_000],
+    ]);
+
+    expect(routes[1]!.net).toBe("SPI_MOSI");
+    expect(routes[1]!.layer).toBe("top");
+    expect(routes[1]!.pts).toEqual([
+      [10_000_000, 12_000_000],
+      [15_000_000, 12_000_000],
+      [17_500_000, 14_500_000],
+    ]);
+
+    expect(routes[2]!.net).toBe("SPI_MOSI");
+    expect(routes[2]!.layer).toBe("bottom");
+
+    // Check through and blind vias parsed from library_out
+    expect(vias[0]!.net).toBe("SPI_CLK");
+    expect(vias[0]!.x).toBe(16_000_000);
+    expect(vias[0]!.y).toBe(20_000_000);
+    expect(vias[0]!.line).toContain("drill=0.1");
+    expect(vias[0]!.line).toContain("od=0.25");
+    expect(vias[0]!.line).toContain('span=("top", "in1")');
+    expect(vias[0]!.line).toContain('kind="blind"');
+
+    expect(vias[1]!.net).toBe("SPI_MOSI");
+    expect(vias[1]!.x).toBe(17_500_000);
+    expect(vias[1]!.y).toBe(14_500_000);
+    expect(vias[1]!.line).toContain("drill=0.2");
+    expect(vias[1]!.line).toContain("od=0.45");
+    expect(vias[1]!.line).toContain('span=("top", "bottom")');
+    expect(vias[1]!.line).toContain('kind="through"');
+  });
+
+  test("sanitizes export filename against path traversal and supports mm resolution in .ses", () => {
+    const board = makeBaseBoard(30, 20, 2, "2l");
+    const exp = exportSpecctraDsn(board, { filename: "../../evil/path" });
+    expect(exp.files[0]!.rel_path).not.toContain("..");
+    expect(exp.files[0]!.rel_path).not.toContain("/");
+    expect(exp.files[0]!.rel_path.endsWith(".dsn")).toBe(true);
+
+    const sesMm = `
+(session "mm.ses"
+  (routes
+    (resolution mm 1000)
+    (network_out
+      (net "NET_A"
+        (wire (path F.Cu 250 1000 2000 5500 2000))
+      )
+    )
+  )
+)
+`;
+    const res = applyFreeroutingImport(board, { ses: sesMm });
+    assertSafeTrcDelta(res.trc_delta);
+    const routes = parseEmittedRoutes(res.trc_delta);
+    expect(routes.length).toBe(1);
+    expect(routes[0]!.widthMm).toBe(0.25);
+    expect(routes[0]!.pts).toEqual([
+      [1_000_000, 2_000_000],
+      [5_500_000, 2_000_000],
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Byte-for-Byte Determinism & Live JSON-RPC 2.0 Stdio Subprocess
+// ---------------------------------------------------------------------------
+
+describe("determinism and JSON-RPC 2.0 stdio transport", () => {
+  test("all transform ops and dsn export are 100% byte-for-byte deterministic", () => {
+    const board = makeBaseBoard(50, 40, 6, "6l_3313");
+    const { comp, nets } = makeBgaComponent("U1", 15, 20, 4, 4, 0.65, 0.32);
+    board.components.push(comp);
+    board.nets.push(...nets);
+    board.tracks.push(
+      {
+        layer: "top",
+        a: [25_000_000, 10_000_000],
+        b: [45_000_000, 10_000_000],
+        width_nm: 250_000,
+        net: "RF_50",
+        origin: "manual",
+        locked: true,
+      },
+      {
+        layer: "top",
+        a: [25_000_000, 25_000_000],
+        b: [45_000_000, 25_000_000],
+        width_nm: 150_000,
+        net: "CLK",
+        origin: "manual",
+        locked: false,
+      },
+      {
+        layer: "top",
+        a: [25_000_000, 32_000_000],
+        b: [40_000_000, 32_000_000],
+        width_nm: 150_000,
+        net: "DATA",
+        origin: "manual",
+        locked: false,
+      },
+    );
+
+    const requests = [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "transform/apply",
+        params: { board, op: "bga_fanout", params: { ref: "U1" } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform/apply",
+        params: { board, op: "rf_via_fence", params: { net: "RF_50" } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "transform/apply",
+        params: { board, op: "bus_match", params: { nets: ["CLK", "DATA"], tol_mm: 0.5 } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "export/generate",
+        params: { board, format: "specctra-dsn" },
+      },
+    ];
+
+    for (const req of requests) {
+      const r1 = JSON.stringify(handleRequest(req));
+      const r2 = JSON.stringify(handleRequest(req));
+      expect(r1).toBe(r2);
+    }
+  });
+
+  test("live bun stdio subprocess returns valid single-line NDJSON JSON-RPC 2.0 responses", async () => {
+    const board = makeBaseBoard(40, 30, 4, "4l_7628");
+    const { comp, nets } = makeBgaComponent("U1", 20, 15, 4, 4, 0.8, 0.4);
+    board.components.push(comp);
+    board.nets.push(...nets);
+
+    const reqLines = [
+      JSON.stringify({ jsonrpc: "2.0", id: "info-1", method: "plugin/info", params: {} }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "transform/apply",
+        params: { board, op: "bga_fanout", params: { ref: "U1" } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 43,
+        method: "export/generate",
+        params: { board, format: "specctra-dsn", options: { filename: "sub.dsn" } },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 44, method: "unknown/op", params: {} }),
+      "{not valid json",
+    ].join("\n") + "\n";
+
+    const proc = Bun.spawn([process.execPath, "run", "src/index.ts"], {
+      cwd: PLUGIN_ROOT,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    proc.stdin.write(reqLines);
+    proc.stdin.end();
+
+    const stdout = await new Response(proc.stdout).text();
+    const stderr = await new Response(proc.stderr).text();
+    const exitCode = await proc.exited;
+
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe("");
+
+    const outLines = stdout.trim().split("\n");
+    expect(outLines.length).toBe(5);
+
+    const parsed = outLines.map((l) => JSON.parse(l));
+    // Strict JSON-RPC 2.0 XOR result/error check
+    for (const resp of parsed) {
+      expect(resp.jsonrpc).toBe("2.0");
+      expect(("result" in resp) !== ("error" in resp)).toBe(true);
+    }
+    expect(parsed[0].id).toBe("info-1");
+    expect(parsed[0].result.name).toBe("advanced");
+
+    expect(parsed[1].id).toBe(42);
+    expect(typeof parsed[1].result.trc_delta).toBe("string");
+    expect(parsed[1].result.trc_delta).toContain("via(");
+    assertSafeTrcDelta(parsed[1].result.trc_delta);
+
+    expect(parsed[2].id).toBe(43);
+    expect(parsed[2].result.files[0].rel_path).toBe("sub.dsn");
+    const decoded = Buffer.from(parsed[2].result.files[0].content_b64, "base64").toString("utf8");
+    expect(decoded).toContain('(pcb "sub.dsn"');
+
+    expect(parsed[3].id).toBe(44);
+    expect(parsed[3].error.code).toBe(-32601);
+
+    expect(parsed[4].id).toBeNull();
+    expect(parsed[4].error.code).toBe(-32700);
+  });
+});

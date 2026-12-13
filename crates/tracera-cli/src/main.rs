@@ -3,12 +3,13 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tracera_mcp::{
-    core_spec_text, run_mcp_stdio_with_log, try_topic_spec_text, EvalStatus, ExportTarget,
-    RenderView, Session,
+    core_spec_text, discover_plugins, is_valid_plugin_name, run_mcp_stdio_with_config,
+    try_topic_spec_text, EvalStatus, ExportTarget, PluginHostConfig, RenderView, Session,
+    StdioPluginHost,
 };
 
 const GBNF_GRAMMAR: &str = include_str!("../../../grammar/tracera_pipe.gbnf");
@@ -36,6 +37,7 @@ struct InputSource {
     kind: InputKind,
     pro_src: Option<String>,
     dru_src: Option<String>,
+    base_dir: Option<PathBuf>,
 }
 
 fn detect_input_kind(path: Option<&str>, src: &str) -> InputKind {
@@ -58,10 +60,14 @@ fn detect_input_kind(path: Option<&str>, src: &str) -> InputKind {
     }
 }
 
+#[inline(never)]
 fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
     if let Some(p) = path.filter(|s| s != "-") {
         let src = fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {}", p, e))?;
         let kind = detect_input_kind(Some(&p), &src);
+        let base_dir = fs::canonicalize(&p)
+            .ok()
+            .and_then(|c| c.parent().map(PathBuf::from));
         let (pro_src, dru_src) = if kind == InputKind::KicadPcb {
             let pb = PathBuf::from(&p);
             (
@@ -76,6 +82,7 @@ fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
             kind,
             pro_src,
             dru_src,
+            base_dir,
         })
     } else {
         let mut buf = String::new();
@@ -88,7 +95,168 @@ fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
             kind,
             pro_src: None,
             dru_src: None,
+            base_dir: None,
         })
+    }
+}
+
+#[inline(never)]
+fn parse_plugin_flags(pargs: &mut pico_args::Arguments) -> Result<PluginHostConfig, String> {
+    let mut cfg = PluginHostConfig::default();
+    while let Some(csv) = pargs
+        .opt_value_from_str::<_, String>("--allow-plugins")
+        .map_err(|e| e.to_string())?
+    {
+        for part in csv.split(',') {
+            let t = part.trim();
+            if !t.is_empty() && !cfg.allow_plugins.iter().any(|x| x == t) {
+                cfg.allow_plugins.push(t.to_string());
+            }
+        }
+    }
+    while let Some(d) = pargs
+        .opt_value_from_str::<_, PathBuf>("--plugin-dir")
+        .map_err(|e| e.to_string())?
+    {
+        cfg.plugin_dirs.push(d);
+    }
+    while let Some(d) = pargs
+        .opt_value_from_str::<_, PathBuf>("--module-dir")
+        .map_err(|e| e.to_string())?
+    {
+        cfg.module_dirs.push(d);
+    }
+    cfg.trust_workspace_plugins = pargs.contains("--trust-workspace-plugins");
+    cfg.allow_plugin_net = pargs.contains("--allow-plugin-net");
+    cfg.offline = pargs.contains("--offline");
+    Ok(cfg)
+}
+
+#[inline(never)]
+fn run_plugin_subcommand(mut pargs: pico_args::Arguments) -> Result<ExitCode, String> {
+    let Some(action) = pargs.subcommand().map_err(|e| e.to_string())? else {
+        return Err("`tracera plugin` requires <list|info|init|run|check>".to_string());
+    };
+    match action.as_str() {
+        "list" => {
+            let cfg = parse_plugin_flags(&mut pargs)?;
+            reject_remaining_args(pargs)?;
+            let list = discover_plugins(&cfg, None);
+            if list.is_empty() {
+                println!("(no plugins discovered)");
+            } else {
+                println!("name\tversion\tcaps\tdir");
+                for m in list {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        m.name,
+                        m.version,
+                        m.capabilities.join(","),
+                        m.manifest_dir.display()
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "info" => {
+            let cfg = parse_plugin_flags(&mut pargs)?;
+            let name: String = pargs
+                .free_from_str()
+                .map_err(|_| "`tracera plugin info` requires <name>".to_string())?;
+            reject_remaining_args(pargs)?;
+            let list = discover_plugins(&cfg, None);
+            let m = list
+                .into_iter()
+                .find(|p| p.name == name)
+                .ok_or_else(|| format!("plugin '{}' not found", name))?;
+            println!("name: {}", m.name);
+            println!("version: {}", m.version);
+            if !m.description.is_empty() {
+                println!("description: {}", m.description);
+            }
+            println!("capabilities: {}", m.capabilities.join(", "));
+            if !m.part_prefixes.is_empty() {
+                println!("part_prefixes: {}", m.part_prefixes.join(", "));
+            }
+            if !m.export_formats.is_empty() {
+                println!("export_formats: {}", m.export_formats.join(", "));
+            }
+            if !m.transform_ops.is_empty() {
+                println!("transform_ops: {}", m.transform_ops.join(", "));
+            }
+            if !m.drc_rules.is_empty() {
+                println!("drc_rules: {}", m.drc_rules.join(", "));
+            }
+            println!("network: {} (offline_cache={})", m.net_permission, m.offline_cache);
+            println!("manifest: {}", m.manifest_path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        "init" => {
+            let out_dir: Option<PathBuf> = pargs
+                .opt_value_from_str("--dir")
+                .map_err(|e| e.to_string())?;
+            let name: String = pargs
+                .free_from_str()
+                .map_err(|_| "`tracera plugin init` requires <name>".to_string())?;
+            reject_remaining_args(pargs)?;
+            if !is_valid_plugin_name(&name) {
+                return Err(format!("invalid plugin name '{}'", name));
+            }
+            let dir = out_dir.unwrap_or_else(|| PathBuf::from(format!("tracera-plugin-{}", name)));
+            fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {}", e))?;
+            let manifest = format!(
+                "{{\"schema_version\":1,\"name\":\"{}\",\"version\":\"0.1.0\",\"protocol\":\"jsonrpc-2.0-stdio\",\"command\":[\"node\",\"index.mjs\"],\"capabilities\":[\"drc\"],\"timeout_ms\":5000,\"permissions\":{{\"network\":false,\"offline_cache\":true}}}}\n",
+                name
+            );
+            let script = format!(
+                "import{{readFileSync}}from\"node:fs\";const r=JSON.parse(readFileSync(0,\"utf8\").trim());const res=r.method===\"plugin/info\"?{{name:\"{}\",version:\"0.1.0\"}}:{{violations:[]}};console.log(JSON.stringify({{jsonrpc:\"2.0\",id:r.id,result:res}}));\n",
+                name
+            );
+            fs::write(dir.join("tracera-plugin.json"), manifest)
+                .map_err(|e| format!("write manifest failed: {}", e))?;
+            fs::write(dir.join("index.mjs"), script)
+                .map_err(|e| format!("write script failed: {}", e))?;
+            println!("OK | initialized plugin '{}' in {}", name, dir.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        "run" => {
+            let mut cfg = parse_plugin_flags(&mut pargs)?;
+            let params_json: String = pargs
+                .opt_value_from_str("--params")
+                .map_err(|e| e.to_string())?
+                .unwrap_or_else(|| "{}".to_string());
+            let name: String = pargs
+                .free_from_str()
+                .map_err(|_| "`tracera plugin run` requires <name> <method>".to_string())?;
+            let method: String = pargs
+                .free_from_str()
+                .map_err(|_| "`tracera plugin run` requires <name> <method>".to_string())?;
+            reject_remaining_args(pargs)?;
+            if cfg.allow_plugins.is_empty() {
+                cfg.allow_plugins.push(name.clone());
+            }
+            let host = StdioPluginHost::new(cfg, None);
+            let res = host
+                .call_raw(&name, &method, &params_json)
+                .map_err(|e| e.msg)?;
+            println!("{}", res.to_json_line());
+            Ok(ExitCode::SUCCESS)
+        }
+        "check" => {
+            let cfg = parse_plugin_flags(&mut pargs)?;
+            let dir: PathBuf = pargs
+                .free_from_str()
+                .map_err(|_| "`tracera plugin check` requires <manifest_dir>".to_string())?;
+            reject_remaining_args(pargs)?;
+            let host = StdioPluginHost::new(cfg, None);
+            let msg = host.check_plugin(&dir).map_err(|e| e.msg)?;
+            println!("{}", msg);
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(format!(
+            "unknown plugin subcommand '{}' (expected list|info|init|run|check)",
+            other
+        )),
     }
 }
 
@@ -167,20 +335,23 @@ fn eval_input(
 }
 
 fn print_usage() {
-    println!("tracera v1.4 — pure-Rust AI-native 2L/4L PCB & schematic engine, KiCad DRC/ERC & render oracle");
+    println!("tracera v2.0 — pure-Rust AI-native 2L-8L PCB & schematic engine, modular plugins, KiCad oracle");
     println!("Usage:");
-    println!("  tracera spec [--topic core|footprints|routing|assembly|rules|schematic] [--gbnf]");
+    println!("  tracera spec [--topic core|footprints|routing|assembly|rules|schematic|plugins] [--gbnf]");
     println!("  tracera eval [--strict] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
     println!("               [--kicad-sch circuit.kicad_sch] [--spice circuit.cir] [--schematic out.svg|out.png]");
-    println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom|in1|in2|schematic]");
-    println!("               [--draw blueprint.svg] [--gltf board.gltf] [--step board.step] [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
+    println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom|in1..in6|schematic]");
+    println!("               [--draw blueprint.svg] [--gltf board.gltf] [--step board.step] [--export <fmt>:<dir>]");
+    println!("               [--allow-plugins <csv>] [--plugin-dir <dir>] [--module-dir <dir>] [--trust-workspace-plugins] [--allow-plugin-net] [--offline]");
+    println!("               [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
     println!("  tracera schematic [--rules <preset>] [in.trc|in.kicad_sch|-] <out.svg|out.png>");
-    println!("  tracera render [--rules <preset>] <in.trc|board.kicad_pcb|circuit.kicad_sch|-> <out.png> [--view both|layers|top|bottom|in1|in2|schematic]");
+    println!("  tracera render [--rules <preset>] <in.trc|board.kicad_pcb|circuit.kicad_sch|-> <out.png> [--view both|layers|top|bottom|in1..in6|schematic]");
     println!("  tracera draw [--rules <preset>] <in.trc|board.kicad_pcb|circuit.kicad_sch|-> <out.svg> [--view ...|schematic]");
     println!("  tracera decompile [--rules <preset>] [-o out.trc] [board.kicad_pcb|circuit.kicad_sch|-]");
     println!("  tracera inspect [--json] [--rules <preset>] [--view parts|nets] [--part U1] [--net 3V3] [--topic <t>] [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
-    println!("  tracera lint [--json] [--rules <preset>] [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
-    println!("  tracera mcp [--root <workspace_dir>] [--log <session.jsonl>]");
+    println!("  tracera lint [--json] [--rules <preset>] [--allow-plugins <csv>] [--plugin-dir <dir>] [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
+    println!("  tracera plugin <list|info|init|run|check> [args...]");
+    println!("  tracera mcp [--root <workspace_dir>] [--log <session.jsonl>] [--allow-plugins <csv>] [--plugin-dir <dir>] [--module-dir <dir>]");
 }
 
 fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
@@ -222,6 +393,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "plugin" => run_plugin_subcommand(pargs),
         "mcp" => {
             let root: Option<PathBuf> = pargs
                 .opt_value_from_str("--root")
@@ -229,8 +401,9 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let log_path: Option<PathBuf> = pargs
                 .opt_value_from_str("--log")
                 .map_err(|e| e.to_string())?;
+            let pcfg = parse_plugin_flags(&mut pargs)?;
             reject_remaining_args(pargs)?;
-            run_mcp_stdio_with_log(root, log_path).map_err(|e| e.to_string())?;
+            run_mcp_stdio_with_config(root, log_path, pcfg).map_err(|e| e.to_string())?;
             Ok(ExitCode::SUCCESS)
         }
         "lint" => {
@@ -238,12 +411,13 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let rules_preset: Option<String> = pargs
                 .opt_value_from_str("--rules")
                 .map_err(|e| e.to_string())?;
+            let pcfg = parse_plugin_flags(&mut pargs)?;
             let script_path: Option<String> =
                 pargs.opt_free_from_str().map_err(|e| e.to_string())?;
             reject_remaining_args(pargs)?;
 
             let input = read_input_source(script_path)?;
-            let mut session = Session::new(None);
+            let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
             let res = eval_input(
                 &mut session,
                 &input,
@@ -286,6 +460,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let topic: Option<String> = pargs
                 .opt_value_from_str("--topic")
                 .map_err(|e| e.to_string())?;
+            let pcfg = parse_plugin_flags(&mut pargs)?;
             let script_path: Option<String> =
                 pargs.opt_free_from_str().map_err(|e| e.to_string())?;
             reject_remaining_args(pargs)?;
@@ -302,7 +477,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             }
 
             let input = read_input_source(script_path)?;
-            let mut session = Session::new(None);
+            let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
             eval_input(
                 &mut session,
                 &input,
@@ -334,6 +509,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let rules_preset: Option<String> = pargs
                 .opt_value_from_str("--rules")
                 .map_err(|e| e.to_string())?;
+            let pcfg = parse_plugin_flags(&mut pargs)?;
             let arg1: Option<String> = pargs.opt_free_from_str().map_err(|e| e.to_string())?;
             let arg2: Option<String> = pargs.opt_free_from_str().map_err(|e| e.to_string())?;
             reject_remaining_args(pargs)?;
@@ -360,7 +536,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             };
             let target = schematic_target(out_path, "`tracera schematic` output")?;
             let input = read_input_source(script_path)?;
-            let mut session = Session::new(None);
+            let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
             let res = eval_input(
                 &mut session,
                 &input,
@@ -378,6 +554,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let rules_preset: Option<String> = pargs
                 .opt_value_from_str("--rules")
                 .map_err(|e| e.to_string())?;
+            let pcfg = parse_plugin_flags(&mut pargs)?;
             let mut targets: Vec<ExportTarget> = Vec::new();
             for flag in ["--out", "--kicad", "--render", "--draw", "--gltf", "--step"] {
                 while let Some(p) = pargs
@@ -417,6 +594,25 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             {
                 targets.push(ExportTarget::cpl(p));
             }
+            let mut plugin_exports: Vec<(String, PathBuf)> = Vec::new();
+            while let Some(spec) = pargs
+                .opt_value_from_str::<_, String>("--export")
+                .map_err(|e| e.to_string())?
+            {
+                let Some((fmt, dir)) = spec.split_once(':') else {
+                    return Err(format!(
+                        "--export '{}' must be '<format>:<out_dir>'",
+                        spec
+                    ));
+                };
+                if fmt.trim().is_empty() || dir.trim().is_empty() {
+                    return Err(format!(
+                        "--export '{}' must have non-empty format and out_dir",
+                        spec
+                    ));
+                }
+                plugin_exports.push((fmt.trim().to_string(), PathBuf::from(dir.trim())));
+            }
             let view_str: String = pargs
                 .opt_value_from_str("--view")
                 .map_err(|e| e.to_string())?
@@ -443,8 +639,8 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             }
             let input = read_input_source(script_path)?;
 
-            let mut session = Session::new(None);
-            let res = eval_input(
+            let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
+            let mut res = eval_input(
                 &mut session,
                 &input,
                 rules_preset.as_deref(),
@@ -452,6 +648,13 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                 &targets,
                 view,
             )?;
+            for (fmt, out_dir) in plugin_exports {
+                let pe = session
+                    .export_plugin_format(&fmt, Path::new(&out_dir), strict)
+                    .map_err(|e| e.msg)?;
+                res.exports.wrote.extend(pe.wrote);
+                res.exports.refused.extend(pe.refused);
+            }
             println!("{}", session.format_eval_summary(&res, critique));
             if strict && res.status != EvalStatus::Ok {
                 Ok(ExitCode::from(2))
@@ -466,12 +669,13 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let rules_preset: Option<String> = pargs
                 .opt_value_from_str("--rules")
                 .map_err(|e| e.to_string())?;
+            let pcfg = parse_plugin_flags(&mut pargs)?;
             let script_path: Option<String> =
                 pargs.opt_free_from_str().map_err(|e| e.to_string())?;
             reject_remaining_args(pargs)?;
 
             let input = read_input_source(script_path)?;
-            let mut session = Session::new(None);
+            let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
             eval_input(
                 &mut session,
                 &input,
@@ -720,6 +924,73 @@ net("GND", [J1.GND, C1.2, R1.2])
             ksch_svg.to_str().unwrap()
         ]))
         .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v2_cli_plugin_subcommands_import_base_dir_and_in6_view() {
+        let dir = std::env::temp_dir().join(format!("tracera_cli_v2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. spec --topic plugins
+        assert_eq!(
+            run_with_args(os_args(&["spec", "--topic", "plugins"])).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        // 2. plugin init + list + info (zero subprocess execution)
+        let pdir = dir.join("my_plug");
+        assert_eq!(
+            run_with_args(os_args(&["plugin", "init", "demo", "--dir", pdir.to_str().unwrap()]))
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(pdir.join("tracera-plugin.json").is_file());
+        assert!(pdir.join("index.mjs").is_file());
+        assert_eq!(
+            run_with_args(os_args(&["plugin", "list", "--plugin-dir", dir.to_str().unwrap()]))
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_with_args(os_args(&[
+                "plugin",
+                "info",
+                "demo",
+                "--plugin-dir",
+                dir.to_str().unwrap()
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(run_with_args(os_args(&["plugin", "init", "../bad"])).is_err());
+
+        // 3. CLI default base_dir for Tier-1 import("helper.trc") + --view in6 + bad --export rejection
+        fs::write(dir.join("helper.trc"), "def r_val() = \"10k\"\n").unwrap();
+        let main_trc = dir.join("board.trc");
+        fs::write(
+            &main_trc,
+            "import(\"helper.trc\")\nboard(20, 15, rules=\"jlcpcb_8l\", layers=8)\nR1 = res(\"0603\", r_val()) | at(6, 7.5)\nR2 = res(\"0603\", r_val()) | at(14, 7.5)\nnet(\"S\", [R1.1, R2.1])\nnet(\"GND\", [R1.2, R2.2])\npour(\"GND\", layer=\"in1\")\nautoroute()\n",
+        )
+        .unwrap();
+        let in6_png = dir.join("in6.png");
+        assert_eq!(
+            run_with_args(os_args(&[
+                "eval",
+                "--strict",
+                "--view",
+                "in6",
+                "--render",
+                in6_png.to_str().unwrap(),
+                main_trc.to_str().unwrap()
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(&fs::read(&in6_png).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(run_with_args(os_args(&["eval", "--export", "nocolon", main_trc.to_str().unwrap()])).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

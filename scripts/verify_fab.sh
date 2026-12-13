@@ -67,9 +67,28 @@ if command -v gerbv >/dev/null 2>&1; then
   HAS_GERBV=1
 fi
 
+HAS_NGSPICE=0
+if command -v ngspice >/dev/null 2>&1; then
+  HAS_NGSPICE=1
+fi
+
+REQUIRE_EXTERNAL_TOOLS="${REQUIRE_EXTERNAL_TOOLS:-0}"
+
 echo "[verify_fab] Binary:    $TRACERA_BIN"
 echo "[verify_fab] kicad-cli: $([[ $HAS_KICAD_CLI -eq 1 ]] && echo "enabled ($(kicad-cli --version 2>/dev/null || echo detected))" || echo "not installed (skipped)")"
 echo "[verify_fab] gerbv:     $([[ $HAS_GERBV -eq 1 ]] && echo "enabled" || echo "not installed (skipped)")"
+echo "[verify_fab] ngspice:   $([[ $HAS_NGSPICE -eq 1 ]] && echo "enabled" || echo "not installed (skipped)")"
+
+if [[ "$REQUIRE_EXTERNAL_TOOLS" == "1" ]]; then
+  if [[ $HAS_GERBV -ne 1 ]]; then
+    echo "ERROR: REQUIRE_EXTERNAL_TOOLS=1 but 'gerbv' is not installed" >&2
+    exit 1
+  fi
+  if [[ $HAS_NGSPICE -ne 1 ]]; then
+    echo "ERROR: REQUIRE_EXTERNAL_TOOLS=1 but 'ngspice' is not installed" >&2
+    exit 1
+  fi
+fi
 
 # Collect .trc boards (explicit positional args or all examples/ and exercises/ sorted deterministically).
 BOARDS=()
@@ -107,7 +126,7 @@ for trc in "${BOARDS[@]}"; do
   run2="$WORK_DIR/${slug}_run2"
   mkdir -p "$run1" "$run2"
 
-  # Run 1: strict eval + full fab/KiCad/schematic/SPICE/assembly exports
+  # Run 1: strict eval + full fab/KiCad/schematic/SPICE/assembly/3D exports
   set +e
   out1="$("$TRACERA_BIN" eval --strict \
     --out "$run1/${name}.zip" \
@@ -117,6 +136,8 @@ for trc in "${BOARDS[@]}"; do
     --schematic "$run1/${name}.sch.svg" \
     --bom "$run1/bom.csv" \
     --cpl "$run1/cpl.csv" \
+    --gltf "$run1/${name}.gltf" \
+    --step "$run1/${name}.step" \
     "$trc" 2>&1)"
   rc1=$?
   set -e
@@ -137,6 +158,8 @@ for trc in "${BOARDS[@]}"; do
     --schematic "$run2/${name}.sch.svg" \
     --bom "$run2/bom.csv" \
     --cpl "$run2/cpl.csv" \
+    --gltf "$run2/${name}.gltf" \
+    --step "$run2/${name}.step" \
     "$trc" 2>&1)"
   rc2=$?
   set -e
@@ -147,12 +170,15 @@ for trc in "${BOARDS[@]}"; do
     exit 1
   fi
 
-  # Embedded Python auditor: determinism, Gerber X2, Excellon, KiCad 8.0 (.kicad_pcb + .kicad_pro + .kicad_sch), SPICE, schematic SVG
+  # Embedded Python auditor: 10-artifact determinism, 2L-8L Gerber X2, Excellon, KiCad 8.0, SPICE, schematic SVG, glTF 2.0, STEP AP214
   python3 - "$name" "$rel" "$run1" "$run2" <<'PY'
+import base64
 import hashlib
 import json
+import math
 import os
 import re
+import struct
 import sys
 import zipfile
 
@@ -193,7 +219,7 @@ def check_balanced_sexpr(txt: str, label: str) -> None:
     if depth != 0:
         errors.append(f"{label} unbalanced parentheses (final depth={depth})")
 
-# 1. Byte-for-byte determinism across all 8 exported artifacts
+# 1. Byte-for-byte determinism across all 10 exported artifacts
 det_files = [
     f"{name}.zip",
     f"{name}.kicad_pcb",
@@ -203,6 +229,8 @@ det_files = [
     f"{name}.sch.svg",
     "bom.csv",
     "cpl.csv",
+    f"{name}.gltf",
+    f"{name}.step",
 ]
 zip_hash = ""
 for fname in det_files:
@@ -221,7 +249,7 @@ for fname in det_files:
     if fname == f"{name}.zip":
         zip_hash = h1[:12]
 
-# 2. Gerber X2 + Excellon audit inside .zip
+# 2. Gerber X2 (2L/4L/6L/8L) + Excellon (through + per-span blind/buried) audit inside .zip
 zip_path = os.path.join(run1, f"{name}.zip")
 if os.path.isfile(zip_path):
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -230,14 +258,13 @@ if os.path.isfile(zip_path):
         for ext in expected_gerber_exts:
             if not any(n.endswith(ext) for n in names):
                 errors.append(f"zip missing required Gerber layer {ext}")
-        if not any(n.endswith("-PTH.drl") for n in names):
-            errors.append("zip missing required -PTH.drl")
+        if not any(n.endswith(".drl") for n in names):
+            errors.append("zip missing required Excellon .drl file")
 
-        is_4l_zip = any(n.endswith(".G1L") for n in names) or any(n.endswith(".G2L") for n in names)
-        if is_4l_zip:
-            for ext in (".G1L", ".G2L"):
-                if not any(n.endswith(ext) for n in names):
-                    errors.append(f"4L zip missing inner copper layer {ext}")
+        inner_nums = [k for k in range(1, 7) if any(n.endswith(f".G{k}L") for n in names)]
+        if inner_nums not in ([], [1, 2], [1, 2, 3, 4], [1, 2, 3, 4, 5, 6]):
+            errors.append(f"invalid inner copper layer set in zip: {inner_nums}")
+        n_layers = len(inner_nums) + 2
 
         gerber_files = [n for n in names if not n.endswith(".drl")]
         drl_files = [n for n in names if n.endswith(".drl")]
@@ -253,13 +280,14 @@ if os.path.isfile(zip_path):
             if "M02*" not in lines:
                 errors.append(f"{gname}: missing mandatory M02*")
 
-            # 4L vs 2L Gerber X2 FileFunction checks (prevent L2,Bot colliding with In1 L2,Inr!)
-            if gname.endswith(".G1L") and "%TF.FileFunction,Copper,L2,Inr*%" not in txt:
-                errors.append(f"{gname}: missing %TF.FileFunction,Copper,L2,Inr*%")
-            if gname.endswith(".G2L") and "%TF.FileFunction,Copper,L3,Inr*%" not in txt:
-                errors.append(f"{gname}: missing %TF.FileFunction,Copper,L3,Inr*%")
+            # Generalized N in {2, 4, 6, 8} Gerber X2 FileFunction checks
+            for k in range(1, 7):
+                if gname.endswith(f".G{k}L"):
+                    exp_inr = f"%TF.FileFunction,Copper,L{k + 1},Inr*%"
+                    if exp_inr not in txt:
+                        errors.append(f"{gname}: missing {exp_inr}")
             if gname.endswith(".GBL"):
-                exp_bot = "%TF.FileFunction,Copper,L4,Bot*%" if is_4l_zip else "%TF.FileFunction,Copper,L2,Bot*%"
+                exp_bot = f"%TF.FileFunction,Copper,L{n_layers},Bot*%"
                 if exp_bot not in txt:
                     errors.append(f"{gname}: missing {exp_bot}")
 
@@ -287,16 +315,12 @@ if os.path.isfile(zip_path):
                     errors.append(f"{gname}: forbidden legacy unary minus '-$' in %AM macro")
                 if re.search(r"\$\d+", am_body):
                     errors.append(f"{gname}: forbidden legacy '$' macro variable in %AM macro")
-                # Check primitive statements (split by '*')
                 stmts = [s.strip() for s in am_body.split("*") if s.strip()]
-                # stmts[0] is macro name; remaining are primitives
                 for stmt in stmts[1:]:
                     if stmt.startswith("0 "):
-                        continue  # comment primitive
+                        continue
                     parts = [p.strip() for p in stmt.split(",")]
                     if parts and parts[0] == "1":
-                        # Circle primitive 1: 4 params = 5 comma-separated tokens (1,exp,dia,cx,cy)
-                        # 5 params = 6 tokens (rotated Circle Prim 1 — broken in gerbv < 2.12!)
                         if len(parts) != 5:
                             errors.append(
                                 f"{gname}: Circle Prim 1 has {len(parts)-1} params (expected 4, never 5-param rotated): {stmt}"
@@ -321,7 +345,7 @@ if os.path.isfile(zip_path):
                         nxt = lines[idx + 1] if idx + 1 < len(lines) else "<EOF>"
                         errors.append(f"{dname}: G85 at line {idx+1} not followed by G05 (got {nxt!r})")
 
-            # If -NPTH.drl is present, it must NOT be empty (must define a tool & at least one hit)
+            # If -NPTH.drl is present, it must NOT be empty
             if dname.endswith("-NPTH.drl"):
                 has_tool = any(re.match(r"^T\d+C", ln) for ln in lines)
                 has_hit = any(re.match(r"^X[-0-9.]+Y[-0-9.]+", ln) for ln in lines)
@@ -339,9 +363,7 @@ if os.path.isfile(pcb_path):
     pcb = open(pcb_path, "r", encoding="utf-8").read()
     if "(version 20240108)" not in pcb:
         errors.append(".kicad_pcb missing KiCad 8.0 (version 20240108)")
-
     check_balanced_sexpr(pcb, ".kicad_pcb")
-
     if "(island_removal_mode 1)" in pcb:
         errors.append(".kicad_pcb contains forbidden (island_removal_mode 1)")
     if "(zone" in pcb and "(island_removal_mode 0)" not in pcb:
@@ -383,13 +405,179 @@ if os.path.isfile(svg_path):
     if not svg.lstrip().startswith("<svg ") or "</svg>" not in svg:
         errors.append(".sch.svg is not a valid SVG document")
 
+# 4. glTF 2.0 binary bounds validator
+gltf_path = os.path.join(run1, f"{name}.gltf")
+if os.path.isfile(gltf_path):
+    try:
+        gl = json.loads(open(gltf_path, "r", encoding="utf-8").read())
+        if gl.get("asset", {}).get("version") != "2.0":
+            errors.append(f".gltf asset.version != '2.0'")
+        raw_bufs = []
+        for bi, buf in enumerate(gl.get("buffers", [])):
+            uri = buf.get("uri", "")
+            prefix = "data:application/octet-stream;base64,"
+            if not uri.startswith(prefix):
+                errors.append(f".gltf buffer[{bi}] missing embedded base64 URI")
+                raw_bufs.append(b"")
+                continue
+            raw = base64.b64decode(uri[len(prefix):], validate=True)
+            if len(raw) != buf.get("byteLength"):
+                errors.append(f".gltf buffer[{bi}] byteLength mismatch ({len(raw)} != {buf.get('byteLength')})")
+            raw_bufs.append(raw)
+
+        bvs = gl.get("bufferViews", [])
+        for bvi, bv in enumerate(bvs):
+            bi = bv.get("buffer", -1)
+            bo = bv.get("byteOffset", 0)
+            bl = bv.get("byteLength", 0)
+            if bi < 0 or bi >= len(raw_bufs) or bo < 0 or bl <= 0 or bo + bl > len(raw_bufs[bi]):
+                errors.append(f".gltf bufferView[{bvi}] out of bounds")
+
+        comp_sizes = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
+        type_counts = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+        accs = gl.get("accessors", [])
+        for ai, acc in enumerate(accs):
+            bvi = acc.get("bufferView", -1)
+            if bvi < 0 or bvi >= len(bvs):
+                errors.append(f".gltf accessor[{ai}] invalid bufferView {bvi}")
+                continue
+            bv = bvs[bvi]
+            cs = comp_sizes.get(acc.get("componentType"), 0)
+            tc = type_counts.get(acc.get("type"), 0)
+            cnt = acc.get("count", 0)
+            ao = acc.get("byteOffset", 0)
+            elem_bytes = cs * tc
+            stride = bv.get("byteStride", elem_bytes)
+            if cs == 0 or tc == 0 or cnt <= 0 or ao < 0:
+                errors.append(f".gltf accessor[{ai}] invalid metadata")
+            else:
+                end = ao + (cnt - 1) * stride + elem_bytes
+                if end > bv.get("byteLength", 0):
+                    errors.append(f".gltf accessor[{ai}] overflows bufferView[{bvi}] ({end} > {bv.get('byteLength')})")
+
+        meshes = gl.get("meshes", [])
+        if not meshes:
+            errors.append(".gltf contains no meshes")
+        for mi, mesh in enumerate(meshes):
+            for pi, prim in enumerate(mesh.get("primitives", [])):
+                pos_ai = prim.get("attributes", {}).get("POSITION")
+                if pos_ai is None or pos_ai >= len(accs):
+                    errors.append(f".gltf mesh[{mi}].prim[{pi}] missing POSITION accessor")
+                    continue
+                pos_acc = accs[pos_ai]
+                v_count = pos_acc["count"]
+                pos_bv = bvs[pos_acc["bufferView"]]
+                pos_raw = raw_bufs[pos_bv["buffer"]]
+                pos_base = pos_bv.get("byteOffset", 0) + pos_acc.get("byteOffset", 0)
+                pos_stride = pos_bv.get("byteStride", 12)
+                for vi in range(v_count):
+                    x, y, z = struct.unpack_from("<3f", pos_raw, pos_base + vi * pos_stride)
+                    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                        errors.append(f".gltf mesh[{mi}].prim[{pi}] non-finite vertex {vi}")
+                        break
+                idx_ai = prim.get("indices")
+                if idx_ai is not None:
+                    idx_acc = accs[idx_ai]
+                    idx_bv = bvs[idx_acc["bufferView"]]
+                    idx_raw = raw_bufs[idx_bv["buffer"]]
+                    idx_base = idx_bv.get("byteOffset", 0) + idx_acc.get("byteOffset", 0)
+                    ct = idx_acc["componentType"]
+                    fmt = "<H" if ct == 5123 else "<I"
+                    sz = 2 if ct == 5123 else 4
+                    for ii in range(idx_acc["count"]):
+                        (idx_val,) = struct.unpack_from(fmt, idx_raw, idx_base + ii * sz)
+                        if idx_val >= v_count:
+                            errors.append(f".gltf mesh[{mi}].prim[{pi}] index {idx_val} >= vertex count {v_count}")
+                            break
+    except Exception as exc:
+        errors.append(f".gltf validation error: {exc}")
+
+# 5. STEP AP214 closed-shell 2-manifold / Euler-Poincaré validator
+step_path = os.path.join(run1, f"{name}.step")
+if os.path.isfile(step_path):
+    try:
+        stxt = open(step_path, "r", encoding="utf-8").read()
+        if "ISO-10303-21;" not in stxt or "HEADER;" not in stxt or "DATA;" not in stxt or "END-ISO-10303-21;" not in stxt:
+            errors.append(".step missing mandatory ISO-10303-21 section markers")
+        entities = {}
+        for m in re.finditer(r"#(\d+)\s*=\s*([A-Z0-9_]+)\s*\((.*)\)\s*;", stxt):
+            entities[int(m.group(1))] = (m.group(2), m.group(3))
+
+        shells = [eid for eid, (etype, _) in entities.items() if etype == "CLOSED_SHELL"]
+        if not shells:
+            errors.append(".step contains zero CLOSED_SHELL entities")
+        for sid in shells:
+            _, sargs = entities[sid]
+            face_ids = [int(x) for x in re.findall(r"#(\d+)", sargs)]
+            edge_orient = {}
+            verts = set()
+            inner_rings = 0
+            for fid in face_ids:
+                if fid not in entities or entities[fid][0] != "ADVANCED_FACE":
+                    errors.append(f".step shell #{sid} references invalid face #{fid}")
+                    continue
+                _, fargs = entities[fid]
+                m_bounds = re.search(r"\(([^)]*)\)", fargs)
+                bound_ids = [int(x) for x in re.findall(r"#(\d+)", m_bounds.group(1))] if m_bounds else []
+                for bid in bound_ids:
+                    if bid not in entities:
+                        errors.append(f".step face #{fid} missing bound #{bid}")
+                        continue
+                    btype, bargs = entities[bid]
+                    if btype == "FACE_BOUND":
+                        inner_rings += 1
+                    elif btype != "FACE_OUTER_BOUND":
+                        errors.append(f".step face #{fid} unexpected bound type {btype}")
+                        continue
+                    loop_refs = [int(x) for x in re.findall(r"#(\d+)", bargs)]
+                    if not loop_refs or loop_refs[0] not in entities:
+                        errors.append(f".step bound #{bid} missing EDGE_LOOP")
+                        continue
+                    ltype, largs = entities[loop_refs[0]]
+                    if ltype != "EDGE_LOOP":
+                        errors.append(f".step bound #{bid} expected EDGE_LOOP, got {ltype}")
+                        continue
+                    oe_ids = [int(x) for x in re.findall(r"#(\d+)", largs)]
+                    for oeid in oe_ids:
+                        if oeid not in entities or entities[oeid][0] != "ORIENTED_EDGE":
+                            errors.append(f".step loop #{loop_refs[0]} invalid ORIENTED_EDGE #{oeid}")
+                            continue
+                        _, oeargs = entities[oeid]
+                        ec_refs = [int(x) for x in re.findall(r"#(\d+)", oeargs)]
+                        sense = ".T." if ".T." in oeargs else (".F." if ".F." in oeargs else "?")
+                        if not ec_refs or ec_refs[0] not in entities or entities[ec_refs[0]][0] != "EDGE_CURVE":
+                            errors.append(f".step ORIENTED_EDGE #{oeid} missing EDGE_CURVE")
+                            continue
+                        ecid = ec_refs[0]
+                        edge_orient.setdefault(ecid, []).append(sense)
+                        _, ecargs = entities[ecid]
+                        vrefs = [int(x) for x in re.findall(r"#(\d+)", ecargs)][:2]
+                        for vid in vrefs:
+                            if vid not in entities or entities[vid][0] != "VERTEX_POINT":
+                                errors.append(f".step EDGE_CURVE #{ecid} invalid VERTEX_POINT #{vid}")
+                                continue
+                            verts.add(vid)
+                            pt_refs = [int(x) for x in re.findall(r"#(\d+)", entities[vid][1])]
+                            if not pt_refs or pt_refs[0] not in entities or entities[pt_refs[0]][0] != "CARTESIAN_POINT":
+                                errors.append(f".step VERTEX_POINT #{vid} invalid CARTESIAN_POINT")
+
+            bad_edges = [ec for ec, senses in edge_orient.items() if sorted(senses) != [".F.", ".T."]]
+            if bad_edges:
+                errors.append(f".step shell #{sid} non-manifold edges ({len(bad_edges)} edges not shared by exact .T.+.F. pair)")
+            v_cnt, e_cnt, f_cnt = len(verts), len(edge_orient), len(face_ids)
+            chi = v_cnt - e_cnt + f_cnt - inner_rings
+            if v_cnt < 4 or e_cnt < 6 or f_cnt < 4 or (chi % 2) != 0 or chi > 2:
+                errors.append(f".step shell #{sid} Euler-Poincare failed: V={v_cnt} E={e_cnt} F={f_cnt} R={inner_rings} chi={chi}")
+    except Exception as exc:
+        errors.append(f".step validation error: {exc}")
+
 if errors:
     print(f"FAIL [{rel}]:", file=sys.stderr)
     for e in errors:
         print(f"  - {e}", file=sys.stderr)
     sys.exit(1)
 
-print(f"  PASS [{rel}] sha256(zip)={zip_hash} | det=OK gerberX2=OK excellon=OK kicad8=OK sch=OK spice=OK")
+print(f"  PASS [{rel}] sha256(zip)={zip_hash} | det10=OK gerberX2({n_layers}L)=OK excellon=OK kicad8=OK sch=OK spice=OK gltf=OK step=OK")
 PY
 
   # Optional: export verified KiCad files for downstream CI jobs (e.g. kicad/kicad:8.0 container)
@@ -416,7 +604,7 @@ PY
     elif command -v python3 >/dev/null 2>&1; then
       python3 -c 'import sys, pcbnew; b = pcbnew.LoadBoard(sys.argv[1]); pcbnew.ZONE_FILLER(b).Fill(b.Zones()); b.Save(sys.argv[1])' "$run1/${name}.kicad_pcb" 2>/dev/null || true
     fi
-    if ! kicad-cli pcb drc "${refill_args[@]}" --severity-error --exit-code-violations --output "$drc_rpt" "$run1/${name}.kicad_pcb"; then
+    if ! kicad-cli pcb drc "${refill_args[@]}" --schematic-parity --severity-error --exit-code-violations --output "$drc_rpt" "$run1/${name}.kicad_pcb"; then
       echo "FAIL [$rel]: kicad-cli pcb drc reported errors:" >&2
       [[ -f "$drc_rpt" ]] && cat "$drc_rpt" >&2
       exit 1
@@ -424,13 +612,24 @@ PY
     echo "    kicad-cli DRC: PASS"
   fi
 
-  # Optional external tool 2: gerbv parse & SVG export check
+  # Optional external tool 2: gerbv parse & SVG export check (strictly Gerber/Excellon globs only)
   if [[ $HAS_GERBV -eq 1 ]]; then
     gdir="$WORK_DIR/gerbv_${slug}"
     mkdir -p "$gdir"
     python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$run1/${name}.zip" "$gdir"
     gsvg="$WORK_DIR/${slug}.gerbv.svg"
-    if ! gerbv --export=svg --output="$gsvg" "$gdir"/* >/dev/null 2>"$WORK_DIR/${slug}.gerbv.err"; then
+    shopt -s nullglob
+    gfiles=(
+      "$gdir"/*.GTL "$gdir"/*.GBL "$gdir"/*.G[1-6]L
+      "$gdir"/*.GTS "$gdir"/*.GBS "$gdir"/*.GTP "$gdir"/*.GBP
+      "$gdir"/*.GTO "$gdir"/*.GBO "$gdir"/*.GKO "$gdir"/*.drl
+    )
+    shopt -u nullglob
+    if [[ ${#gfiles[@]} -eq 0 ]]; then
+      echo "FAIL [$rel]: no Gerber/Excellon files extracted for gerbv" >&2
+      exit 1
+    fi
+    if ! gerbv --export=svg --output="$gsvg" "${gfiles[@]}" >/dev/null 2>"$WORK_DIR/${slug}.gerbv.err"; then
       echo "FAIL [$rel]: gerbv parse check failed:" >&2
       cat "$WORK_DIR/${slug}.gerbv.err" >&2
       exit 1
@@ -440,6 +639,40 @@ PY
       exit 1
     fi
     echo "    gerbv parse:   PASS"
+  fi
+
+  # Optional external tool 3: ngspice batch .op check (inject .options rshunt=1e12 + .op before .end)
+  if [[ $HAS_NGSPICE -eq 1 ]]; then
+    ng_cir="$WORK_DIR/${slug}.ng.cir"
+    ng_log="$WORK_DIR/${slug}.ng.log"
+    python3 - "$run1/${name}.cir" "$ng_cir" <<'PY'
+import sys
+lines = open(sys.argv[1], "r", encoding="utf-8").read().splitlines()
+out = []
+inserted = False
+for i, ln in enumerate(lines):
+    if not inserted and ln.strip().lower() == ".end":
+        out.append(".options rshunt=1e12")
+        out.append(".op")
+        inserted = True
+    out.append(ln)
+if not inserted:
+    out.append(".options rshunt=1e12")
+    out.append(".op")
+    out.append(".end")
+open(sys.argv[2], "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY
+    if ! ngspice -b "$ng_cir" >"$ng_log" 2>&1; then
+      echo "FAIL [$rel]: ngspice -b exited non-zero:" >&2
+      cat "$ng_log" >&2
+      exit 1
+    fi
+    if grep -Eiq "Error:|Fatal|singular matrix|no simulations run" "$ng_log"; then
+      echo "FAIL [$rel]: ngspice -b reported simulation error:" >&2
+      cat "$ng_log" >&2
+      exit 1
+    fi
+    echo "    ngspice .op:   PASS"
   fi
 done
 

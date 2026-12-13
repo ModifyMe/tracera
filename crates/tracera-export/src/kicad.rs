@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use tracera_core::{
-    det_uuid, expand_panel, fmt_nm_mm, norm_mdeg, rotate_pt, BoardState, CoreError, HoleType,
-    KeepoutLayers, KeepoutShape, Layer, MountType, PadShape, Pt, RectNm, SilkLabel, SilkPrimitive,
-    StackupKind, TeardropConfig, NM_PER_MM,
+    det_uuid, expand_panel, fmt_nm_mm, is_board_only_for_kicad, kicad_ref_map, norm_mdeg,
+    rotate_pt, BoardState, CoreError, HoleType, KeepoutShape, Layer, MountType, PadShape, Pt,
+    RectNm, SilkLabel, SilkPrimitive, StackupKind, TeardropConfig, ViaKind, NM_PER_MM,
 };
 
 const SHEET_OFFSET_NM: i64 = 100 * NM_PER_MM; // 100.0 mm
@@ -211,12 +211,14 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     );
     let _ = writeln!(out, "  (paper \"A4\")");
     let _ = writeln!(out, "  (layers");
-    let _ = writeln!(out, "    (0 \"F.Cu\" signal)");
-    if outline.layer_count >= 4 {
-        let _ = writeln!(out, "    (1 \"In1.Cu\" signal)");
-        let _ = writeln!(out, "    (2 \"In2.Cu\" signal)");
+    for &layer in Layer::all_for_count(outline.layer_count) {
+        let _ = writeln!(
+            out,
+            "    ({} \"{}\" signal)",
+            layer.kicad_id(),
+            layer.kicad_name()
+        );
     }
-    let _ = writeln!(out, "    (31 \"B.Cu\" signal)");
     let _ = writeln!(out, "    (34 \"B.Paste\" user)");
     let _ = writeln!(out, "    (35 \"F.Paste\" user)");
     let _ = writeln!(out, "    (36 \"B.SilkS\" user)");
@@ -231,46 +233,78 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     let _ = writeln!(out, "    (47 \"F.CrtYd\" user)");
     let _ = writeln!(out, "  )");
     if outline.layer_count >= 4 {
-        let stackup = match outline.stackup {
-            StackupKind::Standard2L => StackupKind::Jlc04161h7628,
-            other => other,
+        let stackup = if outline.stackup.layer_count() == outline.layer_count {
+            outline.stackup
+        } else {
+            match outline.layer_count {
+                8.. => StackupKind::Jlc08161h3313,
+                6..=7 => StackupKind::Jlc06161h3313,
+                _ => StackupKind::Jlc04161h7628,
+            }
         };
+        let layers = Layer::all_for_count(outline.layer_count);
+        let diels = stackup.dielectrics();
         let outer_cu_nm: i64 = if outline.copper_oz >= 2 { 70_000 } else { 35_000 };
         let outer_cu = if outline.copper_oz >= 2 { "0.07" } else { "0.035" };
-        let prepreg_nm = stackup.prepreg_nm();
-        let prepreg_mm = fmt_nm_mm(prepreg_nm, 4);
-        let prepreg_er = stackup.prepreg_er();
-        let core_nm = if outline.thickness_nm == 1_600_000 {
-            stackup.core_nm()
-        } else {
-            (outline.thickness_nm - 2 * outer_cu_nm - 2 * prepreg_nm - 2 * 15_200 - 20_000)
-                .max(100_000)
-        };
-        let core_mm = fmt_nm_mm(core_nm, 3);
+        let inner_cu_nm: i64 = 15_200;
+        let mut prepreg_sum: i64 = 0;
+        let mut nom_core_sum: i64 = 0;
+        let mut core_count: i64 = 0;
+        for dl in diels {
+            if dl.is_core {
+                nom_core_sum += dl.thickness_nm;
+                core_count += 1;
+            } else {
+                prepreg_sum += dl.thickness_nm;
+            }
+        }
+        let non_core_nm = 2 * outer_cu_nm
+            + ((layers.len() as i64 - 2).max(0)) * inner_cu_nm
+            + 20_000
+            + prepreg_sum;
+        let avail_core_nm = (outline.thickness_nm - non_core_nm).max(100_000 * core_count.max(1));
+
         let _ = writeln!(out, "  (setup");
         let _ = writeln!(out, "    (stackup");
         let _ = writeln!(out, "      (layer \"F.SilkS\" (type \"Top Silk Screen\"))");
         let _ = writeln!(out, "      (layer \"F.Paste\" (type \"Top Solder Paste\"))");
         let _ = writeln!(out, "      (layer \"F.Mask\" (type \"Top Solder Mask\") (thickness 0.01))");
-        let _ = writeln!(out, "      (layer \"F.Cu\" (type \"copper\") (thickness {}))", outer_cu);
-        let _ = writeln!(
-            out,
-            "      (layer \"dielectric 1\" (type \"prepreg\") (thickness {}) (material \"FR4\") (epsilon_r {}) (loss_tangent 0.02))",
-            prepreg_mm, prepreg_er
-        );
-        let _ = writeln!(out, "      (layer \"In1.Cu\" (type \"copper\") (thickness 0.0152))");
-        let _ = writeln!(
-            out,
-            "      (layer \"dielectric 2\" (type \"core\") (thickness {}) (material \"FR4\") (epsilon_r 4.6) (loss_tangent 0.02))",
-            core_mm
-        );
-        let _ = writeln!(out, "      (layer \"In2.Cu\" (type \"copper\") (thickness 0.0152))");
-        let _ = writeln!(
-            out,
-            "      (layer \"dielectric 3\" (type \"prepreg\") (thickness {}) (material \"FR4\") (epsilon_r {}) (loss_tangent 0.02))",
-            prepreg_mm, prepreg_er
-        );
-        let _ = writeln!(out, "      (layer \"B.Cu\" (type \"copper\") (thickness {}))", outer_cu);
+        for (i, &layer) in layers.iter().enumerate() {
+            let cu_t = if layer.is_outer() { outer_cu } else { "0.0152" };
+            let _ = writeln!(
+                out,
+                "      (layer \"{}\" (type \"copper\") (thickness {}))",
+                layer.kicad_name(),
+                cu_t
+            );
+            if let Some(dl) = diels.get(i) {
+                let er = (dl.er_x100 as f64) / 100.0;
+                if dl.is_core {
+                    let core_nm = if outline.thickness_nm == 1_600_000 {
+                        dl.thickness_nm
+                    } else {
+                        (((dl.thickness_nm as i128) * (avail_core_nm as i128))
+                            / (nom_core_sum.max(1) as i128)) as i64
+                    }
+                    .max(100_000);
+                    let _ = writeln!(
+                        out,
+                        "      (layer \"dielectric {}\" (type \"core\") (thickness {}) (material \"FR4\") (epsilon_r {}) (loss_tangent 0.02))",
+                        i + 1,
+                        fmt_nm_mm(core_nm, 3),
+                        er
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "      (layer \"dielectric {}\" (type \"prepreg\") (thickness {}) (material \"FR4\") (epsilon_r {}) (loss_tangent 0.02))",
+                        i + 1,
+                        fmt_nm_mm(dl.thickness_nm, 4),
+                        er
+                    );
+                }
+            }
+        }
         let _ = writeln!(out, "      (layer \"B.Mask\" (type \"Bottom Solder Mask\") (thickness 0.01))");
         let _ = writeln!(out, "      (layer \"B.Paste\" (type \"Bottom Solder Paste\"))");
         let _ = writeln!(out, "      (layer \"B.SilkS\" (type \"Bottom Silk Screen\"))");
@@ -324,6 +358,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     }
 
     // Footprints (Y-flipped local coords, board-absolute pad rotations, pre-mirrored B.Cu)
+    let kmap = kicad_ref_map(state);
     for comp in state.components.values() {
         let (fx, fy) = to_k(comp.pos);
         let frot = norm_mdeg(comp.rot_mdeg);
@@ -332,6 +367,11 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         let crtyd_s = if comp.is_bottom() { "B.CrtYd" } else { "F.CrtYd" };
         let paste_s = if comp.is_bottom() { "B.Paste" } else { "F.Paste" };
         let fp_uuid = det_uuid(&format!("fp:{}", comp.refdes));
+        let kref = kmap
+            .get(&comp.refdes)
+            .map(String::as_str)
+            .unwrap_or(comp.refdes.as_str());
+        let board_only = is_board_only_for_kicad(state, comp);
         let _ = writeln!(
             out,
             "  (footprint \"tracera:{}\" (layer \"{}\") (uuid \"{}\") (at {} {} {})",
@@ -342,7 +382,9 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             fy,
             fmt_deg_kicad(frot)
         );
-        let _ = writeln!(out, "    (path \"/{}\")", fp_uuid);
+        if !board_only {
+            let _ = writeln!(out, "    (path \"/{}\")", fp_uuid);
+        }
         let mirror_j = if comp.is_bottom() { " (justify mirror)" } else { "" };
         if let Some(lbl) = auto_ref_map.get(comp.refdes.as_str()) {
             let delta_world = lbl.pos.sub(comp.pos);
@@ -352,7 +394,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             let _ = writeln!(
                 out,
                 "    (property \"Reference\" \"{}\" (at {} {} {}) (layer \"{}\") (uuid \"{}\") (effects (font (size {} {}) (thickness {})){}))",
-                kicad_escape(&comp.refdes),
+                kicad_escape(kref),
                 fmt_nm_mm(rx, 4),
                 fmt_nm_mm(ry, 4),
                 fmt_deg_kicad(lbl.rot_mdeg),
@@ -372,7 +414,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             let _ = writeln!(
                 out,
                 "    (property \"Reference\" \"{}\" (at 0 -1.5 {}) (layer \"{}\"){} (uuid \"{}\") (effects (font (size 1 1) (thickness 0.15)){}))",
-                kicad_escape(&comp.refdes),
+                kicad_escape(kref),
                 fmt_deg_kicad(frot),
                 silk_s,
                 hide_s,
@@ -380,23 +422,45 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 mirror_j
             );
         }
+        let val_s = if comp.value.is_empty() {
+            comp.footprint_name.as_str()
+        } else {
+            comp.value.as_str()
+        };
         let _ = writeln!(
             out,
             "    (property \"Value\" \"{}\" (at 0 1.5 {}) (layer \"{}\") (hide yes) (uuid \"{}\") (effects (font (size 1 1) (thickness 0.15)){}))",
-            kicad_escape(&comp.value),
+            kicad_escape(val_s),
             fmt_deg_kicad(frot),
             silk_s,
             det_uuid(&format!("fp:{}:val", comp.refdes)),
             mirror_j
         );
-        if comp.dnp {
-            let mount_attr = match comp.mount_type {
-                MountType::Smd => "smd dnp",
-                MountType::Tht => "through_hole dnp",
-                MountType::Mech => "board_only dnp",
-            };
-            let _ = writeln!(out, "    (attr {})", mount_attr);
+        if kref != comp.refdes {
+            let _ = writeln!(
+                out,
+                "    (property \"Tracera_Ref\" \"{}\" (at 0 0 {}) (layer \"{}\") (hide yes) (uuid \"{}\") (effects (font (size 1 1) (thickness 0.15)){}))",
+                kicad_escape(&comp.refdes),
+                fmt_deg_kicad(frot),
+                silk_s,
+                det_uuid(&format!("fp:{}:tref", comp.refdes)),
+                mirror_j
+            );
         }
+        let attr_s = if board_only {
+            if comp.dnp { "board_only dnp" } else { "board_only" }
+        } else {
+            let is_tht = comp.mount_type == MountType::Tht
+                || (comp.mount_type == MountType::Mech
+                    && comp.pads.iter().any(|p| p.hole_type == HoleType::Pth));
+            match (is_tht, comp.dnp) {
+                (true, true) => "through_hole dnp",
+                (true, false) => "through_hole",
+                (false, true) => "smd dnp",
+                (false, false) => "smd",
+            }
+        };
+        let _ = writeln!(out, "    (attr {})", attr_s);
 
         // Footprint courtyard rectangle (F.CrtYd / B.CrtYd)
         if comp.courtyard.width() > 0 && comp.courtyard.height() > 0 {
@@ -551,10 +615,15 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 } else {
                     pad.size
                 };
+            let pad_num = if !board_only && pad.hole_type == HoleType::Npth {
+                ""
+            } else {
+                pad.id.as_str()
+            };
             let _ = writeln!(
                 out,
                 "    (pad \"{}\" {} {} (at {} {} {}) (size {} {}){} (layers {}) (uuid \"{}\"))",
-                kicad_escape(&pad.id),
+                kicad_escape(pad_num),
                 ptype,
                 shape_s,
                 fmt_nm_mm(px, 4),
@@ -609,17 +678,41 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     }
 
     // Vias (+ KiCad 8.0 native teardrops when enabled + valid 20240108 mask circles for untented vias)
+    let lc = outline.layer_count;
     let td_str = td_clause.as_deref().unwrap_or("");
     for (vi, v) in state.all_vias().into_iter().enumerate() {
         let (vx, vy) = to_k(v.pos);
         let nid = net_ids.get(&v.net).copied().unwrap_or(0);
+        let (kind_tok, l_upper, l_lower) = match v.kind {
+            ViaKind::Through => ("", Layer::Top, Layer::Bottom),
+            ViaKind::Blind | ViaKind::Buried => {
+                // KiCad 8 uses `(via blind ...)` for BOTH blind and buried vias (NEVER `buried`!).
+                let (a, b) = if v.start_layer.phys_pos(lc) <= v.end_layer.phys_pos(lc) {
+                    (v.start_layer, v.end_layer)
+                } else {
+                    (v.end_layer, v.start_layer)
+                };
+                (" blind", a, b)
+            }
+            ViaKind::Micro => {
+                let (a, b) = if v.start_layer.phys_pos(lc) <= v.end_layer.phys_pos(lc) {
+                    (v.start_layer, v.end_layer)
+                } else {
+                    (v.end_layer, v.start_layer)
+                };
+                (" micro", a, b)
+            }
+        };
         let _ = writeln!(
             out,
-            "  (via (at {} {}) (size {}) (drill {}) (layers \"F.Cu\" \"B.Cu\") (net {}){} (uuid \"{}\"))",
+            "  (via{} (at {} {}) (size {}) (drill {}) (layers \"{}\" \"{}\") (net {}){} (uuid \"{}\"))",
+            kind_tok,
             vx,
             vy,
             fmt_nm_mm(v.outer_dia_nm, 4),
             fmt_nm_mm(v.drill_nm, 4),
+            l_upper.kicad_name(),
+            l_lower.kicad_name(),
             nid,
             td_str,
             det_uuid(&format!("via:{}:{}", v.net, vi))
@@ -627,7 +720,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         let mask_r = v.outer_dia_nm / 2 + state.rules.mask_expansion_nm;
         if mask_r > 0 {
             let (ex, ey) = to_k(Pt::new(v.pos.x + mask_r, v.pos.y));
-            if !v.tented_top {
+            if !v.tented_top && v.spans_layer(Layer::Top, lc) {
                 let _ = writeln!(
                     out,
                     "  (gr_circle (center {} {}) (end {} {}) (stroke (width 0) (type default)) (fill solid) (layer \"F.Mask\") (uuid \"{}\"))",
@@ -638,7 +731,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                     det_uuid(&format!("via:{}:{}:fmask", v.net, vi))
                 );
             }
-            if !v.tented_bottom {
+            if !v.tented_bottom && v.spans_layer(Layer::Bottom, lc) {
                 let _ = writeln!(
                     out,
                     "  (gr_circle (center {} {}) (end {} {}) (stroke (width 0) (type default)) (fill solid) (layer \"B.Mask\") (uuid \"{}\"))",
@@ -691,18 +784,26 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
 
     // Keepout rule areas
     for (ki, ko) in state.keepouts.iter().enumerate() {
-        let layers_clause = match ko.layers {
-            KeepoutLayers::Top => "(layer \"F.Cu\")",
-            KeepoutLayers::In1 => "(layer \"In1.Cu\")",
-            KeepoutLayers::In2 => "(layer \"In2.Cu\")",
-            KeepoutLayers::Bottom => "(layer \"B.Cu\")",
-            KeepoutLayers::Both => {
-                if outline.layer_count >= 4 {
-                    "(layers \"F.Cu\" \"In1.Cu\" \"In2.Cu\" \"B.Cu\")"
-                } else {
-                    "(layers \"F.Cu\" \"B.Cu\")"
-                }
+        let active_ko_layers: Vec<&'static str> = Layer::all_for_count(outline.layer_count)
+            .iter()
+            .copied()
+            .filter(|&l| ko.layers.applies_to(l))
+            .map(Layer::kicad_name)
+            .collect();
+        if active_ko_layers.is_empty() {
+            continue;
+        }
+        let layers_clause: String = if active_ko_layers.len() == 1 {
+            format!("(layer \"{}\")", active_ko_layers[0])
+        } else {
+            let mut s = String::from("(layers");
+            for name in active_ko_layers {
+                s.push_str(" \"");
+                s.push_str(name);
+                s.push('"');
             }
+            s.push(')');
+            s
         };
         let is_screw_ko = ko.label.starts_with("screw_");
         let cu = if ko.block_copper { "not_allowed" } else { "allowed" };
@@ -858,14 +959,24 @@ pub fn export_kicad_pro(state: &BoardState) -> String {
         format!("[\n{}\n    ]", patterns_json)
     };
 
+    let all_vias = state.all_vias();
+    let allow_blind_buried = all_vias
+        .iter()
+        .any(|v| matches!(v.kind, ViaKind::Blind | ViaKind::Buried));
+    let allow_microvias = all_vias.iter().any(|v| matches!(v.kind, ViaKind::Micro));
+
     format!(
         r#"{{
   "board": {{
     "design_settings": {{
       "rules": {{
+        "allow_blind_buried_vias": {},
+        "allow_microvias": {},
         "min_copper_edge_clearance": {},
         "min_hole_clearance": {},
         "min_hole_to_hole": {},
+        "min_microvia_diameter": {},
+        "min_microvia_drill": {},
         "min_silk_clearance": {},
         "min_through_hole_diameter": {},
         "min_track_width": {},
@@ -891,9 +1002,13 @@ pub fn export_kicad_pro(state: &BoardState) -> String {
   }}
 }}
 "#,
+        if allow_blind_buried { "true" } else { "false" },
+        if allow_microvias { "true" } else { "false" },
         fmt_nm_mm(r.min_copper_to_edge_nm, 4),
         fmt_nm_mm(r.min_pth_to_copper_nm, 4),
         fmt_nm_mm(r.min_drill_to_drill_same_nm, 4),
+        fmt_nm_mm(r.min_microvia_od_nm, 4),
+        fmt_nm_mm(r.min_microvia_drill_nm, 4),
         fmt_nm_mm(r.min_silk_to_mask_nm, 4),
         fmt_nm_mm(r.min_via_drill_nm, 4),
         fmt_nm_mm(r.min_trace_nm, 4),

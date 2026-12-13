@@ -1,22 +1,22 @@
-# Tracera (`v1.4`)
+# Tracera (`v2.0`)
 
-**Pure-Rust, zero-bloat, AI-native headless 2-layer & 4-layer PCB + schematic engine, 3D CAD exporter, SPICE netlister, and bidirectional KiCad 6/7/8/9 oracle** — **~2.47 MB** single binary (zero GPU required, zero external runtime dependencies), auto-schematics + pre-layout circuit lint + 2L/4L PathFinder routing + exact-nm ERC/DRC + copper pours + fab-ready Gerbers in milliseconds.
+**Pure-Rust, zero-bloat, modular AI-native headless 2L/4L/6L/8L PCB + on-demand schematic engine, plugin host, 3D CAD exporter, SPICE netlister, and bidirectional KiCad 6/7/8/9 oracle** — **`2.45 MB`** single binary (zero GPU, zero external runtime dependencies), with a **3-tier plugin & module architecture** so anyone can build part libraries, detailed 3D exporters, BGA/RF transforms, and manufacturing sign-off modules without bloating core.
 
-Built for LLM coding agents, automated hardware pipelines, and engineers who want declarative, version-controllable 2L/4L PCBs **with optional on-demand schematics** (vector SVG, crisp `8.0 px/mm` zero-GPU PNG, KiCad 8.0 `.kicad_sch`, and SPICE3/ngspice `.cir`) — or a headless ERC/DRC/render/decompiler oracle for existing KiCad 6/7/8/9 `.kicad_pcb` & `.kicad_sch` files — that compile straight to JLCPCB / PCBWay / OSH Park manufacturing files, KiCad 8 handoff, and 3D glTF/STEP mechanical models.
+Built for LLM coding agents, automated hardware pipelines, and engineers who want declarative, version-controllable 2L–8L PCBs with optional on-demand schematics (vector SVG, `8.0 px/mm` zero-GPU PNG, UUID-linked KiCad 8.0 `.kicad_sch`, SPICE3/ngspice `.cir`) and pluggable modules — verified in CI by **real `kicad-cli 8.0.9` (`sch erc` + `pcb drc --schematic-parity`), `gerbv`, `ngspice -b`, and glTF/STEP watertightness checks**.
 
 ---
 
 ## Why Tracera?
 
-| Property | Tracera `v1.4` |
+| Property | Tracera `v2.0` |
 |---|---|
-| **Binary & WASM size** | **~2.47 MB** stripped native binary (`< 2.5 MiB` budget) + compact `@tracera/wasm` — zero GPU required, zero proc-macros, only 9 tiny pure-Rust crates in `Cargo.lock` |
-| **On-Demand Schematics & Circuit Lint** | Direct 1-shot PCB stays default; request schematics anytime (`.sch.png` at `8.0 px/mm`, `.sch.svg`, KiCad 8.0 `.kicad_sch`, SPICE3/ngspice `.cir`), or omit `board(...)` for **Phase-1 circuit-only** design with 10 pre-layout circuit lints (power-domain shorts, USB-C CC, LED polarity/resistor, I²C pull-ups, crystal load caps, voltage derating, IC decoupling, regulator bypass) |
-| **2L & 4L Routing** | 2-layer plane-preserving A\* + **4-layer `jlcpcb_4l` (`JLC04161H-7628` & `3313`)** with `imp_width()` controlled impedance + **3-phase PathFinder** negotiated-congestion router + octilinear smoothing + 45°-chamfered diff-pair meanders + teardrops + **bounded regional split pours** |
-| **Precision & Determinism** | Exact `i64` nanometer storage + `i128` geometric predicates + pure-`i32` Felzenszwalb-Huttenlocher EDF + integer `i_overlay` pours + exact `1.27 mm` integer schematic grid — byte-for-byte identical `.zip`, `.kicad_pcb`, `.kicad_sch`, `.kicad_pro`, `.cir`, `bom.csv`, `cpl.csv`, `.gltf`, `.step` across runs |
-| **Fab, Panel & 3D** | 9-file 2L / **11-file 4L** Gerber X2 (`G01*`, `%TA.AperFunction`, literal pre-rotated macros, `Negative` soldermask) + Excellon 2 (`G85` slots, `1,2`/`1,4` X2 spans) + JLCPCB BOM/CPL + **V-score / mouse-bite `panelize()`** + zero-dep **glTF 2.0 & STEP AP214 3D** + zero-GPU 2L/4L PCB & Schematic PNG/SVG |
-| **Bidirectional KiCad** | Reads KiCad 6/7/8/9 **`.kicad_sch`** + `.kicad_pcb` + `.kicad_pro` + **`.kicad_dru`** + `.kicad_mod` + `.net` + **`tracera decompile`** (`.kicad_pcb`/`.kicad_sch` → `.trc`) + exports UUID-linked KiCad 8.0 `.kicad_sch` + `.kicad_pcb` verified in **real `kicad-cli 8.0.9` CI (`sch erc` AND `pcb drc` 0 errors across all 11 boards)** |
-| **AI-Native DX** | Compact pipe DSL (`< 750` core spec tokens), unambiguous GBNF grammar, **4-tool MCP server** (`< 950` schema tokens), `Arc`-CoW Turn-2 delta & rollback, precompiled **Bun/npm SDK** & **`@tracera/wasm`** |
+| **Razor-Thin Core (`< 2.5 MiB`)** | **`2.45 MB`** stripped native binary + compact `@tracera/wasm` — zero GPU, zero proc-macros, only 9 tiny pure-Rust crates in `Cargo.lock` |
+| **3-Tier Plugin & Module System** | **Tier 1:** `.trc` modules (`use()`/`import()`) · **Tier 2:** language-agnostic JSON-RPC 2.0 stdio plugins (`tracera-plugin-*` in TS/Bun, Python, Rust, Go with 5 hooks: `part`, `drc`, `export`, `transform`, `model3d`, default-deny sandboxing) · **Tier 3:** zero-dep Rust traits (`tracera-core/src/plugin.rs`) |
+| **4 Official First-Party Plugins (`plugins/`, 0 B in core)** | `tracera-plugin-parts` (127 JLCPCB Basic Parts, EasyEDA v6 JSON, KiCad `.kicad_sym`, 16 IPC packages, `.trc` modules) · `tracera-plugin-3d` (12 PBR materials, 9 closed 2-manifold glTF/STEP archetypes + THT pin-tails) · `tracera-plugin-advanced` (BGA dogbone/POFV/microvia fanout, RF CPWG via fence, bus length matching, FreeRouting `.dsn`/`.ses`) · `tracera-plugin-manufacturing` (80-col IPC-D-356A, Fab & Assembly SVG drawings, 6 industrial DFM checks) |
+| **2L / 4L / 6L / 8L & HDI** | 2L/4L/6L/8L JLCPCB stackups (`7628`, `3313`, `6l_3313`, `6l_2116`, `8l_3313`) with microstrip + Wadell stripline `imp_width()`, parametric JEDEC `bga(...)`, blind/buried/microvia spans + IPC-2226 aspect ratio + per-span Excellon, 3-phase PathFinder router, bounded split pours |
+| **On-Demand Schematics & Circuit Lint** | Direct 1-shot PCB stays default; request schematics anytime (`.sch.png` at `8.0 px/mm`, `.sch.svg`, `.kicad_sch`, `.cir`), or omit `board(...)` for Phase-1 circuit-only mode with 10 pre-layout circuit lints |
+| **Multi-Tool Manufacturing Trust** | Auto-clipped Gerber X2 (`G01*`, circular BGA paste, literal macros) + per-span Excellon 2 + UUID-linked KiCad 8.0 `.kicad_sch`/`.kicad_pcb` verified in CI by **real `kicad-cli 8.0.9` (`sch erc` + `pcb drc --schematic-parity`), `gerbv`, `ngspice -b`, and glTF/STEP 2-manifold proofs** |
+| **AI-Native DX** | Compact pipe DSL (`< 750` core spec tokens), unambiguous GBNF grammar, **4-tool MCP server** (`< 950` schema tokens), `Arc`-CoW Turn-2 delta & rollback, precompiled **Bun/npm SDK** (`tracera/plugin` TS types) & **`@tracera/wasm`** |
 
 ---
 

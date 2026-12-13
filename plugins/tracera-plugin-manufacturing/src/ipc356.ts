@@ -1,0 +1,405 @@
+/**
+ * IPC-D-356A Bare-Board Electrical Test Netlist Generator (`board.ipc`).
+ *
+ * Emits exact 80-column fixed-width IPC-D-356A records in metric (`P  UNITS CUST 1`,
+ * 0.001 mm resolution, integer CCW degrees), automatically falling back to imperial
+ * (`P  UNITS CUST 0`, 0.0001 in) if any drilled hole exceeds 9.999 mm.
+ *
+ * Guarantees deterministic, collision-free aliasing for:
+ *  - Net names > 14 chars (`P  NNAME NNAME0001 <full_net>`)
+ *  - Component RefDes > 6 chars (`C  REFMAP C0001 <full_refdes>`)
+ *  - Pin identifiers > 4 chars (`C  PINMAP P001 <full_pin>`) so col 32 (`M`) never overflows
+ */
+
+import {
+  BoardIrV1,
+  PadIr,
+  ViaIr,
+  cmpAscii,
+  fmtNmMm,
+  getAllVias,
+  normMdeg,
+} from "./types.ts";
+
+const MAX_METRIC_DRILL_NM = 9_999_000; // 9.999 mm (4-digit D9999 in CUST 1)
+
+interface RawRecord {
+  opCode: "317" | "327" | "367";
+  rawNet: string; // "" for N/C
+  rawRef: string; // "VIA" for vias
+  isVia: boolean;
+  rawPin: string; // "" for vias
+  drillNm: number;
+  plating: "P" | "U" | " ";
+  access: string; // "A00" | "A01" | "A02" | "A04" | ...
+  xNm: number;
+  yNm: number;
+  padXNm: number;
+  padYNm: number; // 0 for round pads/vias
+  rotMdeg: number;
+  maskCode: "S0" | "S1" | "S2" | "S3";
+}
+
+function sanitizeToken(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c > 0x20 && c < 0x7f) {
+      out += raw[i]!;
+    } else if (c === 0x20) {
+      out += "_";
+    }
+  }
+  return out;
+}
+
+function padRight(s: string, width: number): string {
+  if (s.length >= width) return s.slice(0, width);
+  return s + " ".repeat(width - s.length);
+}
+
+function fmtCoord7(nm: number, metric: boolean): string {
+  const units = metric ? Math.round(nm / 1_000) : Math.round(nm / 2_540);
+  const sign = units < 0 ? "-" : "+";
+  const clamped = Math.min(999_999, Math.abs(units));
+  return sign + String(clamped).padStart(6, "0");
+}
+
+function fmtDim4(nm: number, metric: boolean): string {
+  const units = metric ? Math.round(nm / 1_000) : Math.round(nm / 2_540);
+  const clamped = Math.max(0, Math.min(9_999, units));
+  return String(clamped).padStart(4, "0");
+}
+
+function fmtRot3(rotMdeg: number): string {
+  const deg = Math.round(normMdeg(rotMdeg) / 1_000) % 360;
+  return String(deg).padStart(3, "0");
+}
+
+function viaSoldermaskCode(v: ViaIr): "S0" | "S1" | "S2" | "S3" {
+  if (v.tented_top && v.tented_bottom) return "S3";
+  if (v.tented_top && !v.tented_bottom) return "S1";
+  if (!v.tented_top && v.tented_bottom) return "S2";
+  return "S0";
+}
+
+function effectivePadDrillNm(pad: PadIr): number {
+  if (pad.drill_nm > 0) return pad.drill_nm;
+  if (pad.slot_nm && pad.slot_nm[0] > 0 && pad.slot_nm[1] > 0) {
+    return Math.min(pad.slot_nm[0], pad.slot_nm[1]);
+  }
+  return 0;
+}
+
+function buildAliasTable(
+  values: string[],
+  maxLen: number,
+  prefix: string,
+  digits: number,
+  reserved: Set<string>,
+): { map: Map<string, string>; entries: [string, string][] } {
+  const unique = Array.from(new Set(values)).sort(cmpAscii);
+  const taken = new Set<string>(reserved);
+  for (const v of unique) {
+    if (v.length <= maxLen) {
+      taken.add(v);
+    }
+  }
+  const map = new Map<string, string>();
+  const entries: [string, string][] = [];
+  let seq = 1;
+  for (const v of unique) {
+    if (v.length <= maxLen) continue;
+    let alias = "";
+    while (true) {
+      const candidate = `${prefix}${String(seq).padStart(digits, "0")}`;
+      seq++;
+      if (!taken.has(candidate)) {
+        alias = candidate;
+        taken.add(candidate);
+        break;
+      }
+    }
+    map.set(v, alias);
+    entries.push([alias, v]);
+  }
+  return { map, entries };
+}
+
+function formatDataRecord80(
+  rec: RawRecord,
+  netAlias: string,
+  refAlias: string,
+  pinAlias: string,
+  metric: boolean,
+): string {
+  // Cols 1-3: Op code
+  const c01_03 = rec.opCode;
+  // Cols 4-17: Net name (14 chars, left-aligned)
+  const c04_17 = padRight(netAlias, 14);
+  // Cols 18-20: 3 blanks
+  const c18_20 = "   ";
+  // Cols 21-26: RefDes (6 chars, left-aligned)
+  const c21_26 = padRight(refAlias, 6);
+  // Col 27: Hyphen for component pins, space for vias
+  const c27 = rec.isVia ? " " : "-";
+  // Cols 28-31: Pin number (4 chars, left-aligned; blank for vias)
+  const c28_31 = rec.isVia ? "    " : padRight(pinAlias, 4);
+  // Col 32: Midpoint indicator (always blank for pads/vias; never overflowed!)
+  const c32 = " ";
+  // Cols 33-37: Hole diameter (`Dnnnn` for 317/367, 5 blanks for 327)
+  const c33_37 = rec.opCode === "327" ? "     " : `D${fmtDim4(rec.drillNm, metric)}`;
+  // Col 38: Plating (`P` / `U` / ` `)
+  const c38 = rec.plating;
+  // Cols 39-41: Access code (`A00`, `A01`, `A02`, `A04`, ...)
+  const c39_41 = rec.access;
+  // Cols 42-49: X coordinate (`X±nnnnnn`)
+  const c42_49 = `X${fmtCoord7(rec.xNm, metric)}`;
+  // Cols 50-57: Y coordinate (`Y±nnnnnn`)
+  const c50_57 = `Y${fmtCoord7(rec.yNm, metric)}`;
+  // Cols 58-62: Pad X dimension (`Xnnnn`)
+  const c58_62 = `X${fmtDim4(rec.padXNm, metric)}`;
+  // Cols 63-67: Pad Y dimension (`Ynnnn`, `Y0000` for circular pads/vias)
+  const c63_67 = `Y${fmtDim4(rec.padYNm, metric)}`;
+  // Cols 68-71: Rotation (`Rnnn`, integer CCW degrees 000..359)
+  const c68_71 = `R${fmtRot3(rec.rotMdeg)}`;
+  // Col 72: Blank
+  const c72 = " ";
+  // Cols 73-74: Soldermask tenting (`S0`..`S3`)
+  const c73_74 = rec.maskCode;
+  // Cols 75-80: 6 reserved blanks
+  const c75_80 = "      ";
+
+  const line =
+    c01_03 +
+    c04_17 +
+    c18_20 +
+    c21_26 +
+    c27 +
+    c28_31 +
+    c32 +
+    c33_37 +
+    c38 +
+    c39_41 +
+    c42_49 +
+    c50_57 +
+    c58_62 +
+    c63_67 +
+    c68_71 +
+    c72 +
+    c73_74 +
+    c75_80;
+
+  if (line.length !== 80) {
+    throw new Error(`Internal IPC-D-356A alignment error: expected 80 cols, got ${line.length}`);
+  }
+  return line;
+}
+
+export function generateIpc356(board: BoardIrV1): string {
+  const outline = board.outline;
+  const layerCount = Math.max(2, Math.min(99, outline?.layer_count ?? 2));
+  const bottomAccess = `A${String(layerCount).padStart(2, "0")}`;
+
+  const rawRecords: RawRecord[] = [];
+  let maxDrillNm = 0;
+
+  // 1. Component pads (PTH -> 317, SMD -> 327, NPTH -> 367)
+  for (const comp of board.components) {
+    const cleanRef = sanitizeToken(comp.refdes) || "COMP";
+    for (const pad of comp.pads) {
+      const cleanPin = sanitizeToken(pad.id) || "1";
+      const cleanNet = pad.net ? sanitizeToken(pad.net) : "";
+      const drillNm = effectivePadDrillNm(pad);
+      if (drillNm > maxDrillNm) maxDrillNm = drillNm;
+
+      const isCircle = pad.shape === "circle";
+      const padXNm = pad.size[0];
+      const padYNm = isCircle ? 0 : pad.size[1];
+
+      if (pad.hole_type === "pth") {
+        rawRecords.push({
+          opCode: "317",
+          rawNet: cleanNet,
+          rawRef: cleanRef,
+          isVia: false,
+          rawPin: cleanPin,
+          drillNm,
+          plating: "P",
+          access: "A00",
+          xNm: pad.world_pos[0],
+          yNm: pad.world_pos[1],
+          padXNm,
+          padYNm,
+          rotMdeg: isCircle ? 0 : pad.world_rot_mdeg,
+          maskCode: "S0",
+        });
+      } else if (pad.hole_type === "npth") {
+        rawRecords.push({
+          opCode: "367",
+          rawNet: "",
+          rawRef: cleanRef,
+          isVia: false,
+          rawPin: cleanPin,
+          drillNm,
+          plating: "U",
+          access: "A00",
+          xNm: pad.world_pos[0],
+          yNm: pad.world_pos[1],
+          padXNm: 0,
+          padYNm: 0,
+          rotMdeg: 0,
+          maskCode: "S0",
+        });
+      } else {
+        // SMD pad (hole_type === "none")
+        const access = comp.side === "bottom" ? bottomAccess : "A01";
+        rawRecords.push({
+          opCode: "327",
+          rawNet: cleanNet,
+          rawRef: cleanRef,
+          isVia: false,
+          rawPin: cleanPin,
+          drillNm: 0,
+          plating: " ",
+          access,
+          xNm: pad.world_pos[0],
+          yNm: pad.world_pos[1],
+          padXNm,
+          padYNm,
+          rotMdeg: isCircle ? 0 : pad.world_rot_mdeg,
+          maskCode: "S0",
+        });
+      }
+    }
+  }
+
+  // 2. Vias from `all_vias` (through & outer-accessible blind/micro -> 317; skip buried!)
+  const allVias = getAllVias(board);
+  for (const via of allVias) {
+    const touchesTop =
+      via.kind === "through" || via.start_layer === "top" || via.end_layer === "top";
+    const touchesBottom =
+      via.kind === "through" || via.start_layer === "bottom" || via.end_layer === "bottom";
+
+    // Buried vias have zero outer-surface test probe access — must be skipped!
+    if (via.kind === "buried" || (!touchesTop && !touchesBottom)) {
+      continue;
+    }
+
+    if (via.drill_nm > maxDrillNm) maxDrillNm = via.drill_nm;
+
+    let access: string;
+    if (touchesTop && touchesBottom) {
+      access = "A00";
+    } else if (touchesTop) {
+      access = "A01";
+    } else {
+      access = bottomAccess;
+    }
+
+    const cleanNet = via.net ? sanitizeToken(via.net) : "";
+    rawRecords.push({
+      opCode: "317",
+      rawNet: cleanNet,
+      rawRef: "VIA",
+      isVia: true,
+      rawPin: "",
+      drillNm: via.drill_nm,
+      plating: "P",
+      access,
+      xNm: via.pos[0],
+      yNm: via.pos[1],
+      padXNm: via.outer_dia_nm,
+      padYNm: 0, // circular via pad
+      rotMdeg: 0,
+      maskCode: viaSoldermaskCode(via),
+    });
+  }
+
+  // 3. Auto-select metric CUST 1 vs imperial CUST 0 fallback (> 9.999 mm drill)
+  const metric = maxDrillNm <= MAX_METRIC_DRILL_NM;
+
+  // 4. Build deterministic collision-free alias tables
+  const allNets = rawRecords.map((r) => (r.rawNet === "" ? "N/C" : r.rawNet));
+  const allRefs = rawRecords.filter((r) => !r.isVia).map((r) => r.rawRef);
+  const allPins = rawRecords.filter((r) => !r.isVia).map((r) => r.rawPin);
+
+  const netTable = buildAliasTable(allNets, 14, "NNAME", 4, new Set(["N/C"]));
+  const refTable = buildAliasTable(allRefs, 6, "C", 4, new Set(["VIA"]));
+  const pinTable = buildAliasTable(allPins, 4, "P", 3, new Set());
+
+  // 5. Resolve aliases and deterministically sort data records
+  const resolved = rawRecords.map((rec) => {
+    const rawNetOrNc = rec.rawNet === "" ? "N/C" : rec.rawNet;
+    const netAlias = netTable.map.get(rawNetOrNc) ?? rawNetOrNc;
+    const refAlias = rec.isVia ? "VIA" : (refTable.map.get(rec.rawRef) ?? rec.rawRef);
+    const pinAlias = rec.isVia ? "" : (pinTable.map.get(rec.rawPin) ?? rec.rawPin);
+    return { rec, netAlias, refAlias, pinAlias };
+  });
+
+  resolved.sort((a, b) => {
+    // Electrical features (317/327) grouped by net, then tooling holes (367) at end
+    const groupA = a.rec.opCode === "367" ? 1 : 0;
+    const groupB = b.rec.opCode === "367" ? 1 : 0;
+    if (groupA !== groupB) return groupA - groupB;
+    const nCmp = cmpAscii(a.netAlias, b.netAlias);
+    if (nCmp !== 0) return nCmp;
+    const opCmp = cmpAscii(a.rec.opCode, b.rec.opCode);
+    if (opCmp !== 0) return opCmp;
+    const viaCmp = (a.rec.isVia ? 1 : 0) - (b.rec.isVia ? 1 : 0);
+    if (viaCmp !== 0) return viaCmp;
+    const rCmp = cmpAscii(a.refAlias, b.refAlias);
+    if (rCmp !== 0) return rCmp;
+    const pCmp = cmpAscii(a.pinAlias, b.pinAlias);
+    if (pCmp !== 0) return pCmp;
+    if (a.rec.xNm !== b.rec.xNm) return a.rec.xNm - b.rec.xNm;
+    if (a.rec.yNm !== b.rec.yNm) return a.rec.yNm - b.rec.yNm;
+    return a.rec.drillNm - b.rec.drillNm;
+  });
+
+  // 6. Emit deterministic IPC-D-356A file (zero timestamps!)
+  const lines: string[] = [];
+  lines.push("C  IPC-D-356A BARE-BOARD ELECTRICAL TEST NETLIST");
+  lines.push("C  GENERATOR: TRACERA MANUFACTURING PLUGIN 1.0.0");
+  if (outline) {
+    lines.push(
+      `C  BOARD: ${fmtNmMm(outline.width_nm, 2)}x${fmtNmMm(outline.height_nm, 2)}MM ${layerCount}L THICK ${fmtNmMm(outline.thickness_nm, 2)}MM`,
+    );
+  }
+  if (!metric) {
+    lines.push("C  UNITS FALLBACK: CUST 0 (INCHES) DUE TO DRILL > 9.999MM");
+  }
+  for (const [alias, orig] of refTable.entries) {
+    lines.push(`C  REFMAP ${alias} ${orig}`);
+  }
+  for (const [alias, orig] of pinTable.entries) {
+    lines.push(`C  PINMAP ${alias} ${orig}`);
+  }
+
+  lines.push("P  JOB TRACERA_BOARD");
+  lines.push("P  CODE 00");
+  lines.push(metric ? "P  UNITS CUST 1" : "P  UNITS CUST 0");
+  lines.push("P  DIM N");
+  lines.push("P  VER IPC-D-356A");
+  lines.push("P  IMAGE PRIMARY");
+
+  for (const [alias, fullNet] of netTable.entries) {
+    lines.push(`P  NNAME ${alias} ${fullNet}`);
+  }
+
+  for (const item of resolved) {
+    lines.push(
+      formatDataRecord80(
+        item.rec,
+        item.netAlias,
+        item.refAlias,
+        item.pinAlias,
+        metric,
+      ),
+    );
+  }
+
+  lines.push("999");
+  return lines.join("\n") + "\n";
+}

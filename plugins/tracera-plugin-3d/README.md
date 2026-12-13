@@ -1,0 +1,38 @@
+# Tracera Official Plugin: `tracera-plugin-3d`
+
+Zero-dependency TypeScript/Bun Tier 2 external plugin for Tracera (`jsonrpc-2.0-stdio`) providing:
+
+1. **Detailed Procedural glTF 2.0 Export (`gltf-detailed` → `board_detailed.gltf`)**
+   - 12 PBR metallic-roughness materials: `FR4_Green`, `Copper_ENIG`, `IC_Charcoal`, `Cap_Ceramic_Tan`, `Metal_Silver`, `Plastic_Ivory`, `Plastic_Black`, `Gold_Pin`, `Pin1_Mark`, `Led_Lens` (`alphaMode: "BLEND"`), `Alum_Can`, `Ferrite_Dark`.
+   - 9 watertight closed 2-manifold procedural component archetypes (every edge shared by exactly 2 triangles with opposite half-edges, outward normals, exact `f32` `min`/`max` bounds):
+     1. `ChipPassive` — R/C/L/Diode central body + 2 metallic end-caps + diode cathode polarity band.
+     2. `ChipLed` — Ceramic carrier + metallic end-caps + translucent chamfered lens frustum (`BLEND`).
+     3. `GullwingIc` — SOIC/SSOP/TSSOP/LQFP/SOT/DPAK beveled epoxy body + Pin-1 mark + pad-driven 3-segment swept gull-wing leads.
+     4. `LeadlessIc` — QFN/DFN/LGA beveled epoxy body + Pin-1 mark + wettable-flank side castellations.
+     5. `BgaPackage` — Substrate interposer + dark overmold + Pin-A1 dot + solder ball columns at every pad.
+     6. `ElectrolyticCan` — Polarized chamfered baseplate + 16-gon aluminum cylinder + top cathode stripe.
+     7. `UsbCReceptacle` — Closed thick-walled hollow metal shell cavity (genus-0 manifold) + black mid-tongue + shield legs.
+     8. `HeaderJstTerminal` — Plastic insulator/hollow shroud + gold `0.64 × 0.64 mm` posts extending `-3.0 mm` through the board for THT.
+     9. `TactSwitch` & `Crystal` — Switch base + metal cover + corner tabs + 16-gon cylindrical actuator; crystal ceramic base + corner pads + beveled metal hermetic lid.
+   - Respects explicit `comp.height_nm`, skips `dnp` and unwired `Mech`, handles Top and Bottom sides with rigid orientation-preserving transforms.
+
+2. **Detailed STEP AP214 Mechanical Envelope Export (`step-detailed` → `board_detailed.step`)**
+   - Valid watertight ISO-10303-21 STEP AP214 (`AUTOMOTIVE_DESIGN`, mm units, deterministic `1980-01-01T00:00:00` header) `MANIFOLD_SOLID_BREP` -> `CLOSED_SHELL` solids (`V - E + F = 2`).
+   - Exact PCB substrate slab with `FACE_BOUND` cutout holes.
+   - True mechanical XY envelopes (`body ∪ pad_extents`), 16-gon cylindrical electrolytic cans, stepped dual-solids for tact switches / headers / USB-C shells, and `-2.5 mm` bottom THT pin-tail protrusion keepout solids for enclosure fit-checks.
+
+3. **Batch 3D Metadata & Z-Envelope Resolver (`model3d/resolve_batch`)**
+   - Resolves component archetypes, heights (`height_nm`), per-component Z spans, THT tail flags, and board-wide Z-envelope summaries.
+
+## Usage
+
+```bash
+# Print plugin manifest
+bun run src/index.ts --manifest
+
+# Run unit tests
+bun test
+
+# Invoke over stdio NDJSON (example: plugin/info)
+echo '{"jsonrpc":"2.0","id":1,"method":"plugin/info"}' | bun run src/index.ts
+```

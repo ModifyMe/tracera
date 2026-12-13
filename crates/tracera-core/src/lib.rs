@@ -1,17 +1,23 @@
 pub mod board;
 pub mod geom_exact;
 pub mod guardrails;
+pub mod ir_json;
+pub mod json;
 pub mod panel;
+pub mod plugin;
 pub mod refdes;
 pub mod rules;
 pub mod schematic;
 pub mod spatial;
+pub mod stroke_font;
 pub mod verify;
 
 pub use board::*;
 pub use geom_exact::*;
 pub use guardrails::*;
+pub use ir_json::*;
 pub use panel::*;
+pub use plugin::*;
 pub use refdes::*;
 pub use rules::*;
 pub use schematic::*;

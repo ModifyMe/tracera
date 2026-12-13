@@ -16,6 +16,9 @@
       "import": "./src/index.mjs",
       "default": "./src/index.mjs"
     },
+    "./plugin": {
+      "types": "./src/plugin.d.ts"
+    },
     "./package.json": "./package.json"
   },
   "files": [

@@ -67,8 +67,9 @@ fn mid_segment_t_tap_positions(
         }
     }
 
+    let lc = state.layer_count();
     for v in all_vias {
-        if v.net != seg.net {
+        if v.net != seg.net || !v.spans_layer(seg.layer, lc) {
             continue;
         }
         if dist_sq128(v.pos, seg.a) <= end_tol2 || dist_sq128(v.pos, seg.b) <= end_tol2 {
@@ -329,9 +330,13 @@ fn bump_is_drc_and_self_clear(
             }
         }
 
-        // All vias (foreign copper + drill wall; same-net vias not at orig.a / orig.b)
+        // All vias spanning `layer` (foreign copper + drill wall; same-net vias not at orig.a / orig.b)
+        let lc = state.layer_count();
         let end_tol2 = (TOUCH_TOL_NM as i128) * (TOUCH_TOL_NM as i128);
         for v in all_vias {
+            if !v.spans_layer(layer, lc) {
+                continue;
+            }
             let vr = v.outer_dia_nm / 2;
             let dr = v.drill_nm / 2;
             if v.net == *net {

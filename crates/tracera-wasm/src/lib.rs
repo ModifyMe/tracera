@@ -135,7 +135,8 @@ unsafe fn read_opt_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<Option<&'a
 }
 
 /// Convert integer ABI view code into [`RenderView`]:
-/// `0 = both`, `1 = layers`, `2 = top`, `3 = bottom`, `4 = in1`, `5 = in2`, `6 = schematic`.
+/// `0 = both`, `1 = layers`, `2 = top`, `3 = bottom`, `4 = in1`, `5 = in2`, `6 = schematic`,
+/// `7 = in3`, `8 = in4`, `9 = in5`, `10 = in6`.
 pub fn view_from_code(view_code: u32) -> Result<RenderView, CoreError> {
     match view_code {
         0 => Ok(RenderView::Both),
@@ -145,8 +146,12 @@ pub fn view_from_code(view_code: u32) -> Result<RenderView, CoreError> {
         4 => Ok(RenderView::In1),
         5 => Ok(RenderView::In2),
         6 => Ok(RenderView::Schematic),
+        7 => Ok(RenderView::In3),
+        8 => Ok(RenderView::In4),
+        9 => Ok(RenderView::In5),
+        10 => Ok(RenderView::In6),
         other => Err(CoreError::new(format!(
-            "invalid view_code {} (expected 0=both, 1=layers, 2=top, 3=bottom, 4=in1, 5=in2, 6=schematic)",
+            "invalid view_code {} (expected 0=both, 1=layers, 2=top, 3=bottom, 4=in1, 5=in2, 6=schematic, 7=in3, 8=in4, 9=in5, 10=in6)",
             other
         ))),
     }
@@ -160,8 +165,8 @@ fn eval_any_source(src: &str) -> Result<(Session, SessionEvalResult), CoreError>
 
 fn viol_to_json(v: &DrcViolation) -> Json {
     let mut m = BTreeMap::new();
-    m.insert("severity".into(), Json::Str(format!("{:?}", v.severity)));
-    m.insert("kind".into(), Json::Str(format!("{:?}", v.kind)));
+    m.insert("severity".into(), Json::Str(v.severity.as_str().into()));
+    m.insert("kind".into(), Json::Str(v.kind.as_str().into()));
     m.insert("message".into(), Json::Str(v.message.clone()));
     if let Some(layer) = v.layer {
         m.insert("layer".into(), Json::Str(layer.as_str().into()));
@@ -1276,5 +1281,21 @@ net("GND", [D1.K, R1.1, R1.2])
             "expected LED lint violation with refdes='D1', got: {}",
             bad_eval
         );
+    }
+
+    #[test]
+    fn test_v2_view_codes_in3_through_in6() {
+        assert_eq!(view_from_code(0).unwrap(), RenderView::Both);
+        assert_eq!(view_from_code(1).unwrap(), RenderView::Layers);
+        assert_eq!(view_from_code(2).unwrap(), RenderView::Top);
+        assert_eq!(view_from_code(3).unwrap(), RenderView::Bottom);
+        assert_eq!(view_from_code(4).unwrap(), RenderView::In1);
+        assert_eq!(view_from_code(5).unwrap(), RenderView::In2);
+        assert_eq!(view_from_code(6).unwrap(), RenderView::Schematic);
+        assert_eq!(view_from_code(7).unwrap(), RenderView::In3);
+        assert_eq!(view_from_code(8).unwrap(), RenderView::In4);
+        assert_eq!(view_from_code(9).unwrap(), RenderView::In5);
+        assert_eq!(view_from_code(10).unwrap(), RenderView::In6);
+        assert!(view_from_code(11).is_err());
     }
 }

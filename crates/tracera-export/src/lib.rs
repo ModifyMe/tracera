@@ -12,7 +12,9 @@ pub mod spice;
 pub mod zip;
 
 pub use assembly::{export_bom_csv, export_cpl_csv};
-pub use excellon::{export_excellon_npth, export_excellon_pth, has_npth_drills};
+pub use excellon::{
+    export_excellon_npth, export_excellon_pth, export_excellon_span_files, has_npth_drills,
+};
 pub use gerber::export_gerber_set;
 pub use kicad::{export_kicad_pcb, export_kicad_pro};
 pub use kicad_sch::export_kicad_sch;
@@ -79,6 +81,7 @@ mod tests {
             edge_datum_local: Pt::new(0, 0),
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
             courtyard: RectNm::from_center_size(Pt::new(0, 0), 3 * NM_PER_MM, 2 * NM_PER_MM),
             body: RectNm::from_center_size(Pt::new(0, 0), 2 * NM_PER_MM, NM_PER_MM),
             pads,
@@ -173,6 +176,10 @@ mod tests {
             tented_top: false,
             tented_bottom: true,
             locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: tracera_core::ViaKind::Through,
+            filled_capped: false,
         }]);
         st.teardrops = Arc::new(vec![Teardrop {
             layer: Layer::Top,
@@ -663,6 +670,10 @@ mod tests {
                 tented_top: false,
                 tented_bottom: false,
                 locked: false,
+                start_layer: Layer::Top,
+                end_layer: Layer::Bottom,
+                kind: tracera_core::ViaKind::Through,
+                filled_capped: false,
             },
             Via {
                 pos: Pt::new(14 * NM_PER_MM, 15 * NM_PER_MM),
@@ -673,6 +684,10 @@ mod tests {
                 tented_top: true,
                 tented_bottom: true,
                 locked: false,
+                start_layer: Layer::Top,
+                end_layer: Layer::Bottom,
+                kind: tracera_core::ViaKind::Through,
+                filled_capped: false,
             },
         ]);
 
@@ -810,6 +825,10 @@ mod tests {
             tented_top: false,
             tented_bottom: false,
             locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: tracera_core::ViaKind::Through,
+            filled_capped: false,
         }]);
         st.labels = Arc::new(vec![SilkLabel {
             text: ",:#()".into(),
@@ -942,6 +961,10 @@ mod tests {
             tented_top: false,
             tented_bottom: false,
             locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: tracera_core::ViaKind::Through,
+            filled_capped: false,
         }]);
 
         // One degenerate zero-area bounded zone (touching only x == 0 edge) + one valid zone
@@ -1192,5 +1215,428 @@ mod tests {
         }
         assert!(pcb.contains("(footprint \"tracera:USB_C_Receptacle_16P\""));
         assert!(sch.contains("(property \"Footprint\" \"tracera:USB_C_Receptacle_16P\""));
+    }
+
+    #[test]
+    fn test_kicad8_schematic_parity_refmap_value_board_only_pegs_and_global_label() {
+        let mut st = base_board(30, 20);
+        let mut comps = BTreeMap::new();
+
+        // Non-digit refdes + empty value + NPTH alignment peg on non-board_only connector
+        let mut peg = make_pad("PEG1", Pt::new(-2 * NM_PER_MM, 0), 0, 0, PadShape::Circle);
+        peg.hole_type = HoleType::Npth;
+        peg.drill_nm = 650_000;
+        peg.paste_apertures.clear();
+        let mut j_usb = make_comp(
+            "J_USB",
+            "usb_c_16p_m12",
+            MountType::Smd,
+            Layer::Top,
+            Pt::new(8 * NM_PER_MM, 10 * NM_PER_MM),
+            0,
+            vec![
+                make_pad("A6", Pt::new(0, 0), 600_000, 900_000, PadShape::Rect),
+                peg,
+            ],
+        );
+        j_usb.value.clear(); // empty -> must fall back to footprint_name in BOTH .kicad_pcb and .kicad_sch!
+        comps.insert("J_USB".into(), j_usb);
+
+        // Second schematic part wired to SIG so global_label is emitted
+        let r1 = make_comp(
+            "R1",
+            "RES_0603",
+            MountType::Smd,
+            Layer::Top,
+            Pt::new(18 * NM_PER_MM, 10 * NM_PER_MM),
+            0,
+            vec![
+                make_pad("1", Pt::new(-750_000, 0), 800_000, 900_000, PadShape::Rect),
+                make_pad("2", Pt::new(750_000, 0), 800_000, 900_000, PadShape::Rect),
+            ],
+        );
+        comps.insert("R1".into(), r1);
+
+        // Pure-NPTH mounting hole -> board_only, keeps "H1" pad number
+        let mut h1 = make_pad("H1", Pt::new(0, 0), 0, 0, PadShape::Circle);
+        h1.hole_type = HoleType::Npth;
+        h1.drill_nm = 3_200_000;
+        h1.paste_apertures.clear();
+        comps.insert(
+            "MH".into(),
+            make_comp(
+                "MH",
+                "MountingHole_M3",
+                MountType::Mech,
+                Layer::Top,
+                Pt::new(3 * NM_PER_MM, 3 * NM_PER_MM),
+                0,
+                vec![h1],
+            ),
+        );
+
+        // Unwired Mech fiducial with DNP -> (attr board_only dnp)
+        let mut fid_pad = make_pad("1", Pt::new(0, 0), NM_PER_MM, NM_PER_MM, PadShape::Circle);
+        fid_pad.paste_apertures.clear();
+        let mut fid = make_comp(
+            "FID1",
+            "Fiducial_1mm",
+            MountType::Mech,
+            Layer::Top,
+            Pt::new(26 * NM_PER_MM, 16 * NM_PER_MM),
+            0,
+            vec![fid_pad],
+        );
+        fid.dnp = true;
+        comps.insert("FID1".into(), fid);
+        st.components = Arc::new(comps);
+
+        let mut nets = BTreeMap::new();
+        nets.insert(
+            "SIG".into(),
+            Net {
+                name: "SIG".into(),
+                pads: vec![PadRef::new("J_USB", "A6"), PadRef::new("R1", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        st.nets = Arc::new(nets);
+        tracera_core::refresh_auto_refdes(&mut st);
+
+        let pcb = export_kicad_pcb(&st).unwrap();
+        let sch = export_kicad_sch(&st).unwrap();
+
+        // 1. kicad_ref_map parity (J_USB -> J_USB1 + hidden Tracera_Ref "J_USB")
+        assert!(pcb.contains("(property \"Reference\" \"J_USB1\""));
+        assert!(pcb.contains("(property \"Tracera_Ref\" \"J_USB\""));
+        assert!(sch.contains("(property \"Reference\" \"J_USB1\""));
+        assert!(sch.contains("(property \"Tracera_Ref\" \"J_USB\""));
+
+        // 2. Empty comp.value falls back to footprint_name in BOTH .kicad_pcb and .kicad_sch
+        assert!(pcb.contains("(property \"Value\" \"usb_c_16p_m12\""));
+        assert!(sch.contains("(property \"Value\" \"usb_c_16p_m12\""));
+
+        // 3. board_only attrs & NPTH peg pad number "" on non-board_only vs "H1" on board_only
+        assert!(pcb.contains("    (attr smd)\n"));
+        assert!(pcb.contains("    (attr board_only)\n"));
+        assert!(pcb.contains("    (attr board_only dnp)\n"));
+        assert!(pcb.contains("(pad \"\" np_thru_hole circle"), "non-board_only NPTH peg must use empty pad num:\n{}", pcb);
+        assert!(!pcb.contains("(pad \"PEG1\""), "PEG1 must be emitted as \"\" to avoid extra_pad");
+        assert!(pcb.contains("(pad \"H1\" np_thru_hole circle"), "board_only hole keeps H1");
+
+        // 4. global_label in .kicad_sch for slash-free net names
+        assert!(sch.contains("(global_label \"SIG\" (shape bidirectional)"));
+        assert!(!sch.contains("  (label \""));
+        assert!(!sch.contains("Intersheetrefs"));
+    }
+
+    #[test]
+    fn test_6l_8l_blind_buried_microvia_gerber_excellon_zip_kicad_and_model3d() {
+        use tracera_core::{StackupKind, ViaKind};
+
+        // 6L board (non-1.6mm thickness = 1.2mm to test proportional core scaling)
+        let mut ol6 = BoardOutline::rect(30 * NM_PER_MM, 20 * NM_PER_MM, 1_200_000, 1);
+        ol6.layer_count = 6;
+        ol6.stackup = StackupKind::Jlc06161h3313;
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(ol6));
+        st.rules = Arc::new(tracera_core::DesignRules::jlcpcb_6l());
+
+        // BGA circular pad with single square paste aperture (must flash Circle in .GTP!) + custom height_nm
+        let mut bga_pad = make_pad("A1", Pt::new(0, 0), 300_000, 300_000, PadShape::Circle);
+        bga_pad.paste_apertures = vec![RectNm::from_center_size(Pt::new(0, 0), 280_000, 280_000)];
+        let mut u_bga = make_comp(
+            "U1",
+            "BGA-16",
+            MountType::Smd,
+            Layer::Top,
+            Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            0,
+            vec![bga_pad],
+        );
+        u_bga.height_nm = Some(5_500_000);
+        let mut comps = BTreeMap::new();
+        comps.insert("U1".into(), u_bga);
+        st.components = Arc::new(comps);
+
+        let v_thru = Via::through(
+            Pt::new(5 * NM_PER_MM, 10 * NM_PER_MM),
+            200_000,
+            450_000,
+            "GND".into(),
+            CopperOrigin::Auto,
+        );
+        let v_micro = Via {
+            pos: Pt::new(10 * NM_PER_MM, 12 * NM_PER_MM),
+            drill_nm: 100_000,
+            outer_dia_nm: 250_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Auto,
+            tented_top: false,
+            tented_bottom: false,
+            locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::In1,
+            kind: ViaKind::Micro,
+            filled_capped: true,
+        };
+        let v_buried = Via {
+            pos: Pt::new(15 * NM_PER_MM, 12 * NM_PER_MM),
+            drill_nm: 150_000,
+            outer_dia_nm: 350_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Auto,
+            tented_top: false,
+            tented_bottom: false,
+            locked: false,
+            start_layer: Layer::In4, // intentionally reversed to test phys_pos sorting!
+            end_layer: Layer::In1,
+            kind: ViaKind::Buried,
+            filled_capped: false,
+        };
+        let v_blind_bot = Via {
+            pos: Pt::new(20 * NM_PER_MM, 12 * NM_PER_MM),
+            drill_nm: 150_000,
+            outer_dia_nm: 350_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Auto,
+            tented_top: false,
+            tented_bottom: false,
+            locked: false,
+            start_layer: Layer::Bottom, // reversed: Bottom -> In4 must sort to In4.Cu -> B.Cu
+            end_layer: Layer::In4,
+            kind: ViaKind::Blind,
+            filled_capped: false,
+        };
+        st.vias = Arc::new(vec![v_thru, v_micro.clone(), v_buried.clone(), v_blind_bot.clone()]);
+
+        // 1. 6L Gerber set (13 files), span-gated copper & mask, circular BGA paste
+        let files6: BTreeMap<String, String> =
+            export_gerber_set(&st, "b6").unwrap().into_iter().collect();
+        assert_eq!(files6.len(), 13);
+        assert!(files6.contains_key("b6.G3L") && files6.contains_key("b6.G4L"));
+        // Top copper has through (5mm) + micro (10mm), NOT buried (15mm) or bot-blind (20mm)
+        assert!(files6["b6.GTL"].contains("X5000000Y10000000D03*"));
+        assert!(files6["b6.GTL"].contains("X10000000Y12000000D03*"));
+        assert!(!files6["b6.GTL"].contains("X15000000Y12000000D03*"));
+        assert!(!files6["b6.GTL"].contains("X20000000Y12000000D03*"));
+        // G1L (In1) has through + micro + buried, NOT bot-blind
+        assert!(files6["b6.G1L"].contains("X10000000Y12000000D03*"));
+        assert!(files6["b6.G1L"].contains("X15000000Y12000000D03*"));
+        assert!(!files6["b6.G1L"].contains("X20000000Y12000000D03*"));
+        // GBL (Bottom) has through + bot-blind, NOT micro or buried
+        assert!(files6["b6.GBL"].contains("X20000000Y12000000D03*"));
+        assert!(!files6["b6.GBL"].contains("X10000000Y12000000D03*"));
+        assert!(!files6["b6.GBL"].contains("X15000000Y12000000D03*"));
+        // Mask openings gated by span: buried via NEVER appears in GTS or GBS; micro only in GTS; bot-blind only in GBS
+        assert!(files6["b6.GTS"].contains("X10000000Y12000000D03*"));
+        assert!(!files6["b6.GTS"].contains("X15000000Y12000000D03*"));
+        assert!(!files6["b6.GTS"].contains("X20000000Y12000000D03*"));
+        assert!(files6["b6.GBS"].contains("X20000000Y12000000D03*"));
+        assert!(!files6["b6.GBS"].contains("X10000000Y12000000D03*"));
+        assert!(!files6["b6.GBS"].contains("X15000000Y12000000D03*"));
+        // Circular BGA paste flashes Circle aperture, not Rect
+        assert!(files6["b6.GTP"].contains("C,0.2800*%"), "gtp:\n{}", files6["b6.GTP"]);
+        assert!(!files6["b6.GTP"].contains("R,0.2800X0.2800*%"));
+
+        // 2. Excellon per-span drill files + ZIP bundling
+        let drls: BTreeMap<String, String> = export_excellon_span_files(&st, "b6").into_iter().collect();
+        assert_eq!(drls.len(), 4);
+        assert!(drls["b6-PTH.drl"].contains(";#@! TF.FileFunction,Plated,1,6,PTH\n"));
+        assert!(drls["b6-L1_L2.drl"].contains(";#@! TF.FileFunction,Plated,1,2,Blind\n"));
+        assert!(drls["b6-L2_L5.drl"].contains(";#@! TF.FileFunction,Plated,2,5,Buried\n"));
+        assert!(drls["b6-L5_L6.drl"].contains(";#@! TF.FileFunction,Plated,5,6,Blind\n"));
+        let zip_bytes = export_gerber_zip(&st, "b6").unwrap();
+        let zip_txt = String::from_utf8_lossy(&zip_bytes);
+        for name in ["b6-PTH.drl", "b6-L1_L2.drl", "b6-L2_L5.drl", "b6-L5_L6.drl"] {
+            assert!(zip_txt.contains(name), "missing {} in ZIP", name);
+        }
+        // Omit empty -PTH.drl when ONLY blind/buried vias exist
+        let mut st_no_thru = st.clone();
+        st_no_thru.vias = Arc::new(vec![v_micro, v_buried]);
+        let drls_no_thru: BTreeMap<String, String> =
+            export_excellon_span_files(&st_no_thru, "b6").into_iter().collect();
+        assert!(!drls_no_thru.contains_key("b6-PTH.drl"));
+        assert!(drls_no_thru.contains_key("b6-L1_L2.drl"));
+        assert!(drls_no_thru.contains_key("b6-L2_L5.drl"));
+
+        // 3. KiCad 8 6L layers, dynamic stackup, blind/micro vias (NEVER `buried`!), and .kicad_pro rules
+        let pcb6 = export_kicad_pcb(&st).unwrap();
+        assert!(pcb6.contains("    (3 \"In3.Cu\" signal)\n"));
+        assert!(pcb6.contains("    (4 \"In4.Cu\" signal)\n"));
+        assert!(pcb6.contains("(layer \"dielectric 5\" (type \"prepreg\")"));
+        assert!(pcb6.contains("  (via micro (at 110.0000 108.0000) (size 0.2500) (drill 0.1000) (layers \"F.Cu\" \"In1.Cu\")"));
+        assert!(pcb6.contains("  (via blind (at 115.0000 108.0000) (size 0.3500) (drill 0.1500) (layers \"In1.Cu\" \"In4.Cu\")"));
+        assert!(pcb6.contains("  (via blind (at 120.0000 108.0000) (size 0.3500) (drill 0.1500) (layers \"In4.Cu\" \"B.Cu\")"));
+        assert!(!pcb6.contains("(via buried"), "KiCad 8 uses (via blind ...) for buried vias, NEVER buried!");
+        // Untented mask gr_circles: 1 F.Mask (micro) + 1 B.Mask (bot-blind); buried emits 0
+        assert_eq!(pcb6.matches("(layer \"F.Mask\")").count(), 1);
+        assert_eq!(pcb6.matches("(layer \"B.Mask\")").count(), 1);
+
+        let pro6 = export_kicad_pro(&st);
+        assert!(pro6.contains("\"allow_blind_buried_vias\": true"));
+        assert!(pro6.contains("\"allow_microvias\": true"));
+        assert!(pro6.contains("\"min_microvia_diameter\": 0.2000"));
+        assert!(pro6.contains("\"min_microvia_drill\": 0.1000"));
+
+        // 4. model3d honors comp.height_nm = 5.5mm (top z = half_t(0.6mm) + 5.5mm = 6.1mm in STEP)
+        let step6 = export_step(&st).unwrap();
+        assert!(step6.contains(",6.1)"), "STEP must honor comp.height_nm=5.5mm (z1=6.1mm)");
+        let gltf6 = export_gltf(&st).unwrap();
+        assert!(gltf6.contains("\"version\": \"2.0\""));
+
+        // 5. 8L board -> 15 Gerber files + In5.Cu/In6.Cu in KiCad
+        let mut ol8 = BoardOutline::rect(30 * NM_PER_MM, 20 * NM_PER_MM, 1_600_000, 1);
+        ol8.layer_count = 8;
+        ol8.stackup = StackupKind::Jlc08161h3313;
+        let mut st8 = BoardState::new();
+        st8.outline = Some(Arc::new(ol8));
+        let files8: BTreeMap<String, String> =
+            export_gerber_set(&st8, "b8").unwrap().into_iter().collect();
+        assert_eq!(files8.len(), 15);
+        assert!(files8.contains_key("b8.G5L") && files8.contains_key("b8.G6L"));
+        let pcb8 = export_kicad_pcb(&st8).unwrap();
+        assert!(pcb8.contains("    (5 \"In5.Cu\" signal)\n"));
+        assert!(pcb8.contains("    (6 \"In6.Cu\" signal)\n"));
+        let pro8 = export_kicad_pro(&st8);
+        assert!(pro8.contains("\"allow_blind_buried_vias\": false"));
+        assert!(pro8.contains("\"allow_microvias\": false"));
+    }
+
+    #[test]
+    fn test_gerber_silkscreen_physical_clipping_preserves_0402_and_pin1() {
+        let mut st = base_board(20, 20);
+        // Add a central cutout [14..18] x [14..18]
+        Arc::make_mut(st.outline.as_mut().unwrap()).cutouts.push(vec![
+            Pt::new(14 * NM_PER_MM, 14 * NM_PER_MM),
+            Pt::new(18 * NM_PER_MM, 14 * NM_PER_MM),
+            Pt::new(18 * NM_PER_MM, 18 * NM_PER_MM),
+            Pt::new(14 * NM_PER_MM, 18 * NM_PER_MM),
+        ]);
+
+        // 1. 0402-like component with silk tick 0.285mm above pad copper (0.160mm outside mask edge,
+        //    closer than min_silk_to_mask_nm + half_w = 0.225mm if wrongly inflated, must be PRESERVED!)
+        //    plus a clean Pin-1 dot (preserved) and a colliding Pin-1 dot on top of pad (dropped)
+        //    and a line crossing directly across pad 1 (clipped cleanly into 2 sub-segments!).
+        let p1 = make_pad("1", Pt::new(-500_000, 0), 550_000, 600_000, PadShape::Rect);
+        let p2 = make_pad("2", Pt::new(500_000, 0), 550_000, 600_000, PadShape::Rect);
+        let mut r1 = make_comp(
+            "R1",
+            "RES_0402",
+            MountType::Smd,
+            Layer::Top,
+            Pt::new(6 * NM_PER_MM, 10 * NM_PER_MM),
+            0,
+            vec![p1, p2],
+        );
+        // 0402 top tick: y = 300k + 285k = 585k, x in [-150k, 150k] (len 300k, mask top is 350k, half_w=75k -> 350+75=425k < 585k!)
+        r1.silk.push(SilkPrimitive::Line {
+            a: Pt::new(-150_000, 585_000),
+            b: Pt::new(150_000, 585_000),
+            width_nm: 150_000,
+        });
+        // Line crossing straight through both pads horizontally (x in [-2mm, +2mm], y = 0)
+        r1.silk.push(SilkPrimitive::Line {
+            a: Pt::new(-2 * NM_PER_MM, 0),
+            b: Pt::new(2 * NM_PER_MM, 0),
+            width_nm: 150_000,
+        });
+        // Clean Pin-1 filled circle at (-1.5mm, 1.0mm) -> preserved as D03*
+        r1.silk.push(SilkPrimitive::Circle {
+            center: Pt::new(-1_500_000, 1_000_000),
+            radius_nm: 200_000,
+            width_nm: 150_000,
+            filled: true,
+        });
+        // Colliding Pin-1 filled circle right on pad 1 (-500k, 0) -> dropped!
+        r1.silk.push(SilkPrimitive::Circle {
+            center: Pt::new(-500_000, 0),
+            radius_nm: 200_000,
+            width_nm: 150_000,
+            filled: true,
+        });
+
+        // 2. 45-degree rotated long pad (2.0 x 0.4 mm) at (12mm, 6mm):
+        //    AABB is ~1.7x1.7mm, so point (+0.7mm, -0.7mm) is INSIDE AABB but cleanly OUTSIDE the exact
+        //    rotated rounded-rect! A silk segment there MUST be preserved (proving exact oriented math, not AABB!).
+        let mut p_rot = make_pad("1", Pt::new(0, 0), 2_000_000, 400_000, PadShape::Rect);
+        p_rot.rot_mdeg = 45_000;
+        let mut u_rot = make_comp(
+            "U2",
+            "ROT_TEST",
+            MountType::Smd,
+            Layer::Top,
+            Pt::new(12 * NM_PER_MM, 6 * NM_PER_MM),
+            0,
+            vec![p_rot],
+        );
+        u_rot.silk.push(SilkPrimitive::Line {
+            a: Pt::new(500_000, -900_000),
+            b: Pt::new(900_000, -500_000),
+            width_nm: 150_000,
+        });
+        // Line extending outside board edge and through cutout
+        u_rot.silk.push(SilkPrimitive::Line {
+            a: Pt::new(4 * NM_PER_MM, 10 * NM_PER_MM), // world (16, 16) inside cutout!
+            b: Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM), // world (22, 16) outside board!
+            width_nm: 150_000,
+        });
+
+        let mut comps = BTreeMap::new();
+        comps.insert("R1".into(), r1);
+        comps.insert("U2".into(), u_rot);
+        st.components = Arc::new(comps);
+
+        let files: BTreeMap<String, String> =
+            export_gerber_set(&st, "clip").unwrap().into_iter().collect();
+        let gto = &files["clip.GTO"];
+
+        // 0402 top tick preserved verbatim: world (5.85mm, 10.585mm) -> (6.15mm, 10.585mm)
+        assert!(
+            gto.contains("X5850000Y10585000D02*\nX6150000Y10585000D01*"),
+            "0402 tick must be preserved verbatim:\n{}",
+            gto
+        );
+        // Clean Pin-1 dot preserved at world (4.5mm, 11.0mm); colliding dot at (5.5mm, 10.0mm) dropped!
+        assert!(gto.contains("X4500000Y11000000D03*"), "clean Pin-1 dot must be preserved:\n{}", gto);
+        assert!(!gto.contains("X5500000Y10000000D03*"), "colliding Pin-1 dot must be dropped:\n{}", gto);
+        // Crossing line clipped: left stub ends at 5.100mm (5.5mm - 0.275 - 0.050 - 0.075 = 5.100mm),
+        // right stub starts at 6.900mm (6.5mm + 0.400 = 6.900mm)!
+        assert!(
+            gto.contains("X4000000Y10000000D02*\nX5100000Y10000000D01*"),
+            "crossing silk must be clipped cleanly to left mask+half_w boundary:\n{}",
+            gto
+        );
+        assert!(
+            gto.contains("X6900000Y10000000D02*\nX8000000Y10000000D01*"),
+            "crossing silk must be clipped cleanly to right mask+half_w boundary:\n{}",
+            gto
+        );
+        // Rotated pad AABB-corner segment preserved verbatim: world (12.5, 5.1) -> (12.9, 5.5)
+        assert!(
+            gto.contains("X12500000Y5100000D02*\nX12900000Y5500000D01*"),
+            "exact oriented roundrect must not AABB-overclip rotated pad corner:\n{}",
+            gto
+        );
+        // Line from cutout (16,16) to outside board (22,16) clipped to [18.075, 19.925]
+        assert!(
+            gto.contains("X18075000Y16000000D02*\nX19925000Y16000000D01*"),
+            "cutout + board outline inset clipping failed:\n{}",
+            gto
+        );
+        // Zero degenerate a == b D01* strokes anywhere in GTO
+        let lines: Vec<&str> = gto.lines().collect();
+        for w in lines.windows(2) {
+            if w[0].ends_with("D02*") && w[1].ends_with("D01*") {
+                assert_ne!(
+                    &w[0][..w[0].len() - 4],
+                    &w[1][..w[1].len() - 4],
+                    "zero-length D01* emitted: {} -> {}",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
     }
 }

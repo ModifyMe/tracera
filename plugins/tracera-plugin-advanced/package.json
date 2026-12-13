@@ -1,0 +1,11 @@
+{
+  "name": "tracera-plugin-advanced",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Official Tracera Advanced PCB Transform & Export Plugin (BGA fanout, RF via fence, bus length matching, Specctra DSN/SES)",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "test": "bun test"
+  }
+}

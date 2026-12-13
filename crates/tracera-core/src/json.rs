@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use tracera_core::{CoreError, MAX_JSON_DEPTH, MAX_PAYLOAD_BYTES};
+use crate::guardrails::{CoreError, MAX_JSON_DEPTH, MAX_PAYLOAD_BYTES};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
@@ -31,6 +31,20 @@ impl Json {
         }
     }
 
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Int(i) => Some(*i),
+            Json::Num(n) if n.is_finite() && n.fract() == 0.0 => {
+                if *n >= (i64::MIN as f64) && *n < 9_223_372_036_854_775_808.0 {
+                    Some(*n as i64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn as_arr(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(v) => Some(v.as_slice()),
@@ -49,18 +63,20 @@ impl Json {
         self.as_obj()?.get(key)
     }
 
+    #[inline(never)]
     pub fn to_json_line(&self) -> String {
         let mut out = String::with_capacity(256);
         self.write_into(&mut out);
         out
     }
 
+    #[inline(never)]
     fn write_into(&self, out: &mut String) {
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(true) => out.push_str("true"),
             Json::Bool(false) => out.push_str("false"),
-            Json::Int(i) => out.push_str(&i.to_string()),
+            Json::Int(i) => write_i64(out, *i),
             Json::Num(n) => {
                 if n.is_finite() {
                     out.push_str(&n.to_string());
@@ -95,6 +111,30 @@ impl Json {
     }
 }
 
+#[inline(never)]
+pub fn write_i64(out: &mut String, v: i64) {
+    if v < 0 {
+        out.push('-');
+    }
+    let mut n = v.unsigned_abs();
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 0usize;
+    while n > 0 {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        out.push(buf[i] as char);
+    }
+}
+
+#[inline(never)]
 pub fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
@@ -115,9 +155,13 @@ pub fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-pub fn parse_json(src: &str) -> Result<Json, CoreError> {
-    if src.len() > MAX_PAYLOAD_BYTES {
-        return Err(CoreError::new("JSON payload exceeds 1 MiB limit"));
+#[inline(never)]
+pub fn parse_json_with_limit(src: &str, max_bytes: usize) -> Result<Json, CoreError> {
+    if src.len() > max_bytes {
+        return Err(CoreError::new(format!(
+            "JSON payload exceeds {} byte limit",
+            max_bytes
+        )));
     }
     let mut p = JsonParser {
         src,
@@ -132,6 +176,11 @@ pub fn parse_json(src: &str) -> Result<Json, CoreError> {
         return Err(CoreError::new("trailing data after JSON value"));
     }
     Ok(v)
+}
+
+#[inline(never)]
+pub fn parse_json(src: &str) -> Result<Json, CoreError> {
+    parse_json_with_limit(src, MAX_PAYLOAD_BYTES)
 }
 
 struct JsonParser<'a> {
@@ -426,5 +475,22 @@ mod tests {
         assert_eq!(parse_json("-0.25").unwrap(), Json::Num(-0.25));
         assert_eq!(parse_json("1e3").unwrap(), Json::Num(1000.0));
         assert_eq!(parse_json("1.5E-2").unwrap(), Json::Num(0.015));
+    }
+
+    #[test]
+    fn test_parse_json_with_limit() {
+        let s = r#"{"ok":true}"#;
+        assert!(parse_json_with_limit(s, s.len()).is_ok());
+        assert!(parse_json_with_limit(s, s.len() - 1).is_err());
+        // Verify payload > 1 MiB parses when explicit 4 MiB cap is passed, while parse_json rejects it
+        let mut over_1m = String::with_capacity(MAX_PAYLOAD_BYTES + 16);
+        over_1m.push('"');
+        for _ in 0..MAX_PAYLOAD_BYTES {
+            over_1m.push('x');
+        }
+        over_1m.push('"');
+        assert!(parse_json(&over_1m).is_err());
+        let parsed = parse_json_with_limit(&over_1m, 4 * 1024 * 1024).unwrap();
+        assert_eq!(parsed.as_str().unwrap().len(), MAX_PAYLOAD_BYTES);
     }
 }

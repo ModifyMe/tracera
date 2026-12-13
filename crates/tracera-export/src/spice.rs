@@ -72,7 +72,7 @@ fn push_two_pin_card(
     out.push(' ');
     out.push_str(val_or_model);
     if let Some(c) = comment {
-        out.push_str(" ; ");
+        out.push_str(" $ ");
         out.push_str(c);
     }
     out.push('\n');
@@ -99,6 +99,7 @@ fn push_subckt_stub(out: &mut String, name: &str, port_count: usize) {
             push_usize(out, i + 1);
             out.push_str(" 1G\n");
         }
+        out.push_str("R_gnd p1 0 10G\n");
     }
     out.push_str(".ends ");
     out.push_str(name);
@@ -853,6 +854,7 @@ mod tests {
             edge_datum_local: Pt::new(0, 0),
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
             courtyard: RectNm::new(0, 0, 0, 0),
             body: RectNm::new(0, 0, 0, 0),
             pads,
@@ -1164,7 +1166,8 @@ mod tests {
         assert!(cir1.ends_with("\n.end\n"));
 
         // Primary GND -> 0; AGND stays AGND; net "0" becomes N_0 (never aliased to 0!)
-        assert!(cir1.contains("R_JMP N_0 AGND 1m ; 0 ohm jumper\n"), "cir:\n{}", cir1);
+        assert!(cir1.contains("R_JMP N_0 AGND 1m $ 0 ohm jumper\n"), "cir:\n{}", cir1);
+        assert!(!cir1.contains(" ; "), "ngspice forbids ';' inline comments:\n{}", cir1);
         assert!(cir1.contains("C1 _P3V3 0 100n\n"), "cir:\n{}", cir1);
 
         // Collision-safe injective node sanitization (+ -> _P, # -> _B, SPI+1 vs SPI_P1)
@@ -1194,8 +1197,8 @@ mod tests {
         assert!(!cir1.contains("FID1"), "unwired fiducial must be skipped");
         assert!(!cir1.contains("PEG1"), "NPTH connector pegs must be skipped");
 
-        // Runnable uncommented .subckt stubs with synthetic p1..pN ports
-        assert!(cir1.contains(".subckt SUB_16MHZ_4P p1 p2 p3 p4\nR_z1 p1 p2 1G\nR_z2 p2 p3 1G\nR_z3 p3 p4 1G\n.ends SUB_16MHZ_4P\n"), "cir:\n{}", cir1);
+        // Runnable uncommented .subckt stubs with synthetic p1..pN ports + 10G ground tie
+        assert!(cir1.contains(".subckt SUB_16MHZ_4P p1 p2 p3 p4\nR_z1 p1 p2 1G\nR_z2 p2 p3 1G\nR_z3 p3 p4 1G\nR_gnd p1 0 10G\n.ends SUB_16MHZ_4P\n"), "cir:\n{}", cir1);
         assert!(cir1.contains(".subckt SUB_TP_1P p1\nR_z1 p1 0 1G\n.ends SUB_TP_1P\n"), "cir:\n{}", cir1);
     }
 }

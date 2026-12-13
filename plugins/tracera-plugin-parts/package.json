@@ -1,0 +1,15 @@
+{
+  "name": "@tracera/plugin-parts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Official First-Party Tracera Parts Plugin (Tier 1 .trc modules + Tier 2 JSON-RPC 2.0 stdio part resolver)",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "manifest": "bun run src/index.ts --manifest",
+    "test": "bun test",
+    "fetch-lcsc": "bun run scripts/fetch-lcsc.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

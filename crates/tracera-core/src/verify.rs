@@ -1,9 +1,11 @@
 //! Shared verification types (VerifyReport, DrcViolation, Airwire) and
 //! EvalHooks trait enabling a strict zero-cycle crate DAG (§2).
 
-use crate::board::{BoardState, Layer};
+use crate::board::{BoardState, Component, Layer};
 use crate::geom_exact::Pt;
 use crate::guardrails::CoreError;
+use crate::json::Json;
+use crate::plugin::TransformOutput;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyMode {
@@ -27,6 +29,16 @@ pub enum Severity {
     Warning,
 }
 
+impl Severity {
+    #[inline(never)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "Error",
+            Self::Warning => "Warning",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ViolationKind {
     ErcShort,
@@ -45,6 +57,8 @@ pub enum ViolationKind {
     DrcCourtyardOverlap,
     DrcSilkscreen,
     DrcUnrouted,
+    DrcMicroviaAspect,
+    Plugin,
     LintAcidTrap,
     LintStub,
     LintDecouplingLoop,
@@ -67,6 +81,52 @@ pub enum ViolationKind {
     CircuitRegulatorBypass,
 }
 
+impl ViolationKind {
+    #[inline(never)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ErcShort => "ErcShort",
+            Self::ErcUnconnectedPin => "ErcUnconnectedPin",
+            Self::ErcSinglePinNet => "ErcSinglePinNet",
+            Self::ErcPowerConflict => "ErcPowerConflict",
+            Self::ErcMissingPowerSource => "ErcMissingPowerSource",
+            Self::ErcDuplicateRefdes => "ErcDuplicateRefdes",
+            Self::DrcClearance => "DrcClearance",
+            Self::DrcTraceWidth => "DrcTraceWidth",
+            Self::DrcDrillSize => "DrcDrillSize",
+            Self::DrcAnnularRing => "DrcAnnularRing",
+            Self::DrcDrillToDrill => "DrcDrillToDrill",
+            Self::DrcEdgeClearance => "DrcEdgeClearance",
+            Self::DrcMaskBridge => "DrcMaskBridge",
+            Self::DrcCourtyardOverlap => "DrcCourtyardOverlap",
+            Self::DrcSilkscreen => "DrcSilkscreen",
+            Self::DrcUnrouted => "DrcUnrouted",
+            Self::DrcMicroviaAspect => "DrcMicroviaAspect",
+            Self::Plugin => "Plugin",
+            Self::LintAcidTrap => "LintAcidTrap",
+            Self::LintStub => "LintStub",
+            Self::LintDecouplingLoop => "LintDecouplingLoop",
+            Self::LintDiffPairSkew => "LintDiffPairSkew",
+            Self::LintLcscInMpn => "LintLcscInMpn",
+            Self::LintMissingFiducial => "LintMissingFiducial",
+            Self::LintPlaneSplit => "LintPlaneSplit",
+            Self::LintHighVoltageCoated => "LintHighVoltageCoated",
+            Self::LintViaInPad => "LintViaInPad",
+            Self::CircuitPowerDomainShort => "CircuitPowerDomainShort",
+            Self::CircuitUsbCcShort => "CircuitUsbCcShort",
+            Self::CircuitUsbCcPulldown => "CircuitUsbCcPulldown",
+            Self::CircuitLedCurrentLimit => "CircuitLedCurrentLimit",
+            Self::CircuitLedPolarity => "CircuitLedPolarity",
+            Self::CircuitI2cPullup => "CircuitI2cPullup",
+            Self::CircuitXtalLoadCaps => "CircuitXtalLoadCaps",
+            Self::CircuitVoltageDerating => "CircuitVoltageDerating",
+            Self::CircuitIcDecouplingPresence => "CircuitIcDecouplingPresence",
+            Self::CircuitSwitchRailShort => "CircuitSwitchRailShort",
+            Self::CircuitRegulatorBypass => "CircuitRegulatorBypass",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrcViolation {
     pub severity: Severity,
@@ -78,6 +138,7 @@ pub struct DrcViolation {
     pub refdes: Option<String>,
     pub pad_id: Option<String>,
     pub net: Option<String>,
+    pub plugin_code: Option<String>,
 }
 
 impl DrcViolation {
@@ -92,6 +153,7 @@ impl DrcViolation {
             refdes: None,
             pad_id: None,
             net: None,
+            plugin_code: None,
         }
     }
 
@@ -111,6 +173,7 @@ impl DrcViolation {
             refdes: None,
             pad_id: None,
             net: None,
+            plugin_code: None,
         }
     }
 
@@ -130,6 +193,7 @@ impl DrcViolation {
             refdes: None,
             pad_id: None,
             net: None,
+            plugin_code: None,
         }
     }
 
@@ -147,6 +211,11 @@ impl DrcViolation {
         self.refdes = refdes;
         self.pad_id = pad_id;
         self.net = net;
+        self
+    }
+
+    pub fn with_plugin_code(mut self, code: impl Into<String>) -> Self {
+        self.plugin_code = Some(code.into());
         self
     }
 }
@@ -217,6 +286,26 @@ pub trait EvalHooks {
     fn materialize_pours(&mut self, state: &mut BoardState) -> Result<(), CoreError>;
     fn stitch_vias(&mut self, state: &mut BoardState, cfg: StitchConfig) -> Result<usize, CoreError>;
     fn verify(&mut self, state: &mut BoardState) -> Result<VerifyReport, CoreError>;
+
+    /// Load a Tier 1 `.trc` library module source by specifier (`use(...)` / `import(...)`).
+    fn load_module(&mut self, _spec: &str) -> Result<String, CoreError> {
+        Err(CoreError::new("module loader not enabled"))
+    }
+
+    /// Resolve a component footprint via a registered `FootprintProvider` plugin (`part(...)`).
+    fn resolve_part(&mut self, _uri: &str, _params: &Json) -> Result<Component, CoreError> {
+        Err(CoreError::new("no part plugin registered"))
+    }
+
+    /// Run a registered `TransformPlugin` returning a `.trc` delta to evaluate in the active transaction.
+    fn apply_plugin_transform(
+        &mut self,
+        _state: &BoardState,
+        _op: &str,
+        _params: &Json,
+    ) -> Result<TransformOutput, CoreError> {
+        Err(CoreError::new("no transform plugin registered"))
+    }
 }
 
 /// No-op hooks for standalone language unit tests or Milestone 1 placement-only runs.
@@ -279,5 +368,60 @@ impl EvalHooks for NoopHooks {
             airwires,
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_severity_and_violation_kind_as_str_matches_debug() {
+        for s in [Severity::Error, Severity::Warning] {
+            assert_eq!(s.as_str(), format!("{:?}", s));
+        }
+        let all_kinds = [
+            ViolationKind::ErcShort,
+            ViolationKind::ErcUnconnectedPin,
+            ViolationKind::ErcSinglePinNet,
+            ViolationKind::ErcPowerConflict,
+            ViolationKind::ErcMissingPowerSource,
+            ViolationKind::ErcDuplicateRefdes,
+            ViolationKind::DrcClearance,
+            ViolationKind::DrcTraceWidth,
+            ViolationKind::DrcDrillSize,
+            ViolationKind::DrcAnnularRing,
+            ViolationKind::DrcDrillToDrill,
+            ViolationKind::DrcEdgeClearance,
+            ViolationKind::DrcMaskBridge,
+            ViolationKind::DrcCourtyardOverlap,
+            ViolationKind::DrcSilkscreen,
+            ViolationKind::DrcUnrouted,
+            ViolationKind::DrcMicroviaAspect,
+            ViolationKind::Plugin,
+            ViolationKind::LintAcidTrap,
+            ViolationKind::LintStub,
+            ViolationKind::LintDecouplingLoop,
+            ViolationKind::LintDiffPairSkew,
+            ViolationKind::LintLcscInMpn,
+            ViolationKind::LintMissingFiducial,
+            ViolationKind::LintPlaneSplit,
+            ViolationKind::LintHighVoltageCoated,
+            ViolationKind::LintViaInPad,
+            ViolationKind::CircuitPowerDomainShort,
+            ViolationKind::CircuitUsbCcShort,
+            ViolationKind::CircuitUsbCcPulldown,
+            ViolationKind::CircuitLedCurrentLimit,
+            ViolationKind::CircuitLedPolarity,
+            ViolationKind::CircuitI2cPullup,
+            ViolationKind::CircuitXtalLoadCaps,
+            ViolationKind::CircuitVoltageDerating,
+            ViolationKind::CircuitIcDecouplingPresence,
+            ViolationKind::CircuitSwitchRailShort,
+            ViolationKind::CircuitRegulatorBypass,
+        ];
+        for k in all_kinds {
+            assert_eq!(k.as_str(), format!("{:?}", k));
+        }
     }
 }

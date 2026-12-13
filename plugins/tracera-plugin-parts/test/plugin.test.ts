@@ -1,0 +1,479 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+import { BASIC_PARTS_TABLE, resolveBasicPart } from "../src/basic_parts.ts";
+import {
+  EASYEDA_UNIT_NM,
+  easyedaCwDegToCcwMdeg,
+  easyedaXToNm,
+  easyedaYToNm,
+  parseEasyEdaFootprint,
+} from "../src/easyeda.ts";
+import { handleJsonRpcLine } from "../src/index.ts";
+import { listBundledKicadSymbols, resolveKicadSymUri } from "../src/kicad_sym.ts";
+import { EXTENDED_PACKAGE_NAMES, resolvePackageUri } from "../src/packages.ts";
+import { listOfflineFixtures, resolvePartUri } from "../src/resolver.ts";
+import { canonicalJsonStringify, validateComponentSpec } from "../src/types.ts";
+
+const PLUGIN_ROOT = resolve(import.meta.dir, "..");
+const BUN_BIN = process.execPath;
+
+function assertNoFloatTokensInJson(jsonStr: string): void {
+  // Strip all JSON string literals, then verify no decimal point / scientific notation appears in numeric tokens
+  const stripped = jsonStr.replace(/"(?:\\.|[^"\\])*"/g, '""');
+  expect(stripped).not.toMatch(/\d\.\d/);
+  expect(stripped).not.toMatch(/\d[eE][+-]?\d/);
+}
+
+describe("tracera-plugin.json manifest & --manifest CLI", () => {
+  test("manifest conforms to schema_version 1 & hardened plugin rules", () => {
+    const raw = readFileSync(join(PLUGIN_ROOT, "tracera-plugin.json"), "utf8");
+    const m = JSON.parse(raw) as Record<string, unknown>;
+    expect(m.schema_version).toBe(1);
+    expect(m.name).toBe("parts");
+    expect(m.version).toBe("1.0.0");
+    expect(m.protocol).toBe("jsonrpc-2.0-stdio");
+    expect(m.command).toEqual(["bun", "run", "src/index.ts"]);
+    expect(m.capabilities).toEqual(["part"]);
+    expect(m.part_prefixes).toEqual(["lcsc:", "basic:", "kicad_sym:", "pkg:"]);
+    expect(m.timeout_ms).toBe(5000);
+    expect(m.permissions).toEqual({ network: false, offline_cache: true });
+    expect(["sh", "bash", "zsh", "dash", "cmd", "cmd.exe", "powershell", "pwsh"]).not.toContain(
+      (m.command as string[])[0]
+    );
+  });
+
+  test("bun run src/index.ts --manifest prints manifest JSON and exits 0", () => {
+    const proc = Bun.spawnSync([BUN_BIN, "run", "src/index.ts", "--manifest"], {
+      cwd: PLUGIN_ROOT,
+      env: { PATH: process.env.PATH ?? "", TRACERA_OFFLINE: "1" },
+    });
+    expect(proc.exitCode).toBe(0);
+    const out = proc.stdout.toString().trim();
+    const parsed = JSON.parse(out) as Record<string, unknown>;
+    expect(parsed.name).toBe("parts");
+    expect(parsed.schema_version).toBe(1);
+    expect(parsed.part_prefixes).toEqual(["lcsc:", "basic:", "kicad_sym:", "pkg:"]);
+  });
+});
+
+describe("basic: curated JLCPCB Basic Parts resolver", () => {
+  test("contains >= 120 curated real JLCPCB Basic parts and every entry validates", () => {
+    expect(BASIC_PARTS_TABLE.length).toBeGreaterThanOrEqual(120);
+    for (const entry of BASIC_PARTS_TABLE) {
+      const uri = `basic:${entry.kind}:${entry.pkg}:${entry.val}`;
+      const spec = resolveBasicPart(uri);
+      validateComponentSpec(spec);
+      expect(spec.lcsc).toBe(entry.lcsc);
+      expect(spec.mpn).toBe(entry.mpn);
+      expect(spec.height_nm).toBeGreaterThan(0);
+      assertNoFloatTokensInJson(canonicalJsonStringify(spec));
+    }
+  });
+
+  test("resolves staples & value aliases accurately", () => {
+    const r = resolvePartUri("basic:res:0603:10k");
+    expect(r.lcsc).toBe("C25804");
+    expect(r.mpn).toBe("0603WAF1002T5E");
+    expect(r.power_rating_mw).toBe(100);
+    expect(r.pads.length).toBe(2);
+    expect(r.pads[0].pos).toEqual([-800_000, 0]);
+    expect(r.pads[1].pos).toEqual([800_000, 0]);
+
+    // Alias normalization: 0.1uF -> 100nF, c -> cap
+    const c1 = resolvePartUri("basic:cap:0603:100nF");
+    const c2 = resolvePartUri("basic:c:0603:0.1uF");
+    expect(c1).toEqual(c2);
+    expect(c1.lcsc).toBe("C14663");
+    expect(c1.voltage_rating_mv).toBe(50_000);
+    expect(c1.pin_aliases).toEqual({ N: ["2"], P: ["1"] });
+
+    // LED polarity & aliases
+    const led = resolvePartUri("basic:led:0603:green");
+    expect(led.lcsc).toBe("C72043");
+    expect(led.pin_aliases).toEqual({ A: ["1"], K: ["2"] });
+
+    // Shorthand IC lookup
+    const ldo = resolvePartUri("basic:ic:ams1117-3.3");
+    expect(ldo.lcsc).toBe("C6186");
+    expect(ldo.pads.length).toBe(4);
+    expect(ldo.pin_aliases.VOUT).toEqual(["2", "4"]);
+
+    const ch = resolvePartUri("basic:ic:ch340c");
+    expect(ch.lcsc).toBe("C84681");
+    expect(ch.pads.length).toBe(16);
+
+    const esd = resolvePartUri("basic:ic:usblc6");
+    expect(esd.lcsc).toBe("C7519");
+    expect(esd.pads.length).toBe(6);
+
+    const usbc = resolvePartUri("basic:conn:usbc:16p");
+    expect(usbc.lcsc).toBe("C165948");
+    expect(usbc.allow_edge_overhang).toBe(true);
+    expect(usbc.pads.length).toBe(18);
+  });
+});
+
+describe("lcsc: EasyEDA Standard v6 parser & offline fixture cache", () => {
+  test("exact coordinate, Y-flip, and CW->CCW rotation math", () => {
+    expect(EASYEDA_UNIT_NM).toBe(254_000);
+    expect(easyedaXToNm(4010, 4000)).toBe(2_540_000);
+    expect(easyedaXToNm(3990, 4000)).toBe(-2_540_000);
+    // Y-down -> Y-up inversion
+    expect(easyedaYToNm(2990, 3000)).toBe(2_540_000);
+    expect(easyedaYToNm(3010, 3000)).toBe(-2_540_000);
+    // CW degrees -> CCW millidegrees
+    expect(easyedaCwDegToCcwMdeg(0)).toBe(0);
+    expect(easyedaCwDegToCcwMdeg(90)).toBe(270_000);
+    expect(easyedaCwDegToCcwMdeg(270)).toBe(90_000);
+    expect(easyedaCwDegToCcwMdeg(180)).toBe(180_000);
+    expect(easyedaCwDegToCcwMdeg(45)).toBe(315_000);
+  });
+
+  test("parses PAD (SMD, PTH, holeLen slot, holePoints slot, duplicate IDs), HOLE, TRACK, CIRCLE, RECT, ARC, SVGNODE", () => {
+    const sample = {
+      lcsc: "C999999",
+      mpn: "TEST_EASYEDA",
+      dataStr: {
+        head: { x: 4000, y: 3000, c_para: { package: "TEST_PKG", Value: "TEST_VAL" } },
+        shape: [
+          // SMD pad at (+10, -5) in Y-down => (+2.54mm, +1.27mm) in Y-up, rotated 90 deg CW => 270_000 mdeg CCW
+          "PAD~RECT~4010~2995~4~2~1~~1~0~~90~gge1~0~~Y~0",
+          // Duplicate pad ID "1" to verify deterministic deduplication + alias grouping
+          "PAD~ELLIPSE~3990~3005~3~3~1~~1~0~~0~gge2~0~~Y~0",
+          // Slotted PTH pad via holeLength (holeRadius=2 => 1.016mm drill, holeLen=8 => 2.032mm slot)
+          "PAD~OVAL~4000~3010~6~10~11~~S1~2~~0~gge3~8~~Y~0",
+          // Slotted PTH pad via holePoints (horizontal center-to-center 4 units + 2*1 unit dia = 6 units)
+          "PAD~OVAL~4000~2990~10~6~11~~S2~1~~0~gge4~0~3998 2990 4002 2990~Y~0",
+          // Unplated HOLE (radius 3 => dia 6 * 254_000 = 1_524_000 nm)
+          "HOLE~4020~3000~3~gge5~0",
+          // Silkscreen primitives: TRACK, CIRCLE, RECT (v6 10-field), ARC
+          "TRACK~0.6~3~~3990 2990 4010 2990 4010 3010~gge6~0",
+          "CIRCLE~3985~2995~1~0.6~3~gge7~0",
+          "RECT~3995~2995~~~10~10~3~gge8~none~0.6",
+          "ARC~0.6~3~~M 3995 2990 A 5 5 0 0 1 4005 2990~~gge9~0",
+          // Assembly body RECT on layer 13
+          "RECT~3988~2988~~~24~24~13~gge10~none~0.6",
+          // 3D height via SVGNODE (10 units = 2_540_000 nm)
+          'SVGNODE~{"gId":"gge11","attrs":{"c_etype":"outline3D","c_height":"10"}}',
+        ],
+      },
+    };
+
+    const spec = parseEasyEdaFootprint(sample);
+    validateComponentSpec(spec);
+
+    expect(spec.lcsc).toBe("C999999");
+    expect(spec.mpn).toBe("TEST_EASYEDA");
+    expect(spec.footprint_name).toBe("TEST_PKG");
+    expect(spec.height_nm).toBe(2_540_000);
+    expect(spec.pads.length).toBe(5);
+
+    // Pad 1 coordinates & rotation
+    const p1 = spec.pads.find((p) => p.id === "1")!;
+    expect(p1.pos).toEqual([2_540_000, 1_270_000]);
+    expect(p1.rot_mdeg).toBe(270_000);
+
+    // Deduplicated pad "1_2" & alias
+    const p1b = spec.pads.find((p) => p.id === "1_2")!;
+    expect(p1b.pos).toEqual([-2_540_000, -1_270_000]);
+    expect(p1b.shape).toBe("circle");
+    expect(spec.pin_aliases["1"]).toEqual(["1", "1_2"]);
+
+    // Vertical slot via holeLength
+    const s1 = spec.pads.find((p) => p.id === "S1")!;
+    expect(s1.hole_type).toBe("pth");
+    expect(s1.shape).toBe("obround");
+    expect(s1.slot_nm).toEqual([1_016_000, 2_032_000]);
+    expect(s1.drill_nm).toBe(1_016_000);
+
+    // Horizontal slot via holePoints (dx=4*254k + drill=2*254k = 6*254k = 1_524_000)
+    const s2 = spec.pads.find((p) => p.id === "S2")!;
+    expect(s2.slot_nm).toEqual([1_524_000, 508_000]);
+    expect(s2.drill_nm).toBe(508_000);
+
+    // NPTH HOLE
+    const h1 = spec.pads.find((p) => p.id === "H1")!;
+    expect(h1.hole_type).toBe("npth");
+    expect(h1.drill_nm).toBe(1_524_000);
+    expect(h1.pos).toEqual([5_080_000, 0]);
+    expect(spec.nc_pads).toContain("H1");
+
+    // Silkscreen includes TRACK (2), CIRCLE (1), RECT (4), ARC (10) = 17 primitives
+    expect(spec.silk.length).toBe(17);
+    expect(spec.body).toEqual([-3_048_000, -3_048_000, 3_048_000, 3_048_000]);
+    assertNoFloatTokensInJson(canonicalJsonStringify(spec));
+  });
+
+  test("resolves all bundled offline fixtures deterministically under TRACERA_OFFLINE=1", () => {
+    const prevOffline = process.env.TRACERA_OFFLINE;
+    process.env.TRACERA_OFFLINE = "1";
+    try {
+      const fixtures = listOfflineFixtures();
+      expect(fixtures).toContain("C14663");
+      expect(fixtures).toContain("C25804");
+      expect(fixtures).toContain("C165948");
+      expect(fixtures).toContain("C84681");
+      expect(fixtures).toContain("C6186");
+      expect(fixtures).toContain("C7519");
+      expect(fixtures).toContain("C20917");
+
+      for (const code of fixtures) {
+        const spec = resolvePartUri(`lcsc:${code}`);
+        validateComponentSpec(spec);
+        expect(spec.lcsc).toBe(code);
+        expect(spec.height_nm).toBeGreaterThan(0);
+        assertNoFloatTokensInJson(canonicalJsonStringify(spec));
+      }
+
+      // Verify USB-C C165948 has 12 SMD + 4 slotted PTH + 2 NPTH = 18 pads
+      const usbc = resolvePartUri("lcsc:C165948");
+      expect(usbc.pads.length).toBe(18);
+      expect(usbc.pads.filter((p) => p.slot_nm !== null).length).toBe(4);
+      expect(usbc.pads.filter((p) => p.hole_type === "npth").length).toBe(2);
+      expect(usbc.height_nm).toBe(3_259_988); // 12.8346 * 254_000
+    } finally {
+      if (prevOffline === undefined) delete process.env.TRACERA_OFFLINE;
+      else process.env.TRACERA_OFFLINE = prevOffline;
+    }
+  });
+
+  test("loads from TRACERA_CACHE_DIR and rejects path traversal LCSC IDs", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tracera-parts-cache-"));
+    const prevCache = process.env.TRACERA_CACHE_DIR;
+    try {
+      const fixtureData = readFileSync(join(PLUGIN_ROOT, "fixtures", "C14663.json"), "utf8");
+      const custom = JSON.parse(fixtureData) as Record<string, unknown>;
+      custom.lcsc = "C777777";
+      custom.value = "CACHED_CAP";
+      writeFileSync(join(tmp, "C777777.json"), JSON.stringify(custom), "utf8");
+
+      process.env.TRACERA_CACHE_DIR = tmp;
+      const spec = resolvePartUri("lcsc:C777777");
+      expect(spec.lcsc).toBe("C777777");
+      expect(spec.value).toBe("CACHED_CAP");
+
+      expect(() => resolvePartUri("lcsc:../etc/passwd")).toThrow();
+      expect(() => resolvePartUri("lcsc:INVALID")).toThrow();
+    } finally {
+      if (prevCache === undefined) delete process.env.TRACERA_CACHE_DIR;
+      else process.env.TRACERA_CACHE_DIR = prevCache;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("kicad_sym: streaming KiCad 6/7/8/9 .kicad_sym parser", () => {
+  test("resolves all bundled common symbols including (extends ...) inheritance", () => {
+    const syms = listBundledKicadSymbols();
+    expect(syms).toContain("LM358");
+    expect(syms).toContain("TL072");
+    expect(syms).toContain("NE555");
+    expect(syms).toContain("MCP2515");
+    expect(syms).toContain("ATmega328P");
+    expect(syms).toContain("LM7805");
+
+    const lm358 = resolveKicadSymUri("kicad_sym:LM358");
+    validateComponentSpec(lm358);
+    expect(lm358.pads.length).toBe(8);
+    expect(lm358.lcsc).toBe("C7950");
+    expect(lm358.mpn).toBe("LM358DR");
+    expect(lm358.pin_aliases.VCC).toEqual(["8"]);
+    expect(lm358.pin_aliases.GND).toEqual(["4"]);
+    expect(lm358.pads.find((p) => p.id === "8")?.pin_type).toBe("pwr_in");
+    expect(lm358.pads.find((p) => p.id === "1")?.pin_type).toBe("out");
+
+    // TL072 inherits pins & footprint from LM358 via (extends "LM358")
+    const tl072 = resolveKicadSymUri("kicad_sym:TL072");
+    expect(tl072.pads.length).toBe(8);
+    expect(tl072.lcsc).toBe("C6962");
+    expect(tl072.pin_aliases.OUT1).toEqual(["1"]);
+
+    // MCP2515: 18-pin wide SOIC, KiCad overbar ~{CS} -> CS#
+    const mcp = resolveKicadSymUri("kicad_sym:MCP2515");
+    expect(mcp.pads.length).toBe(18);
+    expect(mcp.pin_aliases["CS#"]).toEqual(["16"]);
+    expect(mcp.pin_aliases["TXCAN"]).toEqual(["1"]);
+
+    // ATmega328P: DIP-28 THT with shared GND alias across pins 8 and 22
+    const atmega = resolveKicadSymUri("kicad_sym:ATmega328P");
+    expect(atmega.mount_type).toBe("tht");
+    expect(atmega.pads.length).toBe(28);
+    expect(atmega.pin_aliases.GND).toEqual(["8", "22"]);
+  });
+
+  test("parses arbitrary inline params.src .kicad_sym with no_connect pins", () => {
+    const customSym = `(kicad_symbol_lib
+      (version 20231120)
+      (symbol "MY_SENSOR"
+        (property "Reference" "U")
+        (property "Value" "BME280_CUSTOM")
+        (property "Footprint" "Package_SO:TSSOP-8_4.4x3mm_P0.65mm")
+        (property "LCSC" "C92489")
+        (property "MPN" "BME280")
+        (symbol "MY_SENSOR_1_1"
+          (pin power_in line (at 0 0 0) (name "VDD") (number "1"))
+          (pin power_in line (at 0 0 0) (name "GND") (number "2"))
+          (pin bidirectional line (at 0 0 0) (name "SDA") (number "3"))
+          (pin input line (at 0 0 0) (name "SCL") (number "4"))
+          (pin no_connect line (at 0 0 0) (name "NC1") (number "5"))
+          (pin no_connect line (at 0 0 0) (name "NC2") (number "6"))
+          (pin input line (at 0 0 0) (name "~{CSB}") (number "7"))
+          (pin output line (at 0 0 0) (name "SDO") (number "8"))
+        )
+      )
+    )`;
+    const spec = resolvePartUri("kicad_sym:MY_SENSOR", { src: customSym });
+    validateComponentSpec(spec);
+    expect(spec.value).toBe("BME280_CUSTOM");
+    expect(spec.lcsc).toBe("C92489");
+    expect(spec.pads.length).toBe(8);
+    expect(spec.pads[0].fine_pitch).toBe(true); // TSSOP 0.65mm pitch
+    expect(spec.nc_pads).toEqual(["5", "6"]);
+    expect(spec.pin_aliases["CSB#"]).toEqual(["7"]);
+    expect(spec.pads.find((p) => p.id === "3")?.pin_type).toBe("bidir");
+  });
+});
+
+describe("pkg: parametric IPC-7351B extended packages", () => {
+  test("generates valid ComponentSpec for all 16 extended packages", () => {
+    expect(EXTENDED_PACKAGE_NAMES.length).toBe(16);
+    for (const pkg of EXTENDED_PACKAGE_NAMES) {
+      const spec = resolvePackageUri(`pkg:${pkg}`);
+      validateComponentSpec(spec);
+      expect(spec.pads.length).toBeGreaterThanOrEqual(2);
+      expect(spec.height_nm).toBeGreaterThan(0);
+      assertNoFloatTokensInJson(canonicalJsonStringify(spec));
+    }
+  });
+
+  test("verifies specific package invariants (D2PAK segmented paste, DIP variants, barrel_jack slots, RJ45 pegs)", () => {
+    const d2pak = resolvePackageUri("pkg:d2pak");
+    expect(d2pak.pads.find((p) => p.id === "2")?.paste_apertures.length).toBe(4);
+    expect(d2pak.pin_aliases.TAB).toEqual(["2"]);
+
+    const dip16 = resolvePackageUri("pkg:dip:16");
+    expect(dip16.mount_type).toBe("tht");
+    expect(dip16.pads.length).toBe(16);
+    expect(dip16.pads[0].shape).toBe("rect");
+
+    const dip40 = resolvePackageUri("pkg:dip:40");
+    expect(dip40.pads.length).toBe(40);
+    expect(dip40.footprint_name).toContain("15.24");
+
+    const bj = resolvePackageUri("pkg:barrel_jack");
+    expect(bj.pads.length).toBe(3);
+    expect(bj.pads.every((p) => p.slot_nm !== null)).toBe(true);
+    expect(bj.allow_edge_overhang).toBe(true);
+
+    const rj = resolvePackageUri("pkg:rj45");
+    expect(rj.pads.length).toBe(12);
+    expect(rj.nc_pads).toEqual(["PEG1", "PEG2"]);
+
+    const microsd = resolvePackageUri("pkg:microsd");
+    expect(microsd.pads.length).toBe(13);
+    expect(microsd.pin_aliases.MOSI).toEqual(["3"]);
+  });
+});
+
+describe("Tier 2 JSON-RPC 2.0 NDJSON stdio server & byte-for-byte determinism", () => {
+  test("handles plugin/info, all 4 part/resolve prefixes, and strict JSON-RPC errors over real stdio", () => {
+    const requests = [
+      { jsonrpc: "2.0", id: 1, method: "plugin/info", params: {} },
+      { jsonrpc: "2.0", id: 2, method: "part/resolve", params: { uri: "basic:res:0603:10k" } },
+      { jsonrpc: "2.0", id: 3, method: "part/resolve", params: { uri: "lcsc:C165948" } },
+      { jsonrpc: "2.0", id: 4, method: "part/resolve", params: { uri: "kicad_sym:LM358" } },
+      { jsonrpc: "2.0", id: 5, method: "part/resolve", params: { uri: "pkg:barrel_jack" } },
+      { jsonrpc: "2.0", id: 6, method: "unknown/op", params: {} },
+    ];
+    const stdinPayload = requests.map((r) => JSON.stringify(r)).join("\n") + "\n";
+
+    const runOnce = () => {
+      const proc = Bun.spawnSync([BUN_BIN, "run", "src/index.ts"], {
+        cwd: PLUGIN_ROOT,
+        stdin: new TextEncoder().encode(stdinPayload),
+        env: {
+          PATH: process.env.PATH ?? "",
+          TZ: "UTC",
+          LC_ALL: "C",
+          SOURCE_DATE_EPOCH: "0",
+          TRACERA_OFFLINE: "1",
+        },
+      });
+      expect(proc.exitCode).toBe(0);
+      return proc.stdout.toString();
+    };
+
+    const out1 = runOnce();
+    const out2 = runOnce();
+    // Byte-for-byte determinism!
+    expect(out1).toBe(out2);
+
+    const lines = out1.trim().split("\n");
+    expect(lines.length).toBe(6);
+
+    for (let i = 0; i < lines.length; i++) {
+      const resp = JSON.parse(lines[i]) as Record<string, unknown>;
+      expect(resp.jsonrpc).toBe("2.0");
+      expect(resp.id).toBe(i + 1);
+      // Strict XOR result vs error
+      const hasResult = "result" in resp;
+      const hasError = "error" in resp;
+      expect(hasResult !== hasError).toBe(true);
+    }
+
+    const r1 = JSON.parse(lines[0]).result as Record<string, unknown>;
+    expect(r1.name).toBe("parts");
+    expect(r1.basic_parts_count).toBeGreaterThanOrEqual(120);
+
+    for (const idx of [1, 2, 3, 4]) {
+      assertNoFloatTokensInJson(lines[idx]);
+      const spec = JSON.parse(lines[idx]).result;
+      validateComponentSpec(spec);
+    }
+
+    const r6Err = JSON.parse(lines[5]).error as { code: number; message: string };
+    expect(r6Err.code).toBe(-32601);
+  });
+
+  test("rejects malformed JSON and invalid JSON-RPC envelopes cleanly", () => {
+    const parseErr = handleJsonRpcLine("{not valid json");
+    expect(parseErr?.error?.code).toBe(-32700);
+
+    const badVer = handleJsonRpcLine(JSON.stringify({ jsonrpc: "1.0", id: 9, method: "plugin/info" }));
+    expect(badVer?.error?.code).toBe(-32600);
+
+    const missingUri = handleJsonRpcLine(
+      JSON.stringify({ jsonrpc: "2.0", id: 10, method: "part/resolve", params: {} })
+    );
+    expect(missingUri?.error?.code).toBe(-32602);
+  });
+});
+
+describe("Tier 1 .trc reusable modules", () => {
+  test("ships power_stages.trc, usbc_front_end.trc, and extra_packages.trc", () => {
+    const power = join(PLUGIN_ROOT, "modules", "power_stages.trc");
+    const usbc = join(PLUGIN_ROOT, "modules", "usbc_front_end.trc");
+    const extra = join(PLUGIN_ROOT, "modules", "extra_packages.trc");
+
+    expect(existsSync(power)).toBe(true);
+    expect(existsSync(usbc)).toBe(true);
+    expect(existsSync(extra)).toBe(true);
+
+    const pTxt = readFileSync(power, "utf8");
+    expect(pTxt).toContain("def ldo_3v3(");
+    expect(pTxt).toContain("def buck_5v_input(");
+
+    const uTxt = readFileSync(usbc, "utf8");
+    expect(uTxt).toContain("def usbc_port(");
+    expect(uTxt).toContain("def usbc_cc_pulldowns(");
+
+    const eTxt = readFileSync(extra, "utf8");
+    expect(eTxt).toContain("def to220(");
+    expect(eTxt).toContain("def sot89(");
+    expect(eTxt).toContain("def barrel_jack(");
+    expect(eTxt).toContain("def electrolytic_smd(");
+  });
+});

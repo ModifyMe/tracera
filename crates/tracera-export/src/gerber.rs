@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use tracera_core::{
-    expand_panel, fmt_nm_mm, local_to_board, norm_mdeg, polygon_area_2x, polygon_bbox, rotate_pt,
-    BoardState, Component, CoreError, HoleType, Layer, MountType, Pad, PadShape, PourShape, Pt,
-    SilkLabel, SilkPrimitive,
+    dist_sq128, expand_panel, fmt_nm_mm, local_to_board, norm_mdeg, point_in_polygon,
+    point_to_oriented_roundrect_dist, point_to_segment_lt, polygon_area_2x, polygon_bbox,
+    rotate_pt, BoardState, Component, CoreError, HoleType, Layer, MountType, OrientedRoundRect,
+    Pad, PadShape, PourShape, Pt, RectNm, SilkLabel, SilkPrimitive, FP20_ONE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -348,7 +349,7 @@ fn pad_aperture_key(w: i64, h: i64, shape: PadShape, rot_mdeg: i32) -> ApertureK
 }
 
 /// Export all standard Gerber RS-274X/X2 layers as `(filename, contents)` pairs
-/// (9 files on 2L; 11 files on 4L with `.G1L` and `.G2L` inner copper layers).
+/// (`layer_count + 7` files: 9 on 2L, 11 on 4L, 13 on 6L, 15 on 8L).
 pub fn export_gerber_set(state: &BoardState, base_name: &str) -> Result<Vec<(String, String)>, CoreError> {
     if state.outline.is_none() {
         return Err(CoreError::new("board(...) required before Gerber export"));
@@ -360,7 +361,7 @@ pub fn export_gerber_set(state: &BoardState, base_name: &str) -> Result<Vec<(Str
     } else {
         state
     };
-    let mut files = Vec::with_capacity(if st.layer_count() >= 4 { 11 } else { 9 });
+    let mut files = Vec::with_capacity(st.layer_count() as usize + 7);
     for &layer in st.active_layers() {
         files.push((
             format!("{}.{}", base_name, layer.gerber_ext()),
@@ -456,8 +457,12 @@ fn export_copper(state: &BoardState, layer: Layer) -> String {
         let _ = writeln!(ops, "{}D01*", fmt_xy(trk.b));
     }
 
-    // 4. Vias
+    // 4. Vias (span-gated so blind/buried/microvias only flash on layers they occupy)
+    let lc = state.layer_count();
     for v in state.all_vias() {
+        if !v.spans_layer(layer, lc) {
+            continue;
+        }
         let d = ap.intern(Some(AperFunc::ViaPad), ApertureKey::Circle { dia_nm: v.outer_dia_nm });
         select_d(&mut ops, &mut cur_d, d);
         let _ = writeln!(ops, "{}D03*", fmt_xy(v.pos));
@@ -495,8 +500,12 @@ fn export_mask(state: &BoardState, layer: Layer) -> String {
     let mut ops = String::new();
     let mut cur_d = 0u32;
 
-    // Untented vias only (tented vias omitted!)
+    // Untented vias only (tented or non-spanning blind/buried vias omitted!)
+    let lc = state.layer_count();
     for v in state.all_vias() {
+        if !v.spans_layer(layer, lc) {
+            continue;
+        }
         let tented = if layer == Layer::Top {
             v.tented_top
         } else {
@@ -546,10 +555,13 @@ fn export_mask(state: &BoardState, layer: Layer) -> String {
     }
 
     let mut out = String::with_capacity(ops.len() + 512);
-    let func = match layer {
-        Layer::Top => "Soldermask,Top",
-        Layer::Bottom => "Soldermask,Bot",
-        Layer::In1 | Layer::In2 => unreachable!("soldermask is outer-layer only"),
+    if !layer.is_outer() {
+        unreachable!("soldermask is outer-layer only");
+    }
+    let func = if layer == Layer::Top {
+        "Soldermask,Top"
+    } else {
+        "Soldermask,Bot"
     };
     write_header(&mut out, func, Some("Negative"), "Tracera Soldermask");
     ap.emit_definitions(&mut out);
@@ -572,10 +584,16 @@ fn export_paste(state: &BoardState, layer: Layer) -> String {
                 continue;
             }
             let pad_world_rot = comp.pad_world_rot(pad);
+            let is_circ_paste = pad.shape == PadShape::Circle && pad.paste_apertures.len() == 1;
             for pa in &pad.paste_apertures {
                 let local_c = pad.pos.add(rotate_pt(pa.center(), pad.rot_mdeg));
                 let world_c = local_to_board(local_c, comp.pos, comp.rot_mdeg, comp.is_bottom());
-                let key = pad_aperture_key(pa.width(), pa.height(), PadShape::Rect, pad_world_rot);
+                let shape = if is_circ_paste && pa.width() == pa.height() {
+                    PadShape::Circle
+                } else {
+                    PadShape::Rect
+                };
+                let key = pad_aperture_key(pa.width(), pa.height(), shape, pad_world_rot);
                 let d = ap.intern(Some(AperFunc::SmdPad), key);
                 if cur_d != d {
                     let _ = writeln!(ops, "D{}*", d);
@@ -587,10 +605,13 @@ fn export_paste(state: &BoardState, layer: Layer) -> String {
     }
 
     let mut out = String::with_capacity(ops.len() + 512);
-    let func = match layer {
-        Layer::Top => "Paste,Top",
-        Layer::Bottom => "Paste,Bot",
-        Layer::In1 | Layer::In2 => unreachable!("solder paste is outer-layer only"),
+    if !layer.is_outer() {
+        unreachable!("solder paste is outer-layer only");
+    }
+    let func = if layer == Layer::Top {
+        "Paste,Top"
+    } else {
+        "Paste,Bot"
     };
     write_header(&mut out, func, Some("Positive"), "Tracera Solder Paste");
     ap.emit_definitions(&mut out);
@@ -599,12 +620,505 @@ fn export_paste(state: &BoardState, layer: Layer) -> String {
     out
 }
 
+/// Physical-only silkscreen exclusion geometry on one outer layer (never adds `min_silk_to_mask_nm`).
+struct SilkExclusions<'a> {
+    round_rects: Vec<(OrientedRoundRect, RectNm)>,
+    circles: Vec<(Pt, i64)>,
+    outer: &'a [Pt],
+    cutouts: &'a [Vec<Pt>],
+}
+
+fn clip_seg_circle_f64(
+    ax: f64,
+    ay: f64,
+    dx: f64,
+    dy: f64,
+    cx: f64,
+    cy: f64,
+    r: f64,
+) -> Option<(f64, f64)> {
+    if r <= 0.0 {
+        return None;
+    }
+    let ox = ax - cx;
+    let oy = ay - cy;
+    let a = dx * dx + dy * dy;
+    let c = ox * ox + oy * oy - r * r;
+    if a <= 1e-12 {
+        return if c < 0.0 { Some((0.0, 1.0)) } else { None };
+    }
+    let hb = ox * dx + oy * dy;
+    let disc = hb * hb - a * c;
+    if disc <= 0.0 {
+        return None;
+    }
+    let s = disc.sqrt();
+    let t0 = ((-hb - s) / a).clamp(0.0, 1.0);
+    let t1 = ((-hb + s) / a).clamp(0.0, 1.0);
+    if t1 > t0 + 1e-12 {
+        Some((t0, t1))
+    } else {
+        None
+    }
+}
+
+fn clip_seg_aabb_f64(
+    ax: f64,
+    ay: f64,
+    dx: f64,
+    dy: f64,
+    hx: f64,
+    hy: f64,
+) -> Option<(f64, f64)> {
+    if hx <= 0.0 || hy <= 0.0 {
+        return None;
+    }
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, d, h) in [(ax, dx, hx), (ay, dy, hy)] {
+        if d.abs() < 1e-12 {
+            if p <= -h || p >= h {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut u0 = (-h - p) * inv;
+            let mut u1 = (h - p) * inv;
+            if u0 > u1 {
+                core::mem::swap(&mut u0, &mut u1);
+            }
+            t0 = t0.max(u0);
+            t1 = t1.min(u1);
+            if t1 <= t0 + 1e-12 {
+                return None;
+            }
+        }
+    }
+    if t1 > t0 + 1e-12 {
+        Some((t0, t1))
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn clip_seg_roundrect_local(
+    ax: f64,
+    ay: f64,
+    dx: f64,
+    dy: f64,
+    hw: f64,
+    hh: f64,
+    r: f64,
+) -> Option<(f64, f64)> {
+    let cr = r.clamp(0.0, hw.min(hh));
+    let iw = (hw - cr).max(0.0);
+    let ih = (hh - cr).max(0.0);
+    let mut best: Option<(f64, f64)> = None;
+    let mut merge = |iv: Option<(f64, f64)>| {
+        if let Some((a, b)) = iv {
+            best = match best {
+                None => Some((a, b)),
+                Some((p, q)) => Some((p.min(a), q.max(b))),
+            };
+        }
+    };
+    if iw > 0.0 {
+        merge(clip_seg_aabb_f64(ax, ay, dx, dy, iw, hh));
+    }
+    if ih > 0.0 {
+        merge(clip_seg_aabb_f64(ax, ay, dx, dy, hw, ih));
+    }
+    if cr > 0.0 {
+        if iw == 0.0 && ih == 0.0 {
+            merge(clip_seg_circle_f64(ax, ay, dx, dy, 0.0, 0.0, cr));
+        } else if ih == 0.0 {
+            merge(clip_seg_circle_f64(ax, ay, dx, dy, -iw, 0.0, cr));
+            merge(clip_seg_circle_f64(ax, ay, dx, dy, iw, 0.0, cr));
+        } else if iw == 0.0 {
+            merge(clip_seg_circle_f64(ax, ay, dx, dy, 0.0, -ih, cr));
+            merge(clip_seg_circle_f64(ax, ay, dx, dy, 0.0, ih, cr));
+        } else {
+            merge(clip_seg_circle_f64(ax, ay, dx, dy, -iw, -ih, cr));
+            merge(clip_seg_circle_f64(ax, ay, dx, dy, iw, -ih, cr));
+            merge(clip_seg_circle_f64(ax, ay, dx, dy, iw, ih, cr));
+            merge(clip_seg_circle_f64(ax, ay, dx, dy, -iw, ih, cr));
+        }
+    }
+    best
+}
+
+#[inline(never)]
+fn exclude_polygon_region(
+    poly: &[Pt],
+    keep_inside: bool,
+    a: Pt,
+    dx: f64,
+    dy: f64,
+    excluded: &mut Vec<(f64, f64)>,
+) {
+    if poly.len() < 3 {
+        return;
+    }
+    let mut ts = Vec::with_capacity(8);
+    ts.push(0.0_f64);
+    ts.push(1.0_f64);
+    let n = poly.len();
+    for i in 0..n {
+        let e0 = poly[i];
+        let e1 = poly[(i + 1) % n];
+        let ex = (e1.x - e0.x) as f64;
+        let ey = (e1.y - e0.y) as f64;
+        let denom = dx * ey - dy * ex;
+        if denom.abs() > 1e-12 {
+            let rx = (e0.x - a.x) as f64;
+            let ry = (e0.y - a.y) as f64;
+            let t = (rx * ey - ry * ex) / denom;
+            let u = (rx * dy - ry * dx) / denom;
+            if t > 1e-9 && t < 1.0 - 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&u) {
+                ts.push(t);
+            }
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    for pair in ts.windows(2) {
+        let t0 = pair[0];
+        let t1 = pair[1];
+        if t1 - t0 <= 1e-9 {
+            continue;
+        }
+        let tm = 0.5 * (t0 + t1);
+        let pm = Pt::new(
+            a.x + (dx * tm).round() as i64,
+            a.y + (dy * tm).round() as i64,
+        );
+        if point_in_polygon(pm, poly) != keep_inside {
+            excluded.push((t0, t1));
+        }
+    }
+}
+
+impl<'a> SilkExclusions<'a> {
+    #[inline(never)]
+    fn build(state: &'a BoardState, layer: Layer) -> Self {
+        let outline = state.outline.as_ref().unwrap();
+        let lc = state.layer_count();
+        let mut round_rects = Vec::new();
+        let mut circles = Vec::new();
+
+        for comp in state.components.values() {
+            for pad in &comp.pads {
+                // (a) & (c) Bare pad mask openings & fiducial mask openings on this layer
+                if pad.occupies_layer(layer, comp.side) {
+                    let exp = pad.mask_expansion_nm.unwrap_or(state.rules.mask_expansion_nm);
+                    let mw = pad.size.0 + 2 * exp;
+                    let mh = pad.size.1 + 2 * exp;
+                    if mw > 0 && mh > 0 {
+                        let r = match pad.shape {
+                            PadShape::Rect => 0,
+                            PadShape::RoundedRect { radius_nm } => (radius_nm + exp).max(0),
+                            PadShape::Circle | PadShape::Obround => mw.min(mh) / 2,
+                        };
+                        let orr = OrientedRoundRect::new(
+                            comp.pad_world_pos(pad),
+                            mw,
+                            mh,
+                            r,
+                            comp.pad_world_rot(pad),
+                        );
+                        let bb = orr.bbox();
+                        round_rects.push((orr, bb));
+                    }
+                }
+                // (b) PTH/NPTH drill circles and routed slots
+                if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
+                    if p0 == p1 {
+                        circles.push((p0, dia / 2));
+                    } else if let Some((sx, sy)) = pad.slot_nm {
+                        let orr = OrientedRoundRect::new(
+                            comp.pad_world_pos(pad),
+                            sx,
+                            sy,
+                            sx.min(sy) / 2,
+                            comp.pad_world_rot(pad),
+                        );
+                        let bb = orr.bbox();
+                        round_rects.push((orr, bb));
+                    }
+                }
+            }
+        }
+        // Untented via mask openings on this layer (tented vias stay covered by soldermask)
+        for v in state.all_vias() {
+            if !v.spans_layer(layer, lc) {
+                continue;
+            }
+            let tented = if layer == Layer::Top {
+                v.tented_top
+            } else {
+                v.tented_bottom
+            };
+            if !tented {
+                let mr = (v.outer_dia_nm / 2 + state.rules.mask_expansion_nm).max(v.drill_nm / 2);
+                if mr > 0 {
+                    circles.push((v.pos, mr));
+                }
+            }
+        }
+
+        Self {
+            round_rects,
+            circles,
+            outer: &outline.outer,
+            cutouts: &outline.cutouts,
+        }
+    }
+
+    /// True if a filled Pin-1 silkscreen circle strictly collides with a bare pad mask opening,
+    /// drill hole, cutout, or extends outside the board outline.
+    #[inline(never)]
+    fn circle_collides(&self, wc: Pt, radius_nm: i64) -> bool {
+        if radius_nm <= 0 {
+            return true;
+        }
+        if !point_in_polygon(wc, self.outer) {
+            return true;
+        }
+        for cut in self.cutouts {
+            if point_in_polygon(wc, cut) {
+                return true;
+            }
+        }
+        for poly in core::iter::once(self.outer).chain(self.cutouts.iter().map(Vec::as_slice)) {
+            let n = poly.len();
+            for i in 0..n {
+                if point_to_segment_lt(wc, poly[i], poly[(i + 1) % n], radius_nm) {
+                    return true;
+                }
+            }
+        }
+        let cbb = RectNm::new(
+            wc.x - radius_nm,
+            wc.y - radius_nm,
+            wc.x + radius_nm,
+            wc.y + radius_nm,
+        );
+        for (orr, bb) in &self.round_rects {
+            if bb.intersects(&cbb) && point_to_oriented_roundrect_dist(wc, orr) < radius_nm {
+                return true;
+            }
+        }
+        for &(c, r) in &self.circles {
+            let sum = (radius_nm + r) as i128;
+            if dist_sq128(wc, c) < sum * sum {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clip a silkscreen line segment `(a, b)` of width `width_nm` against physical exclusions
+    /// via exact 1D parametric interval subtraction `[0, 1] \ union`, invoking `emit(pa, pb)`
+    /// for each surviving non-degenerate sub-segment with length `>= min_len.0` (or `>= min_len.1`
+    /// when completely unclipped).
+    #[inline(never)]
+    fn clip_segment(
+        &self,
+        seg: (Pt, Pt),
+        width_nm: i64,
+        min_len: (i64, i64),
+        excluded: &mut Vec<(f64, f64)>,
+        mut emit: impl FnMut(Pt, Pt),
+    ) {
+        let (a, b) = seg;
+        let (min_len_nm, unclipped_min_len_nm) = min_len;
+        if a == b || width_nm <= 0 {
+            return;
+        }
+        excluded.clear();
+        let half_w = width_nm / 2;
+        let half_w_f = half_w as f64;
+        let dx = (b.x - a.x) as f64;
+        let dy = (b.y - a.y) as f64;
+        let seg_bb = RectNm::new(
+            a.x.min(b.x) - half_w - 2,
+            a.y.min(b.y) - half_w - 2,
+            a.x.max(b.x) + half_w + 2,
+            a.y.max(b.y) + half_w + 2,
+        );
+
+        // (d1) Board outline & cutouts interior/exterior intervals
+        exclude_polygon_region(self.outer, true, a, dx, dy, excluded);
+        for cut in self.cutouts {
+            exclude_polygon_region(cut, false, a, dx, dy, excluded);
+        }
+
+        // (d2) Board outline & cutout edge inset by half_w
+        if half_w > 0 {
+            for poly in core::iter::once(self.outer).chain(self.cutouts.iter().map(Vec::as_slice)) {
+                let n = poly.len();
+                for i in 0..n {
+                    let e0 = poly[i];
+                    let e1 = poly[(i + 1) % n];
+                    let ebb = RectNm::new(
+                        e0.x.min(e1.x),
+                        e0.y.min(e1.y),
+                        e0.x.max(e1.x),
+                        e0.y.max(e1.y),
+                    );
+                    if !seg_bb.intersects(&ebb) {
+                        continue;
+                    }
+                    let ex = (e1.x - e0.x) as f64;
+                    let ey = (e1.y - e0.y) as f64;
+                    let len = ex.hypot(ey);
+                    if len < 1.0 {
+                        if let Some(iv) = clip_seg_circle_f64(
+                            a.x as f64,
+                            a.y as f64,
+                            dx,
+                            dy,
+                            e0.x as f64,
+                            e0.y as f64,
+                            half_w_f,
+                        ) {
+                            excluded.push(iv);
+                        }
+                    } else {
+                        let ux = ex / len;
+                        let uy = ey / len;
+                        let cx = 0.5 * ((e0.x + e1.x) as f64);
+                        let cy = 0.5 * ((e0.y + e1.y) as f64);
+                        let ox = (a.x as f64) - cx;
+                        let oy = (a.y as f64) - cy;
+                        let lax = ox * ux + oy * uy;
+                        let lay = -ox * uy + oy * ux;
+                        let ldx = dx * ux + dy * uy;
+                        let ldy = -dx * uy + dy * ux;
+                        if let Some(iv) = clip_seg_roundrect_local(
+                            lax,
+                            lay,
+                            ldx,
+                            ldy,
+                            0.5 * len + half_w_f,
+                            half_w_f,
+                            half_w_f,
+                        ) {
+                            excluded.push(iv);
+                        }
+                    }
+                }
+            }
+        }
+
+        // (a) & (c) Exact oriented rounded-rect bare pad/fiducial mask openings & slotted drills
+        const INV_FP20: f64 = 1.0 / (FP20_ONE as f64);
+        for (orr, bb) in &self.round_rects {
+            if !seg_bb.intersects(bb) {
+                continue;
+            }
+            let ux_x = (orr.axis_x.x as f64) * INV_FP20;
+            let ux_y = (orr.axis_x.y as f64) * INV_FP20;
+            let uy_x = (orr.axis_y.x as f64) * INV_FP20;
+            let uy_y = (orr.axis_y.y as f64) * INV_FP20;
+            let ox = (a.x - orr.center.x) as f64;
+            let oy = (a.y - orr.center.y) as f64;
+            let lax = ox * ux_x + oy * ux_y;
+            let lay = ox * uy_x + oy * uy_y;
+            let ldx = dx * ux_x + dy * ux_y;
+            let ldy = dx * uy_x + dy * uy_y;
+            if let Some(iv) = clip_seg_roundrect_local(
+                lax,
+                lay,
+                ldx,
+                ldy,
+                (orr.half_w as f64) + half_w_f,
+                (orr.half_h as f64) + half_w_f,
+                (orr.corner_r as f64) + half_w_f,
+            ) {
+                excluded.push(iv);
+            }
+        }
+
+        // (b) Round drill circles & untented via openings
+        for &(c, r) in &self.circles {
+            let r_tot = r + half_w;
+            let cbb = RectNm::new(c.x - r_tot, c.y - r_tot, c.x + r_tot, c.y + r_tot);
+            if !seg_bb.intersects(&cbb) {
+                continue;
+            }
+            if let Some(iv) = clip_seg_circle_f64(
+                a.x as f64,
+                a.y as f64,
+                dx,
+                dy,
+                c.x as f64,
+                c.y as f64,
+                r_tot as f64,
+            ) {
+                excluded.push(iv);
+            }
+        }
+
+        // Fast path: completely unclipped segment
+        if excluded.is_empty() {
+            let min_sq = (unclipped_min_len_nm as i128) * (unclipped_min_len_nm as i128);
+            if dist_sq128(a, b) >= min_sq {
+                emit(a, b);
+            }
+            return;
+        }
+
+        excluded.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let min_sq = (min_len_nm as i128) * (min_len_nm as i128);
+        let mut cur = 0.0_f64;
+        for idx in 0..=excluded.len() {
+            let next_start = if idx < excluded.len() {
+                excluded[idx].0
+            } else {
+                1.0
+            };
+            if next_start > cur + 1e-9 {
+                let pa = if cur <= 0.0 {
+                    a
+                } else {
+                    Pt::new(
+                        a.x + (dx * cur).round() as i64,
+                        a.y + (dy * cur).round() as i64,
+                    )
+                };
+                let pb = if next_start >= 1.0 {
+                    b
+                } else {
+                    Pt::new(
+                        a.x + (dx * next_start).round() as i64,
+                        a.y + (dy * next_start).round() as i64,
+                    )
+                };
+                if pa != pb && dist_sq128(pa, pb) >= min_sq {
+                    emit(pa, pb);
+                }
+            }
+            if idx < excluded.len() {
+                cur = cur.max(excluded[idx].1);
+            }
+        }
+    }
+}
+
 fn export_silk(state: &BoardState, layer: Layer) -> String {
     let mut ap = ApertureTable::new();
     let mut ops = String::new();
     let mut cur_d = 0u32;
+    let excl = SilkExclusions::build(state, layer);
+    let mut excluded_buf: Vec<(f64, f64)> = Vec::with_capacity(16);
+    let min_line_len = state.rules.min_silk_width_nm.max(100_000);
+    let min_text_len = 100_000_i64;
 
     fn stroke(ap: &mut ApertureTable, ops: &mut String, cur_d: &mut u32, a: Pt, b: Pt, w: i64) {
+        if a == b {
+            return;
+        }
         let d = ap.intern(None, ApertureKey::Circle { dia_nm: w });
         if *cur_d != d {
             let _ = writeln!(ops, "D{}*", d);
@@ -623,7 +1137,13 @@ fn export_silk(state: &BoardState, layer: Layer) -> String {
                 SilkPrimitive::Line { a, b, width_nm } => {
                     let wa = local_to_board(a, comp.pos, comp.rot_mdeg, comp.is_bottom());
                     let wb = local_to_board(b, comp.pos, comp.rot_mdeg, comp.is_bottom());
-                    stroke(&mut ap, &mut ops, &mut cur_d, wa, wb, width_nm);
+                    excl.clip_segment(
+                        (wa, wb),
+                        width_nm,
+                        (min_line_len, min_line_len),
+                        &mut excluded_buf,
+                        |pa, pb| stroke(&mut ap, &mut ops, &mut cur_d, pa, pb, width_nm),
+                    );
                 }
                 SilkPrimitive::Circle {
                     center,
@@ -633,17 +1153,19 @@ fn export_silk(state: &BoardState, layer: Layer) -> String {
                 } => {
                     let wc = local_to_board(center, comp.pos, comp.rot_mdeg, comp.is_bottom());
                     if filled {
-                        let d = ap.intern(
-                            None,
-                            ApertureKey::Circle {
-                                dia_nm: 2 * radius_nm,
-                            },
-                        );
-                        if cur_d != d {
-                            let _ = writeln!(ops, "D{}*", d);
-                            cur_d = d;
+                        if !excl.circle_collides(wc, radius_nm) {
+                            let d = ap.intern(
+                                None,
+                                ApertureKey::Circle {
+                                    dia_nm: 2 * radius_nm,
+                                },
+                            );
+                            if cur_d != d {
+                                let _ = writeln!(ops, "D{}*", d);
+                                cur_d = d;
+                            }
+                            let _ = writeln!(ops, "{}D03*", fmt_xy(wc));
                         }
-                        let _ = writeln!(ops, "{}D03*", fmt_xy(wc));
                     } else {
                         let segs = 12usize;
                         for i in 0..segs {
@@ -657,7 +1179,13 @@ fn export_silk(state: &BoardState, layer: Layer) -> String {
                                 wc.x + (radius_nm as f64 * a1.cos()).round() as i64,
                                 wc.y + (radius_nm as f64 * a1.sin()).round() as i64,
                             );
-                            stroke(&mut ap, &mut ops, &mut cur_d, p0, p1, width_nm);
+                            excl.clip_segment(
+                                (p0, p1),
+                                width_nm,
+                                (min_line_len, 1),
+                                &mut excluded_buf,
+                                |pa, pb| stroke(&mut ap, &mut ops, &mut cur_d, pa, pb, width_nm),
+                            );
                         }
                     }
                 }
@@ -682,22 +1210,31 @@ fn export_silk(state: &BoardState, layer: Layer) -> String {
     };
 
     for lbl in labels.iter().filter(|l| l.layer == layer) {
-        for (a, b) in simple_text_strokes(
+        for (a, b) in tracera_core::stroke_font::layout_text_segments(
             &lbl.text,
             lbl.pos,
             lbl.size_nm,
             lbl.rot_mdeg,
             layer == Layer::Bottom,
         ) {
-            stroke(&mut ap, &mut ops, &mut cur_d, a, b, lbl.stroke_nm);
+            excl.clip_segment(
+                (a, b),
+                lbl.stroke_nm,
+                (min_text_len, min_text_len),
+                &mut excluded_buf,
+                |pa, pb| stroke(&mut ap, &mut ops, &mut cur_d, pa, pb, lbl.stroke_nm),
+            );
         }
     }
 
     let mut out = String::with_capacity(ops.len() + 512);
-    let func = match layer {
-        Layer::Top => "Legend,Top",
-        Layer::Bottom => "Legend,Bot",
-        Layer::In1 | Layer::In2 => unreachable!("silkscreen is outer-layer only"),
+    if !layer.is_outer() {
+        unreachable!("silkscreen is outer-layer only");
+    }
+    let func = if layer == Layer::Top {
+        "Legend,Top"
+    } else {
+        "Legend,Bot"
     };
     write_header(&mut out, func, Some("Positive"), "Tracera Silkscreen");
     ap.emit_definitions(&mut out);
@@ -742,93 +1279,4 @@ fn export_outline(state: &BoardState) -> String {
     }
     let _ = writeln!(out, "M02*");
     out
-}
-
-/// Minimal built-in ASCII stroke generator for Gerber silkscreen (self-contained in tracera-export).
-fn simple_text_strokes(text: &str, pos: Pt, size_nm: i64, rot_mdeg: i32, mirror_x: bool) -> Vec<(Pt, Pt)> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return Vec::new();
-    }
-    let scale = (size_nm as f64) / 6.0;
-    let step = 5.5 * scale;
-    let total_w = (chars.len() as f64) * step - 1.5 * scale;
-    let x0 = -total_w / 2.0;
-    let y0 = -3.0 * scale;
-    let mut segs = Vec::new();
-    for (ci, ch) in chars.iter().enumerate() {
-        let gx = x0 + (ci as f64) * step;
-        for poly in ascii_glyph(*ch) {
-            for win in poly.windows(2) {
-                let mut a = Pt::new(
-                    (gx + (win[0].0 as f64) * scale).round() as i64,
-                    (y0 + (win[0].1 as f64) * scale).round() as i64,
-                );
-                let mut b = Pt::new(
-                    (gx + (win[1].0 as f64) * scale).round() as i64,
-                    (y0 + (win[1].1 as f64) * scale).round() as i64,
-                );
-                if mirror_x {
-                    a.x = -a.x;
-                    b.x = -b.x;
-                }
-                segs.push((pos.add(rotate_pt(a, rot_mdeg)), pos.add(rotate_pt(b, rot_mdeg))));
-            }
-        }
-    }
-    segs
-}
-
-fn ascii_glyph(ch: char) -> &'static [&'static [(i8, i8)]] {
-    let c = if ch.is_ascii() { ch.to_ascii_uppercase() } else { '?' };
-    match c {
-        ' ' => &[],
-        '0' => &[&[(1, 0), (3, 0), (4, 1), (4, 5), (3, 6), (1, 6), (0, 5), (0, 1), (1, 0)], &[(0, 1), (4, 5)]],
-        '1' => &[&[(1, 5), (2, 6), (2, 0)], &[(1, 0), (3, 0)]],
-        '2' => &[&[(0, 5), (1, 6), (3, 6), (4, 5), (4, 4), (0, 0), (4, 0)]],
-        '3' => &[&[(0, 5), (1, 6), (3, 6), (4, 5), (4, 4), (2, 3), (4, 2), (4, 1), (3, 0), (1, 0), (0, 1)]],
-        '4' => &[&[(3, 0), (3, 6), (0, 2), (4, 2)]],
-        '5' => &[&[(4, 6), (0, 6), (0, 3), (3, 3), (4, 2), (4, 1), (3, 0), (1, 0), (0, 1)]],
-        '6' => &[&[(3, 6), (1, 6), (0, 4), (0, 1), (1, 0), (3, 0), (4, 1), (4, 2), (3, 3), (0, 3)]],
-        '7' => &[&[(0, 6), (4, 6), (1, 0)]],
-        '8' => &[&[(1, 3), (0, 4), (0, 5), (1, 6), (3, 6), (4, 5), (4, 4), (3, 3), (1, 3), (0, 2), (0, 1), (1, 0), (3, 0), (4, 1), (4, 2), (3, 3)]],
-        '9' => &[&[(4, 3), (1, 3), (0, 4), (0, 5), (1, 6), (3, 6), (4, 5), (4, 2), (3, 0), (1, 0)]],
-        'A' => &[&[(0, 0), (0, 4), (2, 6), (4, 4), (4, 0)], &[(0, 2), (4, 2)]],
-        'B' => &[&[(0, 0), (0, 6), (3, 6), (4, 5), (4, 4), (3, 3), (0, 3)], &[(3, 3), (4, 2), (4, 1), (3, 0), (0, 0)]],
-        'C' => &[&[(4, 5), (3, 6), (1, 6), (0, 5), (0, 1), (1, 0), (3, 0), (4, 1)]],
-        'D' => &[&[(0, 0), (0, 6), (3, 6), (4, 5), (4, 1), (3, 0), (0, 0)]],
-        'E' => &[&[(4, 6), (0, 6), (0, 0), (4, 0)], &[(0, 3), (3, 3)]],
-        'F' => &[&[(4, 6), (0, 6), (0, 0)], &[(0, 3), (3, 3)]],
-        'G' => &[&[(4, 5), (3, 6), (1, 6), (0, 5), (0, 1), (1, 0), (3, 0), (4, 1), (4, 3), (2, 3)]],
-        'H' => &[&[(0, 0), (0, 6)], &[(4, 0), (4, 6)], &[(0, 3), (4, 3)]],
-        'I' => &[&[(1, 6), (3, 6)], &[(2, 6), (2, 0)], &[(1, 0), (3, 0)]],
-        'J' => &[&[(1, 6), (4, 6)], &[(3, 6), (3, 1), (2, 0), (1, 0), (0, 1)]],
-        'K' => &[&[(0, 0), (0, 6)], &[(4, 6), (0, 3), (4, 0)]],
-        'L' => &[&[(0, 6), (0, 0), (4, 0)]],
-        'M' => &[&[(0, 0), (0, 6), (2, 3), (4, 6), (4, 0)]],
-        'N' => &[&[(0, 0), (0, 6), (4, 0), (4, 6)]],
-        'O' => &[&[(1, 0), (3, 0), (4, 1), (4, 5), (3, 6), (1, 6), (0, 5), (0, 1), (1, 0)]],
-        'P' => &[&[(0, 0), (0, 6), (3, 6), (4, 5), (4, 4), (3, 3), (0, 3)]],
-        'Q' => &[&[(1, 0), (3, 0), (4, 1), (4, 5), (3, 6), (1, 6), (0, 5), (0, 1), (1, 0)], &[(2, 2), (4, 0)]],
-        'R' => &[&[(0, 0), (0, 6), (3, 6), (4, 5), (4, 4), (3, 3), (0, 3)], &[(2, 3), (4, 0)]],
-        'S' => &[&[(4, 5), (3, 6), (1, 6), (0, 5), (0, 4), (1, 3), (3, 3), (4, 2), (4, 1), (3, 0), (1, 0), (0, 1)]],
-        'T' => &[&[(0, 6), (4, 6)], &[(2, 6), (2, 0)]],
-        'U' => &[&[(0, 6), (0, 1), (1, 0), (3, 0), (4, 1), (4, 6)]],
-        'V' => &[&[(0, 6), (2, 0), (4, 6)]],
-        'W' => &[&[(0, 6), (1, 0), (2, 3), (3, 0), (4, 6)]],
-        'X' => &[&[(0, 6), (4, 0)], &[(4, 6), (0, 0)]],
-        'Y' => &[&[(0, 6), (2, 3), (4, 6)], &[(2, 3), (2, 0)]],
-        'Z' => &[&[(0, 6), (4, 6), (0, 0), (4, 0)]],
-        '-' => &[&[(0, 3), (4, 3)]],
-        '+' => &[&[(0, 3), (4, 3)], &[(2, 1), (2, 5)]],
-        '.' => &[&[(2, 0), (2, 1)]],
-        ',' => &[&[(2, 1), (1, 0)]],
-        '/' => &[&[(0, 0), (4, 6)]],
-        '_' => &[&[(0, 0), (4, 0)]],
-        ':' => &[&[(2, 4), (2, 5)], &[(2, 1), (2, 2)]],
-        '#' => &[&[(1, 0), (1, 6)], &[(3, 0), (3, 6)], &[(0, 2), (4, 2)], &[(0, 4), (4, 4)]],
-        '(' => &[&[(3, 6), (1, 4), (1, 2), (3, 0)]],
-        ')' => &[&[(1, 6), (3, 4), (3, 2), (1, 0)]],
-        _ => &[&[(0, 5), (1, 6), (3, 6), (4, 5), (4, 4), (2, 3), (2, 2)], &[(2, 0), (2, 1)]],
-    }
 }

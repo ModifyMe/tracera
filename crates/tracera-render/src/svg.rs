@@ -52,10 +52,12 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
     let h_mm = (bb.height() as f64) / (NM_PER_MM as f64);
 
     // Collect deterministic drill summary: (dia_nm, is_plated, is_slot) -> count
+    let lc = state.layer_count();
+    let draw_layers = Layer::all_for_count(lc);
     let mut drill_counts: BTreeMap<(i64, bool, bool), usize> = BTreeMap::new();
     let all_vias = state.all_vias();
     for v in &all_vias {
-        if v.drill_nm > 0 {
+        if v.drill_nm > 0 && draw_layers.iter().any(|&l| v.spans_layer(l, lc)) {
             *drill_counts.entry((v.drill_nm, true, false)).or_default() += 1;
         }
     }
@@ -144,26 +146,29 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
         );
     }
 
-    let draw_layers: &[Layer] = if state.layer_count() >= 4 {
-        &[Layer::Bottom, Layer::In2, Layer::In1, Layer::Top]
-    } else {
-        &[Layer::Bottom, Layer::Top]
-    };
     let layer_fill_col = |layer: Layer| match layer {
         Layer::Top => "#dc2626",
         Layer::In1 => "#14b8a6",
         Layer::In2 => "#f59e0b",
+        Layer::In3 => "#a855f7",
+        Layer::In4 => "#ec4899",
+        Layer::In5 => "#84cc16",
+        Layer::In6 => "#38bdf8",
         Layer::Bottom => "#2563eb",
     };
     let layer_trk_col = |layer: Layer| match layer {
         Layer::Top => "#e44c48",
         Layer::In1 => "#2dd4bf",
         Layer::In2 => "#fbbf24",
+        Layer::In3 => "#c084fc",
+        Layer::In4 => "#f472b6",
+        Layer::In5 => "#a3e635",
+        Layer::In6 => "#7dd3fc",
         Layer::Bottom => "#3b82f6",
     };
 
-    // Copper pours (Bottom -> In2 -> In1 -> Top; outer + holes via SVG fill-rule="evenodd")
-    for &layer in draw_layers {
+    // Copper pours (Bottom -> InN..In1 -> Top; outer + holes via SVG fill-rule="evenodd")
+    for &layer in draw_layers.iter().rev() {
         let fill_col = layer_fill_col(layer);
         let spoke_col = layer_trk_col(layer);
         for pour in state.pours.iter().filter(|p| p.layer == layer) {
@@ -218,7 +223,7 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
     }
 
     // Drilled-junction teardrops
-    for &layer in draw_layers {
+    for &layer in draw_layers.iter().rev() {
         let col = layer_trk_col(layer);
         for td in state.teardrops.iter().filter(|t| t.layer == layer) {
             let mut tpts = String::new();
@@ -236,7 +241,7 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
     }
 
     // Copper tracks (Bottom -> In2 -> In1 -> Top)
-    for &layer in draw_layers {
+    for &layer in draw_layers.iter().rev() {
         let col = layer_trk_col(layer);
         for trk in state.tracks.iter().filter(|t| t.layer == layer) {
             let (x1, y1) = map(trk.a);
@@ -250,8 +255,11 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
         }
     }
 
-    // Vias (all board + component thermal vias)
+    // Vias (all board + component thermal vias spanning at least one active layer)
     for v in &all_vias {
+        if !draw_layers.iter().any(|&l| v.spans_layer(l, lc)) {
+            continue;
+        }
         let (vx, vy) = map(v.pos);
         let r_od = ((v.outer_dia_nm as f64 / NM_PER_MM as f64) * scale * 0.5).max(1.4);
         let r_dr = ((v.drill_nm as f64 / NM_PER_MM as f64) * scale * 0.5).max(0.7);

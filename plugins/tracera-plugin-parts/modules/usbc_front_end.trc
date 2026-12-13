@@ -1,0 +1,29 @@
+# Tracera Tier 1 Module: USB-C Front End (`modules/usbc_front_end.trc`)
+# Usage: import("plugins/tracera-plugin-parts/modules/usbc_front_end.trc")
+# Verified JLCPCB Basic Parts: C165948 (USB-C 16P), C23186 (5.1k 0603),
+# C7519 (USBLC6-2SC6), C84681 (CH340C)
+
+# 16-pin USB-C receptacle anchored flush to board edge with SBU1/SBU2 marked NC
+def usbc_port(side="west", inset=0.0) = usb_c("16p_m12")
+  | nc(["SBU1", "SBU2"])
+  | edge(side, inset=inset)
+
+# Dual 5.1k 1% CC1/CC2 pulldown resistors (mandatory for USB-C C-to-C 5V power)
+# Returns [R_CC1, R_CC2]
+def usbc_cc_pulldowns(x, y, prefix="CC") = [
+  res("0603", "5.1k") | lcsc("C23186") | ref("R_" + prefix + "1") | at(x, y + 1.5),
+  res("0603", "5.1k") | lcsc("C23186") | ref("R_" + prefix + "2") | at(x, y - 1.5)
+]
+
+# USBLC6-2SC6 SOT-23-6 low-capacitance USB 2.0 ESD protection array
+def usb_esd(x, y) = sot23(6)
+  | value("USBLC6-2SC6")
+  | lcsc("C7519")
+  | mpn("USBLC6-2SC6")
+  | pins(1="IO1_A", 2="GND", 3="IO2_A", 4="IO2_B", 5="VBUS", 6="IO1_B")
+  | at(x, y)
+
+# CH340C USB-to-UART bridge with unused modem handshake pins marked NC
+def ch340c_uart(x, y) = ch340c()
+  | nc(["XI", "OUT#", "CTS#", "DSR#", "RI#", "DCD#", "DTR#", "RTS#", "R232"])
+  | at(x, y)

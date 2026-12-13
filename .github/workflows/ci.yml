@@ -118,8 +118,30 @@ jobs:
           echo "tracera_wasm.wasm size: ${WASM_BYTES} bytes"
           cd packages/tracera-wasm && TRACERA_WASM_REQUIRE_REAL=1 bun test
 
-      - name: Run fab, determinism, Gerber X2, Excellon & KiCad 8 verification
-        run: bash scripts/verify_fab.sh --export-kicad-dir ci-kicad-artifacts
+      - name: Run official plugin Bun tests & live CLI plugin checks
+        run: |
+          for pdir in plugins/tracera-plugin-*; do
+            [ -d "$pdir" ] || continue
+            echo "=== Plugin Bun tests: ${pdir} ==="
+            (cd "$pdir" && bun test)
+            echo "=== Live CLI plugin check: ${pdir} ==="
+            ./target/release/tracera plugin check "$pdir"
+          done
+          ./target/release/tracera plugin list --plugin-dir plugins
+          OUT_IPC="$(mktemp -d)"
+          ./target/release/tracera eval --strict \
+            --plugin-dir plugins \
+            --allow-plugins parts,3d,advanced,manufacturing \
+            --export "ipc356:${OUT_IPC}" \
+            examples/sensor_breakout.trc
+          test -s "${OUT_IPC}/board.ipc"
+          rm -rf "${OUT_IPC}"
+
+      - name: Install gerbv & ngspice for industrial fab verification
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gerbv ngspice
+
+      - name: Run fab, determinism, Gerber X2, Excellon, glTF/STEP, ngspice & KiCad 8 verification
+        run: REQUIRE_EXTERNAL_TOOLS=1 bash scripts/verify_fab.sh --export-kicad-dir ci-kicad-artifacts
 
       - name: Upload exported KiCad 8 boards for KiCad DRC job
         uses: actions/upload-artifact@v4
@@ -190,16 +212,17 @@ jobs:
               python3 -c 'import sys, pcbnew; b = pcbnew.LoadBoard(sys.argv[1]); pcbnew.ZONE_FILLER(b).Fill(b.Zones()); b.Save(sys.argv[1])' "$f" || true
             fi
             drc_json="${f%.kicad_pcb}.drc.json"
-            echo "=== KiCad 8 PCB DRC: ${base} ==="
-            if ! kicad-cli pcb drc $REFILL_FLAG --severity-error --exit-code-violations --format json -o "$drc_json" "$f"; then
+            echo "=== KiCad 8 PCB DRC (--schematic-parity): ${base} ==="
+            if ! kicad-cli pcb drc $REFILL_FLAG --schematic-parity --severity-error --exit-code-violations --format json -o "$drc_json" "$f"; then
               echo "::error::KiCad 8 PCB DRC failed for ${base}:"
               [ -f "$drc_json" ] && cat "$drc_json"
               failed=1
-            elif command -v python3 >/dev/null 2>&1 && ! python3 -c 'import json, sys; u = json.load(open(sys.argv[1])).get("unconnected_items", []); sys.exit(1 if u else 0)' "$drc_json"; then
-              echo "::error::KiCad 8 PCB DRC found unconnected items for ${base}"
+            elif command -v python3 >/dev/null 2>&1 && ! python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); u = d.get("unconnected_items", []); sp = d.get("schematic_parity", []); sys.stderr.write(f"unconnected={len(u)} schematic_parity={len(sp)}\n") if (u or sp) else None; sys.exit(1 if (u or sp) else 0)' "$drc_json"; then
+              echo "::error::KiCad 8 PCB DRC found unconnected or schematic_parity items for ${base}"
+              [ -f "$drc_json" ] && cat "$drc_json"
               failed=1
             else
-              echo "PASS DRC: ${base}"
+              echo "PASS DRC+PARITY: ${base}"
             fi
             [ -f "$drc_json" ] && cp "$drc_json" "drc-reports/${base}.drc.json"
           done

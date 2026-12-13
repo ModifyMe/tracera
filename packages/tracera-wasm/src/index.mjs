@@ -9,6 +9,10 @@ const VIEW_CODES = Object.assign(Object.create(null), {
   in1: 4,
   in2: 5,
   schematic: 6,
+  in3: 7,
+  in4: 8,
+  in5: 9,
+  in6: 10,
 });
 
 const encoder = new TextEncoder();
@@ -17,7 +21,7 @@ const decoder = new TextDecoder("utf-8");
 function viewToCode(view) {
   if (!Object.prototype.hasOwnProperty.call(VIEW_CODES, view)) {
     throw new Error(
-      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1|in2|schematic)`
+      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1..in6|schematic)`
     );
   }
   return VIEW_CODES[view];

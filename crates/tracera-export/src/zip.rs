@@ -6,7 +6,7 @@
 use miniz_oxide::deflate::compress_to_vec;
 use tracera_core::{expand_panel, BoardState, CoreError};
 
-use crate::excellon::{export_excellon_npth, export_excellon_pth, has_npth_drills};
+use crate::excellon::{export_excellon_npth, export_excellon_span_files, has_npth_drills};
 use crate::gerber::export_gerber_set;
 
 pub fn export_gerber_zip(state: &BoardState, base_name: &str) -> Result<Vec<u8>, CoreError> {
@@ -18,7 +18,7 @@ pub fn export_gerber_zip(state: &BoardState, base_name: &str) -> Result<Vec<u8>,
         state
     };
     let mut files = export_gerber_set(st, base_name)?;
-    files.push((format!("{}-PTH.drl", base_name), export_excellon_pth(st)));
+    files.extend(export_excellon_span_files(st, base_name));
     if has_npth_drills(st) {
         files.push((format!("{}-NPTH.drl", base_name), export_excellon_npth(st)));
     }

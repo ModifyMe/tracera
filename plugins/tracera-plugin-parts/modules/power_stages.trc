@@ -1,0 +1,44 @@
+# Tracera Tier 1 Module: Power Stages (`modules/power_stages.trc`)
+# Usage: import("plugins/tracera-plugin-parts/modules/power_stages.trc")
+# Verified JLCPCB Basic Parts: C6186 (AMS1117-3.3), C15850 (10uF 0805),
+# C14663 (100nF 0603), C21190 (1k 0603), C25804 (10k 0603), C72043 (Green LED)
+
+# 3.3V LDO stage: returns [U_LDO, C_IN (10uF), C_OUT (10uF), C_HF (100nF)]
+def ldo_3v3(x, y, prefix="LDO") = [
+  ams1117() | ref("U_" + prefix) | at(x, y),
+  cap("0805", "10uF") | lcsc("C15850") | ref("C_" + prefix + "_IN") | at(x - 6.0, y),
+  cap("0805", "10uF") | lcsc("C15850") | ref("C_" + prefix + "_OUT") | at(x + 6.0, y),
+  cap("0603", "100nF") | lcsc("C14663") | ref("C_" + prefix + "_HF") | at(x + 6.0, y - 3.2)
+]
+
+# 5V -> 3.3V Buck converter stage (SOT-23-6 regulator + shielded 4.7uH inductor + input/output caps + FB divider)
+# Returns [U_BUCK, L_BUCK, C_IN, C_OUT, R_FB1, R_FB2]
+def buck_5v_input(x, y, prefix="BUCK") = [
+  sot23(6) | value("SY8089A") | lcsc("C78989") | pins(1="EN", 2="GND", 3="LX", 4="IN", 5="FB", 6="NC") | nc(["NC"]) | ref("U_" + prefix) | at(x, y),
+  custom_footprint(
+    "Inductor_SMD_0420",
+    pads=[
+      pad("1", at=(-1.7, 0.0), size=(1.4, 2.2), shape="roundrect"),
+      pad("2", at=(1.7, 0.0), size=(1.4, 2.2), shape="roundrect")
+    ],
+    body=(-2.1, -2.1, 2.1, 2.1),
+    mount="smd",
+    value="4.7uH",
+    lcsc="C167220"
+  ) | ref("L_" + prefix) | at(x + 5.5, y),
+  cap("0805", "10uF") | lcsc("C15850") | ref("C_" + prefix + "_IN") | at(x - 4.5, y),
+  cap("0805", "22uF") | lcsc("C45783") | ref("C_" + prefix + "_OUT") | at(x + 10.5, y),
+  res("0603", "47k") | lcsc("C25819") | ref("R_" + prefix + "_FB1") | at(x + 5.5, y - 4.2),
+  res("0603", "10k") | lcsc("C25804") | ref("R_" + prefix + "_FB2") | at(x + 8.5, y - 4.2)
+]
+
+# Standard 100nF 0603 decoupling capacitor placed beside a target IC pin
+def decap_0603(target, gap=0.8, side="west") = cap("0603", "100nF")
+  | lcsc("C14663")
+  | near(target, gap=gap, side=side)
+
+# Power indicator LED + series resistor pair: returns [R_LED, D_LED]
+def power_led(x, y, color="green", r_val="1k", prefix="PWR") = [
+  res("0603", r_val) | lcsc("C21190") | ref("R_" + prefix) | at(x, y),
+  led("0603", color) | lcsc("C72043") | ref("D_" + prefix) | at(x + 3.2, y)
+]

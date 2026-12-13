@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tracera_core::{
-    BoardState, CardinalDir, Component, CoreError, KeepoutLayers, KeepoutShape, Layer,
+    BoardState, CardinalDir, Component, CoreError, KeepoutShape, Layer,
     PlacementConstraint, Pt, RectNm, MAX_LEGALIZE_ITERS,
 };
 
@@ -389,12 +389,9 @@ fn keepout_applies_to_comp(k: &tracera_core::Keepout, c: &Component) -> bool {
     if !k.block_components {
         return false;
     }
-    match k.layers {
-        KeepoutLayers::Both => true,
-        KeepoutLayers::Top => c.side == Layer::Top || c.occupies_both_sides(),
-        KeepoutLayers::Bottom => c.side == Layer::Bottom || c.occupies_both_sides(),
-        KeepoutLayers::In1 | KeepoutLayers::In2 => false,
-    }
+    k.layers.applies_to(c.side)
+        || (c.occupies_both_sides()
+            && (k.layers.applies_to(Layer::Top) || k.layers.applies_to(Layer::Bottom)))
 }
 
 /// Damped iterative courtyard/keepout/outline legalizer (§5.2).

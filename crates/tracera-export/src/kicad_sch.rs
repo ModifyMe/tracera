@@ -754,15 +754,16 @@ pub fn export_kicad_sch(state: &BoardState) -> Result<String, CoreError> {
         out.push_str(")\n");
     }
 
-    // 7. Emit net labels with exact KiCad 8.0.9 Left/Right orientation
+    // 7. Emit global net labels with exact KiCad 8.0.9 Left/Right orientation
+    //    (global_label keeps net names slash-free to match .kicad_pcb 1:1 under --schematic-parity).
     for (li, lbl) in sheet.labels.iter().enumerate() {
         let (angle, justify) = match lbl.dir {
-            LabelDir::Right => (0, "left bottom"),
-            LabelDir::Left => (180, "right bottom"),
+            LabelDir::Right => (0, "left"),
+            LabelDir::Left => (180, "right"),
         };
-        out.push_str("  (label ");
+        out.push_str("  (global_label ");
         push_quoted(&mut out, &lbl.text);
-        out.push(' ');
+        out.push_str(" (shape bidirectional) ");
         push_at(&mut out, lbl.pos.0, lbl.pos.1, angle);
         out.push_str(" (effects (font (size 1.27 1.27)) (justify ");
         out.push_str(justify);
@@ -932,6 +933,7 @@ mod tests {
             edge_datum_local: Pt::new(0, 0),
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
             courtyard: RectNm::new(0, 0, 0, 0),
             body: RectNm::new(0, 0, 0, 0),
             pads,
@@ -1170,9 +1172,13 @@ mod tests {
         assert!(!sch1.contains("(pin no_connect "), "NC pins must be emitted as passive");
         assert!(sch1.contains("  (no_connect (at "));
 
-        // 8. Exact label orientations (Right -> 0 / left bottom, Left -> 180 / right bottom)
-        assert!(sch1.contains("(effects (font (size 1.27 1.27)) (justify left bottom))"));
-        assert!(sch1.contains("(effects (font (size 1.27 1.27)) (justify right bottom))"));
+        // 8. Exact global_label orientations (Right -> 0 / left, Left -> 180 / right, no Intersheetrefs)
+        assert!(sch1.contains("  (global_label \""));
+        assert!(sch1.contains("(shape bidirectional)"));
+        assert!(!sch1.contains("  (label \""), "must use global_label for slash-free KiCad parity");
+        assert!(!sch1.contains("Intersheetrefs"), "must omit Intersheetrefs on global_label");
+        assert!(sch1.contains("(effects (font (size 1.27 1.27)) (justify left))"));
+        assert!(sch1.contains("(effects (font (size 1.27 1.27)) (justify right))"));
 
         // 9. Mathematical 0.00 mm pin-tip verification against build_schematic IR
         let sheet = build_schematic(&st, None);

@@ -1,0 +1,619 @@
+/**
+ * Exact `board_ir_v1` TypeScript types, coordinate transforms, and exact-integer
+ * BigInt 2D polygon / hole-joining / ear-clipping triangulation utilities.
+ *
+ * Matches `crates/tracera-core/src/ir_json.rs` and `crates/tracera-core/src/geom_exact.rs`.
+ */
+
+export const NM_PER_MM = 1_000_000;
+export const COPPER_THICKNESS_NM = 35_000; // 0.035 mm (1 oz copper)
+
+export type Pt2 = [number, number];
+export type RectNm = [number, number, number, number]; // [min_x, min_y, max_x, max_y]
+
+export interface DielectricIr {
+  thickness_nm: number;
+  er_x100: number;
+  is_core: boolean;
+}
+
+export interface BoardOutlineIr {
+  width_nm: number;
+  height_nm: number;
+  corner_radius_nm?: number;
+  thickness_nm: number;
+  copper_oz?: number;
+  layer_count?: number;
+  stackup?: string;
+  dielectrics?: DielectricIr[];
+  outer: Pt2[];
+  cutouts: Pt2[][];
+  vscore_lines?: [Pt2, Pt2][];
+}
+
+export interface PadIr {
+  id: string;
+  pos: Pt2;
+  world_pos?: Pt2;
+  size: Pt2; // [w_nm, h_nm]
+  rot_mdeg?: number;
+  world_rot_mdeg?: number;
+  shape?: "rect" | "rounded_rect" | "circle" | "obround" | string;
+  radius_nm?: number;
+  hole_type?: "none" | "pth" | "npth" | string;
+  drill_nm?: number;
+  slot_nm?: Pt2 | null;
+  mask_expansion_nm?: number | null;
+  pin_type?: string;
+  thermal_relief?: boolean;
+  fine_pitch?: boolean;
+  net?: string | null;
+}
+
+export interface ComponentIr {
+  refdes: string;
+  footprint_name: string;
+  value?: string;
+  lcsc?: string | null;
+  mpn?: string | null;
+  mount_type?: "smd" | "tht" | "mech" | string;
+  dnp?: boolean;
+  side?: "top" | "bottom" | string;
+  pos: Pt2;
+  rot_mdeg?: number;
+  height_nm?: number | null;
+  courtyard?: RectNm;
+  body: RectNm;
+  pads: PadIr[];
+  pin_aliases?: Record<string, string[]>;
+  nc_pads?: string[];
+}
+
+export interface TrackIr {
+  layer: string;
+  a: Pt2;
+  b: Pt2;
+  width_nm: number;
+  net?: string;
+}
+
+export interface ViaIr {
+  pos: Pt2;
+  drill_nm: number;
+  outer_dia_nm: number;
+  net?: string;
+  start_layer?: string;
+  end_layer?: string;
+  kind?: string;
+  filled_capped?: boolean;
+}
+
+export interface PourSpokeIr {
+  layer: string;
+  a: Pt2;
+  b: Pt2;
+  width_nm: number;
+  net?: string;
+}
+
+export interface PourIr {
+  net: string;
+  layer: string;
+  clearance_nm: number;
+  spokes?: PourSpokeIr[];
+}
+
+export interface BoardIrV1 {
+  ir_version?: number;
+  outline: BoardOutlineIr | null;
+  components?: ComponentIr[];
+  tracks?: TrackIr[];
+  vias?: ViaIr[];
+  all_vias?: ViaIr[];
+  pours?: PourIr[];
+}
+
+export function isBottomSide(side?: string): boolean {
+  if (!side) return false;
+  const s = side.toLowerCase();
+  return s === "bottom" || s === "b.cu";
+}
+
+export function isTopLayer(layer?: string): boolean {
+  if (!layer) return true;
+  const s = layer.toLowerCase();
+  return s === "top" || s === "f.cu";
+}
+
+export function isBottomLayer(layer?: string): boolean {
+  if (!layer) return false;
+  const s = layer.toLowerCase();
+  return s === "bottom" || s === "b.cu";
+}
+
+/**
+ * Exact match to `tracera_core::geom_exact::rotate_pt` (CCW by rot_mdeg).
+ */
+export function rotatePtNm(p: Pt2, rotMdeg: number): Pt2 {
+  const norm = ((rotMdeg % 360_000) + 360_000) % 360_000;
+  if (norm === 0) return [p[0], p[1]];
+  if (norm === 90_000) return [-p[1], p[0]];
+  if (norm === 180_000) return [-p[0], -p[1]];
+  if (norm === 270_000) return [p[1], -p[0]];
+  const rad = (norm * Math.PI) / 180_000;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  return [
+    Math.round(p[0] * c - p[1] * s),
+    Math.round(p[0] * s + p[1] * c),
+  ];
+}
+
+/**
+ * Exact match to `tracera_core::geom_exact::local_to_board`.
+ * On Bottom side, local X is mirrored (`-local.x`) before CCW rotation by `compRotMdeg`.
+ */
+export function localToBoardNm(
+  local: Pt2,
+  compPos: Pt2,
+  compRotMdeg: number,
+  mirroredBottom: boolean,
+): Pt2 {
+  const px = mirroredBottom ? -local[0] : local[0];
+  const py = local[1];
+  const r = rotatePtNm([px, py], compRotMdeg);
+  return [compPos[0] + r[0], compPos[1] + r[1]];
+}
+
+/**
+ * Floating-point variant of `localToBoardNm` for smooth procedural 3D coordinates (nm -> nm).
+ */
+export function localToBoardFloatNm(
+  lx: number,
+  ly: number,
+  compPos: Pt2,
+  compRotMdeg: number,
+  mirroredBottom: boolean,
+): [number, number] {
+  const px = mirroredBottom ? -lx : lx;
+  const py = ly;
+  const norm = ((compRotMdeg % 360_000) + 360_000) % 360_000;
+  if (norm === 0) return [compPos[0] + px, compPos[1] + py];
+  if (norm === 90_000) return [compPos[0] - py, compPos[1] + px];
+  if (norm === 180_000) return [compPos[0] - px, compPos[1] - py];
+  if (norm === 270_000) return [compPos[0] + py, compPos[1] - px];
+  const rad = (norm * Math.PI) / 180_000;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  return [
+    compPos[0] + px * c - py * s,
+    compPos[1] + px * s + py * c,
+  ];
+}
+
+/**
+ * Compute world-space corners (CCW in XY!) of an oriented rectangle in board coordinates.
+ */
+export function rectLocalToWorldCcw(
+  rect: RectNm,
+  compPos: Pt2,
+  compRotMdeg: number,
+  mirroredBottom: boolean,
+): Pt2[] {
+  const [x0, y0, x1, y1] = rect;
+  const localPts: Pt2[] = mirroredBottom
+    ? [
+        [x1, y0],
+        [x0, y0],
+        [x0, y1],
+        [x1, y1],
+      ]
+    : [
+        [x0, y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+      ];
+  return localPts.map((p) => localToBoardNm(p, compPos, compRotMdeg, mirroredBottom));
+}
+
+export function padWorldPosNm(comp: ComponentIr, pad: PadIr): Pt2 {
+  if (pad.world_pos && pad.world_pos.length === 2) {
+    return [pad.world_pos[0], pad.world_pos[1]];
+  }
+  return localToBoardNm(
+    pad.pos,
+    comp.pos,
+    comp.rot_mdeg ?? 0,
+    isBottomSide(comp.side),
+  );
+}
+
+export function padWorldRotMdeg(comp: ComponentIr, pad: PadIr): number {
+  if (typeof pad.world_rot_mdeg === "number") {
+    return ((pad.world_rot_mdeg % 360_000) + 360_000) % 360_000;
+  }
+  const cr = comp.rot_mdeg ?? 0;
+  const pr = pad.rot_mdeg ?? 0;
+  const r = isBottomSide(comp.side) ? cr - pr : cr + pr;
+  return ((r % 360_000) + 360_000) % 360_000;
+}
+
+export function padHasCopper(pad: PadIr): boolean {
+  if (pad.hole_type === "npth") return false;
+  return pad.size[0] > 0 && pad.size[1] > 0;
+}
+
+export function padOccupiesTop(pad: PadIr, compSide?: string): boolean {
+  if (!padHasCopper(pad)) return false;
+  if (pad.hole_type === "pth") return true;
+  return !isBottomSide(compSide);
+}
+
+export function padOccupiesBottom(pad: PadIr, compSide?: string): boolean {
+  if (!padHasCopper(pad)) return false;
+  if (pad.hole_type === "pth") return true;
+  return isBottomSide(compSide);
+}
+
+/**
+ * Compute regular N-gon CCW points around center `(cx, cy)` with radius `rNm`.
+ */
+export function regularPolygonCcw(
+  cx: number,
+  cy: number,
+  rNm: number,
+  sides: number,
+): Pt2[] {
+  const r = Math.max(10_000, rNm);
+  const pts: Pt2[] = [];
+  for (let i = 0; i < sides; i++) {
+    const ang = (i * 2 * Math.PI) / sides;
+    pts.push([
+      Math.round(cx + r * Math.cos(ang)),
+      Math.round(cy + r * Math.sin(ang)),
+    ]);
+  }
+  return pts;
+}
+
+/**
+ * Exact 2x signed polygon area using BigInt (positive = CCW, negative = CW).
+ */
+export function polygonArea2x(poly: readonly Pt2[]): bigint {
+  const n = poly.length;
+  if (n < 3) return 0n;
+  let sum = 0n;
+  for (let i = 0; i < n; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % n];
+    sum += BigInt(Math.round(a[0])) * BigInt(Math.round(b[1])) - BigInt(Math.round(b[0])) * BigInt(Math.round(a[1]));
+  }
+  return sum;
+}
+
+/**
+ * Normalize a 2D integer polygon to strictly CCW winding with no consecutive duplicate vertices.
+ */
+export function normalizeCcw(poly: readonly Pt2[]): Pt2[] {
+  const pts: Pt2[] = [];
+  for (const raw of poly) {
+    const p: Pt2 = [Math.round(raw[0]), Math.round(raw[1])];
+    if (
+      pts.length === 0 ||
+      pts[pts.length - 1][0] !== p[0] ||
+      pts[pts.length - 1][1] !== p[1]
+    ) {
+      pts.push(p);
+    }
+  }
+  if (
+    pts.length >= 2 &&
+    pts[0][0] === pts[pts.length - 1][0] &&
+    pts[0][1] === pts[pts.length - 1][1]
+  ) {
+    pts.pop();
+  }
+  if (pts.length >= 3 && polygonArea2x(pts) < 0n) {
+    pts.reverse();
+  }
+  return pts;
+}
+
+function cross2Big(a: Pt2, b: Pt2, c: Pt2): bigint {
+  return (
+    (BigInt(b[0]) - BigInt(a[0])) * (BigInt(c[1]) - BigInt(a[1])) -
+    (BigInt(b[1]) - BigInt(a[1])) * (BigInt(c[0]) - BigInt(a[0]))
+  );
+}
+
+function ptsEq(a: Pt2, b: Pt2): boolean {
+  return a[0] === b[0] && a[1] === b[1];
+}
+
+function segsProperlyIntersect(a: Pt2, b: Pt2, c: Pt2, d: Pt2): boolean {
+  const d1 = cross2Big(a, b, c);
+  const d2 = cross2Big(a, b, d);
+  if ((d1 >= 0n && d2 >= 0n) || (d1 <= 0n && d2 <= 0n)) return false;
+  const d3 = cross2Big(c, d, a);
+  const d4 = cross2Big(c, d, b);
+  return (d3 > 0n && d4 < 0n) || (d3 < 0n && d4 > 0n);
+}
+
+function inInteriorCone(poly: readonly Pt2[], idx: number, q: Pt2): boolean {
+  const n = poly.length;
+  const prev = poly[(idx + n - 1) % n];
+  const curr = poly[idx];
+  const next = poly[(idx + 1) % n];
+  if (cross2Big(prev, curr, next) >= 0n) {
+    return cross2Big(prev, curr, q) > 0n && cross2Big(curr, next, q) > 0n;
+  }
+  return cross2Big(prev, curr, q) > 0n || cross2Big(curr, next, q) > 0n;
+}
+
+function inInteriorConeInclusive(poly: readonly Pt2[], idx: number, q: Pt2): boolean {
+  const n = poly.length;
+  const prev = poly[(idx + n - 1) % n];
+  const curr = poly[idx];
+  const next = poly[(idx + 1) % n];
+  if (cross2Big(prev, curr, next) >= 0n) {
+    return cross2Big(prev, curr, q) >= 0n && cross2Big(curr, next, q) >= 0n;
+  }
+  return cross2Big(prev, curr, q) >= 0n || cross2Big(curr, next, q) >= 0n;
+}
+
+/**
+ * Exact BigInt +X ray cast to find a mutually visible bridge vertex on `outer` (CCW)
+ * from rightmost hole vertex `m`. Faithful port of `crates/tracera-export/src/model3d.rs`.
+ */
+function findVisibleBridgeVertex(outer: readonly Pt2[], m: Pt2): number | null {
+  const n = outer.length;
+  if (n < 3) return null;
+  const mx = BigInt(m[0]);
+  const my = BigInt(m[1]);
+
+  let best: { num: bigint; den: bigint; edgeIdx: number; hitVertex: boolean } | null = null;
+
+  for (let i = 0; i < n; i++) {
+    const a = outer[i];
+    const b = outer[(i + 1) % n];
+    if (a[1] === m[1] && b[1] === m[1]) {
+      if (Math.max(a[0], b[0]) < m[0]) continue;
+      const hx = BigInt(Math.max(Math.min(a[0], b[0]), m[0]));
+      const hitVertex = hx === BigInt(a[0]) || hx === BigInt(b[0]);
+      const replace =
+        best === null ||
+        hx * best.den < best.num ||
+        (hx * best.den === best.num && hitVertex && !best.hitVertex);
+      if (replace) {
+        best = { num: hx, den: 1n, edgeIdx: i, hitVertex };
+      }
+      continue;
+    }
+
+    const ay = BigInt(a[1]);
+    const by = BigInt(b[1]);
+    if ((ay <= my && by >= my) || (by <= my && ay >= my)) {
+      const dy = by - ay;
+      let num: bigint;
+      let den: bigint;
+      if (dy > 0n) {
+        num = BigInt(a[0]) * dy + (my - ay) * (BigInt(b[0]) - BigInt(a[0]));
+        den = dy;
+      } else {
+        const ady = -dy;
+        num = BigInt(a[0]) * ady - (my - ay) * (BigInt(b[0]) - BigInt(a[0]));
+        den = ady;
+      }
+      if (num < mx * den) continue;
+      const hitVertex = a[1] === m[1] || b[1] === m[1];
+      const replace =
+        best === null ||
+        num * best.den < best.num * den ||
+        (num * best.den === best.num * den && hitVertex && !best.hitVertex);
+      if (replace) {
+        best = { num, den, edgeIdx: i, hitVertex };
+      }
+    }
+  }
+
+  if (best === null) return null;
+
+  const pickOccurrence = (target: Pt2): number | null => {
+    let inclusive: number | null = null;
+    let fallback: number | null = null;
+    for (let idx = 0; idx < outer.length; idx++) {
+      if (!ptsEq(outer[idx], target)) continue;
+      if (inInteriorCone(outer, idx, m)) return idx;
+      if (inclusive === null && inInteriorConeInclusive(outer, idx, m)) {
+        inclusive = idx;
+      }
+      if (fallback === null) fallback = idx;
+    }
+    return inclusive ?? fallback;
+  };
+
+  if (best.hitVertex && best.num % best.den === 0n) {
+    const target: Pt2 = [Number(best.num / best.den), m[1]];
+    const vIdx = pickOccurrence(target);
+    if (vIdx !== null) return vIdx;
+  }
+
+  const a = outer[best.edgeIdx];
+  const b = outer[(best.edgeIdx + 1) % n];
+  const pIdx = a[0] >= b[0] ? best.edgeIdx : (best.edgeIdx + 1) % n;
+  const p = outer[pIdx];
+
+  const ixNum = best.num - mx * best.den;
+  const px = BigInt(p[0] - m[0]);
+  const py = BigInt(p[1] - m[1]);
+
+  let bestCand: { pt: Pt2; rx: bigint; absRy: bigint; dist2: bigint } | null = null;
+  for (const r of outer) {
+    if (ptsEq(r, p) || ptsEq(r, m)) continue;
+    const rx = BigInt(r[0] - m[0]);
+    const ry = BigInt(r[1] - m[1]);
+    if (rx < 0n) continue;
+    let inTri = false;
+    if (py > 0n) {
+      if (ry >= 0n && ry <= py) {
+        const cOp = px * ry - py * rx;
+        const cIp = (px * best.den - ixNum) * ry - py * (rx * best.den - ixNum);
+        inTri = cOp <= 0n && cIp >= 0n;
+      }
+    } else if (py < 0n) {
+      if (ry <= 0n && ry >= py) {
+        const cOp = px * ry - py * rx;
+        const cIp = (px * best.den - ixNum) * ry - py * (rx * best.den - ixNum);
+        inTri = cOp >= 0n && cIp <= 0n;
+      }
+    }
+    if (!inTri) continue;
+    const absRy = ry < 0n ? -ry : ry;
+    const dist2 = rx * rx + ry * ry;
+    const better =
+      bestCand === null ||
+      absRy * bestCand.rx < bestCand.absRy * rx ||
+      (absRy * bestCand.rx === bestCand.absRy * rx && dist2 < bestCand.dist2);
+    if (better) {
+      bestCand = { pt: r, rx, absRy, dist2 };
+    }
+  }
+
+  const target = bestCand ? bestCand.pt : p;
+  return pickOccurrence(target);
+}
+
+/**
+ * Merge all non-degenerate cutouts into `outerCcw` via keyhole bridge edges
+ * (descending max-X order) before ear-clipping triangulation.
+ */
+export function joinHolesIntoOuter(outerCcw: readonly Pt2[], cutouts: readonly Pt2[][]): Pt2[] {
+  const holes: { maxX: number; maxY: number; mIdx: number; pts: Pt2[] }[] = [];
+  for (const cut of cutouts) {
+    const h = normalizeCcw(cut);
+    if (h.length < 3 || polygonArea2x(h) === 0n) continue;
+    h.reverse(); // CW hole
+    let mIdx = 0;
+    for (let i = 1; i < h.length; i++) {
+      if (h[i][0] > h[mIdx][0] || (h[i][0] === h[mIdx][0] && h[i][1] > h[mIdx][1])) {
+        mIdx = i;
+      }
+    }
+    holes.push({ maxX: h[mIdx][0], maxY: h[mIdx][1], mIdx, pts: h });
+  }
+  holes.sort((a, b) => b.maxX - a.maxX || b.maxY - a.maxY);
+
+  let poly: Pt2[] = outerCcw.map((p) => [p[0], p[1]]);
+  for (const hole of holes) {
+    const m = hole.pts[hole.mIdx];
+    const vIdx = findVisibleBridgeVertex(poly, m);
+    if (vIdx === null) continue;
+    const merged: Pt2[] = [];
+    for (let i = 0; i <= vIdx; i++) merged.push(poly[i]);
+    for (let step = 0; step <= hole.pts.length; step++) {
+      merged.push(hole.pts[(hole.mIdx + step) % hole.pts.length]);
+    }
+    merged.push(poly[vIdx]);
+    for (let i = vIdx + 1; i < poly.length; i++) merged.push(poly[i]);
+    poly = merged;
+  }
+  return poly;
+}
+
+/**
+ * Deterministic ear-clipping triangulator for simple or keyhole-bridged CCW 2D polygons
+ * using exact BigInt orientation predicates.
+ */
+export function triangulateCcw(poly: readonly Pt2[]): [number, number, number][] {
+  const n = poly.length;
+  if (n < 3) return [];
+  if (n === 3) {
+    return cross2Big(poly[0], poly[1], poly[2]) > 0n ? [[0, 1, 2]] : [];
+  }
+
+  const idx: number[] = Array.from({ length: n }, (_, i) => i);
+  const tris: [number, number, number][] = [];
+
+  const ptInTri = (p: Pt2, a: Pt2, b: Pt2, c: Pt2): boolean =>
+    cross2Big(a, b, p) >= 0n && cross2Big(b, c, p) >= 0n && cross2Big(c, a, p) >= 0n;
+
+  let guard = n * n + 16;
+  while (idx.length > 3 && guard > 0) {
+    guard--;
+    const m = idx.length;
+
+    let pruned = false;
+    for (let i = 0; i < m; i++) {
+      const a = poly[idx[(i + m - 1) % m]];
+      const b = poly[idx[i]];
+      const c = poly[idx[(i + 1) % m]];
+      if (ptsEq(b, c) || ptsEq(a, c)) {
+        idx.splice(i, 1);
+        pruned = true;
+        break;
+      }
+    }
+    if (pruned) continue;
+
+    let clipped = false;
+    for (let i = 0; i < m; i++) {
+      const iPrev = idx[(i + m - 1) % m];
+      const iCurr = idx[i];
+      const iNext = idx[(i + 1) % m];
+      const a = poly[iPrev];
+      const b = poly[iCurr];
+      const c = poly[iNext];
+      if (cross2Big(a, b, c) <= 0n) continue;
+
+      let blocked = false;
+      for (const k of idx) {
+        if (k === iPrev || k === iCurr || k === iNext) continue;
+        const p = poly[k];
+        if (ptsEq(p, a) || ptsEq(p, b) || ptsEq(p, c)) continue;
+        if (ptInTri(p, a, b, c)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) {
+        for (let j = 0; j < m; j++) {
+          const u = poly[idx[j]];
+          const v = poly[idx[(j + 1) % m]];
+          if (segsProperlyIntersect(a, c, u, v)) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (!blocked) {
+        tris.push([iPrev, iCurr, iNext]);
+        idx.splice(i, 1);
+        clipped = true;
+        break;
+      }
+    }
+
+    if (!clipped) {
+      let removed = false;
+      for (let i = 0; i < m; i++) {
+        const iPrev = idx[(i + m - 1) % m];
+        const iCurr = idx[i];
+        const iNext = idx[(i + 1) % m];
+        const cr = cross2Big(poly[iPrev], poly[iCurr], poly[iNext]);
+        if (cr >= 0n) {
+          if (cr > 0n) tris.push([iPrev, iCurr, iNext]);
+          idx.splice(i, 1);
+          removed = true;
+          break;
+        }
+      }
+      if (!removed) break;
+    }
+  }
+
+  if (idx.length === 3 && cross2Big(poly[idx[0]], poly[idx[1]], poly[idx[2]]) > 0n) {
+    tris.push([idx[0], idx[1], idx[2]]);
+  }
+  return tris;
+}

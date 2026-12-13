@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::board::{BoardState, KeepoutLayers, KeepoutShape, Layer, MountType, SilkLabel};
+use crate::board::{BoardState, KeepoutShape, Layer, MountType, SilkLabel};
 use crate::geom_exact::{
     dist_sq128, point_in_polygon, polygon_bbox, segment_to_segment_lt, OrientedRoundRect, Pt,
     RectNm,
@@ -101,14 +101,11 @@ pub fn refresh_auto_refdes(state: &mut BoardState) {
                 center.y + radius_nm,
             ),
         };
-        match k.layers {
-            KeepoutLayers::Top => mech_obs[0].push(bb),
-            KeepoutLayers::Bottom => mech_obs[1].push(bb),
-            KeepoutLayers::In1 | KeepoutLayers::In2 => {}
-            KeepoutLayers::Both => {
-                mech_obs[0].push(bb);
-                mech_obs[1].push(bb);
-            }
+        if k.layers.applies_to(Layer::Top) {
+            mech_obs[0].push(bb);
+        }
+        if k.layers.applies_to(Layer::Bottom) {
+            mech_obs[1].push(bb);
         }
     }
 
@@ -370,6 +367,7 @@ mod tests {
             edge_datum_local: Pt::new(0, 0),
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
             courtyard: RectNm::new(-1_400_000, -700_000, 1_400_000, 700_000),
             body: RectNm::new(-800_000, -400_000, 800_000, 400_000),
             pads: vec![Pad {

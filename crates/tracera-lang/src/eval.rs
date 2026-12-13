@@ -1,26 +1,35 @@
 //! Evaluator for Tracera-Pipe (v3.1) with hard recursion/step/entity guardrails,
 //! ComponentDraft vs CompRef semantics, Turn-2 mutations, and EvalHooks dispatch.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use tracera_core::json::Json;
 use tracera_core::{
-    deg_to_mdeg, fmt_nm_mm, imp_width_nm, ipc2152_width_nm, ipc2221_clearance_nm, mm_to_nm,
-    norm_mdeg, polygon_area_2x, polygon_is_self_intersecting, rect_with_corner_radius_poly,
-    refresh_auto_refdes, BoardOutline, BoardState, CardinalDir, Component, CopperOrigin, CoreError,
-    DesignRules, DiffPair, EvalHooks, HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer,
-    MountType, Net, NetClass, PadRef, PadShape, PanelConfig, PanelStyle, PinType,
-    PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue, SilkLabel, StackupKind,
-    StitchConfig, TeardropConfig, TrackSegment, Via, MAX_BOARD_DIM_NM, MAX_COMPONENTS, MAX_CUTOUTS,
-    MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS, MAX_LIST_LEN, MAX_NETS,
-    MAX_OUTLINE_VERTS, MAX_PADS, MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM, MIN_RIPUP,
-    MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
+    deg_to_mdeg, fmt_nm_mm, imp_width_on_layer_nm, ipc2152_width_nm, ipc2221_clearance_nm,
+    mm_to_nm, norm_mdeg, polygon_area_2x, polygon_is_self_intersecting,
+    rect_with_corner_radius_poly, refresh_auto_refdes, BoardOutline, BoardState, CardinalDir,
+    Component, CopperOrigin, CoreError, DesignRules, DiffPair, EvalHooks, HoleType, Keepout,
+    KeepoutLayers, KeepoutShape, Layer, MountType, Net, NetClass, PadRef, PadShape, PanelConfig,
+    PanelStyle, PinType, PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue,
+    SilkLabel, StackupKind, StitchConfig, TeardropConfig, TrackSegment, Via, ViaKind,
+    MAX_BOARD_DIM_NM, MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS,
+    MAX_LABEL_CHARS, MAX_LIST_LEN, MAX_NETS, MAX_OUTLINE_VERTS, MAX_PADS, MAX_PAYLOAD_BYTES,
+    MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM, MIN_RIPUP, MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
 };
 use tracera_fp::{
-    ams1117, ch340c, configure_thermal_vias, custom_footprint, dfn, diode_pkg, dpak, fiducial,
+    ams1117, bga, ch340c, configure_thermal_vias, custom_footprint, dfn, diode_pkg, dpak, fiducial,
     gullwing_ic, header, hole, import_kicad_sch, jst_ph, jst_sh, lqfp, parse_kicad_mod,
     parse_kicad_netlist, parse_kicad_pcb_with_notes, qfn, screw_terminal, smd_chip, sot223, sot23,
     tact_switch, testpoint, usb_c, usblc6, xtal_3225, CustomPadSpec,
 };
+
+const MAX_IMPORT_DEPTH: usize = 16;
+const MAX_IMPORTS_PER_EVAL: usize = 32;
+const MAX_MODULE_BYTES: usize = 512 * 1024;
+const MAX_DEF_SOURCES: usize = 128;
+const MAX_PLUGIN_CALLS_PER_EVAL: usize = 8;
+const MAX_TRC_DELTA_BYTES: usize = 262_144;
 
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt, UnaryOp};
 use crate::parser::parse_script;
@@ -116,6 +125,9 @@ enum Val {
         tented_top: Option<bool>,
         tented_bottom: Option<bool>,
         to_layer: Option<Layer>,
+        span: Option<(Layer, Layer)>,
+        kind: Option<ViaKind>,
+        filled_capped: bool,
     },
 }
 
@@ -366,6 +378,14 @@ pub fn eval_script(
         locals: Vec::new(),
         steps: 0,
         rec_depth: 0,
+        import_depth: 0,
+        import_count: 0,
+        import_total_bytes: 0,
+        loaded_module_keys: BTreeSet::new(),
+        active_imports: Vec::new(),
+        plugin_calls: 0,
+        in_trc_delta: false,
+        in_top_level_stmt: false,
         outcome: EvalOutcome::default(),
     };
     for stmt in stmts {
@@ -388,6 +408,14 @@ struct Evaluator<'a> {
     locals: Vec<KwArgs>,
     steps: usize,
     rec_depth: usize,
+    import_depth: usize,
+    import_count: usize,
+    import_total_bytes: usize,
+    loaded_module_keys: BTreeSet<String>,
+    active_imports: Vec<String>,
+    plugin_calls: usize,
+    in_trc_delta: bool,
+    in_top_level_stmt: bool,
     outcome: EvalOutcome,
 }
 
@@ -427,10 +455,21 @@ impl<'a> Evaluator<'a> {
                 source,
                 line,
             } => {
+                if self.in_trc_delta {
+                    return Err(line_err(*line, "def is not allowed inside plugin trc_delta"));
+                }
                 if matches!(name.as_str(), "def" | "true" | "false") {
                     return Err(CoreError::new(format!(
                         "line {}: cannot shadow reserved keyword '{}'",
                         line, name
+                    )));
+                }
+                if !self.state.def_sources.contains_key(name)
+                    && self.state.def_sources.len() >= MAX_DEF_SOURCES
+                {
+                    return Err(CoreError::new(format!(
+                        "line {}: def limit ({}) exceeded",
+                        line, MAX_DEF_SOURCES
                     )));
                 }
                 let ud = UserDef {
@@ -456,7 +495,16 @@ impl<'a> Evaluator<'a> {
                 self.bind_name(name, val, *line)
             }
             Stmt::Expr { expr, line } => {
-                let val = self.eval_expr(expr)?;
+                let is_top_mod = matches!(
+                    expr,
+                    Expr::Call { name, .. } if name == "use" || name == "import"
+                ) && self.rec_depth == 0
+                    && self.locals.is_empty()
+                    && !self.in_trc_delta;
+                self.in_top_level_stmt = is_top_mod;
+                let res = self.eval_expr(expr);
+                self.in_top_level_stmt = false;
+                let val = res?;
                 if matches!(val, Val::CompDraft { .. }) {
                     return Err(CoreError::new(format!(
                         "line {}: unassigned component draft (assign to a refdes like `R1 = ...`)",
@@ -936,11 +984,11 @@ impl<'a> Evaluator<'a> {
         line: usize,
     ) -> Result<(DesignRules, u8, StackupKind, u8, i64), CoreError> {
         let (rules_name, layer_count, stackup) = resolve_board_stackup_and_rules(kw, line)?;
-        if layer_count < 4 && state_has_inner_layer_geometry(self.state) {
-            return Err(line_err(
-                line,
-                "cannot downgrade 4-layer board to 2-layer while In1/In2 geometry exists",
-            ));
+        if state_has_layer_at_or_above(self.state, layer_count) {
+            return Err(CoreError::new(format!(
+                "line {}: cannot downgrade board to {}-layer while higher-layer copper/via/keepout geometry exists",
+                line, layer_count
+            )));
         }
         let copper_oz = kw
             .get("copper_oz")
@@ -974,13 +1022,38 @@ impl<'a> Evaluator<'a> {
 
     #[inline(never)]
     fn eval_builtin_call(&mut self, name: &str, args: &[Arg], line: usize) -> Result<Val, CoreError> {
+        let is_top_mod = self.in_top_level_stmt;
+        self.in_top_level_stmt = false;
+        if self.in_trc_delta
+            && matches!(
+                name,
+                "plugin"
+                    | "use"
+                    | "import"
+                    | "part"
+                    | "import_kicad"
+                    | "import_kicad_sch"
+                    | "import_netlist"
+                    | "board"
+                    | "board_poly"
+                    | "panelize"
+                    | "autoroute"
+                    | "drc"
+                    | "erc"
+            )
+        {
+            return Err(CoreError::new(format!(
+                "line {}: {}() is not allowed inside plugin trc_delta",
+                line, name
+            )));
+        }
         let (pos, kw) = self.eval_args(args)?;
         match name {
             "res" | "cap" | "ind" | "led" | "diode" | "sot23" | "sot223" | "soic" | "ssop"
-            | "tssop" | "qfn" | "dfn" | "lqfp" | "dpak" | "usblc6" | "xtal_3225"
+            | "tssop" | "qfn" | "dfn" | "lqfp" | "bga" | "dpak" | "usblc6" | "xtal_3225"
             | "tact_switch" | "jst_ph" | "screw_terminal" | "kicad_mod" | "pad"
             | "custom_footprint" | "header" | "testpoint" | "fiducial" | "hole" | "usb_c"
-            | "jst_sh" | "ch340c" | "ams1117" => self.eval_fp_builtin(name, &pos, &kw, line),
+            | "jst_sh" | "ch340c" | "ams1117" | "part" => self.eval_fp_builtin(name, &pos, &kw, line),
 
             "board" | "board_poly" | "panelize" | "keepout" | "legalize" | "autoroute"
             | "stitch_vias" | "label" | "teardrops" | "remove" | "drc" | "erc" => {
@@ -989,6 +1062,9 @@ impl<'a> Evaluator<'a> {
 
             "net" | "net_add" | "net_remove" | "diff_pair" | "pour" | "unpour" | "via"
             | "route" | "unroute" => self.eval_net_builtin(name, &pos, &kw, line),
+
+            "use" | "import" => self.eval_use_or_import(name, &pos, &kw, is_top_mod, line),
+            "plugin" => self.eval_plugin_builtin(&pos, &kw, line),
 
             "mil" | "str" | "ipc_width" | "ipc_clearance" | "imp_width" | "range"
             | "import_kicad" | "import_kicad_sch" | "import_netlist" => {
@@ -1142,6 +1218,86 @@ impl<'a> Evaluator<'a> {
                 let body = kw_opt_mm(kw, "body", line, 7.0)?;
                 let comp = lqfp(n, pitch, body, &self.state.rules)?;
                 finish_fp_draft(comp, kw, line, true)
+            }
+            "bga" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &[
+                        "rows", "cols", "pitch", "ball", "pad", "body", "depop", "mask",
+                        "unused", "val", "value", "lcsc", "mpn", "dnp",
+                    ],
+                    "bga",
+                    line,
+                )?;
+                let rows = pos_or_kw_req_usize(pos, 0, kw, "rows", line, "bga(rows, cols, ...) requires rows")?;
+                let cols = pos_or_kw_req_usize(pos, 1, kw, "cols", line, "bga(rows, cols, ...) requires cols")?;
+                let pitch = kw_opt_mm(kw, "pitch", line, 0.8)?;
+                let ball = kw_opt_mm(kw, "ball", line, 0.45)?;
+                let pad_opt = kw
+                    .get("pad")
+                    .map(|v| mm_to_nm(v.as_num(line, "pad")?))
+                    .transpose()?;
+                let body_opt = kw
+                    .get("body")
+                    .map(|v| parse_size_or_pair(v, line, "body"))
+                    .transpose()?;
+                let mut depop = Vec::new();
+                if let Some(dv) = kw.get("depop") {
+                    match dv {
+                        Val::List(xs) => {
+                            for x in xs {
+                                depop.push(x.as_str(line, "depop item")?.to_string());
+                            }
+                        }
+                        _ => {
+                            return Err(line_err(
+                                line,
+                                "bga depop must be a list of ball IDs or ranges",
+                            ))
+                        }
+                    }
+                }
+                let smd_mask = match kw_opt_str(kw, "mask", line)?.unwrap_or("nsmd") {
+                    "nsmd" | "NSMD" => false,
+                    "smd" | "SMD" => true,
+                    other => {
+                        return Err(CoreError::new(format!(
+                            "line {}: unknown bga mask '{}' (expected \"nsmd\" or \"smd\")",
+                            line, other
+                        )))
+                    }
+                };
+                let comp = bga(
+                    rows,
+                    cols,
+                    pitch,
+                    ball,
+                    pad_opt,
+                    body_opt,
+                    &depop,
+                    smd_mask,
+                    &self.state.rules,
+                )?;
+                finish_fp_draft(comp, kw, line, true)
+            }
+            "part" => {
+                let uri = pos_or_kw_req_str(
+                    pos,
+                    0,
+                    kw,
+                    "uri",
+                    line,
+                    "part(uri, ...) requires a part URI string",
+                )?;
+                if uri.trim().is_empty()
+                    || uri.len() > 256
+                    || uri.chars().any(|c| (c as u32) < 0x20)
+                {
+                    return Err(line_err(line, "part() URI must be non-empty printable text <= 256 bytes"));
+                }
+                let params = kwargs_to_json(kw, &["uri", "unused"], line)?;
+                let comp = self.hooks.resolve_part(uri, &params)?;
+                Ok(make_comp_draft(comp, unused_is_nc(kw, line)))
             }
             "screw_terminal" => {
                 reject_unknown_kwargs(
@@ -1714,35 +1870,7 @@ impl<'a> Evaluator<'a> {
                     }
                     KeepoutShape::Rect(RectNm::from_center_size(at, w, h))
                 };
-                let layers = match kw_opt_str(kw, "layers", line)? {
-                    Some("top") | Some("F.Cu") => KeepoutLayers::Top,
-                    Some("bottom") | Some("B.Cu") => KeepoutLayers::Bottom,
-                    Some("in1") | Some("In1.Cu") => {
-                        if self.state.layer_count() < 4 {
-                            return Err(line_err(
-                                line,
-                                "keepout layer 'in1' requires a 4-layer board",
-                            ));
-                        }
-                        KeepoutLayers::In1
-                    }
-                    Some("in2") | Some("In2.Cu") => {
-                        if self.state.layer_count() < 4 {
-                            return Err(line_err(
-                                line,
-                                "keepout layer 'in2' requires a 4-layer board",
-                            ));
-                        }
-                        KeepoutLayers::In2
-                    }
-                    Some("both") | Some("all") | None => KeepoutLayers::Both,
-                    Some(other) => {
-                        return Err(CoreError::new(format!(
-                            "line {}: unknown keepout layers '{}' (expected top|in1|in2|bottom|both|all)",
-                            line, other
-                        )))
-                    }
-                };
+                let layers = parse_keepout_layers(kw.get("layers"), self.state.layer_count(), line)?;
                 let block_copper = kw_opt_bool(kw, "copper", line, true)?;
                 let block_vias = kw_opt_bool(kw, "vias", line, true)?;
                 let block_components = kw_opt_bool(kw, "components", line, true)?;
@@ -2173,7 +2301,20 @@ impl<'a> Evaluator<'a> {
             "via" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["drill", "dia", "od", "tented", "tented_top", "tented_bottom", "to"],
+                    &[
+                        "drill",
+                        "dia",
+                        "od",
+                        "net",
+                        "span",
+                        "kind",
+                        "filled_capped",
+                        "tented",
+                        "tented_top",
+                        "tented_bottom",
+                        "to",
+                        "lock",
+                    ],
                     "via",
                     line,
                 )?;
@@ -2210,10 +2351,95 @@ impl<'a> Evaluator<'a> {
                     .map(|v| v.as_bool(line, "tented_bottom"))
                     .transpose()?
                     .or(tented);
+                let lc = self.state.layer_count();
                 let to_layer = kw
                     .get("to")
-                    .map(|v| parse_board_layer(v.as_str(line, "to")?, self.state.layer_count(), line))
+                    .map(|v| parse_board_layer(v.as_str(line, "to")?, lc, line))
                     .transpose()?;
+                let span = match kw.get("span") {
+                    Some(Val::Tuple(xs)) if xs.len() == 2 => {
+                        let l0 = parse_board_layer(xs[0].as_str(line, "span[0]")?, lc, line)?;
+                        let l1 = parse_board_layer(xs[1].as_str(line, "span[1]")?, lc, line)?;
+                        if l0 == l1 {
+                            return Err(line_err(
+                                line,
+                                "via span start and end layers must differ",
+                            ));
+                        }
+                        Some((l0, l1))
+                    }
+                    Some(_) => {
+                        return Err(line_err(
+                            line,
+                            "via span must be a 2-tuple of layer names, e.g. span=(\"top\", \"in1\")",
+                        ))
+                    }
+                    None => None,
+                };
+                let explicit_kind = match kw_opt_str(kw, "kind", line)? {
+                    Some(s) => Some(ViaKind::parse(s).ok_or_else(|| {
+                        CoreError::new(format!(
+                            "line {}: unknown via kind '{}' (expected through|blind|buried|micro)",
+                            line, s
+                        ))
+                    })?),
+                    None => None,
+                };
+                let filled_capped = kw_opt_bool(kw, "filled_capped", line, false)?;
+
+                if let Some(net_s) = kw_opt_str(kw, "net", line)? {
+                    self.require_board("via", line)?;
+                    if net_s.trim().is_empty() {
+                        return Err(line_err(line, "via net name cannot be empty"));
+                    }
+                    if to_layer.is_some() {
+                        return Err(line_err(
+                            line,
+                            "standalone via(..., net=...) does not take 'to=' (use span=(...))",
+                        ));
+                    }
+                    let (start_layer, end_layer, kind) =
+                        resolve_via_span_and_kind(span, explicit_kind, lc, line)?;
+                    let (def_drill, def_od) = if kind == ViaKind::Micro {
+                        (
+                            self.state.rules.min_microvia_drill_nm,
+                            self.state.rules.min_microvia_od_nm,
+                        )
+                    } else {
+                        self.state.net_via_spec(net_s)
+                    };
+                    let drill = drill_nm.unwrap_or(def_drill);
+                    let od = od_nm.unwrap_or(def_od);
+                    if drill <= 0 || drill >= od {
+                        return Err(line_err(line, "via drill must be > 0 and < dia"));
+                    }
+                    let locked = kw_opt_bool(kw, "lock", line, true)?;
+                    let origin = if self.in_trc_delta {
+                        CopperOrigin::Plugin
+                    } else {
+                        CopperOrigin::Manual(None)
+                    };
+                    Arc::make_mut(&mut self.state.vias).push(Via {
+                        pos: Pt::new(x, y),
+                        drill_nm: drill,
+                        outer_dia_nm: od,
+                        net: net_s.to_string(),
+                        origin,
+                        tented_top: tented_top.unwrap_or(true),
+                        tented_bottom: tented_bottom.unwrap_or(true),
+                        locked,
+                        start_layer,
+                        end_layer,
+                        kind,
+                        filled_capped,
+                    });
+                    self.state.pours_dirty = true;
+                    return Ok(Val::Unit);
+                }
+
+                if span.is_some() || explicit_kind.is_some() {
+                    let _ = resolve_via_span_and_kind(span, explicit_kind, lc, line)?;
+                }
                 Ok(Val::ViaWaypoint {
                     pos: Pt::new(x, y),
                     drill_nm,
@@ -2221,6 +2447,9 @@ impl<'a> Evaluator<'a> {
                     tented_top,
                     tented_bottom,
                     to_layer,
+                    span,
+                    kind: explicit_kind,
+                    filled_capped,
                 })
             }
             "route" => self.eval_route_builtin(pos, kw, line),
@@ -2443,7 +2672,12 @@ impl<'a> Evaluator<'a> {
                 !(v.net == net_name && v.origin == CopperOrigin::Manual(Some(t.clone())))
             });
         }
-        let origin = CopperOrigin::Manual(tag);
+        let origin = if self.in_trc_delta {
+            CopperOrigin::Plugin
+        } else {
+            CopperOrigin::Manual(tag)
+        };
+        let lc = self.state.layer_count();
         let (def_drill, def_od) = self.state.net_via_spec(&net_name);
         let mut prev: Option<Pt> = None;
         let mut new_tracks = Vec::new();
@@ -2499,6 +2733,9 @@ impl<'a> Evaluator<'a> {
                     tented_top,
                     tented_bottom,
                     to_layer,
+                    span,
+                    kind,
+                    filled_capped,
                 } => {
                     if let Some(a) = prev {
                         if a != *vpt {
@@ -2513,12 +2750,22 @@ impl<'a> Evaluator<'a> {
                             });
                         }
                     }
-                    let drill = drill_nm.unwrap_or(def_drill);
-                    let od = od_nm.unwrap_or(def_od);
+                    let (start_layer, end_layer, via_kind) =
+                        resolve_via_span_and_kind(*span, *kind, lc, line)?;
+                    let (d_drill, d_od) = if via_kind == ViaKind::Micro {
+                        (
+                            self.state.rules.min_microvia_drill_nm,
+                            self.state.rules.min_microvia_od_nm,
+                        )
+                    } else {
+                        (def_drill, def_od)
+                    };
+                    let drill = drill_nm.unwrap_or(d_drill);
+                    let od = od_nm.unwrap_or(d_od);
                     if drill <= 0 || drill >= od {
                         return Err(line_err(line, "via drill must be > 0 and < dia"));
                     }
-                    new_vias.push(Via {
+                    let via_obj = Via {
                         pos: *vpt,
                         drill_nm: drill,
                         outer_dia_nm: od,
@@ -2527,8 +2774,44 @@ impl<'a> Evaluator<'a> {
                         tented_top: tented_top.unwrap_or(true),
                         tented_bottom: tented_bottom.unwrap_or(true),
                         locked: lock,
-                    });
-                    cur_layer = to_layer.unwrap_or_else(|| cur_layer.opposite());
+                        start_layer,
+                        end_layer,
+                        kind: via_kind,
+                        filled_capped: *filled_capped,
+                    };
+                    if !via_obj.spans_layer(cur_layer, lc) {
+                        return Err(CoreError::new(format!(
+                            "line {}: route current layer '{}' is outside via span ({}..{})",
+                            line,
+                            cur_layer.as_str(),
+                            start_layer.as_str(),
+                            end_layer.as_str()
+                        )));
+                    }
+                    let next_layer = if let Some(tl) = *to_layer {
+                        if !via_obj.spans_layer(tl, lc) {
+                            return Err(CoreError::new(format!(
+                                "line {}: via target layer '{}' is outside via span ({}..{})",
+                                line,
+                                tl.as_str(),
+                                start_layer.as_str(),
+                                end_layer.as_str()
+                            )));
+                        }
+                        tl
+                    } else if let Some((s0, s1)) = *span {
+                        if cur_layer == s0 {
+                            s1
+                        } else if cur_layer == s1 {
+                            s0
+                        } else {
+                            s1
+                        }
+                    } else {
+                        cur_layer.opposite()
+                    };
+                    new_vias.push(via_obj);
+                    cur_layer = next_layer;
                     prev = Some(*vpt);
                 }
                 _ => {
@@ -2655,7 +2938,12 @@ impl<'a> Evaluator<'a> {
                 Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
             }
             "imp_width" => {
-                reject_unknown_kwargs(kw, &["z", "z_ohm", "diff", "stackup"], "imp_width", line)?;
+                reject_unknown_kwargs(
+                    kw,
+                    &["z", "z_ohm", "diff", "layer", "gap", "stackup"],
+                    "imp_width",
+                    line,
+                )?;
                 let z_ohm = pos
                     .first()
                     .or_else(|| kw.get("z"))
@@ -2663,7 +2951,7 @@ impl<'a> Evaluator<'a> {
                     .ok_or_else(|| {
                         line_err(
                             line,
-                            "imp_width(z_ohm, diff=false) requires target impedance (ohm)",
+                            "imp_width(z_ohm, diff=false, layer=\"top\", gap=0.15) requires target impedance (ohm)",
                         )
                     })?
                     .as_num(line, "z_ohm")?;
@@ -2677,7 +2965,21 @@ impl<'a> Evaluator<'a> {
                     Some(s) => parse_stackup_kind(s, line)?,
                     None => self.state.stackup(),
                 };
-                let nm = imp_width_nm(stackup, z_ohm, diff)?;
+                let layer_s = pos
+                    .get(2)
+                    .or_else(|| kw.get("layer"))
+                    .map(|v| v.as_str(line, "layer"))
+                    .transpose()?
+                    .unwrap_or("top");
+                let layer = parse_board_layer(layer_s, stackup.layer_count(), line)?;
+                let gap_nm = mm_to_nm(
+                    pos.get(3)
+                        .or_else(|| kw.get("gap"))
+                        .map(|v| v.as_num(line, "gap"))
+                        .transpose()?
+                        .unwrap_or(0.15),
+                )?;
+                let nm = imp_width_on_layer_nm(stackup, layer, z_ohm, diff, gap_nm)?;
                 Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
             }
             "range" => {
@@ -2760,6 +3062,193 @@ impl<'a> Evaluator<'a> {
             "import_netlist" => self.eval_import_netlist_builtin(pos, kw, line),
             _ => unreachable!(),
         }
+    }
+
+    #[inline(never)]
+    fn eval_use_or_import(
+        &mut self,
+        name: &str,
+        pos: &[Val],
+        kw: &KwArgs,
+        is_top_mod: bool,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        if !is_top_mod || self.rec_depth > 0 || !self.locals.is_empty() {
+            return Err(CoreError::new(format!(
+                "line {}: {}() is only allowed as a top-level statement",
+                line, name
+            )));
+        }
+        let arg_key = if name == "use" { "id" } else { "path" };
+        reject_unknown_kwargs(kw, &[arg_key], name, line)?;
+        let spec = pos_or_kw_req_str(
+            pos,
+            0,
+            kw,
+            arg_key,
+            line,
+            if name == "use" {
+                "use(id) requires module id string"
+            } else {
+                "import(path) requires relative path string"
+            },
+        )?;
+        if name == "use" {
+            if !validate_use_id(spec) {
+                return Err(CoreError::new(format!(
+                    "line {}: invalid use() module id '{}' (expected [a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*)",
+                    line, spec
+                )));
+            }
+        } else if let Err(reason) = validate_import_path(spec) {
+            return Err(CoreError::new(format!(
+                "line {}: invalid import() path '{}': {}",
+                line, spec, reason
+            )));
+        }
+        // Prefix specifier ("use:<id>" or "import:<path>") so host ModuleLoader can distinguish
+        // library ID lookups from relative file imports without ambiguity.
+        let key = format!("{}:{}", name, spec);
+        if self.active_imports.contains(&key) {
+            return Err(CoreError::new(format!(
+                "line {}: circular {}('{}') detected",
+                line, name, spec
+            )));
+        }
+        if self.loaded_module_keys.contains(&key) {
+            return Ok(Val::Unit);
+        }
+        if self.import_depth >= MAX_IMPORT_DEPTH {
+            return Err(CoreError::new(format!(
+                "line {}: import depth limit ({}) exceeded",
+                line, MAX_IMPORT_DEPTH
+            )));
+        }
+        if self.import_count >= MAX_IMPORTS_PER_EVAL {
+            return Err(CoreError::new(format!(
+                "line {}: import count limit ({}) exceeded",
+                line, MAX_IMPORTS_PER_EVAL
+            )));
+        }
+        let src = self.hooks.load_module(&key)?;
+        if src.len() > MAX_MODULE_BYTES {
+            return Err(CoreError::new(format!(
+                "line {}: module '{}' size ({} bytes) exceeds {} byte limit",
+                line,
+                spec,
+                src.len(),
+                MAX_MODULE_BYTES
+            )));
+        }
+        if self.import_total_bytes.saturating_add(src.len()) > MAX_PAYLOAD_BYTES {
+            return Err(CoreError::new(format!(
+                "line {}: cumulative imported module bytes exceed {} byte limit",
+                line, MAX_PAYLOAD_BYTES
+            )));
+        }
+        self.import_count += 1;
+        self.import_total_bytes += src.len();
+        let mod_stmts = parse_script(&src)?;
+        self.import_depth += 1;
+        self.active_imports.push(key.clone());
+        let mut exec_res = Ok(());
+        for s in &mod_stmts {
+            if let Err(e) = self.exec_stmt(s) {
+                exec_res = Err(e);
+                break;
+            }
+        }
+        self.active_imports.pop();
+        self.import_depth -= 1;
+        exec_res?;
+        self.loaded_module_keys.insert(key);
+        Ok(Val::Unit)
+    }
+
+    #[inline(never)]
+    fn eval_plugin_builtin(
+        &mut self,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        let op = pos_or_kw_req_str(
+            pos,
+            0,
+            kw,
+            "op",
+            line,
+            "plugin(op, ...) requires an operation name",
+        )?;
+        if op.trim().is_empty() || op.len() > 128 || op.chars().any(|c| (c as u32) < 0x20) {
+            return Err(line_err(
+                line,
+                "plugin() op must be non-empty printable text <= 128 bytes",
+            ));
+        }
+        if self.plugin_calls >= MAX_PLUGIN_CALLS_PER_EVAL {
+            return Err(CoreError::new(format!(
+                "line {}: plugin() call limit ({}) exceeded",
+                line, MAX_PLUGIN_CALLS_PER_EVAL
+            )));
+        }
+        self.plugin_calls += 1;
+        let params = kwargs_to_json(kw, &["op"], line)?;
+        if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
+            resolve_placement(self.state, false)?;
+        }
+        let snapshot = self.state.clone();
+        let out = match self.hooks.apply_plugin_transform(self.state, op, &params) {
+            Ok(o) => o,
+            Err(e) => {
+                *self.state = snapshot;
+                return Err(e);
+            }
+        };
+        if out.trc_delta.len() > MAX_TRC_DELTA_BYTES {
+            *self.state = snapshot;
+            return Err(CoreError::new(format!(
+                "line {}: plugin '{}' trc_delta ({} bytes) exceeds {} byte limit",
+                line,
+                op,
+                out.trc_delta.len(),
+                MAX_TRC_DELTA_BYTES
+            )));
+        }
+        let delta_stmts = match parse_script(&out.trc_delta) {
+            Ok(s) => s,
+            Err(e) => {
+                *self.state = snapshot;
+                return Err(e);
+            }
+        };
+        let prev_in_delta = self.in_trc_delta;
+        let saved_locals = std::mem::take(&mut self.locals);
+        self.in_trc_delta = true;
+        let mut exec_res = Ok(());
+        for s in &delta_stmts {
+            if let Err(e) = self.exec_stmt(s) {
+                exec_res = Err(e);
+                break;
+            }
+        }
+        self.in_trc_delta = prev_in_delta;
+        self.locals = saved_locals;
+        if let Err(e) = exec_res {
+            *self.state = snapshot;
+            return Err(e);
+        }
+        for note in out.notes.iter().take(16) {
+            let clean: String = note
+                .chars()
+                .filter(|&c| (c as u32) >= 0x20)
+                .take(256)
+                .collect();
+            if !clean.is_empty() {
+                self.outcome.notes.push(clean);
+            }
+        }
+        Ok(Val::Unit)
     }
 
     #[inline(never)]
@@ -2994,7 +3483,7 @@ impl<'a> Evaluator<'a> {
                 if geometry_changed {
                     Arc::make_mut(&mut self.state.placement_dirty).insert(refdes.clone());
                 }
-                if !matches!(op, "rating" | "group") {
+                if !matches!(op, "rating" | "group" | "height") {
                     self.state.pours_dirty = true;
                 }
                 if let Some(new_ref) = custom_ref {
@@ -3419,6 +3908,18 @@ impl<'a> Evaluator<'a> {
                     )));
                 }
                 comp.sch_group = Some(g);
+                Ok(())
+            }
+            "height" => {
+                reject_unknown_kwargs(kw, &[], "height", line)?;
+                let h_mm = pos
+                    .first()
+                    .ok_or_else(|| line_err(line, "height(mm) requires height in mm"))?
+                    .as_num(line, "height")?;
+                if !h_mm.is_finite() || h_mm <= 0.0 || h_mm > 200.0 {
+                    return Err(line_err(line, "height must be in (0.0, 200.0] mm"));
+                }
+                comp.height_nm = Some(mm_to_nm(h_mm)?);
                 Ok(())
             }
             "dnp" => {
@@ -4223,25 +4724,41 @@ fn prune_scalar_comp(sv: &mut ScalarValue, refdes: &str) -> bool {
 #[inline(never)]
 fn parse_stackup_kind(s: &str, line: usize) -> Result<StackupKind, CoreError> {
     match s {
+        "2l" | "2L" | "standard_2l" => Ok(StackupKind::Standard2L),
         "7628" | "JLC04161H-7628" | "jlc04161h-7628" => Ok(StackupKind::Jlc04161h7628),
         "3313" | "JLC04161H-3313" | "jlc04161h-3313" => Ok(StackupKind::Jlc04161h3313),
-        "2l" | "2L" | "standard_2l" => Ok(StackupKind::Standard2L),
+        "6l_3313" | "JLC06161H-3313" | "jlc06161h-3313" => Ok(StackupKind::Jlc06161h3313),
+        "6l_2116" | "JLC06161H-2116" | "jlc06161h-2116" => Ok(StackupKind::Jlc06161h2116),
+        "8l_3313" | "JLC08161H-3313" | "jlc08161h-3313" => Ok(StackupKind::Jlc08161h3313),
         other => Err(CoreError::new(format!(
-            "line {}: unknown stackup '{}' (expected \"7628\" or \"3313\")",
+            "line {}: unknown stackup '{}' (expected 2l|7628|3313|6l_3313|6l_2116|8l_3313)",
             line, other
         ))),
     }
 }
 
-fn state_has_inner_layer_geometry(state: &BoardState) -> bool {
-    state.tracks.iter().any(|t| !t.layer.is_outer())
-        || state.plane_intents.iter().any(|p| !p.layer.is_outer())
-        || state.pours.iter().any(|p| !p.layer.is_outer())
-        || state.teardrops.iter().any(|t| !t.layer.is_outer())
+#[inline(never)]
+fn state_has_layer_at_or_above(state: &BoardState, new_layer_count: u8) -> bool {
+    let max_idx = new_layer_count as usize;
+    let out_mask = !(u8::MAX >> (8 - new_layer_count.clamp(2, 8)));
+    state.tracks.iter().any(|t| t.layer.idx() >= max_idx)
+        || state.plane_intents.iter().any(|p| p.layer.idx() >= max_idx)
+        || state.pours.iter().any(|p| p.layer.idx() >= max_idx)
+        || state.teardrops.iter().any(|t| t.layer.idx() >= max_idx)
+        || state.keepouts.iter().any(|k| match k.layers {
+            KeepoutLayers::Top | KeepoutLayers::Bottom | KeepoutLayers::Both => false,
+            KeepoutLayers::In1 => Layer::In1.idx() >= max_idx,
+            KeepoutLayers::In2 => Layer::In2.idx() >= max_idx,
+            KeepoutLayers::In3 => Layer::In3.idx() >= max_idx,
+            KeepoutLayers::In4 => Layer::In4.idx() >= max_idx,
+            KeepoutLayers::In5 => Layer::In5.idx() >= max_idx,
+            KeepoutLayers::In6 => Layer::In6.idx() >= max_idx,
+            KeepoutLayers::Mask(m) => (m & out_mask) != 0,
+        })
         || state
-            .keepouts
+            .vias
             .iter()
-            .any(|k| matches!(k.layers, KeepoutLayers::In1 | KeepoutLayers::In2))
+            .any(|v| v.start_layer.idx() >= max_idx || v.end_layer.idx() >= max_idx)
 }
 
 #[inline(never)]
@@ -4258,9 +4775,9 @@ fn resolve_board_stackup_and_rules(
         .map(|v| v.as_int(line, "layers"))
         .transpose()?;
     if let Some(l) = layers_kw {
-        if l != 2 && l != 4 {
+        if !matches!(l, 2 | 4 | 6 | 8) {
             return Err(CoreError::new(format!(
-                "line {}: board layers must be 2 or 4 (got {})",
+                "line {}: board layers must be 2, 4, 6, or 8 (got {})",
                 line, l
             )));
         }
@@ -4269,54 +4786,89 @@ fn resolve_board_stackup_and_rules(
         .get("stackup")
         .map(|v| parse_stackup_kind(v.as_str(line, "stackup")?, line))
         .transpose()?;
-    let rules_is_4l = matches!(rules_kw, Some("jlcpcb_4l") | Some("jlcpcb_4l_3313"));
-    let stackup_is_4l = matches!(
-        stackup_kw,
-        Some(StackupKind::Jlc04161h7628 | StackupKind::Jlc04161h3313)
-    );
+    let rules_lc: Option<u8> = match rules_kw {
+        Some("jlcpcb_4l") | Some("jlcpcb_4l_3313") => Some(4),
+        Some("jlcpcb_6l") | Some("jlcpcb_6l_3313") | Some("jlcpcb_6l_2116") => Some(6),
+        Some("jlcpcb_8l") | Some("jlcpcb_8l_3313") => Some(8),
+        _ => None,
+    };
+    let stackup_lc: Option<u8> = stackup_kw.map(|sk| sk.layer_count());
 
+    if let (Some(rlc), Some(slc)) = (rules_lc, stackup_lc) {
+        if rlc != slc {
+            return Err(CoreError::new(format!(
+                "line {}: {}-layer rules conflict with {}-layer stackup",
+                line, rlc, slc
+            )));
+        }
+    }
     let layer_count: u8 = if let Some(l) = layers_kw {
-        if l == 2 && (rules_is_4l || stackup_is_4l) {
-            return Err(CoreError::new(format!(
-                "line {}: layers=2 conflicts with 4-layer rules/stackup",
-                line
-            )));
+        let lu = l as u8;
+        if let Some(rlc) = rules_lc {
+            if lu != rlc {
+                return Err(CoreError::new(format!(
+                    "line {}: layers={} conflicts with {}-layer rules",
+                    line, lu, rlc
+                )));
+            }
         }
-        if l == 4 && stackup_kw == Some(StackupKind::Standard2L) {
-            return Err(CoreError::new(format!(
-                "line {}: layers=4 conflicts with 2-layer stackup",
-                line
-            )));
+        if let Some(slc) = stackup_lc {
+            if lu != slc {
+                return Err(CoreError::new(format!(
+                    "line {}: layers={} conflicts with {}-layer stackup",
+                    line, lu, slc
+                )));
+            }
         }
-        l as u8
-    } else if rules_is_4l || stackup_is_4l {
-        4
+        lu
     } else {
-        2
+        stackup_lc.or(rules_lc).unwrap_or(2)
     };
 
     let stackup = if let Some(sk) = stackup_kw {
         sk
-    } else if layer_count == 4 {
-        if rules_kw == Some("jlcpcb_4l_3313") {
-            StackupKind::Jlc04161h3313
-        } else {
-            StackupKind::Jlc04161h7628
-        }
     } else {
-        StackupKind::Standard2L
+        match layer_count {
+            8 => StackupKind::Jlc08161h3313,
+            6 => {
+                if rules_kw == Some("jlcpcb_6l_2116") {
+                    StackupKind::Jlc06161h2116
+                } else {
+                    StackupKind::Jlc06161h3313
+                }
+            }
+            4 => {
+                if rules_kw == Some("jlcpcb_4l_3313") {
+                    StackupKind::Jlc04161h3313
+                } else {
+                    StackupKind::Jlc04161h7628
+                }
+            }
+            _ => StackupKind::Standard2L,
+        }
     };
 
     let rules_name = if let Some(r) = rules_kw {
         r
-    } else if layer_count == 4 {
-        if stackup == StackupKind::Jlc04161h3313 {
-            "jlcpcb_4l_3313"
-        } else {
-            "jlcpcb_4l"
-        }
     } else {
-        "jlcpcb_2l"
+        match layer_count {
+            8 => "jlcpcb_8l",
+            6 => {
+                if stackup == StackupKind::Jlc06161h2116 {
+                    "jlcpcb_6l_2116"
+                } else {
+                    "jlcpcb_6l"
+                }
+            }
+            4 => {
+                if stackup == StackupKind::Jlc04161h3313 {
+                    "jlcpcb_4l_3313"
+                } else {
+                    "jlcpcb_4l"
+                }
+            }
+            _ => "jlcpcb_2l",
+        }
     };
 
     Ok((rules_name, layer_count, stackup))
@@ -4324,50 +4876,239 @@ fn resolve_board_stackup_and_rules(
 
 #[inline(never)]
 fn parse_board_layer(s: &str, layer_count: u8, line: usize) -> Result<Layer, CoreError> {
-    match s {
-        "top" | "F.Cu" => Ok(Layer::Top),
-        "bottom" | "B.Cu" => Ok(Layer::Bottom),
-        "in1" | "In1.Cu" => {
-            if layer_count >= 4 {
-                Ok(Layer::In1)
-            } else {
-                Err(CoreError::new(format!(
-                    "line {}: layer '{}' requires a 4-layer board (layers=4 or rules=\"jlcpcb_4l\")",
-                    line, s
-                )))
-            }
-        }
-        "in2" | "In2.Cu" => {
-            if layer_count >= 4 {
-                Ok(Layer::In2)
-            } else {
-                Err(CoreError::new(format!(
-                    "line {}: layer '{}' requires a 4-layer board (layers=4 or rules=\"jlcpcb_4l\")",
-                    line, s
-                )))
-            }
-        }
-        other => Err(CoreError::new(format!(
-            "line {}: unknown layer '{}' (expected \"top\", \"in1\", \"in2\", or \"bottom\")",
-            line, other
+    let Some(layer) = Layer::from_str_name(s) else {
+        return Err(CoreError::new(format!(
+            "line {}: unknown layer '{}' (expected top|in1..in6|bottom)",
+            line, s
+        )));
+    };
+    if layer.idx() >= layer_count as usize {
+        let req = match layer {
+            Layer::In1 | Layer::In2 => 4,
+            Layer::In3 | Layer::In4 => 6,
+            Layer::In5 | Layer::In6 => 8,
+            Layer::Top | Layer::Bottom => 2,
+        };
+        return Err(CoreError::new(format!(
+            "line {}: layer '{}' requires at least a {}-layer board (current board is {}-layer)",
+            line, s, req, layer_count
+        )));
+    }
+    Ok(layer)
+}
+
+#[inline(never)]
+fn parse_outer_layer(s: &str, line: usize, ctx_name: &str) -> Result<Layer, CoreError> {
+    match Layer::from_str_name(s) {
+        Some(Layer::Top) => Ok(Layer::Top),
+        Some(Layer::Bottom) => Ok(Layer::Bottom),
+        Some(_) => Err(CoreError::new(format!(
+            "line {}: {}() only allows outer layers \"top\" or \"bottom\" (got '{}')",
+            line, ctx_name, s
+        ))),
+        None => Err(CoreError::new(format!(
+            "line {}: unknown layer '{}' for {}() (expected \"top\" or \"bottom\")",
+            line, s, ctx_name
         ))),
     }
 }
 
 #[inline(never)]
-fn parse_outer_layer(s: &str, line: usize, ctx_name: &str) -> Result<Layer, CoreError> {
-    match s {
-        "top" | "F.Cu" => Ok(Layer::Top),
-        "bottom" | "B.Cu" => Ok(Layer::Bottom),
-        "in1" | "In1.Cu" | "in2" | "In2.Cu" => Err(CoreError::new(format!(
-            "line {}: {}() only allows outer layers \"top\" or \"bottom\" (got '{}')",
-            line, ctx_name, s
-        ))),
-        other => Err(CoreError::new(format!(
-            "line {}: unknown layer '{}' for {}() (expected \"top\" or \"bottom\")",
-            line, other, ctx_name
-        ))),
+fn parse_keepout_layers(
+    val: Option<&Val>,
+    layer_count: u8,
+    line: usize,
+) -> Result<KeepoutLayers, CoreError> {
+    let Some(v) = val else {
+        return Ok(KeepoutLayers::Both);
+    };
+    match v {
+        Val::Str(s) => {
+            if s == "both" || s == "all" {
+                return Ok(KeepoutLayers::Both);
+            }
+            let l = parse_board_layer(s, layer_count, line)?;
+            Ok(match l {
+                Layer::Top => KeepoutLayers::Top,
+                Layer::In1 => KeepoutLayers::In1,
+                Layer::In2 => KeepoutLayers::In2,
+                Layer::In3 => KeepoutLayers::In3,
+                Layer::In4 => KeepoutLayers::In4,
+                Layer::In5 => KeepoutLayers::In5,
+                Layer::In6 => KeepoutLayers::In6,
+                Layer::Bottom => KeepoutLayers::Bottom,
+            })
+        }
+        Val::List(xs) => {
+            if xs.is_empty() {
+                return Err(line_err(line, "keepout layers list cannot be empty"));
+            }
+            let mut mask = 0u8;
+            for item in xs {
+                let s = item.as_str(line, "keepout layers item")?;
+                let l = parse_board_layer(s, layer_count, line)?;
+                mask |= 1u8 << l.idx();
+            }
+            let all_mask = u8::MAX >> (8 - layer_count.clamp(2, 8));
+            if mask == all_mask {
+                Ok(KeepoutLayers::Both)
+            } else if mask.count_ones() == 1 {
+                Ok(match Layer::from_idx(mask.trailing_zeros() as usize) {
+                    Some(Layer::Top) => KeepoutLayers::Top,
+                    Some(Layer::Bottom) => KeepoutLayers::Bottom,
+                    Some(Layer::In1) => KeepoutLayers::In1,
+                    Some(Layer::In2) => KeepoutLayers::In2,
+                    Some(Layer::In3) => KeepoutLayers::In3,
+                    Some(Layer::In4) => KeepoutLayers::In4,
+                    Some(Layer::In5) => KeepoutLayers::In5,
+                    Some(Layer::In6) => KeepoutLayers::In6,
+                    None => KeepoutLayers::Mask(mask),
+                })
+            } else {
+                Ok(KeepoutLayers::Mask(mask))
+            }
+        }
+        _ => Err(line_err(
+            line,
+            "keepout layers must be a layer string or list of layer strings",
+        )),
     }
+}
+
+#[inline(never)]
+fn resolve_via_span_and_kind(
+    span: Option<(Layer, Layer)>,
+    explicit_kind: Option<ViaKind>,
+    layer_count: u8,
+    line: usize,
+) -> Result<(Layer, Layer, ViaKind), CoreError> {
+    let (s0, s1) = span.unwrap_or((Layer::Top, Layer::Bottom));
+    let is_full_thru = matches!(
+        (s0, s1),
+        (Layer::Top, Layer::Bottom) | (Layer::Bottom, Layer::Top)
+    );
+    let kind = match explicit_kind {
+        Some(ViaKind::Through) => {
+            if span.is_some() && !is_full_thru {
+                return Err(line_err(
+                    line,
+                    "via kind=\"through\" conflicts with partial layer span",
+                ));
+            }
+            ViaKind::Through
+        }
+        Some(ViaKind::Blind) => {
+            if !(s0.is_outer() ^ s1.is_outer()) {
+                return Err(line_err(
+                    line,
+                    "blind via span must connect one outer layer to one inner layer",
+                ));
+            }
+            ViaKind::Blind
+        }
+        Some(ViaKind::Buried) => {
+            if s0.is_outer() || s1.is_outer() {
+                return Err(line_err(
+                    line,
+                    "buried via span must connect two inner layers",
+                ));
+            }
+            ViaKind::Buried
+        }
+        Some(ViaKind::Micro) => {
+            if span.is_none() || (layer_count > 2 && is_full_thru) {
+                return Err(line_err(
+                    line,
+                    "microvia requires explicit partial span=(layer_a, layer_b)",
+                ));
+            }
+            ViaKind::Micro
+        }
+        None => {
+            if span.is_none() || is_full_thru {
+                ViaKind::Through
+            } else if s0.is_outer() || s1.is_outer() {
+                ViaKind::Blind
+            } else {
+                ViaKind::Buried
+            }
+        }
+    };
+    Ok((s0, s1, kind))
+}
+
+#[inline(never)]
+fn validate_use_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 256 {
+        return false;
+    }
+    id.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+#[inline(never)]
+fn validate_import_path(path: &str) -> Result<(), &'static str> {
+    if path.trim().is_empty() || path.len() > 512 {
+        return Err("path must be non-empty and <= 512 bytes");
+    }
+    if path.contains('\0') || path.chars().any(|c| (c as u32) < 0x20) {
+        return Err("path contains forbidden control or NUL characters");
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err("absolute paths are forbidden");
+    }
+    if path.contains(':') {
+        return Err("drive prefixes and colons are forbidden");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn val_to_json(v: &Val, depth: usize, line: usize) -> Result<Json, CoreError> {
+    if depth > 16 {
+        return Err(line_err(line, "plugin parameter nesting depth exceeded"));
+    }
+    match v {
+        Val::Unit => Ok(Json::Null),
+        Val::Bool(b) => Ok(Json::Bool(*b)),
+        Val::Num(n) if n.is_finite() => {
+            if (*n - n.round()).abs() < 1e-9 && n.abs() < 9e15 {
+                Ok(Json::Int(n.round() as i64))
+            } else {
+                Ok(Json::Num(*n))
+            }
+        }
+        Val::Str(s) => Ok(Json::Str(s.clone())),
+        Val::CompRef(r) => Ok(Json::Str(r.clone())),
+        Val::NetRef(n) => Ok(Json::Str(n.clone())),
+        Val::Tuple(xs) | Val::List(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs {
+                out.push(val_to_json(x, depth + 1, line)?);
+            }
+            Ok(Json::Arr(out))
+        }
+        _ => Err(line_err(
+            line,
+            "value cannot be serialized as a plugin JSON parameter",
+        )),
+    }
+}
+
+#[inline(never)]
+fn kwargs_to_json(kw: &KwArgs, skip: &[&str], line: usize) -> Result<Json, CoreError> {
+    let mut map = BTreeMap::new();
+    for (k, v) in &kw.0 {
+        if skip.contains(&k.as_str()) {
+            continue;
+        }
+        map.insert(k.clone(), val_to_json(v, 0, line)?);
+    }
+    Ok(Json::Obj(map))
 }
 
 #[inline(never)]
@@ -5240,5 +5981,290 @@ net("GND", [R1.2, C1.2])
         assert!(st_p2.outline.is_some());
         assert!(st_p2.components.contains_key("R9"));
         assert!(st_p2.pours_dirty);
+    }
+
+    #[test]
+    fn test_v20_6l_8l_bga_height_imp_width_and_spanned_vias() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        eval_script(
+            &mut st,
+            r#"
+board(50, 40, rules="jlcpcb_6l_2116", layers=6, stackup="6l_2116")
+U1 = bga(6, 6, pitch=0.5, ball=0.3, depop=["C3:D4"], mask="smd") | height(1.4) | at(25, 20)
+R1 = res("0603", "10k") | at(10, 20)
+net("SIG", [U1.A1, R1.1])
+net("GND", [U1.F6, R1.2])
+pour("GND", layer="in3")
+keepout(4, 4, at=(40, 30), layers=["in1", "in4"])
+via(20, 20, net="GND", span=("top", "in1"), kind="micro", filled_capped=true)
+route("SIG", layer="top", pts=[(10, 20), via(15, 20, span=("top", "in1"), kind="micro"), (18, 20), via(18, 22, span=("in1", "in4"), kind="buried", drill=0.15, od=0.35), (22, 22)])
+w_in2 = imp_width(50, layer="in2")
+w_top = imp_width(50)
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+
+        let out = st.outline.as_ref().unwrap();
+        assert_eq!(out.layer_count, 6);
+        assert_eq!(out.stackup, StackupKind::Jlc06161h2116);
+        assert_eq!(st.components["U1"].pads.len(), 32);
+        assert_eq!(st.components["U1"].height_nm, Some(1_400_000));
+        assert!(st.components["U1"].pads[0].mask_expansion_nm.unwrap() < 0);
+
+        // Standalone microvia + 2 route spanned vias = 3 vias total
+        assert_eq!(st.vias.len(), 3);
+        assert_eq!(st.vias[0].kind, ViaKind::Micro);
+        assert!(st.vias[0].filled_capped);
+        assert_eq!((st.vias[0].start_layer, st.vias[0].end_layer), (Layer::Top, Layer::In1));
+        assert_eq!(st.vias[1].kind, ViaKind::Micro);
+        assert_eq!(st.vias[2].kind, ViaKind::Buried);
+        assert_eq!((st.vias[2].start_layer, st.vias[2].end_layer), (Layer::In1, Layer::In4));
+
+        // Route auto-switched layers across spans: Top -> In1 -> In1 -> In4
+        assert_eq!(st.tracks.len(), 4);
+        assert_eq!(st.tracks[0].layer, Layer::Top);
+        assert_eq!(st.tracks[1].layer, Layer::In1);
+        assert_eq!(st.tracks[2].layer, Layer::In1);
+        assert_eq!(st.tracks[3].layer, Layer::In4);
+
+        // Multi-layer keepout mask preserved
+        assert_eq!(
+            st.keepouts[0].layers,
+            KeepoutLayers::Mask((1 << Layer::In1.idx()) | (1 << Layer::In4.idx()))
+        );
+        assert!(st.scalars.get("w_in2").is_some());
+        assert!(st.scalars.get("w_top").is_some());
+
+        // Turn-2 `| height(...)` must NOT mark geometry_changed or pours_dirty
+        st.pours_dirty = false;
+        assert!(st.placement_dirty.is_empty());
+        eval_script(&mut st, "U1 | height(2.2)\n", &mut hooks).unwrap();
+        assert!(st.placement_dirty.is_empty());
+        assert!(!st.pours_dirty);
+        assert_eq!(st.components["U1"].height_nm, Some(2_200_000));
+
+        // Decompile & re-eval round-trip preserves 6L stackup, spanned vias, mask keepout, height!
+        let dec = tracera_fp::decompile_board_to_trc(&st);
+        let mut st_rt = BoardState::new();
+        eval_script(&mut st_rt, &dec, &mut hooks).unwrap();
+        assert_eq!(st_rt.outline.as_ref().unwrap().layer_count, 6);
+        assert_eq!(st_rt.outline.as_ref().unwrap().stackup, StackupKind::Jlc06161h2116);
+        assert_eq!(st_rt.components["U1"].height_nm, Some(2_200_000));
+        assert_eq!(st_rt.vias.len(), 3);
+        assert_eq!(st_rt.keepouts[0].layers, st.keepouts[0].layers);
+
+        // Downgrade 6L -> 4L rejected while In3/In4 geometry/vias/keepouts exist
+        assert!(eval_script(&mut st, "board(50, 40, layers=4)\n", &mut hooks).is_err());
+
+        // Route via span violation errors + invalid height + unreachable imp_width + 8L support
+        for bad in [
+            "route(\"SIG\", layer=\"bottom\", pts=[via(10, 10, span=(\"top\", \"in1\"), kind=\"micro\")])\n",
+            "route(\"SIG\", layer=\"top\", pts=[via(10, 10, span=(\"top\", \"in1\"), kind=\"micro\", to=\"bottom\")])\n",
+            "U1 | height(0)\n",
+            "U1 | height(250)\n",
+            "x = imp_width(120, layer=\"in1\", stackup=\"6l_3313\")\n",
+            "board(50, 40, layers=6, stackup=\"8l_3313\")\n",
+        ] {
+            let mut sb = st.clone();
+            assert!(eval_script(&mut sb, bad, &mut hooks).is_err(), "must reject: {}", bad);
+        }
+
+        // 8L upgrade succeeds and unlocks In5/In6
+        eval_script(
+            &mut st,
+            "board(50, 40, rules=\"jlcpcb_8l\")\nvia(30, 30, net=\"GND\", span=(\"in5\", \"in6\"), kind=\"buried\", drill=0.15, od=0.35)\n",
+            &mut hooks,
+        )
+        .unwrap();
+        assert_eq!(st.outline.as_ref().unwrap().layer_count, 8);
+        assert_eq!(st.outline.as_ref().unwrap().stackup, StackupKind::Jlc08161h3313);
+        // Downgrade 8L -> 6L rejected while In5/In6 buried via exists
+        assert!(eval_script(&mut st, "board(50, 40, layers=6)\n", &mut hooks).is_err());
+    }
+
+    struct MockPluginHooks {
+        modules: BTreeMap<String, String>,
+        module_loads: usize,
+        delta_map: BTreeMap<String, tracera_core::TransformOutput>,
+    }
+
+    impl EvalHooks for MockPluginHooks {
+        fn autoroute(&mut self, _s: &mut BoardState, _c: RouteConfig) -> Result<String, CoreError> {
+            Ok("ok".into())
+        }
+        fn materialize_pours(&mut self, s: &mut BoardState) -> Result<(), CoreError> {
+            s.pours_dirty = false;
+            Ok(())
+        }
+        fn stitch_vias(&mut self, _s: &mut BoardState, _c: StitchConfig) -> Result<usize, CoreError> {
+            Ok(0)
+        }
+        fn verify(&mut self, _s: &mut BoardState) -> Result<tracera_core::VerifyReport, CoreError> {
+            Ok(Default::default())
+        }
+        fn load_module(&mut self, spec: &str) -> Result<String, CoreError> {
+            self.module_loads += 1;
+            self.modules
+                .get(spec)
+                .cloned()
+                .ok_or_else(|| CoreError::new(format!("module not found: {}", spec)))
+        }
+        fn resolve_part(&mut self, uri: &str, params: &Json) -> Result<Component, CoreError> {
+            let mut c = smd_chip("res", "0603", "4.7k", &DesignRules::jlcpcb_2l())?;
+            c.footprint_name = format!("PART_{}", uri);
+            if let Some(v) = params.get("value").and_then(|j| j.as_str()) {
+                c.value = v.to_string();
+            }
+            Ok(c)
+        }
+        fn apply_plugin_transform(
+            &mut self,
+            _state: &BoardState,
+            op: &str,
+            _params: &Json,
+        ) -> Result<tracera_core::TransformOutput, CoreError> {
+            self.delta_map
+                .get(op)
+                .cloned()
+                .ok_or_else(|| CoreError::new(format!("unknown plugin op '{}'", op)))
+        }
+    }
+
+    #[test]
+    fn test_v20_use_import_guards_part_and_plugin_delta_sandbox() {
+        let mut modules = BTreeMap::new();
+        modules.insert(
+            "use:std/helpers".into(),
+            "def mk_r(x, y) = res(\"0603\", \"10k\") | at(x, y)\n".into(),
+        );
+        modules.insert(
+            "import:sub/local.trc".into(),
+            "use(\"std/helpers\")\nR_MOD = mk_r(12, 12)\n".into(),
+        );
+        modules.insert("use:cyc_a".into(), "use(\"cyc_b\")\n".into());
+        modules.insert("use:cyc_b".into(), "use(\"cyc_a\")\n".into());
+
+        let mut delta_map = BTreeMap::new();
+        delta_map.insert(
+            "add_fanout".into(),
+            tracera_core::TransformOutput {
+                trc_delta: "via(10, 10, net=\"GND\", span=(\"top\", \"in1\"), kind=\"micro\")\n"
+                    .into(),
+                notes: (0..20)
+                    .map(|i| format!("note\x07_{}_{}", i, "x".repeat(300)))
+                    .collect(),
+            },
+        );
+        delta_map.insert(
+            "bad_rollback".into(),
+            tracera_core::TransformOutput {
+                trc_delta: "R_BAD = res(\"0603\", \"1k\") | at(5, 5)\nboard(10, 10)\n".into(),
+                notes: vec!["should not appear".into()],
+            },
+        );
+        for (k, snippet) in [
+            ("blk_plugin", "plugin(\"add_fanout\")\n"),
+            ("blk_use", "use(\"std/helpers\")\n"),
+            ("blk_import", "import(\"sub/local.trc\")\n"),
+            ("blk_part", "P1 = part(\"lcsc:C1\") | at(5, 5)\n"),
+            ("blk_ik", "import_kicad(\"(kicad_pcb)\")\n"),
+            ("blk_iks", "import_kicad_sch(\"(kicad_sch)\")\n"),
+            ("blk_net", "import_netlist(\"(export)\")\n"),
+            ("blk_board", "board(20, 20)\n"),
+            ("blk_bpoly", "board_poly([(0,0),(10,0),(10,10)])\n"),
+            ("blk_panel", "panelize(2, 2)\n"),
+            ("blk_auto", "autoroute()\n"),
+            ("blk_def", "def evil(x) = x\n"),
+            ("blk_indirect", "sneaky_board()\n"),
+        ] {
+            delta_map.insert(
+                k.into(),
+                tracera_core::TransformOutput {
+                    trc_delta: snippet.into(),
+                    notes: vec![],
+                },
+            );
+        }
+
+        let mut hooks = MockPluginHooks {
+            modules,
+            module_loads: 0,
+            delta_map,
+        };
+        let mut st = BoardState::new();
+        let out = eval_script(
+            &mut st,
+            r#"
+board(30, 20, layers=4)
+def sneaky_board() = board(15, 15)
+import("sub/local.trc")
+use("std/helpers")
+P1 = part("lcsc:C14663", value="100nF") | at(8, 8) | lcsc("C14663") | height(0.8)
+plugin("add_fanout", refdes=P1)
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+
+        // Dedup: std/helpers loaded once despite being imported transitively + directly!
+        assert_eq!(hooks.module_loads, 2);
+        assert!(st.components.contains_key("R_MOD"));
+        assert_eq!(st.components["P1"].value, "100nF");
+        assert_eq!(st.components["P1"].lcsc.as_deref(), Some("C14663"));
+        assert_eq!(st.components["P1"].height_nm, Some(800_000));
+        // Plugin via gets CopperOrigin::Plugin and sanitized notes (<= 16, <= 256 chars, stripped < 0x20)
+        assert_eq!(st.vias.len(), 1);
+        assert_eq!(st.vias[0].origin, CopperOrigin::Plugin);
+        assert_eq!(out.notes.len(), 16);
+        assert!(out.notes[0].len() <= 256);
+        assert!(!out.notes[0].contains('\x07'));
+
+        // Error in trc_delta rolls back R_BAD cleanly!
+        assert!(eval_script(&mut st, "plugin(\"bad_rollback\")\n", &mut hooks).is_err());
+        assert!(!st.components.contains_key("R_BAD"), "rollback must discard partial delta");
+
+        // Every blocked op inside in_trc_delta (including indirect via def!) must be rejected
+        for op in [
+            "blk_plugin", "blk_use", "blk_import", "blk_part", "blk_ik", "blk_iks", "blk_net",
+            "blk_board", "blk_bpoly", "blk_panel", "blk_auto", "blk_def", "blk_indirect",
+        ] {
+            let err = eval_script(&mut st, &format!("plugin(\"{}\")\n", op), &mut hooks)
+                .unwrap_err();
+            assert!(
+                err.msg.contains("not allowed inside plugin trc_delta"),
+                "op {} gave unexpected error: {}",
+                op,
+                err.msg
+            );
+        }
+
+        // Plugin call cap (> 8 calls per eval)
+        let nine_calls = "plugin(\"add_fanout\")\n".repeat(9);
+        assert!(eval_script(&mut st, &nine_calls, &mut hooks).is_err());
+
+        // Tier-1 use/import validation & top-level & cycle guards
+        for bad in [
+            "use(\"../evil\")\n",
+            "use(\"foo.trc\")\n",
+            "use(\"foo\\\\bar\")\n",
+            "use(\"foo:bar\")\n",
+            "use(\"/abs\")\n",
+            "import(\"/etc/passwd\")\n",
+            "import(\"C:/windows/win.ini\")\n",
+            "import(\"\\\\server\\\\share\")\n",
+            "def f() = use(\"std/helpers\")\na = f()\n",
+            "x = use(\"std/helpers\")\n",
+            "xs = [use(\"std/helpers\") for i in range(1)]\n",
+            "use(\"cyc_a\")\n",
+        ] {
+            let mut sb = BoardState::new();
+            assert!(
+                eval_script(&mut sb, bad, &mut hooks).is_err(),
+                "must reject: {}",
+                bad
+            );
+        }
     }
 }

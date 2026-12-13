@@ -164,6 +164,7 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
         // EasyEDA/JLCPCB pick-and-place centroid sits over the flat metal shell (~y=+2.5 mm)
         cpl_rot_offset_mdeg: 180_000,
         cpl_xy_offset_nm: Pt::new(0, 2_500_000),
+        height_nm: None,
         courtyard,
         body,
         pads,
@@ -252,6 +253,7 @@ pub fn jst_sh(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> 
         edge_datum_local: Pt::new(0, -2_150_000),
         cpl_rot_offset_mdeg: 0,
         cpl_xy_offset_nm: Pt::new(0, 0),
+        height_nm: None,
         courtyard,
         body,
         pads,

@@ -13,9 +13,22 @@ use crate::rules::DesignRules;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Layer {
     Top,    // F.Cu   — idx = 0, KiCad ID = 0
-    In1,    // In1.Cu — idx = 2, KiCad ID = 1  (4L only)
-    In2,    // In2.Cu — idx = 3, KiCad ID = 2  (4L only)
+    In1,    // In1.Cu — idx = 2, KiCad ID = 1  (4L+)
+    In2,    // In2.Cu — idx = 3, KiCad ID = 2  (4L+)
+    In3,    // In3.Cu — idx = 4, KiCad ID = 3  (6L+)
+    In4,    // In4.Cu — idx = 5, KiCad ID = 4  (6L+)
+    In5,    // In5.Cu — idx = 6, KiCad ID = 5  (8L)
+    In6,    // In6.Cu — idx = 7, KiCad ID = 6  (8L)
     Bottom, // B.Cu   — idx = 1, KiCad ID = 31
+}
+
+/// Single dielectric layer (prepreg or core) between adjacent copper layers in a PCB stackup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DielectricLayer {
+    pub thickness_nm: i64,
+    /// Relative permittivity scaled by 100 (e.g. `405` = `4.05`, `460` = `4.60`).
+    pub er_x100: u16,
+    pub is_core: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,14 +37,172 @@ pub enum StackupKind {
     Standard2L,
     Jlc04161h7628,
     Jlc04161h3313,
+    Jlc06161h3313,
+    Jlc06161h2116,
+    Jlc08161h3313,
 }
 
+/// Single const dielectric table driving `dielectrics()`, `layer_count()`, and `z_depth_nm()`.
+const STACKUP_DIELECTRICS: [&[DielectricLayer]; 6] = [
+    // 0: Standard2L (1.6 mm nominal)
+    &[DielectricLayer {
+        thickness_nm: 1_530_000,
+        er_x100: 450,
+        is_core: true,
+    }],
+    // 1: JLC04161H-7628 (4L, 1.6 mm)
+    &[
+        DielectricLayer {
+            thickness_nm: 210_400,
+            er_x100: 460,
+            is_core: false,
+        },
+        DielectricLayer {
+            thickness_nm: 1_065_000,
+            er_x100: 460,
+            is_core: true,
+        },
+        DielectricLayer {
+            thickness_nm: 210_400,
+            er_x100: 460,
+            is_core: false,
+        },
+    ],
+    // 2: JLC04161H-3313 (4L, 1.6 mm)
+    &[
+        DielectricLayer {
+            thickness_nm: 99_400,
+            er_x100: 405,
+            is_core: false,
+        },
+        DielectricLayer {
+            thickness_nm: 1_265_000,
+            er_x100: 460,
+            is_core: true,
+        },
+        DielectricLayer {
+            thickness_nm: 99_400,
+            er_x100: 405,
+            is_core: false,
+        },
+    ],
+    // 3: JLC06161H-3313 (6L, 1.6 mm)
+    &[
+        DielectricLayer {
+            thickness_nm: 99_400,
+            er_x100: 405,
+            is_core: false,
+        },
+        DielectricLayer {
+            thickness_nm: 550_000,
+            er_x100: 460,
+            is_core: true,
+        },
+        DielectricLayer {
+            thickness_nm: 165_000,
+            er_x100: 405,
+            is_core: false,
+        },
+        DielectricLayer {
+            thickness_nm: 550_000,
+            er_x100: 460,
+            is_core: true,
+        },
+        DielectricLayer {
+            thickness_nm: 99_400,
+            er_x100: 405,
+            is_core: false,
+        },
+    ],
+    // 4: JLC06161H-2116 (6L, 1.6 mm)
+    &[
+        DielectricLayer {
+            thickness_nm: 116_000,
+            er_x100: 416,
+            is_core: false,
+        },
+        DielectricLayer {
+            thickness_nm: 500_000,
+            er_x100: 460,
+            is_core: true,
+        },
+        DielectricLayer {
+            thickness_nm: 232_000,
+            er_x100: 416,
+            is_core: false,
+        },
+        DielectricLayer {
+            thickness_nm: 500_000,
+            er_x100: 460,
+            is_core: true,
+        },
+        DielectricLayer {
+            thickness_nm: 116_000,
+            er_x100: 416,
+            is_core: false,
+        },
+    ],
+    // 5: JLC08161H-3313 (8L, 1.6 mm)
+    &[
+        DielectricLayer {
+            thickness_nm: 99_400,
+            er_x100: 405,
+            is_core: false,
+        },
+        DielectricLayer {
+            thickness_nm: 250_000,
+            er_x100: 460,
+            is_core: true,
+        },
+        DielectricLayer {
+            thickness_nm: 198_800,
+            er_x100: 405,
+            is_core: false,
+        },
+        DielectricLayer {
+            thickness_nm: 350_000,
+            er_x100: 460,
+            is_core: true,
+        },
+        DielectricLayer {
+            thickness_nm: 198_800,
+            er_x100: 405,
+            is_core: false,
+        },
+        DielectricLayer {
+            thickness_nm: 250_000,
+            er_x100: 460,
+            is_core: true,
+        },
+        DielectricLayer {
+            thickness_nm: 99_400,
+            er_x100: 405,
+            is_core: false,
+        },
+    ],
+];
+
 impl StackupKind {
-    pub const fn layer_count(self) -> u8 {
+    #[inline]
+    const fn table_idx(self) -> usize {
         match self {
-            Self::Standard2L => 2,
-            Self::Jlc04161h7628 | Self::Jlc04161h3313 => 4,
+            Self::Standard2L => 0,
+            Self::Jlc04161h7628 => 1,
+            Self::Jlc04161h3313 => 2,
+            Self::Jlc06161h3313 => 3,
+            Self::Jlc06161h2116 => 4,
+            Self::Jlc08161h3313 => 5,
         }
+    }
+
+    #[inline]
+    pub const fn dielectrics(self) -> &'static [DielectricLayer] {
+        STACKUP_DIELECTRICS[self.table_idx()]
+    }
+
+    #[inline]
+    pub const fn layer_count(self) -> u8 {
+        (self.dielectrics().len() + 1) as u8
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -39,40 +210,91 @@ impl StackupKind {
             Self::Standard2L => "2l",
             Self::Jlc04161h7628 => "7628",
             Self::Jlc04161h3313 => "3313",
+            Self::Jlc06161h3313 => "6l_3313",
+            Self::Jlc06161h2116 => "6l_2116",
+            Self::Jlc08161h3313 => "8l_3313",
         }
     }
 
-    /// Outer prepreg dielectric thickness in nm (`F.Cu <-> In1.Cu` and `In2.Cu <-> B.Cu`).
+    /// Outer prepreg dielectric thickness in nm (`F.Cu <-> In1.Cu` and `InN.Cu <-> B.Cu`).
     pub const fn prepreg_nm(self) -> i64 {
         match self {
             Self::Standard2L => 0,
-            Self::Jlc04161h7628 => 210_400,
-            Self::Jlc04161h3313 => 99_400,
+            _ => self.dielectrics()[0].thickness_nm,
         }
     }
 
     /// Outer prepreg relative permittivity (`epsilon_r`).
     pub const fn prepreg_er(self) -> f64 {
-        match self {
-            Self::Standard2L => 4.5,
-            Self::Jlc04161h7628 => 4.6,
-            Self::Jlc04161h3313 => 4.05,
+        (self.dielectrics()[0].er_x100 as f64) / 100.0
+    }
+
+    /// Primary core dielectric thickness in nm for nominal 1.6 mm board.
+    pub const fn core_nm(self) -> i64 {
+        let d = self.dielectrics();
+        let mid = d[d.len() / 2];
+        if mid.is_core {
+            mid.thickness_nm
+        } else {
+            d[1].thickness_nm
         }
     }
 
-    /// Inner core dielectric thickness in nm (`In1.Cu <-> In2.Cu`) for nominal 1.6 mm board.
-    pub const fn core_nm(self) -> i64 {
-        match self {
-            Self::Standard2L => 1_530_000,
-            Self::Jlc04161h7628 => 1_065_000,
-            Self::Jlc04161h3313 => 1_265_000,
+    /// Pure dielectric thickness sum (nm) between copper layers `a` and `b`
+    /// (`sum(d[lo..hi].thickness_nm)`, excluding outer/inner copper foil)
+    /// for IPC-2226 microvia aspect-ratio calculations.
+    pub fn span_dielectric_nm(self, a: Layer, b: Layer, layer_count: u8) -> i64 {
+        let d = self.dielectrics();
+        let lc = layer_count.max(2).min((d.len() + 1) as u8);
+        let pa = a.phys_pos(lc).clamp(1, lc) as usize;
+        let pb = b.phys_pos(lc).clamp(1, lc) as usize;
+        let lo = (pa.min(pb) - 1).min(d.len());
+        let hi = (pa.max(pb) - 1).min(d.len());
+        let mut sum = 0i64;
+        for dl in &d[lo..hi] {
+            sum += dl.thickness_nm;
         }
+        sum
+    }
+
+    /// Z-depth from top copper surface (`F.Cu = 0`) to `layer` in nm for exact via Z-barrel
+    /// and microvia aspect-ratio calculations.
+    pub fn z_depth_nm(self, layer: Layer, thickness_nm: i64, copper_oz: u8) -> i64 {
+        let thick = thickness_nm.max(200_000);
+        let lc = self.layer_count();
+        if layer == Layer::Top {
+            return 0;
+        }
+        if layer == Layer::Bottom {
+            return thick;
+        }
+        let pos = layer.phys_pos(lc);
+        let d = self.dielectrics();
+        if pos <= 1 {
+            return 0;
+        }
+        if pos >= lc || d.len() < 2 {
+            return (thick * ((pos as i64 - 1).max(1))) / (lc.max(3) as i64);
+        }
+        let outer_cu_nm = (copper_oz.max(1) as i64) * 35_000;
+        let inner_cu_nm = if copper_oz >= 2 { 35_000 } else { 15_200 };
+        let mut nom_total: i64 = 2 * outer_cu_nm + ((lc as i64 - 2).max(0)) * inner_cu_nm;
+        for dl in d {
+            nom_total += dl.thickness_nm;
+        }
+        let idx = (pos - 1) as usize; // 1..=d.len()-1
+        let mut z_nom: i64 = outer_cu_nm + ((idx as i64 - 1).max(0)) * inner_cu_nm;
+        for dl in &d[..idx] {
+            z_nom += dl.thickness_nm;
+        }
+        let scaled = ((z_nom as i128 * thick as i128) / (nom_total.max(1) as i128)) as i64;
+        scaled.clamp(1, thick - 1)
     }
 }
 
 impl Layer {
-    /// Compact dense layer index (`Top=0, Bottom=1, In1=2, In2=3`) so `0..layer_count`
-    /// is contiguous on both 2L and 4L with zero 2L memory/CPU overhead.
+    /// Compact dense layer index (`Top=0, Bottom=1, In1=2, In2=3, In3=4, In4=5, In5=6, In6=7`)
+    /// so `0..layer_count` is contiguous on 2L/4L/6L/8L with zero 2L memory/CPU overhead.
     #[inline]
     pub const fn idx(self) -> usize {
         match self {
@@ -80,6 +302,10 @@ impl Layer {
             Layer::Bottom => 1,
             Layer::In1 => 2,
             Layer::In2 => 3,
+            Layer::In3 => 4,
+            Layer::In4 => 5,
+            Layer::In5 => 6,
+            Layer::In6 => 7,
         }
     }
 
@@ -90,17 +316,58 @@ impl Layer {
             1 => Some(Layer::Bottom),
             2 => Some(Layer::In1),
             3 => Some(Layer::In2),
+            4 => Some(Layer::In3),
+            5 => Some(Layer::In4),
+            6 => Some(Layer::In5),
+            7 => Some(Layer::In6),
             _ => None,
+        }
+    }
+
+    /// Physical 1-based stackup position (`Top=1, In1..In6=2..7, Bottom=layer_count`).
+    #[inline]
+    pub const fn phys_pos(self, layer_count: u8) -> u8 {
+        match self {
+            Layer::Top => 1,
+            Layer::In1 => 2,
+            Layer::In2 => 3,
+            Layer::In3 => 4,
+            Layer::In4 => 5,
+            Layer::In5 => 6,
+            Layer::In6 => 7,
+            Layer::Bottom => layer_count,
+        }
+    }
+
+    /// Active copper layers in physical top-to-bottom stackup order for 2L/4L/6L/8L.
+    pub const fn all_for_count(layer_count: u8) -> &'static [Layer] {
+        match layer_count {
+            8.. => &[
+                Layer::Top,
+                Layer::In1,
+                Layer::In2,
+                Layer::In3,
+                Layer::In4,
+                Layer::In5,
+                Layer::In6,
+                Layer::Bottom,
+            ],
+            6..=7 => &[
+                Layer::Top,
+                Layer::In1,
+                Layer::In2,
+                Layer::In3,
+                Layer::In4,
+                Layer::Bottom,
+            ],
+            4..=5 => &[Layer::Top, Layer::In1, Layer::In2, Layer::Bottom],
+            _ => &[Layer::Top, Layer::Bottom],
         }
     }
 
     /// Active copper layers in physical top-to-bottom stackup order.
     pub const fn all(layer_count: u8) -> &'static [Layer] {
-        if layer_count >= 4 {
-            &[Layer::Top, Layer::In1, Layer::In2, Layer::Bottom]
-        } else {
-            &[Layer::Top, Layer::Bottom]
-        }
+        Self::all_for_count(layer_count)
     }
 
     #[inline]
@@ -114,34 +381,64 @@ impl Layer {
             Layer::Bottom => Layer::Top,
             Layer::In1 => Layer::In2,
             Layer::In2 => Layer::In1,
+            Layer::In3 => Layer::In4,
+            Layer::In4 => Layer::In3,
+            Layer::In5 => Layer::In6,
+            Layer::In6 => Layer::In5,
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Layer::Top => "top",
             Layer::In1 => "in1",
             Layer::In2 => "in2",
+            Layer::In3 => "in3",
+            Layer::In4 => "in4",
+            Layer::In5 => "in5",
+            Layer::In6 => "in6",
             Layer::Bottom => "bottom",
         }
     }
 
-    pub fn kicad_name(self) -> &'static str {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "top" | "f.cu" => Some(Layer::Top),
+            "bottom" | "b.cu" => Some(Layer::Bottom),
+            "in1" | "in1.cu" => Some(Layer::In1),
+            "in2" | "in2.cu" => Some(Layer::In2),
+            "in3" | "in3.cu" => Some(Layer::In3),
+            "in4" | "in4.cu" => Some(Layer::In4),
+            "in5" | "in5.cu" => Some(Layer::In5),
+            "in6" | "in6.cu" => Some(Layer::In6),
+            _ => None,
+        }
+    }
+
+    pub const fn kicad_name(self) -> &'static str {
         match self {
             Layer::Top => "F.Cu",
             Layer::In1 => "In1.Cu",
             Layer::In2 => "In2.Cu",
+            Layer::In3 => "In3.Cu",
+            Layer::In4 => "In4.Cu",
+            Layer::In5 => "In5.Cu",
+            Layer::In6 => "In6.Cu",
             Layer::Bottom => "B.Cu",
         }
     }
 
-    /// Official KiCad 8.0 copper layer numeric ID (`F.Cu=0, In1.Cu=1, In2.Cu=2, B.Cu=31`).
+    /// Official KiCad 8.0 copper layer numeric ID (`F.Cu=0, In1..In6=1..6, B.Cu=31`).
     #[inline]
     pub const fn kicad_id(self) -> u8 {
         match self {
             Layer::Top => 0,
             Layer::In1 => 1,
             Layer::In2 => 2,
+            Layer::In3 => 3,
+            Layer::In4 => 4,
+            Layer::In5 => 5,
+            Layer::In6 => 6,
             Layer::Bottom => 31,
         }
     }
@@ -153,43 +450,38 @@ impl Layer {
             Layer::Top => "GTL",
             Layer::In1 => "G1L",
             Layer::In2 => "G2L",
+            Layer::In3 => "G3L",
+            Layer::In4 => "G4L",
+            Layer::In5 => "G5L",
+            Layer::In6 => "G6L",
             Layer::Bottom => "GBL",
         }
     }
 
     /// Gerber X2 `%TF.FileFunction,...*%` value.
-    /// On 4L, `.GBL` MUST emit `Copper,L4,Bot` (never `L2,Bot`, which collides with `In1` `L2,Inr`).
+    /// Bottom copper emits `Copper,L{2|4|6|8},Bot` so it never collides with inner layers.
     #[inline]
     pub const fn gerber_file_function(self, layer_count: u8) -> &'static str {
         match self {
             Layer::Top => "Copper,L1,Top",
             Layer::In1 => "Copper,L2,Inr",
             Layer::In2 => "Copper,L3,Inr",
-            Layer::Bottom => {
-                if layer_count >= 4 {
-                    "Copper,L4,Bot"
-                } else {
-                    "Copper,L2,Bot"
-                }
-            }
+            Layer::In3 => "Copper,L4,Inr",
+            Layer::In4 => "Copper,L5,Inr",
+            Layer::In5 => "Copper,L6,Inr",
+            Layer::In6 => "Copper,L7,Inr",
+            Layer::Bottom => match layer_count {
+                8.. => "Copper,L8,Bot",
+                6..=7 => "Copper,L6,Bot",
+                4..=5 => "Copper,L4,Bot",
+                _ => "Copper,L2,Bot",
+            },
         }
     }
 
     /// Z-depth from top copper surface (`F.Cu = 0`) in nm for exact via Z-barrel length calculation.
     pub fn z_depth_nm(self, stackup: StackupKind, thickness_nm: i64) -> i64 {
-        let thick = thickness_nm.max(200_000);
-        let outer_cu_nm = 35_000_i64;
-        let prepreg_depth = match stackup {
-            StackupKind::Standard2L => thick / 3,
-            StackupKind::Jlc04161h7628 => (outer_cu_nm + stackup.prepreg_nm()).min(thick / 3),
-            StackupKind::Jlc04161h3313 => (outer_cu_nm + stackup.prepreg_nm()).min(thick / 3),
-        };
-        match self {
-            Layer::Top => 0,
-            Layer::In1 => prepreg_depth,
-            Layer::In2 => (thick - prepreg_depth).max(prepreg_depth + 1),
-            Layer::Bottom => thick,
-        }
+        stackup.z_depth_nm(self, thickness_nm, 1)
     }
 }
 
@@ -315,6 +607,8 @@ pub struct Component {
     /// JLCPCB CPL zero-orientation & centroid overrides.
     pub cpl_rot_offset_mdeg: i32,
     pub cpl_xy_offset_nm: Pt,
+    /// Optional 3D component body height in nm (None = renderer procedural heuristic).
+    pub height_nm: Option<i64>,
     /// Local courtyard rectangle (IPC nominal +0.25 mm).
     pub courtyard: RectNm,
     /// Local body rectangle (for silkscreen/SVG rendering).
@@ -450,23 +744,34 @@ impl Component {
     pub fn world_thermal_vias(&self) -> Vec<Via> {
         self.thermal_vias
             .iter()
-            .map(|tv| Via {
-                pos: local_to_board(tv.local_pos, self.pos, self.rot_mdeg, self.is_bottom()),
-                drill_nm: tv.drill_nm,
-                outer_dia_nm: tv.outer_dia_nm,
-                net: tv.net.clone(),
-                origin: CopperOrigin::Thermal(self.refdes.clone()),
-                tented_top: if self.is_bottom() {
-                    tv.tented_bottom
+            .map(|tv| {
+                let (start_layer, end_layer) = if self.is_bottom() {
+                    (Layer::Bottom, Layer::Top)
                 } else {
-                    tv.tented_top
-                },
-                tented_bottom: if self.is_bottom() {
-                    tv.tented_top
-                } else {
-                    tv.tented_bottom
-                },
-                locked: true,
+                    (Layer::Top, Layer::Bottom)
+                };
+                Via {
+                    pos: local_to_board(tv.local_pos, self.pos, self.rot_mdeg, self.is_bottom()),
+                    drill_nm: tv.drill_nm,
+                    outer_dia_nm: tv.outer_dia_nm,
+                    net: tv.net.clone(),
+                    origin: CopperOrigin::Thermal(self.refdes.clone()),
+                    tented_top: if self.is_bottom() {
+                        tv.tented_bottom
+                    } else {
+                        tv.tented_top
+                    },
+                    tented_bottom: if self.is_bottom() {
+                        tv.tented_top
+                    } else {
+                        tv.tented_bottom
+                    },
+                    locked: true,
+                    start_layer,
+                    end_layer,
+                    kind: ViaKind::Through,
+                    filled_capped: false,
+                }
             })
             .collect()
     }
@@ -594,8 +899,14 @@ pub enum KeepoutLayers {
     Top,
     In1,
     In2,
+    In3,
+    In4,
+    In5,
+    In6,
     Bottom,
     Both,
+    /// Explicit bitmask indexed by `Layer::idx()` (`Top=0, Bottom=1, In1=2..In6=7`).
+    Mask(u8),
 }
 
 impl KeepoutLayers {
@@ -606,20 +917,37 @@ impl KeepoutLayers {
             Self::Top => matches!(layer, Layer::Top),
             Self::In1 => matches!(layer, Layer::In1),
             Self::In2 => matches!(layer, Layer::In2),
+            Self::In3 => matches!(layer, Layer::In3),
+            Self::In4 => matches!(layer, Layer::In4),
+            Self::In5 => matches!(layer, Layer::In5),
+            Self::In6 => matches!(layer, Layer::In6),
             Self::Bottom => matches!(layer, Layer::Bottom),
+            Self::Mask(m) => (m & (1u8 << layer.idx())) != 0,
         }
     }
 
-    /// Bitmask indexed by `Layer::idx()` (`Top=0, Bottom=1, In1=2, In2=3`).
+    /// Bitmask indexed by `Layer::idx()` (`Top=0, Bottom=1, In1=2..In6=7`).
     #[inline]
     pub const fn layer_mask(self, layer_count: u8) -> u8 {
-        let all_mask = if layer_count >= 4 { 0b1111 } else { 0b0011 };
+        let clamped = if layer_count < 2 {
+            2
+        } else if layer_count > 8 {
+            8
+        } else {
+            layer_count
+        };
+        let all_mask = u8::MAX >> (8 - clamped);
         match self {
             Self::Top => 1 << 0,
             Self::Bottom => 1 << 1,
             Self::In1 => (1 << 2) & all_mask,
             Self::In2 => (1 << 3) & all_mask,
+            Self::In3 => (1 << 4) & all_mask,
+            Self::In4 => (1 << 5) & all_mask,
+            Self::In5 => (1 << 6) & all_mask,
+            Self::In6 => (1 << 7) & all_mask,
             Self::Both => all_mask,
+            Self::Mask(m) => m & all_mask,
         }
     }
 }
@@ -687,6 +1015,37 @@ pub enum CopperOrigin {
     Auto,
     Thermal(String),
     Stitch,
+    Plugin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViaKind {
+    #[default]
+    Through,
+    Blind,
+    Buried,
+    Micro,
+}
+
+impl ViaKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Through => "through",
+            Self::Blind => "blind",
+            Self::Buried => "buried",
+            Self::Micro => "micro",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "through" | "thru" => Some(Self::Through),
+            "blind" => Some(Self::Blind),
+            "buried" => Some(Self::Buried),
+            "micro" | "microvia" | "uvia" => Some(Self::Micro),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -710,6 +1069,98 @@ pub struct Via {
     pub tented_top: bool,
     pub tented_bottom: bool,
     pub locked: bool,
+    pub start_layer: Layer,
+    pub end_layer: Layer,
+    pub kind: ViaKind,
+    pub filled_capped: bool,
+}
+
+impl Via {
+    /// Construct a standard through-hole via spanning `Top..=Bottom`.
+    pub fn through(
+        pos: Pt,
+        drill_nm: i64,
+        outer_dia_nm: i64,
+        net: String,
+        origin: CopperOrigin,
+    ) -> Self {
+        Self {
+            pos,
+            drill_nm,
+            outer_dia_nm,
+            net,
+            origin,
+            tented_top: true,
+            tented_bottom: true,
+            locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: ViaKind::Through,
+            filled_capped: false,
+        }
+    }
+
+    /// Physical 1-based stackup span `(lo, hi)` (`1 <= lo <= hi <= layer_count`).
+    #[inline]
+    pub const fn span_range(&self, layer_count: u8) -> (u8, u8) {
+        if matches!(self.kind, ViaKind::Through) {
+            return (1, layer_count);
+        }
+        let a = self.start_layer.phys_pos(layer_count);
+        let b = self.end_layer.phys_pos(layer_count);
+        if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// True if this via's barrel/pads exist on `layer`.
+    #[inline]
+    pub const fn spans_layer(&self, layer: Layer, layer_count: u8) -> bool {
+        if layer.idx() >= layer_count as usize {
+            return false;
+        }
+        let (lo, hi) = self.span_range(layer_count);
+        let p = layer.phys_pos(layer_count);
+        p >= lo && p <= hi
+    }
+
+    /// Bitmask indexed by `Layer::idx()` (`Top=0, Bottom=1, In1=2..In6=7`) of layers spanned by this via.
+    #[inline]
+    pub const fn layer_mask(&self, layer_count: u8) -> u8 {
+        let (lo, hi) = self.span_range(layer_count);
+        let layers = Layer::all_for_count(layer_count);
+        let mut mask = 0u8;
+        let mut i = 0usize;
+        while i < layers.len() {
+            let l = layers[i];
+            let p = l.phys_pos(layer_count);
+            if p >= lo && p <= hi {
+                mask |= 1u8 << l.idx();
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    /// True if two vias overlap in physical Z span (share at least one copper layer).
+    #[inline]
+    pub const fn spans_overlap(&self, other: &Via, layer_count: u8) -> bool {
+        let (a0, a1) = self.span_range(layer_count);
+        let (b0, b1) = other.span_range(layer_count);
+        a0 <= b1 && b0 <= a1
+    }
+
+    /// True if two vias pass through at least one common dielectric layer (half-open interval
+    /// overlap `a0 < b1 && b0 < a1`), so stacked microvias sharing only a landing copper layer
+    /// (`L1-L2` + `L2-L3`) do not false-collide in drill-to-drill DRC.
+    #[inline]
+    pub const fn dielectric_spans_overlap(&self, other: &Via, layer_count: u8) -> bool {
+        let (a0, a1) = self.span_range(layer_count);
+        let (b0, b1) = other.span_range(layer_count);
+        a0 < b1 && b0 < a1
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -529,6 +529,21 @@ net("GND", [J1.GND, C1.2, R1.2])
       expect(schLint.status).toBe("ok");
       expect(schLint.mode).toBe("circuit");
       expect(schLint.clean).toBe(true);
+
+      // v2.0 8L inner views (in3..in6 -> codes 7..10)
+      const board8l = `
+board(20, 15, rules="jlcpcb_8l", layers=8)
+R1 = res("0603", "10k") | at(6, 7.5)
+R2 = res("0603", "10k") | at(14, 7.5)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+pour("GND", layer="in1")
+autoroute()
+`;
+      for (const v of ["in3", "in4", "in5", "in6"] as const) {
+        const png = tracera.renderPng(board8l, v);
+        expect(Array.from(png.slice(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      }
     });
   }
 });

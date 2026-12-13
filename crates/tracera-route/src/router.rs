@@ -22,8 +22,8 @@ use tracera_core::{
     dist_sq128, dot128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
     point_to_segment_dist_sq, segment_to_oriented_roundrect_dist, segment_to_segment_dist_sq,
     BoardOutline, BoardState, CopperOrigin, CoreError, HoleType, Keepout, KeepoutShape, Layer,
-    OrientedRoundRect, Pt, RectNm, RouteConfig, SpatialHash, TrackSegment, Via, DEFAULT_CELL_NM,
-    MAX_ASTAR_POPS_GLOBAL, MAX_ASTAR_POPS_PER_PAIR, MAX_SPLIT_PLANE_HEAL_ROUNDS,
+    OrientedRoundRect, Pt, RectNm, RouteConfig, SpatialHash, TrackSegment, Via, ViaKind,
+    DEFAULT_CELL_NM, MAX_ASTAR_POPS_GLOBAL, MAX_ASTAR_POPS_PER_PAIR, MAX_SPLIT_PLANE_HEAL_ROUNDS,
     POUR_GUARD_BAND_NM, ROUTER_WATCHDOG_MS,
 };
 
@@ -114,6 +114,11 @@ enum StaticObsKind {
     FixedSeg { a: Pt, b: Pt, half_w: i64 },
 }
 
+#[inline]
+const fn spans_diel_overlap(a: (u8, u8), b: (u8, u8)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
 #[derive(Clone)]
 struct StaticDrill {
     p0: Pt,
@@ -121,6 +126,9 @@ struct StaticDrill {
     dia_nm: i64,
     net_id: u16,
     is_npth: bool,
+    is_micro: bool,
+    span: (u8, u8),
+    layer_mask: u8,
 }
 
 #[derive(Clone)]
@@ -142,6 +150,9 @@ struct DynVia {
     r: i64,
     drill_r: i64,
     clearance_nm: i64,
+    layer_mask: u8,
+    span: (u8, u8),
+    is_micro: bool,
 }
 
 /// Fast per-layer dense spatial grid indexing `DynSeg` indices for O(1) clearance checks!
@@ -252,7 +263,7 @@ impl DynSegGrid {
 struct PadTerminal {
     pos: Pt,
     rect: OrientedRoundRect,
-    layers: [bool; 4],
+    layer_mask: u8,
     fine_pitch: bool,
     thermal_relief: bool,
     pad_w: i64,
@@ -815,32 +826,39 @@ fn route_single_net(
     let n_layers = grid.n_layers;
 
     if plane_mask != 0 {
-        let mut plane_vias_here: Vec<Pt> = existing_vias
+        let lc = n_layers as u8;
+        let all_mask: u8 = u8::MAX >> (8 - lc.clamp(2, 8));
+        let mut plane_vias_here: Vec<(Pt, u8)> = existing_vias
             .iter()
             .filter(|v| v.net == ctx.net)
-            .map(|v| v.pos)
+            .map(|v| (v.pos, v.layer_mask(lc)))
             .collect();
-        let has_tht = terms.iter().any(|t| t.layers[0] && t.layers[1]);
+        let has_tht = terms.iter().any(|t| (t.layer_mask & 0b11) == 0b11);
         let multi_plane = plane_mask.count_ones() >= 2;
-        let has_link_via = !plane_vias_here.is_empty() || has_tht;
+        let has_link_via = plane_vias_here
+            .iter()
+            .any(|&(_, vm)| (vm & plane_mask) == plane_mask)
+            || has_tht;
         let poured_layers_with_terms = (0..n_layers)
-            .filter(|&li| (plane_mask & (1u8 << li)) != 0 && terms.iter().any(|t| t.layers[li]))
+            .filter(|&li| {
+                let bit = 1u8 << li;
+                (plane_mask & bit) != 0 && terms.iter().any(|t| (t.layer_mask & bit) != 0)
+            })
             .count();
         let mut need_link_via = multi_plane
             && !has_link_via
-            && ((plane_mask & 0b1100) != 0 || poured_layers_with_terms >= 2);
+            && ((plane_mask & !0b0011) != 0 || poured_layers_with_terms >= 2);
 
         for term in terms {
-            let touches_plane = (0..n_layers)
-                .any(|li| term.layers[li] && (plane_mask & (1u8 << li)) != 0);
+            let touches_plane = (term.layer_mask & plane_mask) != 0;
             let escape_layer = if touches_plane {
-                if term.layers[0] && term.layers[1] {
-                    plane_vias_here.push(term.pos);
+                if (term.layer_mask & 0b11) == 0b11 {
+                    plane_vias_here.push((term.pos, term.layer_mask));
                 }
                 if need_link_via {
-                    if term.layers[0] {
+                    if (term.layer_mask & (1 << 0)) != 0 {
                         Layer::Top
-                    } else if term.layers[1] {
+                    } else if (term.layer_mask & (1 << 1)) != 0 {
                         Layer::Bottom
                     } else {
                         continue;
@@ -848,16 +866,22 @@ fn route_single_net(
                 } else {
                     continue;
                 }
-            } else if term.layers[0] {
+            } else if (term.layer_mask & (1 << 0)) != 0 {
                 Layer::Top
-            } else if term.layers[1] {
+            } else if (term.layer_mask & (1 << 1)) != 0 {
                 Layer::Bottom
             } else {
                 continue;
             };
 
+            let esc_bit = 1u8 << escape_layer.idx();
+            let reachable_plane_pts: Vec<Pt> = plane_vias_here
+                .iter()
+                .filter(|&&(_, vm)| (vm & esc_bit) != 0 && (vm & plane_mask) != 0)
+                .map(|&(p, _)| p)
+                .collect();
             if !need_link_via
-                && plane_vias_here
+                && reachable_plane_pts
                     .iter()
                     .any(|&vp| point_to_oriented_roundrect_dist(vp, &term.rect) <= ctx.v_od / 2)
             {
@@ -869,7 +893,7 @@ fn route_single_net(
                 escape_layer,
                 term,
                 plane_bounds,
-                &plane_vias_here,
+                &reachable_plane_pts,
                 dyn_grid,
                 dyn_vias,
                 &out_vias,
@@ -882,7 +906,7 @@ fn route_single_net(
                     let merged = merge_collinear_segments(segs);
                     out_tracks.extend(merged);
                     if let Some(v) = maybe_via {
-                        plane_vias_here.push(v.pos);
+                        plane_vias_here.push((v.pos, all_mask));
                         need_link_via = false;
                         out_vias.push(v);
                     }
@@ -995,7 +1019,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     let rules = state.rules.clone();
     let layer_count = outline.layer_count;
     let n_layers = layer_count as usize;
-    let all_layer_mask: u8 = (1u8 << n_layers) - 1;
+    let all_layer_mask: u8 = u8::MAX >> (8 - layer_count.clamp(2, 8));
     let active_layers = Layer::all(layer_count);
 
     let is_selected = |net: &str| cfg.nets.as_ref().is_none_or(|ns| ns.iter().any(|n| n == net));
@@ -1050,8 +1074,8 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         }
     }
 
-    // Layer step multipliers indexed by Layer::idx() (`Top=0, Bottom=1, In1=2, In2=3`)
-    let mut layer_mult = [1u32; 4];
+    // Layer step multipliers indexed by Layer::idx() (`Top=0, Bottom=1, In1=2..In6=7`)
+    let mut layer_mult = [1u32; 8];
     if n_layers == 2 {
         let has_top = (poured_layer_mask & 0b01) != 0;
         let has_bot = (poured_layer_mask & 0b10) != 0;
@@ -1123,6 +1147,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     dia_nm: dia,
                     net_id: if is_npth { 0 } else { net_id },
                     is_npth,
+                    is_micro: false,
+                    span: (1, layer_count),
+                    layer_mask: all_layer_mask,
                 });
                 let dr = dia / 2;
                 let dbb = RectNm::new(
@@ -1239,30 +1266,37 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         let dr = v.drill_nm / 2;
         let net_id = interner.get(&v.net);
         let net_clr = state.net_clearance(&v.net).max(rules.min_clearance_nm);
+        let v_mask = v.layer_mask(layer_count);
+        let v_span = v.span_range(layer_count);
         static_drills.push(StaticDrill {
             p0: v.pos,
             p1: v.pos,
             dia_nm: v.drill_nm,
             net_id,
             is_npth: false,
+            is_micro: v.kind == ViaKind::Micro,
+            span: v_span,
+            layer_mask: v_mask,
         });
-        static_obs.push(StaticObs {
-            layer_mask: all_layer_mask,
-            net_id,
-            bbox: RectNm::new(v.pos.x - r, v.pos.y - r, v.pos.x + r, v.pos.y + r),
-            kind: StaticObsKind::Circle { center: v.pos, r },
-            clearance_nm: net_clr,
-        });
-        static_obs.push(StaticObs {
-            layer_mask: all_layer_mask,
-            net_id,
-            bbox: RectNm::new(v.pos.x - dr, v.pos.y - dr, v.pos.x + dr, v.pos.y + dr),
-            kind: StaticObsKind::Circle {
-                center: v.pos,
-                r: dr,
-            },
-            clearance_nm: rules.min_pth_to_copper_nm.max(rules.min_clearance_nm),
-        });
+        if v_mask != 0 {
+            static_obs.push(StaticObs {
+                layer_mask: v_mask,
+                net_id,
+                bbox: RectNm::new(v.pos.x - r, v.pos.y - r, v.pos.x + r, v.pos.y + r),
+                kind: StaticObsKind::Circle { center: v.pos, r },
+                clearance_nm: net_clr,
+            });
+            static_obs.push(StaticObs {
+                layer_mask: v_mask,
+                net_id,
+                bbox: RectNm::new(v.pos.x - dr, v.pos.y - dr, v.pos.x + dr, v.pos.y + dr),
+                kind: StaticObsKind::Circle {
+                    center: v.pos,
+                    r: dr,
+                },
+                clearance_nm: rules.min_pth_to_copper_nm.max(rules.min_clearance_nm),
+            });
+        }
     }
     for k in state.keepouts.iter() {
         if k.block_vias {
@@ -1364,15 +1398,16 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 if !pad.has_copper() {
                     continue;
                 }
+                let mut layer_mask = 0u8;
+                for &l in active_layers {
+                    if pad.occupies_layer(l, comp.side) {
+                        layer_mask |= 1u8 << l.idx();
+                    }
+                }
                 terms.push(PadTerminal {
                     pos,
                     rect: comp.pad_world_oriented(pad),
-                    layers: [
-                        pad.occupies_layer(Layer::Top, comp.side),
-                        pad.occupies_layer(Layer::Bottom, comp.side),
-                        pad.occupies_layer(Layer::In1, comp.side),
-                        pad.occupies_layer(Layer::In2, comp.side),
-                    ],
+                    layer_mask,
                     fine_pitch: pad.fine_pitch,
                     thermal_relief: pad.thermal_relief,
                     pad_w: pad.size.0,
@@ -1450,6 +1485,8 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 min_pth_to_copper: rules.min_pth_to_copper_nm,
                 min_drill_diff: rules.min_drill_to_drill_diff_nm,
                 min_drill_same: rules.min_drill_to_drill_same_nm,
+                min_microvia_drill_to_drill: rules.min_microvia_drill_to_drill_nm,
+                allow_stacked_microvias: rules.allow_stacked_microvias,
                 max_static_extra_clear,
                 max_static_drill_r,
                 board_bb,
@@ -1538,6 +1575,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                         r: v.outer_dia_nm / 2,
                         drill_r: v.drill_nm / 2,
                         clearance_nm: ctx.clr,
+                        layer_mask: v.layer_mask(layer_count),
+                        span: v.span_range(layer_count),
+                        is_micro: v.kind == ViaKind::Micro,
                     });
                     cur_vias.push(v);
                 }
@@ -1684,6 +1724,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                             r: v.outer_dia_nm / 2,
                             drill_r: v.drill_nm / 2,
                             clearance_nm: clr,
+                            layer_mask: v.layer_mask(layer_count),
+                            span: v.span_range(layer_count),
+                            is_micro: v.kind == ViaKind::Micro,
                         });
                     }
                 }
@@ -1823,6 +1866,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                             r: v.outer_dia_nm / 2,
                             drill_r: v.drill_nm / 2,
                             clearance_nm: ctx.clr,
+                            layer_mask: v.layer_mask(layer_count),
+                            span: v.span_range(layer_count),
+                            is_micro: v.kind == ViaKind::Micro,
                         });
                         final_vias.push(v.clone());
                     }
@@ -1882,6 +1928,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                         r: v.outer_dia_nm / 2,
                         drill_r: v.drill_nm / 2,
                         clearance_nm: ctx.clr,
+                        layer_mask: v.layer_mask(layer_count),
+                        span: v.span_range(layer_count),
+                        is_micro: v.kind == ViaKind::Micro,
                     });
                     final_vias.push(v);
                 }
@@ -2011,11 +2060,13 @@ struct RouteCtx<'a> {
     v_drill: i64,
     v_od: i64,
     via_cost: u32,
-    layer_mult: [u32; 4],
+    layer_mult: [u32; 8],
     edge_clear: i64,
     min_pth_to_copper: i64,
     min_drill_diff: i64,
     min_drill_same: i64,
+    min_microvia_drill_to_drill: i64,
+    allow_stacked_microvias: bool,
     max_static_extra_clear: i64,
     max_static_drill_r: i64,
     board_bb: RectNm,
@@ -2117,7 +2168,7 @@ impl<'a> RouteCtx<'a> {
         true
     }
 
-    /// Dynamic inter-net copper check (DynSegGrid + DynVia copper/PTH drill wall).
+    /// Dynamic inter-net copper check (DynSegGrid + DynVia copper/PTH drill wall on `layer`).
     #[inline]
     fn dyn_seg_is_clear(
         &self,
@@ -2132,11 +2183,15 @@ impl<'a> RouteCtx<'a> {
         if !dyn_grid.is_clear(layer, self.net_id, a, b, half_w, self.clr) {
             return false;
         }
+        let bit = 1u8 << layer.idx();
         let min_x = a.x.min(b.x);
         let max_x = a.x.max(b.x);
         let min_y = a.y.min(b.y);
         let max_y = a.y.max(b.y);
         for dv in dyn_vias {
+            if (dv.layer_mask & bit) == 0 {
+                continue;
+            }
             if dv.net_id != 0 && dv.net_id == self.net_id {
                 continue;
             }
@@ -2282,6 +2337,39 @@ impl<'a> RouteCtx<'a> {
         }
     }
 
+    /// Span-aware drill-to-drill wall requirement (returns `0` when dielectric spans do not overlap
+    /// and stacked-microvia policy is satisfied).
+    #[inline]
+    fn drill_pair_req(
+        &self,
+        a_span: (u8, u8),
+        a_is_micro: bool,
+        b_span: (u8, u8),
+        b_is_micro: bool,
+        same_net: bool,
+        a_r: i64,
+        b_r: i64,
+    ) -> i64 {
+        if !spans_diel_overlap(a_span, b_span) {
+            if a_is_micro
+                && b_is_micro
+                && !self.allow_stacked_microvias
+                && (a_span.1 == b_span.0 || b_span.1 == a_span.0)
+            {
+                return a_r + b_r + self.min_microvia_drill_to_drill;
+            }
+            return 0;
+        }
+        let wall = if a_is_micro && b_is_micro {
+            self.min_microvia_drill_to_drill
+        } else if same_net {
+            self.min_drill_same
+        } else {
+            self.min_drill_diff
+        };
+        a_r + b_r + wall
+    }
+
     /// Static hard-obstacle check for through-vias across ALL `0..grid.n_layers`.
     fn static_via_is_clear(&self, grid: &RouteGrid, pos: Pt, scratch: &mut Scratch) -> bool {
         let r = self.v_od / 2;
@@ -2297,8 +2385,15 @@ impl<'a> RouteCtx<'a> {
             return false;
         }
 
-        // Enforce Keepout.block_vias on all layers (through-vias pierce all layers!)
+        let lc = grid.n_layers as u8;
+        let cand_span = (1u8, lc);
+        let cand_mask = u8::MAX >> (8 - lc.clamp(2, 8));
+
+        // Enforce Keepout.block_vias on spanned layers
         for k in self.via_keepouts {
+            if (k.layers.layer_mask(lc) & cand_mask) == 0 {
+                continue;
+            }
             let kbb = k.shape.bbox();
             if pos.x + r < kbb.min_x
                 || pos.x - r > kbb.max_x
@@ -2323,7 +2418,7 @@ impl<'a> RouteCtx<'a> {
             }
         }
 
-        // Spatially indexed static_drills (capsule drill-to-drill wall clearance!)
+        // Spatially indexed static_drills (span-aware capsule drill-to-drill wall clearance!)
         let d_search = self.v_drill / 2 + self.max_static_drill_r + self.min_drill_diff + 100_000;
         let dbb = RectNm::new(
             pos.x - d_search,
@@ -2339,14 +2434,20 @@ impl<'a> RouteCtx<'a> {
         );
         for &did in &scratch.drill_cand {
             let d = &self.static_drills[did as usize];
+            if (cand_mask & d.layer_mask) == 0 && !spans_diel_overlap(cand_span, d.span) {
+                continue;
+            }
             let same = d.net_id != 0 && d.net_id == self.net_id && !d.is_npth;
-            let wall = if same {
-                self.min_drill_same
-            } else {
-                self.min_drill_diff
-            };
-            let req = self.v_drill / 2 + d.dia_nm / 2 + wall;
-            if point_to_segment_dist_sq(pos, d.p0, d.p1) < (req as i128) * (req as i128) {
+            let req = self.drill_pair_req(
+                cand_span,
+                false,
+                d.span,
+                d.is_micro,
+                same,
+                self.v_drill / 2,
+                d.dia_nm / 2,
+            );
+            if req > 0 && point_to_segment_dist_sq(pos, d.p0, d.p1) < (req as i128) * (req as i128) {
                 return false;
             }
         }
@@ -2374,18 +2475,25 @@ impl<'a> RouteCtx<'a> {
         skip_via: Option<(usize, usize)>,
     ) -> bool {
         let r = self.v_od / 2;
+        let lc = grid.n_layers as u8;
+        let cand_span = (1u8, lc);
+        let cand_mask = u8::MAX >> (8 - lc.clamp(2, 8));
         for dv in dyn_vias {
             if skip_via.is_some() && dv.via_id == skip_via {
                 continue;
             }
+            let copper_ov = (cand_mask & dv.layer_mask) != 0;
             let same = dv.net_id != 0 && dv.net_id == self.net_id;
-            let wall = if same {
-                self.min_drill_same
-            } else {
-                self.min_drill_diff
-            };
-            let req_drill = self.v_drill / 2 + dv.drill_r + wall;
-            let req_cu = if same {
+            let req_drill = self.drill_pair_req(
+                cand_span,
+                false,
+                dv.span,
+                dv.is_micro,
+                same,
+                self.v_drill / 2,
+                dv.drill_r,
+            );
+            let req_cu = if same || !copper_ov {
                 0
             } else {
                 let c1 = r + dv.r + self.clr.max(dv.clearance_nm);
@@ -2394,7 +2502,7 @@ impl<'a> RouteCtx<'a> {
                 c1.max(c2).max(c3)
             };
             let req = req_drill.max(req_cu);
-            if dist_sq128(pos, dv.pos) < (req as i128) * (req as i128) {
+            if req > 0 && dist_sq128(pos, dv.pos) < (req as i128) * (req as i128) {
                 return false;
             }
         }
@@ -2433,9 +2541,19 @@ impl<'a> RouteCtx<'a> {
         scratch: &mut Scratch,
         negotiate: bool,
     ) -> bool {
+        let lc = grid.n_layers as u8;
+        let cand_span = (1u8, lc);
         for sv in same_net_vias {
-            let req = self.v_drill / 2 + sv.drill_nm / 2 + self.min_drill_same;
-            if dist_sq128(pos, sv.pos) < (req as i128) * (req as i128) {
+            let req = self.drill_pair_req(
+                cand_span,
+                false,
+                sv.span_range(lc),
+                sv.kind == ViaKind::Micro,
+                true,
+                self.v_drill / 2,
+                sv.drill_nm / 2,
+            );
+            if req > 0 && dist_sq128(pos, sv.pos) < (req as i128) * (req as i128) {
                 return false;
             }
         }
@@ -2463,7 +2581,7 @@ fn live_pad_entry_cells(
     let (bcx, bcy) = grid.pt_to_cell(term.pos);
 
     for li in 0..grid.n_layers {
-        if !term.layers[li] {
+        if (term.layer_mask & (1u8 << li)) == 0 {
             continue;
         }
         let layer = Layer::from_idx(li).unwrap();
@@ -2656,16 +2774,13 @@ fn route_plane_via_drop(
     {
         return Some((
             Vec::new(),
-            Some(Via {
-                pos: term.pos,
-                drill_nm: ctx.v_drill,
-                outer_dia_nm: ctx.v_od,
-                net: ctx.net.to_string(),
-                origin: CopperOrigin::Auto,
-                tented_top: true,
-                tented_bottom: true,
-                locked: false,
-            }),
+            Some(Via::through(
+                term.pos,
+                ctx.v_drill,
+                ctx.v_od,
+                ctx.net.to_string(),
+                CopperOrigin::Auto,
+            )),
         ));
     }
 
@@ -2803,16 +2918,13 @@ fn route_plane_via_drop(
             });
         }
     }
-    let via = Via {
-        pos: grid.cell_pt(vx, vy),
-        drill_nm: ctx.v_drill,
-        outer_dia_nm: ctx.v_od,
-        net: ctx.net.to_string(),
-        origin: CopperOrigin::Auto,
-        tented_top: true,
-        tented_bottom: true,
-        locked: false,
-    };
+    let via = Via::through(
+        grid.cell_pt(vx, vy),
+        ctx.v_drill,
+        ctx.v_od,
+        ctx.net.to_string(),
+        CopperOrigin::Auto,
+    );
     Some((segs, Some(via)))
 }
 
@@ -2944,9 +3056,9 @@ fn route_reversed_multi_terminal(
 
             // Determine previous step direction for bend penalty (avoids staircases & acute turns!)
             let par = grid.parent[li][ci];
-            let prev_dir: Option<(isize, isize)> = if par != u32::MAX && (par >> 30) as usize == li
+            let prev_dir: Option<(isize, isize)> = if par != u32::MAX && (par >> 28) as usize == li
             {
-                let pci = (par & 0x3FFF_FFFF) as usize;
+                let pci = (par & 0x0FFF_FFFF) as usize;
                 let px = (pci % grid.cols) as isize;
                 let py = (pci / grid.cols) as isize;
                 Some((cx as isize - px, cy as isize - py))
@@ -2998,7 +3110,7 @@ fn route_reversed_multi_terminal(
                 }
                 grid.epoch[li][nci] = search_ep;
                 grid.g_cost[li][nci] = ng;
-                grid.parent[li][nci] = ((li as u32) << 30) | (ci as u32);
+                grid.parent[li][nci] = ((li as u32) << 28) | (ci as u32);
                 let h = octile_h(ux, uy, tcx, tcy);
                 heap.push(Reverse((ng.saturating_add(h * 5 / 4), Reverse(ng), li, uy, ux)));
             }
@@ -3046,8 +3158,8 @@ fn route_reversed_multi_terminal(
                         if p == u32::MAX {
                             break;
                         }
-                        let pli = (p >> 30) as usize;
-                        let pci = (p & 0x3FFF_FFFF) as usize;
+                        let pli = (p >> 28) as usize;
+                        let pci = (p & 0x0FFF_FFFF) as usize;
                         if pli != walk_li {
                             let vpt = grid.cell_pt(pci % grid.cols, pci / grid.cols);
                             if dist_sq128(cur_pt, vpt) < req_same_via2 {
@@ -3064,7 +3176,7 @@ fn route_reversed_multi_terminal(
                 }
                 grid.epoch[oli][ci] = search_ep;
                 grid.g_cost[oli][ci] = ng_via;
-                grid.parent[oli][ci] = ((li as u32) << 30) | (ci as u32);
+                grid.parent[oli][ci] = ((li as u32) << 28) | (ci as u32);
                 let h = octile_h(cx, cy, tcx, tcy);
                 heap.push(Reverse((
                     ng_via.saturating_add(h * 5 / 4),
@@ -3088,8 +3200,8 @@ fn route_reversed_multi_terminal(
                 if p == u32::MAX {
                     break;
                 }
-                cur_li = (p >> 30) as usize;
-                cur_ci = (p & 0x3FFF_FFFF) as usize;
+                cur_li = (p >> 28) as usize;
+                cur_ci = (p & 0x0FFF_FFFF) as usize;
             }
             chain.reverse();
 
@@ -3120,16 +3232,13 @@ fn route_reversed_multi_terminal(
                 let p0 = grid.cell_pt(x0, y0);
                 let p1 = grid.cell_pt(x1, y1);
                 if l0 != l1 {
-                    vias.push(Via {
-                        pos: p0,
-                        drill_nm: ctx.v_drill,
-                        outer_dia_nm: ctx.v_od,
-                        net: ctx.net.to_string(),
-                        origin: CopperOrigin::Auto,
-                        tented_top: true,
-                        tented_bottom: true,
-                        locked: false,
-                    });
+                    vias.push(Via::through(
+                        p0,
+                        ctx.v_drill,
+                        ctx.v_od,
+                        ctx.net.to_string(),
+                        CopperOrigin::Auto,
+                    ));
                 } else if p0 != p1 {
                     segs.push(TrackSegment {
                         layer: Layer::from_idx(l0).unwrap(),
@@ -3405,7 +3514,9 @@ fn rasterize_net_occ(
         }
     }
 
+    let lc = grid.n_layers as u8;
     for v in vias {
+        let v_mask = v.layer_mask(lc);
         let halo_r = ((v.outer_dia_nm / 2 + clr / 2) / grid.step).clamp(1, 3) as isize;
         let (cx, cy) = grid.pt_to_cell(v.pos);
         let nx0 = (cx - halo_r).max(0);
@@ -3413,6 +3524,9 @@ fn rasterize_net_occ(
         let ny0 = (cy - halo_r).max(0);
         let ny1 = (cy + halo_r).min(rows_i - 1);
         for li in 0..grid.n_layers {
+            if (v_mask & (1u8 << li)) == 0 {
+                continue;
+            }
             for ny in ny0..=ny1 {
                 for nx in nx0..=nx1 {
                     cells.push((li, grid.idx(nx as usize, ny as usize)));
@@ -3527,6 +3641,7 @@ mod tests {
             edge_datum_local: Pt::new(0, 0),
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
             courtyard: RectNm::new(-800_000, -800_000, 800_000, 800_000),
             body: RectNm::new(-500_000, -500_000, 500_000, 500_000),
             pads,
@@ -4232,11 +4347,13 @@ mod tests {
             v_drill: 300_000,
             v_od: 600_000,
             via_cost: 80,
-            layer_mult: [1, 1, 1, 1],
+            layer_mult: [1; 8],
             edge_clear: 300_000,
             min_pth_to_copper: 250_000,
             min_drill_diff: 500_000,
             min_drill_same: 250_000,
+            min_microvia_drill_to_drill: 200_000,
+            allow_stacked_microvias: false,
             max_static_extra_clear: 0,
             max_static_drill_r: 0,
             board_bb: bb,
@@ -4256,6 +4373,9 @@ mod tests {
             r: 300_000,
             drill_r: 150_000,
             clearance_nm: 200_000,
+            layer_mask: 0b11,
+            span: (1, 2),
+            is_micro: false,
         };
         // Skipping self (0,0) must NOT self-collide
         assert!(ctx.dyn_via_is_clear(&grid, p0, &dyn_grid, std::slice::from_ref(&v0), Some((0, 0))));
@@ -4270,6 +4390,9 @@ mod tests {
             r: 300_000,
             drill_r: 150_000,
             clearance_nm: 200_000,
+            layer_mask: 0b11,
+            span: (1, 2),
+            is_micro: false,
         };
         assert!(!ctx.dyn_via_is_clear(&grid, p0, &dyn_grid, &[v0, v1], Some((0, 0))));
     }
@@ -4296,11 +4419,13 @@ mod tests {
             v_drill: 300_000,
             v_od: 600_000,
             via_cost: 80,
-            layer_mult: [1, 1, 1, 1],
+            layer_mult: [1; 8],
             edge_clear: 300_000,
             min_pth_to_copper: 250_000,
             min_drill_diff: 500_000,
             min_drill_same: 250_000,
+            min_microvia_drill_to_drill: 200_000,
+            allow_stacked_microvias: false,
             max_static_extra_clear: 0,
             max_static_drill_r: 0,
             board_bb: bb,
@@ -4763,6 +4888,10 @@ mod tests {
             tented_top: true,
             tented_bottom: true,
             locked: true,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: tracera_core::ViaKind::Through,
+            filled_capped: false,
         });
         Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
             net: "GND".into(),
@@ -4903,16 +5032,13 @@ mod tests {
     fn test_teardrops_sets_pours_dirty_only_when_changed() {
         let mut st = base_board(25, 20);
         st.teardrops_cfg = Some(TeardropConfig::default());
-        Arc::make_mut(&mut st.vias).push(Via {
-            pos: Pt::new(8 * NM_PER_MM, 10 * NM_PER_MM),
-            drill_nm: 300_000,
-            outer_dia_nm: 650_000,
-            net: "SIG".into(),
-            origin: CopperOrigin::Manual(None),
-            tented_top: true,
-            tented_bottom: true,
-            locked: false,
-        });
+        Arc::make_mut(&mut st.vias).push(Via::through(
+            Pt::new(8 * NM_PER_MM, 10 * NM_PER_MM),
+            300_000,
+            650_000,
+            "SIG".into(),
+            CopperOrigin::Manual(None),
+        ));
         Arc::make_mut(&mut st.tracks).push(TrackSegment {
             layer: Layer::Top,
             a: Pt::new(8 * NM_PER_MM, 10 * NM_PER_MM),
@@ -5070,5 +5196,238 @@ mod tests {
         let rep = tracera_drc::verify_board(&st);
         assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
         assert_eq!(rep.unrouted_count(), 0, "airwires={:?}", rep.airwires);
+    }
+
+    fn base_board_stackup(w_mm: i64, h_mm: i64, stackup: tracera_core::StackupKind) -> BoardState {
+        let mut st = BoardState::new();
+        let out = BoardOutline::rect(w_mm * NM_PER_MM, h_mm * NM_PER_MM, 1_600_000, 1)
+            .with_stackup(stackup.layer_count(), stackup);
+        st.outline = Some(Arc::new(out));
+        st.rules = Arc::new(if stackup.layer_count() >= 8 {
+            DesignRules::jlcpcb_8l()
+        } else {
+            DesignRules::jlcpcb_6l()
+        });
+        st
+    }
+
+    #[test]
+    fn test_6l_and_8l_routing_and_drc_clean() {
+        use tracera_core::StackupKind;
+
+        for stackup in [StackupKind::Jlc06161h3313, StackupKind::Jlc08161h3313] {
+            let mut st = base_board_stackup(30, 25, stackup);
+            let lc = stackup.layer_count();
+            // Place crossing signals + SMD GND pads with inner GND planes (In1 + deepest inner layer)
+            let specs = [
+                ("U1", Layer::Top, 6, 8),
+                ("U2", Layer::Top, 24, 17),
+                ("U3", Layer::Top, 6, 17),
+                ("U4", Layer::Top, 24, 8),
+                ("U5", Layer::Bottom, 15, 6),
+                ("U6", Layer::Bottom, 15, 19),
+            ];
+            for (refdes, side, x, y) in specs {
+                Arc::make_mut(&mut st.components).insert(
+                    refdes.into(),
+                    make_comp(
+                        refdes,
+                        side,
+                        Pt::new(x * NM_PER_MM, y * NM_PER_MM),
+                        vec![
+                            make_smd_pad("1", Pt::new(-500_000, 0), 500_000, 600_000),
+                            make_smd_pad("2", Pt::new(500_000, 0), 500_000, 600_000),
+                        ],
+                    ),
+                );
+            }
+            for (name, pads) in [
+                ("SIG_A", vec![PadRef::new("U1", "1"), PadRef::new("U2", "1")]),
+                ("SIG_B", vec![PadRef::new("U3", "1"), PadRef::new("U4", "1")]),
+                ("SIG_C", vec![PadRef::new("U5", "1"), PadRef::new("U6", "1")]),
+                (
+                    "GND",
+                    vec![
+                        PadRef::new("U1", "2"),
+                        PadRef::new("U2", "2"),
+                        PadRef::new("U3", "2"),
+                        PadRef::new("U4", "2"),
+                        PadRef::new("U5", "2"),
+                        PadRef::new("U6", "2"),
+                    ],
+                ),
+            ] {
+                Arc::make_mut(&mut st.nets).insert(
+                    name.into(),
+                    Net {
+                        name: name.into(),
+                        pads,
+                        class: NetClass::default(),
+                        power_source: false,
+                    },
+                );
+            }
+            let deep_plane = if lc >= 8 { Layer::In6 } else { Layer::In4 };
+            for layer in [Layer::In1, deep_plane] {
+                Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+                    net: "GND".into(),
+                    layer,
+                    clearance_nm: 150_000,
+                    thermal: true,
+                    spoke_width_nm: 250_000,
+                    bounds: None,
+                });
+            }
+
+            let res = autoroute_board(&mut st, RouteConfig::default()).unwrap();
+            let rep = tracera_drc::verify_board(&st);
+            assert_eq!(
+                rep.unrouted_count(),
+                0,
+                "{:?} unrouted ({}): {:?}",
+                stackup,
+                res,
+                rep.airwires
+            );
+            assert_eq!(
+                rep.erc_count(),
+                0,
+                "{:?} erc: {:?}",
+                stackup,
+                rep.erc_errors
+            );
+            assert_eq!(
+                rep.drc_count(),
+                0,
+                "{:?} drc: {:?}",
+                stackup,
+                rep.drc_errors
+            );
+            assert!(
+                st.pours
+                    .iter()
+                    .any(|p| p.layer == deep_plane && !p.shapes.is_empty()),
+                "{:?} deep inner plane {:?} should be poured and alive",
+                stackup,
+                deep_plane
+            );
+        }
+    }
+
+    #[test]
+    fn test_router_routes_under_microvia_and_pours_teardrops_filter_by_span() {
+        use tracera_core::StackupKind;
+
+        let mut st = base_board_stackup(30, 20, StackupKind::Jlc06161h3313);
+        st.teardrops_cfg = Some(TeardropConfig::default());
+
+        // Wall of Top->In1 foreign microvias across x=15mm from y=2mm to y=18mm (spacing 1mm)
+        for y_mm in 2..=18 {
+            Arc::make_mut(&mut st.vias).push(Via {
+                pos: Pt::new(15 * NM_PER_MM, y_mm * NM_PER_MM),
+                drill_nm: 100_000,
+                outer_dia_nm: 200_000,
+                net: "BGA_TOP".into(),
+                origin: CopperOrigin::Manual(None),
+                tented_top: true,
+                tented_bottom: true,
+                locked: true,
+                start_layer: Layer::Top,
+                end_layer: Layer::In1,
+                kind: ViaKind::Micro,
+                filled_capped: false,
+            });
+        }
+        // Bottom-side pads on opposite sides of the Top->In1 microvia wall at (8,10) and (22,10):
+        // Router must route straight underneath the Top->In1 microvias on Bottom with ZERO vias!
+        Arc::make_mut(&mut st.components).insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                Layer::Bottom,
+                Pt::new(8 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 600_000, 600_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "R2".into(),
+            make_comp(
+                "R2",
+                Layer::Bottom,
+                Pt::new(22 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 600_000, 600_000)],
+            ),
+        );
+        // Same-net GND Top->In1 microvia at (10, 5) — must NOT keep unspanned In4 GND pour alive
+        // nor create a phantom teardrop on Bottom!
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(10 * NM_PER_MM, 5 * NM_PER_MM),
+            drill_nm: 100_000,
+            outer_dia_nm: 200_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: true,
+            tented_bottom: true,
+            locked: true,
+            start_layer: Layer::Top,
+            end_layer: Layer::In1,
+            kind: ViaKind::Micro,
+            filled_capped: false,
+        });
+        // Add a locked GND Bottom track starting right at (10, 5): must NOT get a phantom teardrop!
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(10 * NM_PER_MM, 5 * NM_PER_MM),
+            b: Pt::new(14 * NM_PER_MM, 5 * NM_PER_MM),
+            width_nm: 120_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: true,
+        });
+        Arc::make_mut(&mut st.nets).insert(
+            "UNDER".into(),
+            Net {
+                name: "UNDER".into(),
+                pads: vec![PadRef::new("R1", "1"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::In4,
+            clearance_nm: 150_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: None,
+        });
+
+        let res = autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0, "unrouted ({}): {:?}", res, rep.airwires);
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+        // Bottom track UNDER must have routed cleanly on Bottom underneath the Top->In1 microvia wall!
+        assert!(
+            st.tracks
+                .iter()
+                .any(|t| t.net == "UNDER" && t.layer == Layer::Bottom),
+            "expected UNDER track routed cleanly on Bottom under Top->In1 microvia wall"
+        );
+        // Unspanned Top->In1 GND microvia must NOT create a phantom teardrop on Bottom GND track!
+        assert!(
+            !st.teardrops
+                .iter()
+                .any(|td| td.layer == Layer::Bottom && td.net == "GND"),
+            "Top->In1 microvia must not emit phantom teardrop on Bottom: {:?}",
+            st.teardrops
+        );
+        // Unspanned Top->In1 GND microvia must NOT keep an isolated In4 GND plane alive!
+        assert!(
+            st.pours
+                .iter()
+                .find(|p| p.layer == Layer::In4 && p.net == "GND")
+                .is_none_or(|p| p.shapes.is_empty()),
+            "Top->In1 microvia must not keep unspanned In4 GND island alive"
+        );
     }
 }

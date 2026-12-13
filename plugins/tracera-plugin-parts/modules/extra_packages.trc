@@ -1,0 +1,106 @@
+# Tracera Tier 1 Module: Extended IPC-7351B Packages (`modules/extra_packages.trc`)
+# Usage: import("plugins/tracera-plugin-parts/modules/extra_packages.trc")
+# Built with pure Tracera `custom_footprint(...)` so zero Tier 2 plugins are required.
+
+# TO-220-3 vertical through-hole power package (2.54 mm pitch, 1.0 mm drill)
+def to220(val="TO-220") = custom_footprint(
+  "TO-220-3_Vertical",
+  pads=[
+    pad("1", at=(-2.54, 0.0), size=(1.8, 1.8), shape="rect", drill=1.0),
+    pad("2", at=(0.0, 0.0), size=(1.8, 1.8), shape="circle", drill=1.0),
+    pad("3", at=(2.54, 0.0), size=(1.8, 1.8), shape="circle", drill=1.0)
+  ],
+  body=(-5.1, -1.3, 5.1, 3.3),
+  mount="tht",
+  value=val
+)
+
+# SOT-89-3 medium-power SMD package (1.5 mm lead pitch + wide dorsal tab pad 4)
+def sot89(val="SOT-89") = custom_footprint(
+  "SOT-89-3",
+  pads=[
+    pad("1", at=(-1.5, -1.95), size=(0.58, 1.3), shape="roundrect"),
+    pad("2", at=(0.0, -1.95), size=(0.64, 1.3), shape="roundrect"),
+    pad("3", at=(1.5, -1.95), size=(0.58, 1.3), shape="roundrect"),
+    pad("4", at=(0.0, 1.65), size=(1.9, 1.8), shape="roundrect")
+  ],
+  body=(-2.25, -1.25, 2.25, 1.25),
+  mount="smd",
+  value=val
+) | pins(4="TAB")
+
+# DC-005 5.5x2.1mm slotted THT DC power barrel jack (mouth faces south -Y)
+def barrel_jack(val="DC-005_5.5x2.1mm") = custom_footprint(
+  "BarrelJack_DC005_5.5x2.1mm",
+  pads=[
+    pad("1", at=(0.0, 13.7), size=(2.2, 4.2), shape="oval", hole="pth", drill=1.0, slot=(1.0, 3.0), thermal=false),
+    pad("2", at=(0.0, 7.7), size=(2.2, 4.2), shape="oval", hole="pth", drill=1.0, slot=(1.0, 3.0), thermal=false),
+    pad("3", at=(-4.7, 10.7), size=(4.2, 2.2), shape="oval", hole="pth", drill=1.0, slot=(3.0, 1.0), thermal=false)
+  ],
+  body=(-4.5, 0.0, 4.5, 14.4),
+  mount="tht",
+  overhang=true,
+  value=val
+) | pins(1="VIN", 2="GND", 3="SHUNT")
+
+# SMD Aluminum Electrolytic Capacitor (6.3x7.7mm can, IPC-7351B)
+def electrolytic_smd(val="100uF") = custom_footprint(
+  "CP_Elec_6.3x7.7",
+  pads=[
+    pad("1", at=(-2.65, 0.0), size=(3.3, 1.6), shape="roundrect"),
+    pad("2", at=(2.65, 0.0), size=(3.3, 1.6), shape="roundrect")
+  ],
+  body=(-3.3, -3.3, 3.3, 3.3),
+  mount="smd",
+  value=val
+) | pins(1="P", 2="N")
+
+# D2PAK / TO-263-2 power MOSFET / regulator SMD footprint
+def d2pak(val="D2PAK") = custom_footprint(
+  "TO-263-2_D2PAK",
+  pads=[
+    pad("1", at=(-2.54, -6.2), size=(1.6, 3.5), shape="roundrect"),
+    pad("2", at=(0.0, 1.8), size=(10.6, 8.8), shape="roundrect", thermal=false),
+    pad("3", at=(2.54, -6.2), size=(1.6, 3.5), shape="roundrect")
+  ],
+  body=(-5.08, -3.2, 5.08, 6.0),
+  mount="smd",
+  value=val
+) | pins(2="TAB")
+
+# SOT-323 / SC-70-3 small-signal transistor SMD footprint
+def sot323(val="SOT-323") = custom_footprint(
+  "SOT-323_SC-70",
+  pads=[
+    pad("1", at=(-0.65, -0.875), size=(0.5, 0.85), shape="roundrect"),
+    pad("2", at=(0.65, -0.875), size=(0.5, 0.85), shape="roundrect"),
+    pad("3", at=(0.0, 0.875), size=(0.5, 0.85), shape="roundrect")
+  ],
+  body=(-1.05, -0.625, 1.05, 0.625),
+  mount="smd",
+  value=val
+)
+
+# 2-pin SMD 3225 crystal footprint (3.2x2.5mm)
+def xtal_2pin(val="16MHz") = custom_footprint(
+  "Crystal_SMD_3225_2Pin",
+  pads=[
+    pad("1", at=(-1.1, 0.0), size=(1.2, 2.0), shape="roundrect"),
+    pad("2", at=(1.1, 0.0), size=(1.2, 2.0), shape="roundrect")
+  ],
+  body=(-1.6, -1.25, 1.6, 1.25),
+  mount="smd",
+  value=val
+)
+
+# Radial THT Aluminum Electrolytic Capacitor (8x11.5mm can, 3.5mm pitch)
+def electrolytic_radial(val="470uF") = custom_footprint(
+  "CP_Radial_D8mm_H11.5mm",
+  pads=[
+    pad("1", at=(-1.75, 0.0), size=(1.6, 1.6), shape="rect", drill=0.8),
+    pad("2", at=(1.75, 0.0), size=(1.6, 1.6), shape="circle", drill=0.8)
+  ],
+  body=(-4.0, -4.0, 4.0, 4.0),
+  mount="tht",
+  value=val
+) | pins(1="P", 2="N")
