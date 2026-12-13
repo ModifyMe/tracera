@@ -1,16 +1,19 @@
-export type RenderView = "both" | "layers" | "top" | "bottom";
+export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2";
 export type SpecTopic = "core" | "footprints" | "routing" | "assembly" | "rules";
 export type TxAction = "checkpoint" | "rollback" | "undo" | "reset";
 
 export interface EvalOptions {
   strict?: boolean;
   critique?: boolean;
+  rules?: string;
   out?: string;
   kicad?: string;
   bom?: string;
   cpl?: string;
   render?: string;
   draw?: string;
+  gltf?: string;
+  step?: string;
   view?: RenderView;
 }
 
@@ -18,7 +21,7 @@ export interface LintViolation {
   severity: "Error" | "Warning";
   kind: string;
   message: string;
-  layer?: "top" | "bottom";
+  layer?: "top" | "bottom" | "in1" | "in2";
   pos?: { x_mm: string; y_mm: string };
   hint?: string;
 }
@@ -27,6 +30,8 @@ export interface LintReport {
   clean: boolean;
   width_mm: string;
   height_mm: string;
+  layers: number;
+  stackup: string;
   rules: string;
   parts: number;
   nets: number;

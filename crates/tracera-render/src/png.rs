@@ -65,6 +65,33 @@ struct ViewTransform {
 }
 
 impl ViewTransform {
+    fn new(
+        view_bb: RectNm,
+        board_bb: RectNm,
+        w: usize,
+        h: usize,
+        px_per_nm: f64,
+        mirror_x: bool,
+    ) -> Self {
+        let pad_x = (((w as f64) / px_per_nm - view_bb.width() as f64) * 0.5).max(0.0);
+        let pad_y = (((h as f64) / px_per_nm - view_bb.height() as f64) * 0.5).max(0.0);
+        let origin_x = if mirror_x {
+            (board_bb.max_x as f64 - view_bb.max_x as f64) - pad_x
+        } else {
+            (view_bb.min_x as f64) - pad_x
+        };
+        let origin_y = (view_bb.min_y as f64) - pad_y;
+        Self {
+            origin_x,
+            origin_y,
+            px_per_nm,
+            w,
+            h,
+            mirror_x,
+            board_max_x: board_bb.max_x as f64,
+        }
+    }
+
     #[inline]
     fn world_to_px(&self, p: Pt) -> (f64, f64) {
         let wx = if self.mirror_x {
@@ -212,19 +239,7 @@ fn render_realistic_side(
     px_per_nm: f64,
     mirror_x: bool,
 ) -> Vec<u8> {
-    let tf = ViewTransform {
-        origin_x: if mirror_x {
-            board_bb.max_x as f64 - view_bb.max_x as f64
-        } else {
-            view_bb.min_x as f64
-        },
-        origin_y: view_bb.min_y as f64,
-        px_per_nm,
-        w,
-        h,
-        mirror_x,
-        board_max_x: board_bb.max_x as f64,
-    };
+    let tf = ViewTransform::new(view_bb, board_bb, w, h, px_per_nm, mirror_x);
 
     let n = w * h;
     let mut board_cov = vec![0u8; n];
@@ -277,12 +292,10 @@ fn render_realistic_side(
             v.tented_bottom
         };
         if !tented {
-            draw_circle_sdf(
-                v.pos,
-                v.outer_dia_nm / 2 + state.rules.mask_expansion_nm,
-                &tf,
-                &mut mask_open,
-            );
+            let mask_r = v.outer_dia_nm / 2 + state.rules.mask_expansion_nm;
+            if mask_r > 0 {
+                draw_circle_sdf(v.pos, mask_r, &tf, &mut mask_open);
+            }
         }
         draw_circle_sdf(v.pos, v.drill_nm / 2, &tf, &mut drill_cov);
     }
@@ -300,15 +313,19 @@ fn render_realistic_side(
                 };
                 draw_oriented_roundrect_sdf(center, pad.size.0, pad.size.1, r, rot, &tf, &mut copper_cov);
                 let mexp = pad.mask_expansion_nm.unwrap_or(state.rules.mask_expansion_nm);
-                draw_oriented_roundrect_sdf(
-                    center,
-                    pad.size.0 + 2 * mexp,
-                    pad.size.1 + 2 * mexp,
-                    r + mexp,
-                    rot,
-                    &tf,
-                    &mut mask_open,
-                );
+                let mw = pad.size.0 + 2 * mexp;
+                let mh = pad.size.1 + 2 * mexp;
+                if mw > 0 && mh > 0 {
+                    draw_oriented_roundrect_sdf(
+                        center,
+                        mw,
+                        mh,
+                        (r + mexp).max(0),
+                        rot,
+                        &tf,
+                        &mut mask_open,
+                    );
+                }
             }
             if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
                 if p0 == p1 {
@@ -425,15 +442,7 @@ fn render_inner_layer(
     h: usize,
     px_per_nm: f64,
 ) -> Vec<u8> {
-    let tf = ViewTransform {
-        origin_x: view_bb.min_x as f64,
-        origin_y: view_bb.min_y as f64,
-        px_per_nm,
-        w,
-        h,
-        mirror_x: false,
-        board_max_x: board_bb.max_x as f64,
-    };
+    let tf = ViewTransform::new(view_bb, board_bb, w, h, px_per_nm, false);
     let n = w * h;
     let mut board_cov = vec![0u8; n];
     let mut keepout_cov = vec![0u8; n];
@@ -526,6 +535,9 @@ fn render_inner_layer(
     for cut in &outline.cutouts {
         stroke_poly(cut);
     }
+    for &(a, b) in &outline.vscore_lines {
+        draw_capsule_sdf(a, b, 45_000, &tf, &mut outline_cov);
+    }
 
     if let Some(rep) = report {
         for v in rep.drc_errors.iter().chain(rep.erc_errors.iter()) {
@@ -612,15 +624,7 @@ fn render_layers_overlay(
     h: usize,
     px_per_nm: f64,
 ) -> Vec<u8> {
-    let tf = ViewTransform {
-        origin_x: view_bb.min_x as f64,
-        origin_y: view_bb.min_y as f64,
-        px_per_nm,
-        w,
-        h,
-        mirror_x: false,
-        board_max_x: board_bb.max_x as f64,
-    };
+    let tf = ViewTransform::new(view_bb, board_bb, w, h, px_per_nm, false);
     let n = w * h;
     let is_4l = state.layer_count() >= 4;
     let mut board_cov = vec![0u8; n];
@@ -908,14 +912,17 @@ fn render_layers_overlay(
         y_mm += minor_step_mm;
     }
 
-    // Compact top-left legend (F.Cu, B.Cu, VIA, AIR, DRC)
-    let legend_items: [(&str, [u8; 3]); 5] = [
-        ("F.CU", [228, 68, 64]),
-        ("B.CU", [55, 125, 235]),
-        ("VIA", [96, 224, 160]),
-        ("AIR", [255, 232, 64]),
-        ("DRC", [255, 24, 220]),
-    ];
+    // Compact top-left legend (F.Cu, [In1, In2,] B.Cu, VIA, AIR, DRC)
+    let mut legend_items: Vec<(&str, [u8; 3])> = Vec::with_capacity(7);
+    legend_items.push(("F.CU", [228, 68, 64]));
+    if is_4l {
+        legend_items.push(("IN1", [45, 212, 191]));
+        legend_items.push(("IN2", [251, 191, 36]));
+    }
+    legend_items.push(("B.CU", [55, 125, 235]));
+    legend_items.push(("VIA", [96, 224, 160]));
+    legend_items.push(("AIR", [255, 232, 64]));
+    legend_items.push(("DRC", [255, 24, 220]));
     let box_x = 6usize;
     let box_y = 6usize;
     let box_h = 18usize;
@@ -1156,7 +1163,7 @@ fn fill_polygons_even_odd(polys: &[&[Pt]], tf: &ViewTransform, dst: &mut [u8]) {
                 }
                 let x_end = x_end as usize;
                 let inner_l = (left.ceil() as isize + 1).max(x_start as isize) as usize;
-                let inner_r = (right.floor() as isize).min(x_end as isize);
+                let inner_r = (right.floor() as isize - 1).min(x_end as isize);
                 if inner_r >= inner_l as isize {
                     let ir = inner_r as usize;
                     for x in x_start..inner_l {
@@ -1286,6 +1293,9 @@ fn draw_oriented_roundrect_sdf(
     tf: &ViewTransform,
     dst: &mut [u8],
 ) {
+    if w_nm <= 0 || h_nm <= 0 {
+        return;
+    }
     let hw = (w_nm as f64) * 0.5;
     let hh = (h_nm as f64) * 0.5;
     let cr = (r_nm as f64).clamp(0.0, hw.min(hh));
@@ -1369,4 +1379,58 @@ fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
         }
     }
     out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fill_polygons_even_odd_right_edge_no_overcoverage() {
+        let tf = ViewTransform {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            px_per_nm: 1.0 / (NM_PER_MM as f64), // 1 px = 1 mm
+            w: 20,
+            h: 20,
+            mirror_x: false,
+            board_max_x: 20.0 * NM_PER_MM as f64,
+        };
+        // Rectangle x in [2.0, 10.2] mm -> pixel x=10 spans [9.5, 10.5], overlap = 0.7 (not 1.0!)
+        let poly = [
+            Pt::new(2 * NM_PER_MM, 4 * NM_PER_MM),
+            Pt::new(10_200_000, 4 * NM_PER_MM),
+            Pt::new(10_200_000, 14 * NM_PER_MM),
+            Pt::new(2 * NM_PER_MM, 14 * NM_PER_MM),
+        ];
+        let mut dst = vec![0u8; 20 * 20];
+        fill_polygons_even_odd(&[&poly], &tf, &mut dst);
+        let row_y = 10; // interior scanline
+        assert_eq!(dst[row_y * 20 + 9], 255, "pixel x=9 should be fully covered");
+        let cov10 = dst[row_y * 20 + 10];
+        assert!(
+            (172..=188).contains(&cov10),
+            "pixel x=10 right-edge coverage should be ~0.7*255=179, got {}",
+            cov10
+        );
+        assert_eq!(dst[row_y * 20 + 11], 0, "pixel x=11 should be uncovered");
+    }
+
+    #[test]
+    fn test_view_transform_centers_clamped_minor_axis() {
+        // 300mm x 2mm board where ph clamps to MIN_PNG_DIM (64)
+        let board_bb = RectNm::new(0, 0, 300 * NM_PER_MM, 2 * NM_PER_MM);
+        let view_bb = board_bb.expand(6 * NM_PER_MM); // 312mm x 14mm
+        let scale_px_mm = 900.0 / 312.0;
+        let px_per_nm = scale_px_mm / (NM_PER_MM as f64);
+        let tf = ViewTransform::new(view_bb, board_bb, 900, MIN_PNG_DIM as usize, px_per_nm, false);
+        let (_, cy) = tf.world_to_px(Pt::new(150 * NM_PER_MM, NM_PER_MM));
+        let expected_cy = (MIN_PNG_DIM as f64 - 1.0) * 0.5;
+        assert!(
+            (cy - expected_cy).abs() <= 1.0,
+            "extreme aspect ratio board must be vertically centered: cy={} expected={}",
+            cy,
+            expected_cy
+        );
+    }
 }

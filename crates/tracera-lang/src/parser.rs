@@ -270,19 +270,23 @@ impl<'a> Parser<'a> {
         match self.peek().kind {
             TokenKind::Plus => {
                 let tok = self.advance();
-                let expr = self.parse_unary()?;
+                self.enter(tok.line)?;
+                let expr = self.parse_unary();
+                self.leave();
                 Ok(Expr::Unary {
                     op: UnaryOp::Plus,
-                    expr: Box::new(expr),
+                    expr: Box::new(expr?),
                     line: tok.line,
                 })
             }
             TokenKind::Minus => {
                 let tok = self.advance();
-                let expr = self.parse_unary()?;
+                self.enter(tok.line)?;
+                let expr = self.parse_unary();
+                self.leave();
                 Ok(Expr::Unary {
                     op: UnaryOp::Neg,
-                    expr: Box::new(expr),
+                    expr: Box::new(expr?),
                     line: tok.line,
                 })
             }
@@ -689,5 +693,18 @@ a = [d.K for d in LEDs]
                 s
             );
         }
+    }
+
+    #[test]
+    fn test_unary_recursion_depth_guard() {
+        let deep = format!("x = {}1", "-".repeat(MAX_AST_DEPTH + 10));
+        let err = parse_script(&deep).unwrap_err();
+        assert!(
+            err.msg.contains("AST nesting depth"),
+            "expected AST depth error, got: {}",
+            err.msg
+        );
+        // Shallow unary still parses cleanly
+        assert!(parse_script("x = --+-1").is_ok());
     }
 }

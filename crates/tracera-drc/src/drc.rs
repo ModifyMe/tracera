@@ -1172,6 +1172,7 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             }
             let req = pour
                 .clearance_nm
+                .max(state.net_clearance(&pour.net))
                 .max(it.clearance_nm)
                 .max(rules.min_clearance_nm);
             let mut min_d = i64::MAX;
@@ -1220,6 +1221,8 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             let req = pa
                 .clearance_nm
                 .max(pb.clearance_nm)
+                .max(state.net_clearance(&pa.net))
+                .max(state.net_clearance(&pb.net))
                 .max(rules.min_clearance_nm);
             let mut min_d = i64::MAX;
             'shapes: for sa in &pa.shapes {
@@ -1812,35 +1815,54 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
     }
 
     // 7. Calibrated LintPlaneSplit (checks dedicated reference planes: B.Cu on 2L; In1/In2/B.Cu on 4L)
-    let plane_nets_on = |layer: Layer| -> BTreeSet<String> {
-        let mut s: BTreeSet<String> = state
+    let plane_zones_on = |layer: Layer| -> Vec<(&str, Option<RectNm>)> {
+        let mut zones: Vec<(&str, Option<RectNm>)> = state
             .plane_intents
             .iter()
             .filter(|p| p.layer == layer)
-            .map(|p| p.net.clone())
+            .map(|p| (p.net.as_str(), p.bounds))
             .collect();
+        let intent_nets: BTreeSet<&str> = zones.iter().map(|&(n, _)| n).collect();
         for p in state.pours.iter().filter(|p| p.layer == layer) {
-            s.insert(p.net.clone());
+            if !intent_nets.contains(p.net.as_str()) && !p.shapes.is_empty() {
+                let mut bb = polygon_bbox(&p.shapes[0].outer);
+                for s in &p.shapes[1..] {
+                    bb = bb.union(&polygon_bbox(&s.outer));
+                }
+                zones.push((p.net.as_str(), Some(bb)));
+            }
         }
-        s
+        zones
+    };
+    let seg_hits_zone = |t: &tracera_core::TrackSegment, bounds: Option<RectNm>| -> bool {
+        let Some(b) = bounds else {
+            return true;
+        };
+        let rr = OrientedRoundRect::new(b.center(), b.width(), b.height(), 0, 0);
+        segment_to_oriented_roundrect_dist(t.a, t.b, &rr) <= t.width_nm / 2
     };
     let check_plane_layers: &[Layer] = if state.layer_count() >= 4 {
         &[Layer::In1, Layer::In2, Layer::Bottom]
     } else {
         &[Layer::Bottom]
     };
-    let in1_has_plane = state.layer_count() >= 4 && !plane_nets_on(Layer::In1).is_empty();
+    let in1_has_plane = state.layer_count() >= 4 && !plane_zones_on(Layer::In1).is_empty();
     let tol2 = 5_000_i128 * 5_000_i128;
 
     for &plane_layer in check_plane_layers {
-        let plane_nets = plane_nets_on(plane_layer);
-        if plane_nets.is_empty() {
+        let zones = plane_zones_on(plane_layer);
+        if zones.is_empty() {
             continue;
         }
         let foreign_trks: Vec<&tracera_core::TrackSegment> = state
             .tracks
             .iter()
-            .filter(|t| t.layer == plane_layer && !plane_nets.contains(&t.net))
+            .filter(|t| {
+                t.layer == plane_layer
+                    && zones
+                        .iter()
+                        .any(|&(znet, zbounds)| znet != t.net.as_str() && seg_hits_zone(t, zbounds))
+            })
             .collect();
         // (a) & (c): Group contiguous foreign runs on plane_layer per net via connectivity
         let mut by_net: BTreeMap<&str, Vec<&tracera_core::TrackSegment>> = BTreeMap::new();
@@ -3051,5 +3073,254 @@ mod tests {
         assert!(rep.lint_warnings.iter().any(|w| w.kind == ViolationKind::LintPlaneSplit));
         assert!(rep.lint_warnings.iter().any(|w| w.kind == ViolationKind::LintDecouplingLoop));
         assert!(rep.lint_warnings.iter().any(|w| w.kind == ViolationKind::LintMissingFiducial));
+    }
+
+    #[test]
+    fn test_pour_drc_enforces_net_class_clearance() {
+        let mut st = base_board(40, 30);
+        let sq = |x0: i64, y0: i64, x1: i64, y1: i64| PourShape {
+            outer: vec![Pt::new(x0, y0), Pt::new(x1, y0), Pt::new(x1, y1), Pt::new(x0, y1)],
+            holes: vec![],
+        };
+        let hv_class = NetClass {
+            clearance_nm: Some(1_500_000),
+            ..NetClass::default()
+        };
+        Arc::make_mut(&mut st.nets).insert(
+            "HV_POUR".into(),
+            Net {
+                name: "HV_POUR".into(),
+                pads: vec![],
+                class: hv_class,
+                power_source: false,
+            },
+        );
+        // Pour declares only 0.20mm clearance, but net class requires 1.50mm!
+        Arc::make_mut(&mut st.pours).push(CopperPour {
+            net: "HV_POUR".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            shapes: vec![sq(4 * NM_PER_MM, 4 * NM_PER_MM, 14 * NM_PER_MM, 14 * NM_PER_MM)],
+            spokes: vec![],
+        });
+        // Foreign LV track 0.80mm away from pour edge (0.20 < 0.80 < 1.50 -> must fail!)
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(14_900_000, 6 * NM_PER_MM),
+            b: Pt::new(14_900_000, 12 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "LV".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        // Foreign LV pour 0.80mm away on Y (y=14.8..24.0 -> 0.80 < 1.50 -> must fail!)
+        Arc::make_mut(&mut st.pours).push(CopperPour {
+            net: "LV_POUR".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            shapes: vec![sq(4 * NM_PER_MM, 14_800_000, 14 * NM_PER_MM, 24 * NM_PER_MM)],
+            spokes: vec![],
+        });
+        let rep = verify_board(&st);
+        assert!(
+            rep.drc_errors
+                .iter()
+                .any(|e| e.message.contains("foreign trk#0") && e.message.contains("1.500mm")),
+            "expected HV pour-vs-track clearance error, got {:?}",
+            rep.drc_errors
+        );
+        assert!(
+            rep.drc_errors.iter().any(|e| {
+                e.message.contains("between 'HV_POUR' and 'LV_POUR' pours")
+                    && e.message.contains("1.500mm")
+            }),
+            "expected HV pour-vs-pour clearance error, got {:?}",
+            rep.drc_errors
+        );
+    }
+
+    #[test]
+    fn test_same_net_overlapping_bounded_pours_union_in_connectivity() {
+        let mut st = base_board(30, 30);
+        let sq = |x0: i64, y0: i64, x1: i64, y1: i64| PourShape {
+            outer: vec![Pt::new(x0, y0), Pt::new(x1, y0), Pt::new(x1, y1), Pt::new(x0, y1)],
+            holes: vec![],
+        };
+        let mut c1 = make_comp(
+            "R1",
+            Pt::new(6 * NM_PER_MM, 15 * NM_PER_MM),
+            vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+        );
+        c1.side = Layer::Bottom;
+        let mut c2 = make_comp(
+            "R2",
+            Pt::new(15 * NM_PER_MM, 24 * NM_PER_MM),
+            vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+        );
+        c2.side = Layer::Bottom;
+        Arc::make_mut(&mut st.components).insert("R1".into(), c1);
+        Arc::make_mut(&mut st.components).insert("R2".into(), c2);
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("R1", "1"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        // Cross-overlapping (+) same-net pours where NO vertex of either is inside the other!
+        Arc::make_mut(&mut st.pours).push(CopperPour {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            shapes: vec![sq(4 * NM_PER_MM, 12 * NM_PER_MM, 26 * NM_PER_MM, 18 * NM_PER_MM)],
+            spokes: vec![],
+        });
+        Arc::make_mut(&mut st.pours).push(CopperPour {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            shapes: vec![sq(12 * NM_PER_MM, 4 * NM_PER_MM, 18 * NM_PER_MM, 26 * NM_PER_MM)],
+            spokes: vec![],
+        });
+        let (comps, aws) = crate::connectivity::net_connected_components(&st, "GND");
+        assert_eq!(comps, 1, "overlapping same-net pours must union; aws={:?}", aws);
+
+        // Disjoint same-net pours must stay disconnected
+        Arc::make_mut(&mut st.pours)[1].shapes =
+            vec![sq(12 * NM_PER_MM, 20 * NM_PER_MM, 18 * NM_PER_MM, 26 * NM_PER_MM)];
+        let (comps2, _) = crate::connectivity::net_connected_components(&st, "GND");
+        assert_eq!(comps2, 2, "disjoint pours must remain 2 components");
+    }
+
+    #[test]
+    fn test_lint_plane_split_respects_bounded_pour_bounds() {
+        let mut st = base_board(40, 40);
+        // Two disjoint bounded pours on Bottom: GND on left [2..16], VCC on right [24..38]
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: Some(RectNm::new(
+                2 * NM_PER_MM,
+                2 * NM_PER_MM,
+                16 * NM_PER_MM,
+                38 * NM_PER_MM,
+            )),
+        });
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "VCC".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: Some(RectNm::new(
+                24 * NM_PER_MM,
+                2 * NM_PER_MM,
+                38 * NM_PER_MM,
+                38 * NM_PER_MM,
+            )),
+        });
+        // 12mm SIG track in the UNPOURED gap x=20 -> must NOT trigger LintPlaneSplit
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(20 * NM_PER_MM, 22 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        // 12mm VCC track inside VCC's own bounded pour -> must NOT trigger LintPlaneSplit
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(30 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(30 * NM_PER_MM, 22 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "VCC".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        let rep = verify_board(&st);
+        assert!(
+            !rep.lint_warnings
+                .iter()
+                .any(|w| w.kind == ViolationKind::LintPlaneSplit),
+            "unexpected LintPlaneSplit: {:?}",
+            rep.lint_warnings
+        );
+
+        // Now add a 12mm VCC track cutting through GND's bounded pour at x=10 -> MUST trigger!
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(10 * NM_PER_MM, 22 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "VCC".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        let rep2 = verify_board(&st);
+        assert!(
+            rep2.lint_warnings
+                .iter()
+                .any(|w| w.kind == ViolationKind::LintPlaneSplit),
+            "expected LintPlaneSplit when VCC track crosses GND bounded pour"
+        );
+    }
+
+    #[test]
+    fn test_connectivity_skips_non_copper_npth_pads() {
+        let mut st = base_board(30, 20);
+        let mut npth = make_smd_pad("H1", Pt::new(0, 0), 2_000_000, 2_000_000);
+        npth.hole_type = HoleType::Npth;
+        npth.drill_nm = 2_000_000;
+        Arc::make_mut(&mut st.components).insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                Pt::new(5 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "R2".into(),
+            make_comp(
+                "R2",
+                Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "MH1".into(),
+            make_comp("MH1", Pt::new(25 * NM_PER_MM, 10 * NM_PER_MM), vec![npth]),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![
+                    PadRef::new("R1", "1"),
+                    PadRef::new("R2", "1"),
+                    PadRef::new("MH1", "H1"),
+                ],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(5 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+            width_nm: 250_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        let (comps, aws) = crate::connectivity::net_connected_components(&st, "GND");
+        assert_eq!(comps, 1, "NPTH non-copper pad must be ignored; aws={:?}", aws);
     }
 }

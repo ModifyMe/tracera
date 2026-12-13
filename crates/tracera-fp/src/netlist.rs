@@ -115,7 +115,14 @@ pub fn parse_kicad_netlist(src: &str) -> Result<KicadNetlist, CoreError> {
                         let pval = child_atom(sub, "value").unwrap_or("");
                         assign_comp_field(pname, pval, &mut lcsc, &mut mpn, &mut dnp);
                     }
-                    Some("dnp") => {
+                    Some("dnp")
+                        if sub
+                            .get(1)
+                            .and_then(|e| e.as_atom())
+                            .is_none_or(|a| {
+                                !matches!(a.to_ascii_lowercase().as_str(), "no" | "false" | "0")
+                            }) =>
+                    {
                         dnp = true;
                     }
                     _ => {}
@@ -208,8 +215,34 @@ fn assign_comp_field(
         }
     } else if lower == "dnp" || lower == "do not populate" {
         let v = val.trim().to_ascii_lowercase();
-        if v.is_empty() || matches!(v.as_str(), "1" | "true" | "yes" | "dnp") {
+        if matches!(v.as_str(), "1" | "true" | "yes" | "dnp") {
             *dnp = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_netlist_dnp_empty_and_explicit_no() {
+        let src = r#"(export (version "E")
+          (components
+            (comp (ref "R1") (value "10k") (fields (field (name "DNP"))))
+            (comp (ref "R2") (value "10k") (property (name "DNP") (value "")))
+            (comp (ref "R3") (value "10k") (dnp no))
+            (comp (ref "R4") (value "10k") (dnp))
+            (comp (ref "R5") (value "10k") (fields (field (name "DNP") "yes")))
+          )
+          (nets)
+        )"#;
+        let nl = parse_kicad_netlist(src).unwrap();
+        let by_ref = |r: &str| nl.components.iter().find(|c| c.refdes == r).unwrap().dnp;
+        assert!(!by_ref("R1"), "empty DNP field must not mark component DNP");
+        assert!(!by_ref("R2"), "empty DNP property must not mark component DNP");
+        assert!(!by_ref("R3"), "(dnp no) must not mark component DNP");
+        assert!(by_ref("R4"), "bare (dnp) must mark component DNP");
+        assert!(by_ref("R5"), "DNP=yes must mark component DNP");
     }
 }

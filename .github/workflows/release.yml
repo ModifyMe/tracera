@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -109,7 +109,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-v1.2.0}"
+          PKG_VER=$(bun -e 'console.log(JSON.parse(await Bun.file("packages/tracera/package.json").text()).version)')
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" != "v${PKG_VER}" ]]; then
+              echo "::error::Release tag ${TAG} does not match packages/tracera/package.json version v${PKG_VER}"
+              exit 1
+            fi
+          else
+            TAG="v${PKG_VER}"
+          fi
           mkdir -p dist
           chmod +x "target/${{ matrix.target }}/release/${{ matrix.bin }}"
           tar -czf "dist/tracera-${TAG}-${{ matrix.target }}.tar.gz" \
@@ -122,7 +131,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $Tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.2.0" }
+          $PkgVer = (Get-Content -Raw "packages/tracera/package.json" | ConvertFrom-Json).version
+          if ($env:GITHUB_REF -and $env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $Tag = $env:GITHUB_REF_NAME
+            if ($Tag -ne "v$PkgVer") {
+              throw "Release tag $Tag does not match packages/tracera/package.json version v$PkgVer"
+            }
+          } else {
+            $Tag = "v$PkgVer"
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $Dest = "dist/tracera-$Tag-${{ matrix.target }}.zip"
           Compress-Archive -Force -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath $Dest
@@ -170,7 +187,16 @@ jobs:
           WASM_BYTES=$(stat -c%s "$WASM_SRC")
           echo "Stripped tracera_wasm.wasm: ${WASM_BYTES} bytes"
           mkdir -p dist packages/tracera-wasm/dist
-          TAG="${GITHUB_REF_NAME:-v1.2.0}"
+          PKG_VER=$(bun -e 'console.log(JSON.parse(await Bun.file("packages/tracera/package.json").text()).version)')
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" != "v${PKG_VER}" ]]; then
+              echo "::error::Release tag ${TAG} does not match packages/tracera/package.json version v${PKG_VER}"
+              exit 1
+            fi
+          else
+            TAG="v${PKG_VER}"
+          fi
           cp "$WASM_SRC" "packages/tracera-wasm/dist/tracera_wasm.wasm"
           cp "$WASM_SRC" "dist/tracera-${TAG}-wasm32-unknown-unknown.wasm"
 
@@ -195,12 +221,30 @@ jobs:
     name: Stage npm Packages, Pack Tarballs & Publish GitHub Release
     needs: [build, build-wasm]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
+
+      - name: Verify Cargo, npm package, and git tag versions match
+        run: |
+          set -euo pipefail
+          CARGO_VER=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)
+          PKG_VER=$(bun -e 'console.log(JSON.parse(await Bun.file("packages/tracera/package.json").text()).version)')
+          WASM_VER=$(bun -e 'console.log(JSON.parse(await Bun.file("packages/tracera-wasm/package.json").text()).version)')
+          echo "Versions: Cargo.toml=${CARGO_VER}, tracera=${PKG_VER}, @tracera/wasm=${WASM_VER}"
+          if [[ -z "$CARGO_VER" || "$CARGO_VER" != "$PKG_VER" || "$PKG_VER" != "$WASM_VER" ]]; then
+            echo "::error::Version mismatch across Cargo.toml (${CARGO_VER}), packages/tracera (${PKG_VER}), and packages/tracera-wasm (${WASM_VER})"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* && "${GITHUB_REF_NAME}" != "v${PKG_VER}" ]]; then
+            echo "::error::Git tag ${GITHUB_REF_NAME} does not match version v${PKG_VER}"
+            exit 1
+          fi
 
       - name: Setup Node.js (for npm pack)
         uses: actions/setup-node@v4
@@ -273,7 +317,8 @@ jobs:
         run: |
           set -euo pipefail
           cd dist/release
-          LC_ALL=C sha256sum $(LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$') > SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs -r sha256sum > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 

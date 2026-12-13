@@ -173,8 +173,9 @@ fn solve_single(
             offset_nm,
         } => {
             let comp = comps.get_mut(refdes).unwrap();
-            // Auto-orient overhanging edge connectors (mouth local -Y faces the chosen edge)
-            if comp.allow_edge_overhang {
+            // Auto-orient overhanging edge connectors (mouth local -Y faces the chosen edge),
+            // without overwriting an explicit non-zero user rotation.
+            if comp.allow_edge_overhang && comp.rot_mdeg == 0 {
                 comp.rot_mdeg = match side {
                     CardinalDir::South => 0,
                     CardinalDir::East => 90_000,
@@ -360,15 +361,17 @@ fn auto_orient_passive(
     let Some(pidx) = matching_pad_idx else {
         return;
     };
-    // Default orientation points the matching pad toward t_anchor
-    let preferred_rot = match (side, pidx) {
-        (CardinalDir::West, 0) => 180_000, // pad 0 at -X -> rotate 180 so it faces +X (east toward target)
-        (CardinalDir::West, 1) => 0,       // pad 1 at +X already faces east toward target
-        (CardinalDir::East, 0) => 0,       // pad 0 at -X already faces west toward target
+    // Default orientation points the matching pad toward t_anchor.
+    // On Bottom layer, local_to_board mirrors X before rotating, swapping pads 0 (-X) and 1 (+X).
+    let eff_pidx = if comp.is_bottom() { 1 - pidx } else { pidx };
+    let preferred_rot = match (side, eff_pidx) {
+        (CardinalDir::West, 0) => 180_000, // eff pad 0 at -X -> rotate 180 so it faces +X (east toward target)
+        (CardinalDir::West, 1) => 0,       // eff pad 1 at +X already faces east toward target
+        (CardinalDir::East, 0) => 0,       // eff pad 0 at -X already faces west toward target
         (CardinalDir::East, 1) => 180_000,
-        (CardinalDir::North, 0) => 90_000, // pad 0 at -X -> rotate 90 -> -Y (south toward target)
+        (CardinalDir::North, 0) => 90_000, // eff pad 0 at -X -> rotate 90 -> -Y (south toward target)
         (CardinalDir::North, 1) => 270_000,
-        (CardinalDir::South, 0) => 270_000, // pad 0 at -X -> rotate 270 -> +Y (north toward target)
+        (CardinalDir::South, 0) => 270_000, // eff pad 0 at -X -> rotate 270 -> +Y (north toward target)
         (CardinalDir::South, 1) => 90_000,
         _ => 0,
     };

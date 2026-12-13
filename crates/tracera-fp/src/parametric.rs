@@ -486,8 +486,10 @@ pub fn qfn(
     if pitch_nm <= 200_000 || body_nm <= 1_000_000 {
         return Err(CoreError::new("invalid qfn pitch or body"));
     }
-    if epad_nm < 0 || epad_nm >= body_nm - 600_000 {
-        return Err(CoreError::new("invalid qfn epad size (must be < body - 0.6 mm)"));
+    if epad_nm < 0 || (epad_nm > 0 && epad_nm > body_nm - 700_000 - 2 * rules.min_clearance_nm) {
+        return Err(CoreError::new(
+            "invalid qfn epad size (must leave >= min_clearance to inner pads)",
+        ));
     }
     let per_side = pins / 4;
     let fine = pitch_nm < 800_000;
@@ -496,6 +498,12 @@ pub fn qfn(
     let pad_len = 720_000;
     let pad_center_r = body_nm / 2 + 10_000; // inner edge at body/2 - 0.35 mm, outer at body/2 + 0.37 mm
     let span_half = ((per_side as i64 - 1) * pitch_nm) / 2;
+    if span_half + pad_w / 2 >= pad_center_r - pad_len / 2 - rules.min_clearance_nm {
+        return Err(CoreError::new(format!(
+            "qfn {} pins at {} nm pitch cannot fit inside {} nm body without corner pad clearance violation",
+            pins, pitch_nm, body_nm
+        )));
+    }
 
     let mut pads = Vec::with_capacity(pins + usize::from(epad_nm > 0));
     let mut num = 1usize;
@@ -962,7 +970,7 @@ pub fn configure_thermal_vias(
     net: &str,
     rules: &DesignRules,
 ) -> Result<(), CoreError> {
-    if rows == 0 || cols == 0 || rows * cols > MAX_THERMAL_VIAS_PER_PART {
+    if rows == 0 || cols == 0 || rows.saturating_mul(cols) > MAX_THERMAL_VIAS_PER_PART {
         return Err(CoreError::new(format!(
             "thermal_vias grid ({}x{}) must be 1..={} total vias",
             rows, cols, MAX_THERMAL_VIAS_PER_PART
@@ -993,7 +1001,7 @@ pub fn configure_thermal_vias(
                 rows, cols, ep_w, min_pitch
             )));
         }
-        max_p.min(1_350_000)
+        max_p.min(1_350_000_i64.max(min_pitch))
     } else {
         0
     };
@@ -1006,7 +1014,7 @@ pub fn configure_thermal_vias(
                 rows, cols, ep_h, min_pitch
             )));
         }
-        max_p.min(1_350_000)
+        max_p.min(1_350_000_i64.max(min_pitch))
     } else {
         0
     };
@@ -1040,14 +1048,34 @@ pub fn configure_thermal_vias(
 
 /// Pin header (rows x cols, default pitch=2.54 mm).
 pub fn header(rows: usize, cols: usize, pitch_nm: i64, rules: &DesignRules) -> Result<Component, CoreError> {
-    if rows == 0 || cols == 0 || rows * cols > 128 {
+    if rows == 0 || cols == 0 || rows.saturating_mul(cols) > 128 {
         return Err(CoreError::new("header rows/cols must be >= 1 and total <= 128"));
     }
     if pitch_nm < 1_000_000 {
         return Err(CoreError::new("header pitch must be >= 1.0 mm"));
     }
-    let drill = if pitch_nm >= 2_000_000 { 1_000_000 } else { 700_000 };
-    let od = (drill + 700_000).min(pitch_nm - 300_000);
+    let min_gap = rules.min_clearance_nm.max(300_000);
+    let max_od = pitch_nm - min_gap;
+    let min_annular = rules.min_tht_annular_nm;
+    let nominal_drill = if pitch_nm >= 2_000_000 { 1_000_000 } else { 700_000 };
+    let drill = if pitch_nm < 2_000_000 {
+        nominal_drill.min(max_od - 2 * min_annular)
+    } else {
+        nominal_drill
+    };
+    if drill < rules.min_via_drill_nm {
+        return Err(CoreError::new(format!(
+            "header pitch {} nm cannot fit manufacturable drill >= {} nm with {} nm annular ring",
+            pitch_nm, rules.min_via_drill_nm, min_annular
+        )));
+    }
+    let od = (drill + 700_000).min(max_od);
+    if od < drill + 2 * min_annular {
+        return Err(CoreError::new(format!(
+            "header pitch {} nm leaves insufficient annular ring (od={} nm, drill={} nm)",
+            pitch_nm, od, drill
+        )));
+    }
     let x0 = -((cols as i64 - 1) * pitch_nm) / 2;
     let y0 = ((rows as i64 - 1) * pitch_nm) / 2;
     let mut pads = Vec::with_capacity(rows * cols);
@@ -2108,5 +2136,54 @@ pub(crate) mod tests {
             assert!(c.courtyard.min_x <= sbb.min_x && c.courtyard.max_x >= sbb.max_x);
             assert!(c.courtyard.min_y <= sbb.min_y && c.courtyard.max_y >= sbb.max_y);
         }
+    }
+
+    #[test]
+    fn test_qfn_and_header_dfm_and_overflow_guards() {
+        let rules = DesignRules::jlcpcb_2l();
+        // QFN epad too large -> copper clearance violation rejected
+        assert!(qfn(16, 500_000, 3_000_000, 2_200_000, &rules).is_err());
+        // QFN corner pads colliding (too many pins for small body) rejected
+        assert!(qfn(32, 500_000, 3_000_000, 0, &rules).is_err());
+        // Standard QFN-16 and QFN-24 still succeed
+        assert!(qfn(16, 500_000, 3_000_000, 1_600_000, &rules).is_ok());
+        assert!(qfn(24, 500_000, 4_000_000, 2_400_000, &rules).is_ok());
+
+        // Header rows * cols overflow guard
+        assert!(header(usize::MAX, 2, 2_540_000, &rules).is_err());
+        assert!(header(0, 2, 2_540_000, &rules).is_err());
+
+        // Fine-pitch 1.0 mm and 1.27 mm headers scale drill down to keep annular ring >= min_tht_annular
+        for pitch in [1_000_000, 1_270_000, 2_000_000, 2_540_000] {
+            let h = header(1, 4, pitch, &rules).unwrap();
+            let p = &h.pads[0];
+            assert!(
+                p.size.0 >= p.drill_nm + 2 * rules.min_tht_annular_nm,
+                "pitch={} od={} drill={}",
+                pitch,
+                p.size.0,
+                p.drill_nm
+            );
+            assert!(p.drill_nm >= rules.min_via_drill_nm);
+        }
+
+        // Unmanufacturable header rules (huge annular ring at 1.0 mm pitch) rejected
+        let mut strict_rules = rules.clone();
+        strict_rules.min_tht_annular_nm = 300_000;
+        assert!(header(1, 2, 1_000_000, &strict_rules).is_err());
+
+        // Thermal via rows * cols overflow guard + pitch clamp respecting min_pitch > 1.35 mm
+        let mut big_qfn = qfn(48, 500_000, 7_000_000, 5_200_000, &rules).unwrap();
+        assert!(configure_thermal_vias(&mut big_qfn, usize::MAX, 2, 300_000, "GND", &rules).is_err());
+        // With large drill = 1.0 mm and min_drill_to_drill_same = 0.5 mm -> min_pitch = 1.5 mm > 1.35 mm
+        let mut large_drill_rules = rules.clone();
+        large_drill_rules.min_drill_to_drill_same_nm = 500_000;
+        configure_thermal_vias(&mut big_qfn, 2, 2, 1_000_000, "GND", &large_drill_rules).unwrap();
+        let dx = (big_qfn.thermal_vias[1].local_pos.x - big_qfn.thermal_vias[0].local_pos.x).abs();
+        assert!(
+            dx >= 1_500_000,
+            "thermal via pitch {} nm must not be clamped below min_pitch 1.5 mm",
+            dx
+        );
     }
 }

@@ -170,6 +170,44 @@ fn via_touches_pour(pos: Pt, r: i64, shape: &PourShape) -> bool {
 /// Touch tolerance (5 um) to handle integer grid rounding at pad centers / junctions.
 const TOUCH_TOL_NM: i64 = 5_000;
 
+fn pour_edges(shape: &PourShape) -> impl Iterator<Item = (Pt, Pt)> + '_ {
+    std::iter::once(&shape.outer)
+        .chain(shape.holes.iter())
+        .flat_map(|ring| {
+            let n = ring.len();
+            (0..n)
+                .filter(move |_| n >= 3)
+                .map(move |i| (ring[i], ring[(i + 1) % n]))
+        })
+}
+
+fn pours_touch(s1: &PourShape, s2: &PourShape) -> bool {
+    if s1.outer.iter().any(|&p| point_in_pour(p, s2))
+        || s1
+            .holes
+            .iter()
+            .flat_map(|h| h.iter())
+            .any(|&p| point_in_pour(p, s2))
+        || s2.outer.iter().any(|&p| point_in_pour(p, s1))
+        || s2
+            .holes
+            .iter()
+            .flat_map(|h| h.iter())
+            .any(|&p| point_in_pour(p, s1))
+    {
+        return true;
+    }
+    let tol2 = (TOUCH_TOL_NM as i128) * (TOUCH_TOL_NM as i128);
+    for (a1, b1) in pour_edges(s1) {
+        for (a2, b2) in pour_edges(s2) {
+            if segment_to_segment_dist_sq(a1, b1, a2, b2) <= tol2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
     match (a, b) {
         (
@@ -212,8 +250,11 @@ fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
             }
             segment_to_oriented_roundrect_dist(*sa, *sb, rect) <= *half_w + TOUCH_TOL_NM
         }
-        (CopperNode::Pad { rect, .. }, CopperNode::Via { pos, r })
-        | (CopperNode::Via { pos, r }, CopperNode::Pad { rect, .. }) => {
+        (CopperNode::Pad { layers, rect, .. }, CopperNode::Via { pos, r })
+        | (CopperNode::Via { pos, r }, CopperNode::Pad { layers, rect, .. }) => {
+            if !layers.iter().any(|&b| b) {
+                return false;
+            }
             point_to_oriented_roundrect_dist(*pos, rect) <= *r + TOUCH_TOL_NM
         }
         (
@@ -329,7 +370,18 @@ fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
         | (CopperNode::Pour { shape, bbox, .. }, CopperNode::Via { pos, r }) => {
             bbox.expand(*r).contains_pt(*pos) && via_touches_pour(*pos, *r, shape)
         }
-        (CopperNode::Pour { .. }, CopperNode::Pour { .. }) => false,
+        (
+            CopperNode::Pour {
+                layer: l1,
+                shape: s1,
+                bbox: b1,
+            },
+            CopperNode::Pour {
+                layer: l2,
+                shape: s2,
+                bbox: b2,
+            },
+        ) => l1 == l2 && b1.expand(TOUCH_TOL_NM).intersects(b2) && pours_touch(s1, s2),
     }
 }
 
@@ -343,6 +395,9 @@ pub fn net_connected_components(state: &BoardState, net_name: &str) -> (usize, V
 
     for pr in &net.pads {
         if let Some((comp, pad, pos)) = state.resolve_pad(pr) {
+            if !pad.has_copper() {
+                continue;
+            }
             let rect = comp.pad_world_oriented(pad);
             let layers = [
                 pad.occupies_layer(Layer::Top, comp.side),

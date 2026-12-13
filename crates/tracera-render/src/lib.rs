@@ -358,4 +358,84 @@ mod tests {
         assert!(svg.contains("3.20mm NPTH"), "drill table must include NPTH hole");
         assert!(svg.contains("R24"), "SVG must lift old 20-part truncation (25 parts should all show)");
     }
+
+    #[test]
+    fn test_png_negative_mask_expansion_4l_vscore_and_legend_and_svg_4l() {
+        let mut outline = BoardOutline::rect(40 * NM_PER_MM, 30 * NM_PER_MM, 1_600_000, 1);
+        outline.layer_count = 4;
+        outline.stackup = tracera_core::StackupKind::Jlc04161h7628;
+        let mut st_no_vs = BoardState::new();
+        st_no_vs.outline = Some(Arc::new(outline.clone()));
+        Arc::make_mut(&mut st_no_vs.rules).mask_expansion_nm = -350_000;
+
+        let mut p_neg = make_pad(
+            "1",
+            Pt::new(0, 0),
+            400_000,
+            400_000,
+            PadShape::RoundedRect { radius_nm: 100_000 },
+        );
+        p_neg.mask_expansion_nm = Some(-250_000);
+        let mut comps = BTreeMap::new();
+        comps.insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                MountType::Smd,
+                Layer::Top,
+                Pt::new(10 * NM_PER_MM, 15 * NM_PER_MM),
+                vec![p_neg],
+            ),
+        );
+        st_no_vs.components = Arc::new(comps);
+        st_no_vs.vias = Arc::new(vec![Via {
+            pos: Pt::new(20 * NM_PER_MM, 15 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Auto,
+            tented_top: false,
+            tented_bottom: false,
+            locked: false,
+        }]);
+
+        // Negative mask expansion must NOT panic on Top/Bottom/Both
+        for view in [RenderView::Top, RenderView::Bottom, RenderView::Both] {
+            let png = render_png(&st_no_vs, None, view).unwrap();
+            let (w, h) = png_dims(&png);
+            assert!(w >= 64 && h >= 64);
+        }
+
+        // V-score lines must render on In1 and In2 inner layers
+        let in1_plain = render_png(&st_no_vs, None, RenderView::In1).unwrap();
+        let in2_plain = render_png(&st_no_vs, None, RenderView::In2).unwrap();
+
+        outline
+            .vscore_lines
+            .push((Pt::new(20 * NM_PER_MM, 0), Pt::new(20 * NM_PER_MM, 30 * NM_PER_MM)));
+        let mut st_vs = st_no_vs.clone();
+        st_vs.outline = Some(Arc::new(outline));
+        let in1_vs = render_png(&st_vs, None, RenderView::In1).unwrap();
+        let in2_vs = render_png(&st_vs, None, RenderView::In2).unwrap();
+        assert_ne!(in1_plain, in1_vs, "V-score line must be rendered on In1");
+        assert_ne!(in2_plain, in2_vs, "V-score line must be rendered on In2");
+
+        // 4L Layers view must render IN1/IN2 swatches in legend (distinct from 2L legend)
+        let layers_4l = render_png(&st_no_vs, None, RenderView::Layers).unwrap();
+        let mut st_2l = st_no_vs.clone();
+        st_2l.outline = Some(Arc::new(BoardOutline::rect(
+            40 * NM_PER_MM,
+            30 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let layers_2l = render_png(&st_2l, None, RenderView::Layers).unwrap();
+        assert_ne!(layers_4l, layers_2l, "4L Layers legend must include IN1 & IN2 entries");
+
+        // SVG on 4L board must label 4L in title and stack summary (never hardcoded 2L)
+        let svg_4l = render_svg(&st_vs, None).unwrap();
+        assert!(svg_4l.contains("(4L "), "SVG title must show 4L:\n{}", &svg_4l[..400]);
+        assert!(svg_4l.contains("Stack: 4L "), "SVG summary must show Stack: 4L");
+        assert!(!svg_4l.contains("(2L ") && !svg_4l.contains("Stack: 2L "));
+    }
 }

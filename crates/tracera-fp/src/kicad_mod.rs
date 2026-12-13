@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tracera_core::{
-    mm_to_nm, norm_mdeg, Component, CoreError, DesignRules, HoleType, Layer, MountType, Pad,
+    deg_to_mdeg, mm_to_nm, Component, CoreError, DesignRules, HoleType, Layer, MountType, Pad,
     PadShape, PinType, Pt, RectNm, SilkPrimitive,
 };
 
@@ -328,7 +328,7 @@ fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
     let rot_mdeg = if let Some(rot_expr) = at_node.get(3) {
         let deg = parse_f64(rot_expr, "pad.at.rot")?;
         // Both KiCad and Tracera define positive angles as visual CCW on top view.
-        norm_mdeg((deg * 1000.0).round() as i32)
+        deg_to_mdeg(deg)?
     } else {
         0
     };

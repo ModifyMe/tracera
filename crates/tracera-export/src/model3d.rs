@@ -5,8 +5,8 @@
 use std::fmt::Write;
 
 use tracera_core::{
-    expand_panel, point_in_polygon, polygon_area_2x, BoardState, Component, CoreError, Layer,
-    MountType, PadShape, Pt, NM_PER_MM,
+    expand_panel, polygon_area_2x, BoardState, Component, CoreError, Layer, MountType, PadShape,
+    Pt, NM_PER_MM,
 };
 
 const COPPER_Z_OFFSET_NM: i64 = 35_000; // 0.035 mm (1 oz copper height above substrate)
@@ -42,14 +42,15 @@ fn nm_to_mm_f64(nm: i64) -> f64 {
 
 fn fmt_f32_json(v: f32) -> String {
     let c = clean_f32(v);
-    format!("{:.7}", c)
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
+    format!("{}", c)
 }
 
 fn fmt_step_num(v: f64) -> String {
-    let c = if v.abs() < 1e-9 { 0.0 } else { v };
+    let c = if !v.is_finite() || v.abs() < 1e-9 {
+        0.0
+    } else {
+        v
+    };
     let s = format!("{:.6}", c);
     let trimmed = s.trim_end_matches('0');
     if trimmed.ends_with('.') {
@@ -59,9 +60,9 @@ fn fmt_step_num(v: f64) -> String {
     }
 }
 
-/// Skip non-physical / zero-height mechanical features (holes, fiducials, testpoints, mouse-bites).
+/// Skip non-physical / zero-height mechanical features (holes, fiducials, testpoints, mouse-bites) and DNP parts.
 fn is_physical_component(comp: &Component) -> bool {
-    if comp.mount_type == MountType::Mech {
+    if comp.dnp || comp.mount_type == MountType::Mech {
         return false;
     }
     let fp = comp.footprint_name.to_ascii_lowercase();
@@ -163,33 +164,276 @@ fn normalize_ccw(poly: &[Pt]) -> Vec<Pt> {
     pts
 }
 
-/// Deterministic ear-clipping triangulator for arbitrary simple CCW 2D polygons (i128 exact predicates).
+#[inline]
+fn cross2_i128(a: Pt, b: Pt, c: Pt) -> i128 {
+    (b.x as i128 - a.x as i128) * (c.y as i128 - a.y as i128)
+        - (b.y as i128 - a.y as i128) * (c.x as i128 - a.x as i128)
+}
+
+#[inline]
+fn segs_properly_intersect(a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
+    let d1 = cross2_i128(a, b, c);
+    let d2 = cross2_i128(a, b, d);
+    if (d1 >= 0 && d2 >= 0) || (d1 <= 0 && d2 <= 0) {
+        return false;
+    }
+    let d3 = cross2_i128(c, d, a);
+    let d4 = cross2_i128(c, d, b);
+    (d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)
+}
+
+fn in_interior_cone(poly: &[Pt], idx: usize, q: Pt) -> bool {
+    let n = poly.len();
+    let prev = poly[(idx + n - 1) % n];
+    let curr = poly[idx];
+    let next = poly[(idx + 1) % n];
+    if cross2_i128(prev, curr, next) >= 0 {
+        cross2_i128(prev, curr, q) > 0 && cross2_i128(curr, next, q) > 0
+    } else {
+        cross2_i128(prev, curr, q) > 0 || cross2_i128(curr, next, q) > 0
+    }
+}
+
+fn in_interior_cone_inclusive(poly: &[Pt], idx: usize, q: Pt) -> bool {
+    let n = poly.len();
+    let prev = poly[(idx + n - 1) % n];
+    let curr = poly[idx];
+    let next = poly[(idx + 1) % n];
+    if cross2_i128(prev, curr, next) >= 0 {
+        cross2_i128(prev, curr, q) >= 0 && cross2_i128(curr, next, q) >= 0
+    } else {
+        cross2_i128(prev, curr, q) >= 0 || cross2_i128(curr, next, q) >= 0
+    }
+}
+
+/// Find a vertex on `outer` (CCW) mutually visible from rightmost hole vertex `m` via exact `+X` ray cast.
+fn find_visible_bridge_vertex(outer: &[Pt], m: Pt) -> Option<usize> {
+    let n = outer.len();
+    if n < 3 {
+        return None;
+    }
+    let mx = m.x as i128;
+    let my = m.y as i128;
+
+    let mut best: Option<(i128, i128, usize, bool)> = None;
+    for i in 0..n {
+        let a = outer[i];
+        let b = outer[(i + 1) % n];
+        if a.y == m.y && b.y == m.y {
+            if a.x.max(b.x) < m.x {
+                continue;
+            }
+            let hx = a.x.min(b.x).max(m.x) as i128;
+            let hit_vertex = hx == a.x as i128 || hx == b.x as i128;
+            let replace = match best {
+                None => true,
+                Some((bn, bd, _, bv)) => {
+                    let cmp = (hx * bd).cmp(&bn);
+                    cmp.is_lt() || (cmp.is_eq() && hit_vertex && !bv)
+                }
+            };
+            if replace {
+                best = Some((hx, 1, i, hit_vertex));
+            }
+            continue;
+        }
+        let ay = a.y as i128;
+        let by = b.y as i128;
+        if (ay <= my && by >= my) || (by <= my && ay >= my) {
+            let dy = by - ay;
+            let (num, den) = if dy > 0 {
+                (a.x as i128 * dy + (my - ay) * (b.x as i128 - a.x as i128), dy)
+            } else {
+                let ady = -dy;
+                (a.x as i128 * ady - (my - ay) * (b.x as i128 - a.x as i128), ady)
+            };
+            if num < mx * den {
+                continue;
+            }
+            let hit_vertex = a.y == m.y || b.y == m.y;
+            let replace = match best {
+                None => true,
+                Some((bn, bd, _, bv)) => {
+                    let cmp = (num * bd).cmp(&(bn * den));
+                    cmp.is_lt() || (cmp.is_eq() && hit_vertex && !bv)
+                }
+            };
+            if replace {
+                best = Some((num, den, i, hit_vertex));
+            }
+        }
+    }
+
+    let (best_num, best_den, edge_idx, hit_vertex) = best?;
+
+    let pick_occurrence = |target: Pt| -> Option<usize> {
+        let mut inclusive = None;
+        let mut fallback = None;
+        for (idx, &pt) in outer.iter().enumerate() {
+            if pt != target {
+                continue;
+            }
+            if in_interior_cone(outer, idx, m) {
+                return Some(idx);
+            }
+            if inclusive.is_none() && in_interior_cone_inclusive(outer, idx, m) {
+                inclusive = Some(idx);
+            }
+            if fallback.is_none() {
+                fallback = Some(idx);
+            }
+        }
+        inclusive.or(fallback)
+    };
+
+    if hit_vertex && best_num % best_den == 0 {
+        let target = Pt::new((best_num / best_den) as i64, m.y);
+        if let Some(v_idx) = pick_occurrence(target) {
+            return Some(v_idx);
+        }
+    }
+
+    let a = outer[edge_idx];
+    let b = outer[(edge_idx + 1) % n];
+    let p_idx = if a.x >= b.x { edge_idx } else { (edge_idx + 1) % n };
+    let p = outer[p_idx];
+
+    let ix_num = best_num - mx * best_den;
+    let px = (p.x - m.x) as i128;
+    let py = (p.y - m.y) as i128;
+
+    let mut best_cand: Option<(Pt, i128, i128, i128)> = None;
+    for &r in outer {
+        if r == p || r == m {
+            continue;
+        }
+        let rx = (r.x - m.x) as i128;
+        let ry = (r.y - m.y) as i128;
+        if rx < 0 {
+            continue;
+        }
+        let in_tri = if py > 0 {
+            if ry < 0 || ry > py {
+                false
+            } else {
+                let c_op = px * ry - py * rx;
+                let c_ip = (px * best_den - ix_num) * ry - py * (rx * best_den - ix_num);
+                c_op <= 0 && c_ip >= 0
+            }
+        } else if py < 0 {
+            if ry > 0 || ry < py {
+                false
+            } else {
+                let c_op = px * ry - py * rx;
+                let c_ip = (px * best_den - ix_num) * ry - py * (rx * best_den - ix_num);
+                c_op >= 0 && c_ip <= 0
+            }
+        } else {
+            false
+        };
+        if !in_tri {
+            continue;
+        }
+        let abs_ry = ry.abs();
+        let dist2 = rx * rx + ry * ry;
+        let better = match best_cand {
+            None => true,
+            Some((_, bdx, bdy, bd2)) => {
+                let lhs = abs_ry * bdx;
+                let rhs = bdy * rx;
+                lhs < rhs || (lhs == rhs && dist2 < bd2)
+            }
+        };
+        if better {
+            best_cand = Some((r, rx, abs_ry, dist2));
+        }
+    }
+
+    let target = best_cand.map(|(pt, _, _, _)| pt).unwrap_or(p);
+    pick_occurrence(target)
+}
+
+/// Merge all non-degenerate cutouts into `outer_ccw` via keyhole bridge edges
+/// (descending max-X order) before ear-clipping triangulation.
+fn join_holes_into_outer(outer_ccw: &[Pt], cutouts: &[Vec<Pt>]) -> Vec<Pt> {
+    let mut holes: Vec<(i64, i64, usize, Vec<Pt>)> = Vec::new();
+    for cut in cutouts {
+        let mut h = normalize_ccw(cut);
+        if h.len() < 3 || polygon_area_2x(&h) == 0 {
+            continue;
+        }
+        h.reverse();
+        let (m_idx, m_pt) = h
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.x.cmp(&b.x).then(a.y.cmp(&b.y)))
+            .map(|(i, &p)| (i, p))
+            .unwrap();
+        holes.push((m_pt.x, m_pt.y, m_idx, h));
+    }
+    holes.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+
+    let mut poly = outer_ccw.to_vec();
+    for (_, _, m_idx, h) in holes {
+        let m = h[m_idx];
+        let Some(v_idx) = find_visible_bridge_vertex(&poly, m) else {
+            continue;
+        };
+        let mut merged = Vec::with_capacity(poly.len() + h.len() + 2);
+        merged.extend_from_slice(&poly[..=v_idx]);
+        for step in 0..=h.len() {
+            merged.push(h[(m_idx + step) % h.len()]);
+        }
+        merged.push(poly[v_idx]);
+        merged.extend_from_slice(&poly[v_idx + 1..]);
+        poly = merged;
+    }
+    poly
+}
+
+/// Deterministic ear-clipping triangulator for arbitrary simple or bridge-joined CCW 2D polygons (i128 exact predicates).
 fn triangulate_ccw(poly: &[Pt]) -> Vec<[usize; 3]> {
     let n = poly.len();
     if n < 3 {
         return Vec::new();
     }
     if n == 3 {
-        return vec![[0, 1, 2]];
+        return if cross2_i128(poly[0], poly[1], poly[2]) > 0 {
+            vec![[0, 1, 2]]
+        } else {
+            Vec::new()
+        };
     }
     let mut idx: Vec<usize> = (0..n).collect();
     let mut tris: Vec<[usize; 3]> = Vec::with_capacity(n - 2);
 
-    let cross2 = |a: Pt, b: Pt, c: Pt| -> i128 {
-        (b.x as i128 - a.x as i128) * (c.y as i128 - a.y as i128)
-            - (b.y as i128 - a.y as i128) * (c.x as i128 - a.x as i128)
-    };
     let pt_in_tri = |p: Pt, a: Pt, b: Pt, c: Pt| -> bool {
-        let c1 = cross2(a, b, p);
-        let c2 = cross2(b, c, p);
-        let c3 = cross2(c, a, p);
+        let c1 = cross2_i128(a, b, p);
+        let c2 = cross2_i128(b, c, p);
+        let c3 = cross2_i128(c, a, p);
         c1 >= 0 && c2 >= 0 && c3 >= 0
     };
 
-    let mut guard = n * n + 4;
+    let mut guard = n * n + 8;
     while idx.len() > 3 && guard > 0 {
         guard -= 1;
         let m = idx.len();
+
+        let mut pruned = false;
+        for i in 0..m {
+            let a = poly[idx[(i + m - 1) % m]];
+            let b = poly[idx[i]];
+            let c = poly[idx[(i + 1) % m]];
+            if b == c || a == c {
+                idx.remove(i);
+                pruned = true;
+                break;
+            }
+        }
+        if pruned {
+            continue;
+        }
+
         let mut clipped = false;
         for i in 0..m {
             let i_prev = idx[(i + m - 1) % m];
@@ -198,10 +442,10 @@ fn triangulate_ccw(poly: &[Pt]) -> Vec<[usize; 3]> {
             let a = poly[i_prev];
             let b = poly[i_curr];
             let c = poly[i_next];
-            if cross2(a, b, c) <= 0 {
+            if cross2_i128(a, b, c) <= 0 {
                 continue;
             }
-            let mut has_inside = false;
+            let mut blocked = false;
             for &k in &idx {
                 if k == i_prev || k == i_curr || k == i_next {
                     continue;
@@ -211,11 +455,21 @@ fn triangulate_ccw(poly: &[Pt]) -> Vec<[usize; 3]> {
                     continue;
                 }
                 if pt_in_tri(p, a, b, c) {
-                    has_inside = true;
+                    blocked = true;
                     break;
                 }
             }
-            if !has_inside {
+            if !blocked {
+                for j in 0..m {
+                    let u = poly[idx[j]];
+                    let v = poly[idx[(j + 1) % m]];
+                    if segs_properly_intersect(a, c, u, v) {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if !blocked {
                 tris.push([i_prev, i_curr, i_next]);
                 idx.remove(i);
                 clipped = true;
@@ -229,8 +483,9 @@ fn triangulate_ccw(poly: &[Pt]) -> Vec<[usize; 3]> {
                 let i_prev = idx[(i + m - 1) % m];
                 let i_curr = idx[i];
                 let i_next = idx[(i + 1) % m];
-                if cross2(poly[i_prev], poly[i_curr], poly[i_next]) >= 0 {
-                    if cross2(poly[i_prev], poly[i_curr], poly[i_next]) > 0 {
+                let cr = cross2_i128(poly[i_prev], poly[i_curr], poly[i_next]);
+                if cr >= 0 {
+                    if cr > 0 {
                         tris.push([i_prev, i_curr, i_next]);
                     }
                     idx.remove(i);
@@ -243,7 +498,7 @@ fn triangulate_ccw(poly: &[Pt]) -> Vec<[usize; 3]> {
             }
         }
     }
-    if idx.len() == 3 && cross2(poly[idx[0]], poly[idx[1]], poly[idx[2]]) > 0 {
+    if idx.len() == 3 && cross2_i128(poly[idx[0]], poly[idx[1]], poly[idx[2]]) > 0 {
         tris.push([idx[0], idx[1], idx[2]]);
     }
     tris
@@ -423,21 +678,17 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
     let z_top_cu = half_t + COPPER_Z_OFFSET_NM;
     let z_bot_cu = -half_t - COPPER_Z_OFFSET_NM;
 
-    // 1. FR-4 PCB Substrate prism (triangulated board outline of thickness_nm)
+    // 1. FR-4 PCB Substrate prism (triangulated board outline with hole-joined cutouts of thickness_nm)
     let outer = normalize_ccw(&outline.outer);
-    if outer.len() >= 3 {
-        let tris = triangulate_ccw(&outer);
+    if outer.len() >= 3 && polygon_area_2x(&outer) != 0 {
+        let merged = join_holes_into_outer(&outer, &outline.cutouts);
+        let tris = triangulate_ccw(&merged);
         let z_top = nm_to_m(half_t);
         let z_bot = nm_to_m(-half_t);
         for [i0, i1, i2] in tris {
-            let p0 = outer[i0];
-            let p1 = outer[i1];
-            let p2 = outer[i2];
-            // Skip triangles whose centroid lies strictly inside a board cutout
-            let centroid = Pt::new((p0.x + p1.x + p2.x) / 3, (p0.y + p1.y + p2.y) / 3);
-            if outline.cutouts.iter().any(|c| point_in_polygon(centroid, c)) {
-                continue;
-            }
+            let p0 = merged[i0];
+            let p1 = merged[i1];
+            let p2 = merged[i2];
             let a_t = [nm_to_m(p0.x), nm_to_m(p0.y), z_top];
             let b_t = [nm_to_m(p1.x), nm_to_m(p1.y), z_top];
             let c_t = [nm_to_m(p2.x), nm_to_m(p2.y), z_top];
@@ -473,7 +724,7 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
         for cut in &outline.cutouts {
             let cpts = normalize_ccw(cut);
             let cn = cpts.len();
-            if cn < 3 {
+            if cn < 3 || polygon_area_2x(&cpts) == 0 {
                 continue;
             }
             for i in 0..cn {
@@ -678,6 +929,10 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
         });
     }
 
+    if prims.is_empty() || bin.is_empty() {
+        return Err(CoreError::new("cannot export empty 3D mesh to glTF"));
+    }
+
     let b64 = base64_encode(&bin);
 
     // 5. Emit deterministic glTF 2.0 JSON
@@ -843,7 +1098,7 @@ impl StepWriter {
     ) -> Option<usize> {
         let poly = normalize_ccw(outer);
         let n = poly.len();
-        if n < 3 || z1_mm <= z0_mm {
+        if n < 3 || z1_mm <= z0_mm || polygon_area_2x(&poly) == 0 {
             return None;
         }
 
@@ -918,7 +1173,7 @@ impl StepWriter {
         for hole in holes {
             let hpoly = normalize_ccw(hole);
             let hn = hpoly.len();
-            if hn < 3 {
+            if hn < 3 || polygon_area_2x(&hpoly) == 0 {
                 continue;
             }
             let mut hpb: Vec<[f64; 3]> = Vec::with_capacity(hn);
@@ -1103,6 +1358,10 @@ pub fn export_step(state: &BoardState) -> Result<String, CoreError> {
         }
     }
 
+    if items.len() <= 1 {
+        return Err(CoreError::new("cannot export empty 3D B-Rep to STEP"));
+    }
+
     let item_refs: Vec<String> = items.iter().map(|id| format!("#{}", id)).collect();
     let rep = w.emit(&format!(
         "ADVANCED_BREP_SHAPE_REPRESENTATION('PCB',({}),#{})",
@@ -1132,4 +1391,137 @@ pub fn export_step(state: &BoardState) -> Result<String, CoreError> {
     let _ = writeln!(out, "ENDSEC;");
     let _ = writeln!(out, "END-ISO-10303-21;");
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracera_core::point_in_polygon;
+
+    fn assert_triangulation_matches_area(outer: &[Pt], cutouts: &[Vec<Pt>]) {
+        let outer_ccw = normalize_ccw(outer);
+        let merged = join_holes_into_outer(&outer_ccw, cutouts);
+        let tris = triangulate_ccw(&merged);
+        assert!(!tris.is_empty(), "expected non-empty triangulation");
+
+        let mut total_area_2x: i128 = 0;
+        for &[i0, i1, i2] in &tris {
+            let p0 = merged[i0];
+            let p1 = merged[i1];
+            let p2 = merged[i2];
+            let area = cross2_i128(p0, p1, p2);
+            assert!(area > 0, "triangle must be strictly CCW: {:?} {:?} {:?}", p0, p1, p2);
+            total_area_2x += area;
+
+            let centroid = Pt::new((p0.x + p1.x + p2.x) / 3, (p0.y + p1.y + p2.y) / 3);
+            for cut in cutouts {
+                let c_norm = normalize_ccw(cut);
+                if c_norm.len() >= 3 && polygon_area_2x(&c_norm) != 0 {
+                    assert!(
+                        !point_in_polygon(centroid, &c_norm),
+                        "triangle centroid {:?} fell inside cutout!",
+                        centroid
+                    );
+                }
+            }
+        }
+
+        let expected_area_2x: i128 = polygon_area_2x(&outer_ccw)
+            - cutouts
+                .iter()
+                .map(|c| {
+                    let cn = normalize_ccw(c);
+                    if cn.len() >= 3 {
+                        polygon_area_2x(&cn).abs()
+                    } else {
+                        0
+                    }
+                })
+                .sum::<i128>();
+        assert_eq!(
+            total_area_2x, expected_area_2x,
+            "triangulated area must exactly equal outer - cutouts"
+        );
+    }
+
+    #[test]
+    fn test_hole_joining_single_and_multiple_cutouts() {
+        let outer = vec![
+            Pt::new(0, 0),
+            Pt::new(40 * NM_PER_MM, 0),
+            Pt::new(40 * NM_PER_MM, 30 * NM_PER_MM),
+            Pt::new(0, 30 * NM_PER_MM),
+        ];
+        // Single central rectangular cutout (classic failure case for old centroid filter)
+        let cut1 = vec![
+            Pt::new(10 * NM_PER_MM, 8 * NM_PER_MM),
+            Pt::new(30 * NM_PER_MM, 8 * NM_PER_MM),
+            Pt::new(30 * NM_PER_MM, 22 * NM_PER_MM),
+            Pt::new(10 * NM_PER_MM, 22 * NM_PER_MM),
+        ];
+        assert_triangulation_matches_area(&outer, &[cut1]);
+
+        // Multiple cutouts including collinear Y and concave L-shape
+        let c_left = vec![
+            Pt::new(4 * NM_PER_MM, 5 * NM_PER_MM),
+            Pt::new(12 * NM_PER_MM, 5 * NM_PER_MM),
+            Pt::new(12 * NM_PER_MM, 15 * NM_PER_MM),
+            Pt::new(4 * NM_PER_MM, 15 * NM_PER_MM),
+        ];
+        let c_mid_l = vec![
+            Pt::new(16 * NM_PER_MM, 5 * NM_PER_MM),
+            Pt::new(26 * NM_PER_MM, 5 * NM_PER_MM),
+            Pt::new(26 * NM_PER_MM, 10 * NM_PER_MM),
+            Pt::new(21 * NM_PER_MM, 10 * NM_PER_MM),
+            Pt::new(21 * NM_PER_MM, 22 * NM_PER_MM),
+            Pt::new(16 * NM_PER_MM, 22 * NM_PER_MM),
+        ];
+        let c_right = vec![
+            Pt::new(30 * NM_PER_MM, 5 * NM_PER_MM),
+            Pt::new(36 * NM_PER_MM, 5 * NM_PER_MM),
+            Pt::new(36 * NM_PER_MM, 15 * NM_PER_MM),
+            Pt::new(30 * NM_PER_MM, 15 * NM_PER_MM),
+        ];
+        assert_triangulation_matches_area(&outer, &[c_left, c_mid_l, c_right]);
+    }
+
+    #[test]
+    fn test_hole_joining_mousebite_panel_cutouts() {
+        let mut st = BoardState::new();
+        st.outline = Some(std::sync::Arc::new(tracera_core::BoardOutline::rect(
+            20 * NM_PER_MM,
+            15 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        st.panel = Some(tracera_core::PanelConfig {
+            cols: 2,
+            rows: 2,
+            rail_nm: 5 * NM_PER_MM,
+            gap_nm: 2 * NM_PER_MM,
+            style: tracera_core::PanelStyle::MouseBite,
+        });
+        let expanded = expand_panel(&st).unwrap();
+        let outline = expanded.outline.as_ref().unwrap();
+        assert_eq!(outline.cutouts.len(), 3, "expected 3 comb cutouts on 2x2 mousebite panel");
+        assert_triangulation_matches_area(&outline.outer, &outline.cutouts);
+        let gltf = export_gltf(&st).unwrap();
+        assert!(gltf.contains("\"version\": \"2.0\""));
+        let step = export_step(&st).unwrap();
+        assert!(step.contains("MANIFOLD_SOLID_BREP('PCB_Substrate'"));
+    }
+
+    #[test]
+    fn test_fmt_step_num_and_f32_json_guards() {
+        assert_eq!(fmt_step_num(f64::NAN), "0.0");
+        assert_eq!(fmt_step_num(f64::INFINITY), "0.0");
+        assert_eq!(fmt_step_num(f64::NEG_INFINITY), "0.0");
+        assert_eq!(fmt_step_num(-0.0), "0.0");
+
+        assert_eq!(fmt_f32_json(-0.0), "0");
+        assert_eq!(fmt_f32_json(f32::NAN), "0");
+        let v = nm_to_m(1_234_567);
+        let parsed: f32 = fmt_f32_json(v).parse().unwrap();
+        assert_eq!(parsed.to_bits(), v.to_bits(), "f32 JSON must round-trip bit-exactly");
+    }
 }

@@ -1,11 +1,11 @@
-export type RenderView = "both" | "layers" | "top" | "bottom";
+export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2";
 export type WasmSource = BufferSource | WebAssembly.Module | Response | URL | string;
 
 export interface WasmViolation {
   severity: "Error" | "Warning";
   kind: string;
   message: string;
-  layer?: "top" | "bottom";
+  layer?: "top" | "bottom" | "in1" | "in2";
   pos?: { x_mm: string; y_mm: string };
   hint?: string;
 }
@@ -46,6 +46,8 @@ export interface WasmEvalResult {
   error?: string;
   width_mm?: string;
   height_mm?: string;
+  layers?: number;
+  stackup?: string;
   rules?: string;
   part_count: number;
   net_count: number;

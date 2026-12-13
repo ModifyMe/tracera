@@ -320,7 +320,8 @@ fn pad_aperture_key(w: i64, h: i64, shape: PadShape, rot_mdeg: i32) -> ApertureK
         PadShape::Rect => rect_key(w, h, m),
         PadShape::Obround => obround_key(w, h, m),
         PadShape::RoundedRect { radius_nm } => {
-            let r = radius_nm.clamp(0, w.min(h) / 2);
+            let max_r = (w.min(h) / 2).max(0);
+            let r = radius_nm.clamp(0, max_r);
             if r == 0 {
                 rect_key(w, h, m)
             } else if 2 * r >= w && 2 * r >= h {
@@ -504,12 +505,11 @@ fn export_mask(state: &BoardState, layer: Layer) -> String {
         if tented {
             continue;
         }
-        let d = ap.intern(
-            Some(AperFunc::ViaPad),
-            ApertureKey::Circle {
-                dia_nm: v.outer_dia_nm + 2 * state.rules.mask_expansion_nm,
-            },
-        );
+        let dia_nm = v.outer_dia_nm + 2 * state.rules.mask_expansion_nm;
+        if dia_nm <= 0 {
+            continue;
+        }
+        let d = ap.intern(Some(AperFunc::ViaPad), ApertureKey::Circle { dia_nm });
         if cur_d != d {
             let _ = writeln!(ops, "D{}*", d);
             cur_d = d;
@@ -524,18 +524,18 @@ fn export_mask(state: &BoardState, layer: Layer) -> String {
                 continue;
             }
             let exp = pad.mask_expansion_nm.unwrap_or(state.rules.mask_expansion_nm);
+            let mw = pad.size.0 + 2 * exp;
+            let mh = pad.size.1 + 2 * exp;
+            if mw <= 0 || mh <= 0 {
+                continue;
+            }
             let shape = match pad.shape {
                 PadShape::RoundedRect { radius_nm } => PadShape::RoundedRect {
-                    radius_nm: radius_nm + exp,
+                    radius_nm: (radius_nm + exp).max(0),
                 },
                 other => other,
             };
-            let key = pad_aperture_key(
-                pad.size.0 + 2 * exp,
-                pad.size.1 + 2 * exp,
-                shape,
-                comp.pad_world_rot(pad),
-            );
+            let key = pad_aperture_key(mw, mh, shape, comp.pad_world_rot(pad));
             let d = ap.intern(Some(pad_aper_func(comp, pad)), key);
             if cur_d != d {
                 let _ = writeln!(ops, "D{}*", d);
@@ -822,8 +822,13 @@ fn ascii_glyph(ch: char) -> &'static [&'static [(i8, i8)]] {
         '-' => &[&[(0, 3), (4, 3)]],
         '+' => &[&[(0, 3), (4, 3)], &[(2, 1), (2, 5)]],
         '.' => &[&[(2, 0), (2, 1)]],
+        ',' => &[&[(2, 1), (1, 0)]],
         '/' => &[&[(0, 0), (4, 6)]],
         '_' => &[&[(0, 0), (4, 0)]],
+        ':' => &[&[(2, 4), (2, 5)], &[(2, 1), (2, 2)]],
+        '#' => &[&[(1, 0), (1, 6)], &[(3, 0), (3, 6)], &[(0, 2), (4, 2)], &[(0, 4), (4, 4)]],
+        '(' => &[&[(3, 6), (1, 4), (1, 2), (3, 0)]],
+        ')' => &[&[(1, 6), (3, 4), (3, 2), (1, 0)]],
         _ => &[&[(0, 5), (1, 6), (3, 6), (4, 5), (4, 4), (2, 3), (2, 2)], &[(2, 0), (2, 1)]],
     }
 }

@@ -6,19 +6,22 @@ import { resolveTraceraBinary } from "../bin/tracera.mjs";
 
 export { resolveTraceraBinary };
 
-export type RenderView = "both" | "layers" | "top" | "bottom";
+export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2";
 export type SpecTopic = "core" | "footprints" | "routing" | "assembly" | "rules";
 export type TxAction = "checkpoint" | "rollback" | "undo" | "reset";
 
 export interface EvalOptions {
   strict?: boolean;
   critique?: boolean;
+  rules?: string;
   out?: string;
   kicad?: string;
   bom?: string;
   cpl?: string;
   render?: string;
   draw?: string;
+  gltf?: string;
+  step?: string;
   view?: RenderView;
 }
 
@@ -26,7 +29,7 @@ export interface LintViolation {
   severity: "Error" | "Warning";
   kind: string;
   message: string;
-  layer?: "top" | "bottom";
+  layer?: "top" | "bottom" | "in1" | "in2";
   pos?: { x_mm: string; y_mm: string };
   hint?: string;
 }
@@ -35,6 +38,8 @@ export interface LintReport {
   clean: boolean;
   width_mm: string;
   height_mm: string;
+  layers: number;
+  stackup: string;
   rules: string;
   parts: number;
   nets: number;
@@ -90,12 +95,15 @@ export function evalBoard(code: string, opts: EvalOptions = {}): CliResult {
   const args = ["eval"];
   if (opts.strict) args.push("--strict");
   if (opts.critique) args.push("--critique");
+  if (opts.rules) args.push("--rules", opts.rules);
   if (opts.out) args.push("--out", opts.out);
   if (opts.kicad) args.push("--kicad", opts.kicad);
   if (opts.bom) args.push("--bom", opts.bom);
   if (opts.cpl) args.push("--cpl", opts.cpl);
   if (opts.render) args.push("--render", opts.render);
   if (opts.draw) args.push("--draw", opts.draw);
+  if (opts.gltf) args.push("--gltf", opts.gltf);
+  if (opts.step) args.push("--step", opts.step);
   if (opts.view) args.push("--view", opts.view);
   return runCli(args, code);
 }
@@ -163,30 +171,54 @@ export class TraceraSession {
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
   private closed = false;
+  private closedPromise: Promise<void>;
+  private resolveClosed!: () => void;
 
   private constructor(root?: string, logPath?: string) {
     const bin = resolveTraceraBinary();
     const args = ["mcp"];
     if (root) args.push("--root", root);
     if (logPath) args.push("--log", logPath);
+    this.closedPromise = new Promise<void>((resolve) => {
+      this.resolveClosed = resolve;
+    });
     this.proc = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stdout?.setEncoding("utf8");
     this.proc.stdout?.on("data", (chunk: string) => this.onData(chunk));
-    this.proc.on("exit", (code) => {
-      this.closed = true;
-      const err = new Error(`tracera mcp exited unexpectedly (code=${code})`);
-      for (const p of this.pending.values()) p.reject(err);
-      this.pending.clear();
+    this.proc.stderr?.resume();
+    this.proc.on("error", (err) => {
+      this.failAll(err);
+      this.resolveClosed();
     });
+    this.proc.stdin?.on("error", (err) => {
+      this.failAll(err);
+    });
+    this.proc.on("close", (code, signal) => {
+      this.failAll(
+        new Error(`tracera mcp closed unexpectedly (code=${code}, signal=${signal ?? "none"})`)
+      );
+      this.resolveClosed();
+    });
+  }
+
+  private failAll(err: Error) {
+    this.closed = true;
+    for (const p of this.pending.values()) p.reject(err);
+    this.pending.clear();
   }
 
   static async open(opts?: { root?: string; logPath?: string }): Promise<TraceraSession> {
     const s = new TraceraSession(opts?.root, opts?.logPath);
-    await s.rpc("initialize", {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "tracera-bun-sdk", version: "1.3.0" },
-    });
+    try {
+      await s.rpc("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "tracera-bun-sdk", version: "1.3.0" },
+      });
+    } catch (err) {
+      await s.close().catch(() => {});
+      throw err;
+    }
     return s;
   }
 
@@ -224,8 +256,11 @@ export class TraceraSession {
       this.pending.set(id, { resolve, reject });
       this.proc.stdin!.write(payload, (err) => {
         if (err) {
-          this.pending.delete(id);
-          reject(err);
+          const p = this.pending.get(id);
+          if (p) {
+            this.pending.delete(id);
+            reject(err);
+          }
         }
       });
     });
@@ -275,10 +310,29 @@ export class TraceraSession {
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.closed) {
+      await this.closedPromise;
+      return;
+    }
+    this.failAll(new Error("TraceraSession closed"));
     this.proc.stdin?.end();
     this.proc.kill();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const killFallback = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        try {
+          this.proc.kill("SIGKILL");
+        } catch {
+          // already dead
+        }
+        resolve();
+      }, 2000);
+      if (timer && typeof timer === "object" && "unref" in timer) {
+        (timer as { unref?: () => void }).unref?.();
+      }
+    });
+    await Promise.race([this.closedPromise, killFallback]);
+    if (timer !== undefined) clearTimeout(timer);
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

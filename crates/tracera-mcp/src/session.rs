@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 #[cfg(feature = "native")]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[cfg(feature = "native")]
 use tracera_core::MAX_EXPORT_PATHS_PER_CALL;
@@ -25,7 +26,10 @@ use tracera_render::RenderView;
 
 use crate::json::Json;
 #[cfg(feature = "native")]
-use crate::sandbox::{resolve_safe_output_path, write_atomic};
+use crate::sandbox::{
+    normalize_export_key, read_bounded_utf8_file, resolve_safe_input_file,
+    resolve_safe_output_path, write_atomic, MAX_KICAD_INPUT_BYTES,
+};
 
 pub struct EngineHooks;
 
@@ -134,12 +138,14 @@ struct LastMetrics {
     vias: usize,
 }
 
+#[derive(Clone)]
 pub struct Session {
     pub state: BoardState,
     pub sandbox_root: Option<PathBuf>,
-    undo_stack: VecDeque<(String, BoardState)>,
-    checkpoints: BTreeMap<String, BoardState>,
+    undo_stack: VecDeque<(String, BoardState, Option<LastMetrics>)>,
+    checkpoints: BTreeMap<String, (BoardState, Option<LastMetrics>)>,
     auto_seq: u64,
+    cp_seq: u64,
     state_rev: u64,
     eval_turns: u64,
     last_metrics: Option<LastMetrics>,
@@ -160,6 +166,7 @@ impl Session {
             undo_stack: VecDeque::new(),
             checkpoints: BTreeMap::new(),
             auto_seq: 0,
+            cp_seq: 0,
             state_rev: 0,
             eval_turns: 0,
             last_metrics: None,
@@ -167,13 +174,13 @@ impl Session {
         }
     }
 
-    fn push_undo(&mut self, prev: BoardState) -> String {
+    fn push_undo(&mut self, prev: BoardState, prev_metrics: Option<LastMetrics>) -> String {
         self.auto_seq += 1;
         let tag = format!("auto_{}", self.auto_seq);
         if self.undo_stack.len() >= MAX_UNDO_STACK {
             self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back((tag.clone(), prev));
+        self.undo_stack.push_back((tag.clone(), prev, prev_metrics));
         tag
     }
 
@@ -213,13 +220,28 @@ impl Session {
         }
         #[cfg(feature = "native")]
         if let Some(path_str) = parse_import_kicad_file_call(trimmed) {
-            let safe = self.resolve_safe_input_kicad(&path_str)?;
-            let ksrc = std::fs::read_to_string(&safe)
-                .map_err(|e| CoreError::new(format!("failed to read {}: {}", path_str, e)))?;
-            let pro_path = safe.with_extension("kicad_pro");
-            let pro_src = std::fs::read_to_string(&pro_path).ok();
-            let dru_path = safe.with_extension("kicad_dru");
-            let dru_src = std::fs::read_to_string(&dru_path).ok();
+            let safe = resolve_safe_input_file(
+                &path_str,
+                self.sandbox_root.as_deref(),
+                &["kicad_pcb"],
+            )?;
+            let ksrc = read_bounded_utf8_file(&safe, MAX_KICAD_INPUT_BYTES)
+                .map_err(|e| CoreError::new(format!("failed to read {}: {}", path_str, e.msg)))?;
+            let read_optional_sibling =
+                |sibling: PathBuf, ext: &str| -> Result<Option<String>, CoreError> {
+                    if std::fs::symlink_metadata(&sibling).is_err() {
+                        return Ok(None);
+                    }
+                    let sib_str = sibling
+                        .to_str()
+                        .ok_or_else(|| CoreError::new("non-UTF-8 sibling file path"))?;
+                    let safe_sib =
+                        resolve_safe_input_file(sib_str, self.sandbox_root.as_deref(), &[ext])?;
+                    let content = read_bounded_utf8_file(&safe_sib, MAX_KICAD_INPUT_BYTES)?;
+                    Ok(Some(content))
+                };
+            let pro_src = read_optional_sibling(safe.with_extension("kicad_pro"), "kicad_pro")?;
+            let dru_src = read_optional_sibling(safe.with_extension("kicad_dru"), "kicad_dru")?;
             return self.eval_kicad_with_dru(
                 &ksrc,
                 pro_src.as_deref(),
@@ -305,41 +327,6 @@ impl Session {
         tracera_fp::decompile_board_to_trc(&self.state)
     }
 
-    #[cfg(feature = "native")]
-    fn resolve_safe_input_kicad(&self, path_str: &str) -> Result<PathBuf, CoreError> {
-        let p = Path::new(path_str);
-        let ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if ext != "kicad_pcb" {
-            return Err(CoreError::new(
-                "import_kicad_file only accepts .kicad_pcb files",
-            ));
-        }
-        if let Some(root) = self.sandbox_root.as_deref() {
-            let canon_root = std::fs::canonicalize(root)
-                .map_err(|e| CoreError::new(format!("invalid sandbox root: {}", e)))?;
-            let target = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                canon_root.join(p)
-            };
-            let canon = std::fs::canonicalize(&target)
-                .map_err(|e| CoreError::new(format!("cannot open '{}': {}", path_str, e)))?;
-            if !canon.starts_with(&canon_root) {
-                return Err(CoreError::new(format!(
-                    "input path '{}' escapes workspace root",
-                    path_str
-                )));
-            }
-            Ok(canon)
-        } else {
-            Ok(p.to_path_buf())
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn commit_and_export(
         &mut self,
@@ -359,8 +346,8 @@ impl Session {
 
         // Run exports against `candidate` BEFORE committing `self.state` so any
         // path/sandbox/export failure genuinely rolls back `self.state`!
-        let exports = if targets.is_empty() {
-            ExportBatchResult::default()
+        let (exports, norm_keys) = if targets.is_empty() {
+            (ExportBatchResult::default(), Vec::new())
         } else {
             #[cfg(feature = "native")]
             {
@@ -404,13 +391,17 @@ impl Session {
             EvalDelta::default()
         };
 
-        let undo_tag = self.push_undo(prev);
+        let changed = !board_state_unchanged(&prev, &candidate);
+        let prev_metrics = self.last_metrics;
+        let undo_tag = self.push_undo(prev, prev_metrics);
         self.state = candidate;
-        self.state_rev += 1;
+        if changed {
+            self.state_rev += 1;
+        }
         self.eval_turns += 1;
         self.last_metrics = Some(cur_metrics);
-        for w in &exports.wrote {
-            self.exported_revs.insert(w.clone(), self.state_rev);
+        for k in norm_keys {
+            self.exported_revs.insert(k, self.state_rev);
         }
 
         Ok(SessionEvalResult {
@@ -465,7 +456,7 @@ impl Session {
                 &owned_rep
             }
         };
-        let res = Self::export_targets_for_state(
+        let (res, norm_keys) = Self::export_targets_for_state(
             &self.state,
             self.sandbox_root.as_deref(),
             targets,
@@ -473,8 +464,8 @@ impl Session {
             strict,
             report,
         )?;
-        for w in &res.wrote {
-            self.exported_revs.insert(w.clone(), self.state_rev);
+        for k in norm_keys {
+            self.exported_revs.insert(k, self.state_rev);
         }
         Ok(res)
     }
@@ -487,7 +478,7 @@ impl Session {
         view: RenderView,
         strict: bool,
         report: &VerifyReport,
-    ) -> Result<ExportBatchResult, CoreError> {
+    ) -> Result<(ExportBatchResult, Vec<String>), CoreError> {
         if targets.len() > MAX_EXPORT_PATHS_PER_CALL {
             return Err(CoreError::new(format!(
                 "export path count {} exceeds limit ({})",
@@ -519,6 +510,8 @@ impl Session {
                     | "drl"
                     | "gtl"
                     | "gbl"
+                    | "g1l"
+                    | "g2l"
                     | "gts"
                     | "gbs"
                     | "gtp"
@@ -536,6 +529,7 @@ impl Session {
         }
 
         let mut res = ExportBatchResult::default();
+        let mut norm_keys = Vec::new();
         for (target, safe, ext) in resolved {
             let raw = &target.path;
             let is_fab = matches!(
@@ -543,6 +537,8 @@ impl Session {
                 "zip"
                     | "gtl"
                     | "gbl"
+                    | "g1l"
+                    | "g2l"
                     | "gts"
                     | "gbs"
                     | "gto"
@@ -561,6 +557,11 @@ impl Session {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("board");
+            let fname_lower = safe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
 
             match ext.as_str() {
                 "png" => {
@@ -604,12 +605,11 @@ impl Session {
                         ExportKind::Bom => export_bom_csv(state)?,
                         ExportKind::Cpl => export_cpl_csv(state)?,
                         ExportKind::Auto => {
-                            let lower = raw.to_ascii_lowercase();
-                            if lower.contains("cpl")
-                                || lower.contains("pos")
-                                || lower.contains("pnp")
-                                || lower.contains("pick")
-                                || lower.contains("place")
+                            if fname_lower.contains("cpl")
+                                || fname_lower.contains("pos")
+                                || fname_lower.contains("pnp")
+                                || fname_lower.contains("pick")
+                                || fname_lower.contains("place")
                             {
                                 export_cpl_csv(state)?
                             } else {
@@ -620,36 +620,50 @@ impl Session {
                     write_atomic(&safe, csv.as_bytes())?;
                 }
                 "drl" => {
-                    let lower = raw.to_ascii_lowercase();
-                    let drl = if lower.contains("npth") {
+                    let drl = if fname_lower.contains("npth") {
                         export_excellon_npth(state)
                     } else {
                         export_excellon_pth(state)
                     };
                     write_atomic(&safe, drl.as_bytes())?;
                 }
-                "gtl" | "gbl" | "gts" | "gbs" | "gtp" | "gbp" | "gto" | "gbo" | "gko" => {
+                "gtl" | "gbl" | "g1l" | "g2l" | "gts" | "gbs" | "gtp" | "gbp" | "gto" | "gbo"
+                | "gko" => {
                     let set = export_gerber_set(state, stem)?;
-                    let want_ext = ext.to_ascii_uppercase();
-                    if let Some((_, content)) =
-                        set.into_iter().find(|(name, _)| name.ends_with(&want_ext))
-                    {
-                        write_atomic(&safe, content.as_bytes())?;
-                    }
+                    let want_suffix = format!(".{}", ext.to_ascii_uppercase());
+                    let (_, content) = set
+                        .into_iter()
+                        .find(|(name, _)| name.to_ascii_uppercase().ends_with(&want_suffix))
+                        .ok_or_else(|| {
+                            CoreError::new(format!(
+                                "Gerber layer '.{}' is not available on this {}L board",
+                                ext,
+                                state.layer_count()
+                            ))
+                        })?;
+                    write_atomic(&safe, content.as_bytes())?;
                 }
                 _ => unreachable!(),
             }
+            norm_keys.push(normalize_export_key(raw, &safe, root_ref));
             res.wrote.push(raw.clone());
         }
-        Ok(res)
+        Ok((res, norm_keys))
     }
 
     pub fn tx(&mut self, action: &str, tag: Option<&str>) -> Result<String, CoreError> {
         match action {
             "checkpoint" => {
-                let name = tag
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("cp_{}", self.checkpoints.len() + 1));
+                let name = match tag {
+                    Some(t) => t.to_string(),
+                    None => loop {
+                        self.cp_seq += 1;
+                        let candidate = format!("cp_{}", self.cp_seq);
+                        if !self.checkpoints.contains_key(&candidate) {
+                            break candidate;
+                        }
+                    },
+                };
                 if !self.checkpoints.contains_key(&name) && self.checkpoints.len() >= MAX_CHECKPOINTS
                 {
                     return Err(CoreError::new(format!(
@@ -657,32 +671,40 @@ impl Session {
                         MAX_CHECKPOINTS
                     )));
                 }
-                self.checkpoints.insert(name.clone(), self.state.clone());
+                self.checkpoints
+                    .insert(name.clone(), (self.state.clone(), self.last_metrics));
                 Ok(format!("checkpoint saved: {}", name))
             }
             "rollback" => {
                 let name = tag.ok_or_else(|| CoreError::new("rollback requires tag"))?;
-                let snap = self
+                let (snap_state, snap_metrics) = self
                     .checkpoints
                     .get(name)
                     .cloned()
                     .ok_or_else(|| CoreError::new(format!("unknown checkpoint '{}'", name)))?;
-                self.state = snap;
+                let prev_state = self.state.clone();
+                let prev_metrics = self.last_metrics;
+                self.push_undo(prev_state, prev_metrics);
+                self.state = snap_state;
+                self.last_metrics = snap_metrics;
                 self.state_rev += 1;
                 Ok(format!("rolled back to checkpoint: {}", name))
             }
             "undo" => {
-                let (utag, prev) = self
+                let (utag, prev, prev_metrics) = self
                     .undo_stack
                     .pop_back()
                     .ok_or_else(|| CoreError::new("undo stack is empty"))?;
                 self.state = prev;
+                self.last_metrics = prev_metrics;
                 self.state_rev += 1;
                 Ok(format!("undid to {}", utag))
             }
             "reset" => {
                 self.state = BoardState::new();
                 self.undo_stack.clear();
+                self.checkpoints.clear();
+                self.cp_seq = 0;
                 self.state_rev += 1;
                 self.eval_turns = 0;
                 self.last_metrics = None;
@@ -927,7 +949,7 @@ impl Session {
         topic: Option<&str>,
     ) -> Result<String, CoreError> {
         if let Some(t) = topic {
-            return Ok(topic_spec_text(t).to_string());
+            return Ok(try_topic_spec_text(t)?.to_string());
         }
         self.ensure_materialized()?;
 
@@ -1110,16 +1132,84 @@ impl Session {
     }
 }
 
-/// Recognize `import_kicad_file("path/to/board.kicad_pcb")` in MCP `eval` calls.
+fn arc_eq<T: std::fmt::Debug>(a: &Arc<T>, b: &Arc<T>) -> bool {
+    Arc::ptr_eq(a, b) || format!("{:?}", a.as_ref()) == format!("{:?}", b.as_ref())
+}
+
+fn board_state_unchanged(a: &BoardState, b: &BoardState) -> bool {
+    let opt_arc_eq = |x: &Option<Arc<_>>, y: &Option<Arc<_>>| match (x, y) {
+        (None, None) => true,
+        (Some(ax), Some(ay)) => arc_eq(ax, ay),
+        _ => false,
+    };
+    a.pours_dirty == b.pours_dirty
+        && a.teardrops_cfg == b.teardrops_cfg
+        && a.panel == b.panel
+        && arc_eq(&a.rules, &b.rules)
+        && opt_arc_eq(&a.outline, &b.outline)
+        && arc_eq(&a.components, &b.components)
+        && arc_eq(&a.placement_dag, &b.placement_dag)
+        && arc_eq(&a.placement_dirty, &b.placement_dirty)
+        && arc_eq(&a.keepouts, &b.keepouts)
+        && arc_eq(&a.nets, &b.nets)
+        && arc_eq(&a.diff_pairs, &b.diff_pairs)
+        && arc_eq(&a.plane_intents, &b.plane_intents)
+        && arc_eq(&a.tracks, &b.tracks)
+        && arc_eq(&a.vias, &b.vias)
+        && arc_eq(&a.teardrops, &b.teardrops)
+        && arc_eq(&a.pours, &b.pours)
+        && arc_eq(&a.labels, &b.labels)
+        && arc_eq(&a.scalars, &b.scalars)
+        && arc_eq(&a.def_sources, &b.def_sources)
+}
+
+/// Recognize `import_kicad_file("path/to/board.kicad_pcb")` (with optional trailing `;` and `#` comment)
+/// in MCP `eval` calls, decoding standard `\\` and `\"` escapes and rejecting control characters.
 #[cfg(feature = "native")]
 fn parse_import_kicad_file_call(trimmed: &str) -> Option<String> {
     let rest = trimmed.strip_prefix("import_kicad_file")?.trim_start();
-    let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
-    let unquoted = inner.strip_prefix('"')?.strip_suffix('"')?;
-    if unquoted.is_empty() || unquoted.contains('"') {
+    let rest = rest.strip_prefix('(')?.trim_start();
+    let mut chars = rest.chars();
+    if chars.next()? != '"' {
         return None;
     }
-    Some(unquoted.to_string())
+    let mut out = String::new();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                closed = true;
+                break;
+            }
+            '\\' => {
+                let esc = chars.next()?;
+                match esc {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    _ => return None,
+                }
+            }
+            c if (c as u32) < 0x20 => return None,
+            c => out.push(c),
+        }
+    }
+    if !closed || out.is_empty() {
+        return None;
+    }
+    let tail = chars.as_str().trim_start();
+    let tail = tail.strip_prefix(')')?.trim_start();
+    let tail = tail.strip_prefix(';').unwrap_or(tail).trim_start();
+    if tail.is_empty() || tail.starts_with('#') {
+        // Reject multi-line trailing statements after a comment
+        if let Some(after_nl) = tail.split_once('\n').map(|(_, r)| r.trim()) {
+            if !after_nl.is_empty() && !after_nl.starts_with('#') {
+                return None;
+            }
+        }
+        Some(out)
+    } else {
+        None
+    }
 }
 
 pub fn core_spec_text() -> &'static str {
@@ -1148,20 +1238,221 @@ Ex: board(25,20)|corner_radius(1.5); J1=header(1,4)|pins(1="3V3",2="GND")|dnp()|
 "#
 }
 
-pub fn topic_spec_text(topic: &str) -> &'static str {
+pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
     match topic {
-        "footprints" => {
-            "Footprints: res/cap/ind/led/diode (0402|0603|0805|1206|1210|2512|SOD-123), sot23(3|5|6), sot223, soic/ssop/tssop, qfn (4-sided), dfn (2-sided, even pins), header, testpoint, fiducial, hole.\nPresets: usb_c(\"16p_m12\") [C165948, 4x G85 slots, 2x NPTH pegs, VBUS/GND/DP/DN/CC1/CC2/SBU1/SBU2/SHIELD], jst_sh(4) [C160404], ch340c() [C84681], ams1117() [C6186]."
-        }
-        "routing" => {
-            "2L/4L Plane-Preserving & PathFinder Routing: Declare pours BEFORE autoroute() (2L: pour(\"GND\", layer=\"bottom\"); 4L: pour(\"GND\", layer=\"in1\") + pour(\"3V3\", layer=\"in2\")) so dedicated planes stay unbroken (only 1 full-board pour per layer). Through-vias tie solid to inner planes; THT keeps 4-spoke thermals; SMD pads never cut In1/In2. 3-phase router: Phase 1 fast strict-legal pass; Phase 2 PathFinder negotiated congestion if unrouted > 0; Phase 3 strict-legal DRC-clean finalization. Auto fine-pitch neckdown, octilinear smoothing, diff_pair meandering, teardrops (board(...) | teardrops()), stitch_vias across any >=2 poured layers. Manual 4L layer jump: via(x, y, to=\"in1\"|\"in2\"|\"bottom\")."
-        }
-        "assembly" => {
-            "JLCPCB PCBA: Use lcsc(\"C14663\") for LCSC codes (distinct from mpn()). Mark THT headers/debug parts dnp() to omit from bom.csv/cpl.csv. Override pick-and-place orientation/centroid with cpl_rot(deg) and cpl_offset(x, y). Place >=3 asymmetric fiducials >=3.85mm from board edges on fine-pitch PCBA."
-        }
-        "rules" => {
-            "Fab Presets: jlcpcb_2l (0.15mm trace/space, 0.30/0.60mm via, 0.30mm edge), jlcpcb_2l_tight (0.127mm, 0.30/0.50mm via), pcbway_2l, oshpark_2l (0.152mm, 0.254/0.508mm via, 0.381mm edge). 4L Presets: jlcpcb_4l (JLC04161H-7628: 0.09/0.10mm trace/space, 0.20/0.45mm via, 50ohm=0.31mm, 90ohm diff=0.23/0.15mm) and jlcpcb_4l_3313 / stackup=\"3313\" (JLC04161H-3313: 50ohm=0.16mm, 90ohm diff=0.13/0.15mm). copper_oz=2 bumps min trace/space to 0.20mm.\nIPC & Impedance Helpers: | class(current=2.0, temp_rise=10, voltage=48, coated=false) computes IPC-2152 width (oz^-0.65) and IPC-2221 clearance (Bare B2 default). Standalone: ipc_width(a, temp_rise=10, oz=1), ipc_clearance(v, coated=false), imp_width(z_ohm, diff=false)."
-        }
-        _ => core_spec_text(),
+        "core" => Ok(core_spec_text()),
+        "footprints" => Ok(
+            "Footprints: res/cap/ind/led/diode (0402|0603|0805|1206|1210|2512|SOD-123), sot23(3|5|6), sot223, soic/ssop/tssop, qfn (4-sided), dfn (2-sided, even pins), header, testpoint, fiducial, hole.\nPresets: usb_c(\"16p_m12\") [C165948, 4x G85 slots, 2x NPTH pegs, VBUS/GND/DP/DN/CC1/CC2/SBU1/SBU2/SHIELD], jst_sh(4) [C160404], ch340c() [C84681], ams1117() [C6186].",
+        ),
+        "routing" => Ok(
+            "2L/4L Plane-Preserving & PathFinder Routing: Declare pours BEFORE autoroute() (2L: pour(\"GND\", layer=\"bottom\"); 4L: pour(\"GND\", layer=\"in1\") + pour(\"3V3\", layer=\"in2\")) so dedicated planes stay unbroken (only 1 full-board pour per layer). Through-vias tie solid to inner planes; THT keeps 4-spoke thermals; SMD pads never cut In1/In2. 3-phase router: Phase 1 fast strict-legal pass; Phase 2 PathFinder negotiated congestion if unrouted > 0; Phase 3 strict-legal DRC-clean finalization. Auto fine-pitch neckdown, octilinear smoothing, diff_pair meandering, teardrops (board(...) | teardrops()), stitch_vias across any >=2 poured layers. Manual 4L layer jump: via(x, y, to=\"in1\"|\"in2\"|\"bottom\").",
+        ),
+        "assembly" => Ok(
+            "JLCPCB PCBA: Use lcsc(\"C14663\") for LCSC codes (distinct from mpn()). Mark THT headers/debug parts dnp() to omit from bom.csv/cpl.csv. Override pick-and-place orientation/centroid with cpl_rot(deg) and cpl_offset(x, y). Place >=3 asymmetric fiducials >=3.85mm from board edges on fine-pitch PCBA.",
+        ),
+        "rules" => Ok(
+            "Fab Presets: jlcpcb_2l (0.15mm trace/space, 0.30/0.60mm via, 0.30mm edge), jlcpcb_2l_tight (0.127mm, 0.30/0.50mm via), pcbway_2l, oshpark_2l (0.152mm, 0.254/0.508mm via, 0.381mm edge). 4L Presets: jlcpcb_4l (JLC04161H-7628: 0.09/0.10mm trace/space, 0.20/0.45mm via, 50ohm=0.31mm, 90ohm diff=0.23/0.15mm) and jlcpcb_4l_3313 / stackup=\"3313\" (JLC04161H-3313: 50ohm=0.16mm, 90ohm diff=0.13/0.15mm). copper_oz=2 bumps min trace/space to 0.20mm.\nIPC & Impedance Helpers: | class(current=2.0, temp_rise=10, voltage=48, coated=false) computes IPC-2152 width (oz^-0.65) and IPC-2221 clearance (Bare B2 default). Standalone: ipc_width(a, temp_rise=10, oz=1), ipc_clearance(v, coated=false), imp_width(z_ohm, diff=false).",
+        ),
+        other => Err(CoreError::new(format!(
+            "unknown spec topic '{}' (expected core|footprints|routing|assembly|rules)",
+            other
+        ))),
+    }
+}
+
+pub fn topic_spec_text(topic: &str) -> &'static str {
+    try_topic_spec_text(topic).unwrap_or_else(|_| core_spec_text())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINI_2L: &str = r#"
+board(20, 15)
+R1 = res("0603", "10k") | lcsc("C25804") | at(6, 7.5)
+R2 = res("0603", "10k") | lcsc("C25804") | at(14, 7.5)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+pour("GND", layer="bottom")
+autoroute()
+"#;
+
+    const MINI_4L: &str = r#"
+board(20, 15, rules="jlcpcb_4l", layers=4)
+R1 = res("0603", "10k") | lcsc("C25804") | at(6, 7.5)
+R2 = res("0603", "10k") | lcsc("C25804") | at(14, 7.5)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+pour("GND", layer="in1")
+autoroute()
+"#;
+
+    #[test]
+    fn test_tx_checkpoint_rollback_undo_reset_consistency() {
+        let mut s = Session::new(None);
+        s.eval(MINI_2L, false, &[], RenderView::Both).unwrap();
+
+        // Explicit cp_2 then untagged checkpoint must NOT overwrite cp_2!
+        s.tx("checkpoint", Some("cp_2")).unwrap();
+        let m1 = s.tx("checkpoint", None).unwrap();
+        assert_eq!(m1, "checkpoint saved: cp_1");
+        let m2 = s.tx("checkpoint", None).unwrap();
+        assert_eq!(m2, "checkpoint saved: cp_3");
+
+        // Edit board -> 3 parts, then rollback to cp_2 -> 2 parts
+        s.eval(
+            r#"R3 = res("0603", "1k") | at(10, 11); net_add("SIG", [R3.1]); net_add("GND", [R3.2]); autoroute()"#,
+            false,
+            &[],
+            RenderView::Both,
+        )
+        .unwrap();
+        assert_eq!(s.state.components.len(), 3);
+        s.tx("rollback", Some("cp_2")).unwrap();
+        assert_eq!(s.state.components.len(), 2);
+
+        // Next eval delta must be computed against post-rollback metrics (2 -> 3 => +1, not 3 -> 3 => 0!)
+        let r = s
+            .eval(
+                r#"R4 = res("0603", "1k") | at(10, 11)"#,
+                false,
+                &[],
+                RenderView::Both,
+            )
+            .unwrap();
+        assert_eq!(r.delta.d_parts, 1);
+
+        // Rollback pushed undo snapshot, so undo twice restores R3 state!
+        s.tx("undo", None).unwrap(); // undoes R4 -> back to 2 parts
+        assert_eq!(s.state.components.len(), 2);
+        s.tx("undo", None).unwrap(); // undoes rollback -> back to 3 parts (R3)
+        assert_eq!(s.state.components.len(), 3);
+
+        // Reset clears checkpoints too
+        s.tx("reset", None).unwrap();
+        assert!(s.tx("rollback", Some("cp_2")).is_err());
+    }
+
+    #[test]
+    fn test_try_topic_spec_text_rejects_unknown() {
+        assert!(try_topic_spec_text("core").is_ok());
+        assert!(try_topic_spec_text("rules").is_ok());
+        assert!(try_topic_spec_text("nonexistent").is_err());
+        let mut s = Session::new(None);
+        assert!(s.inspect(None, None, None, false, Some("bogus")).is_err());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_parse_import_kicad_file_call_escapes_and_semicolon() {
+        assert_eq!(
+            parse_import_kicad_file_call(r#"import_kicad_file("board.kicad_pcb"); # comment"#),
+            Some("board.kicad_pcb".to_string())
+        );
+        assert_eq!(
+            parse_import_kicad_file_call(r#"import_kicad_file("C:\\boards\\a.kicad_pcb")"#),
+            Some(r"C:\boards\a.kicad_pcb".to_string())
+        );
+        assert_eq!(
+            parse_import_kicad_file_call("import_kicad_file(\"bad\npath.kicad_pcb\")"),
+            None
+        );
+        assert_eq!(
+            parse_import_kicad_file_call(r#"import_kicad_file("a.kicad_pcb"); autoroute()"#),
+            None
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_sync_stale_canonical_keys_noop_rev_filename_dispatch_and_4l_gerbers() {
+        let dir = std::env::temp_dir().join(format!("tracera_sess_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut s = Session::new(Some(dir.clone()));
+        s.eval(MINI_2L, true, &["out.zip".into()], RenderView::Both)
+            .unwrap();
+        assert!(s.stale_exports().is_empty());
+
+        // No-op eval (comment only) exporting preview.png must NOT mark out.zip stale!
+        s.eval("# render only", true, &["preview.png".into()], RenderView::Top)
+            .unwrap();
+        assert!(
+            s.stale_exports().is_empty(),
+            "no-op eval falsely marked stale: {:?}",
+            s.stale_exports()
+        );
+
+        // Mutating edit marks out.zip & preview.png stale; re-exporting "./out.zip" clears "out.zip"!
+        s.eval(
+            r#"R3 = res("0603", "1k") | at(10, 12); net_add("SIG", [R3.1]); net_add("GND", [R3.2]); autoroute()"#,
+            true,
+            &[],
+            RenderView::Both,
+        )
+        .unwrap();
+        assert!(s.stale_exports().contains(&"out.zip".to_string()));
+        s.export_paths(&["./out.zip".into()], RenderView::Both, true, None)
+            .unwrap();
+        assert!(
+            !s.stale_exports().contains(&"out.zip".to_string()),
+            "re-exporting ./out.zip should clear out.zip staleness: {:?}",
+            s.stale_exports()
+        );
+
+        // Filename-only BOM/CPL & PTH/NPTH dispatch: parent dir "repos/" must NOT turn bom.csv into CPL!
+        s.export_paths(
+            &["repos/bom.csv".into(), "npth_test/board-PTH.drl".into()],
+            RenderView::Both,
+            true,
+            None,
+        )
+        .unwrap();
+        let bom_txt = std::fs::read_to_string(dir.join("repos/bom.csv")).unwrap();
+        assert!(bom_txt.contains("Designator"), "expected BOM, got: {}", bom_txt);
+        let pth_txt = std::fs::read_to_string(dir.join("npth_test/board-PTH.drl")).unwrap();
+        assert!(pth_txt.contains("T01C"), "expected PTH drill hits, got: {}", pth_txt);
+
+        // Exporting .g1l on a 2L board must fail cleanly (not silently claim wrote)
+        assert!(s
+            .export_paths(&["inner.g1l".into()], RenderView::Both, false, None)
+            .is_err());
+
+        // 4L board exports .g1l and .g2l cleanly!
+        let mut s4 = Session::new(Some(dir.clone()));
+        s4.eval(MINI_4L, true, &["b.g1l".into(), "b.g2l".into()], RenderView::In1)
+            .unwrap();
+        assert!(dir.join("b.g1l").exists());
+        assert!(dir.join("b.g2l").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn test_import_kicad_file_rejects_sibling_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("tracera_ksym_{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("tracera_kout_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut s0 = Session::new(None);
+        s0.eval(MINI_2L, true, &[], RenderView::Both).unwrap();
+        let kpcb = tracera_export::export_kicad_pcb(&s0.state).unwrap();
+        std::fs::write(dir.join("board.kicad_pcb"), kpcb).unwrap();
+        std::fs::write(outside.join("secret.txt"), "TOP_SECRET").unwrap();
+        symlink(outside.join("secret.txt"), dir.join("board.kicad_dru")).unwrap();
+
+        let mut s = Session::new(Some(dir.clone()));
+        let err = s.eval(r#"import_kicad_file("board.kicad_pcb")"#, false, &[], RenderView::Both);
+        assert!(err.is_err(), "sibling .kicad_dru symlink escape must be rejected");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

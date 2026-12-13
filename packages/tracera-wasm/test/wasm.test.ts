@@ -317,17 +317,81 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
     expect(live.size).toBe(0);
 
     expect(api.renderPng("board(10,10)", "bottom")[4]).toBe(3);
+    expect(api.renderPng("board(10,10)", "in1")[4]).toBe(4);
+    expect(api.renderPng("board(10,10)", "in2")[4]).toBe(5);
     expect(live.size).toBe(0);
 
     expect(() => api.renderPng("board(10,10)", "top")).toThrow("boom on top");
     expect(live.size).toBe(0);
 
     expect(() => api.renderPng("board(10,10)", "invalid" as never)).toThrow("Invalid RenderView");
+    expect(() => api.renderPng("board(10,10)", "toString" as never)).toThrow("Invalid RenderView");
+    expect(() => api.renderPng("board(10,10)", "constructor" as never)).toThrow("Invalid RenderView");
+    expect(() => api.renderPng("board(10,10)", "valueOf" as never)).toThrow("Invalid RenderView");
     expect(live.size).toBe(0);
 
     expect(api.renderSvg("board(10,10)")).toBe("<svg/>");
     expect(api.exportGerberZip("board(10,10)")[0]).toBe(0x50);
     expect(api.exportKicadPcb("board(10,10)")).toBe("(kicad_pcb)");
+    expect(live.size).toBe(0);
+  });
+
+  test("handles lintKicadJson second-alloc failure without leaking and surfaces packed===0n error", () => {
+    const memory = new WebAssembly.Memory({ initial: 2 });
+    const enc = new TextEncoder();
+    let bump = 1024;
+    let allocCount = 0;
+    const live = new Map<number, number>();
+    let lastErr = "oom or empty output";
+
+    const alloc = (len: number): number => {
+      allocCount += 1;
+      if (allocCount === 2) {
+        return 0; // simulate OOM on second allocUtf8(kicadPro)
+      }
+      const ptr = bump;
+      bump += (len + 7) & ~7;
+      live.set(ptr, len);
+      return ptr;
+    };
+    const free = (ptr: number, len: number): void => {
+      if (ptr === 0 || len === 0) return;
+      expect(live.get(ptr)).toBe(len);
+      live.delete(ptr);
+    };
+    const pack = (bytes: Uint8Array): bigint => {
+      const ptr = bump;
+      bump += (bytes.byteLength + 7) & ~7;
+      live.set(ptr, bytes.byteLength);
+      new Uint8Array(memory.buffer, ptr, bytes.byteLength).set(bytes);
+      return (BigInt(ptr) << 32n) | BigInt(bytes.byteLength);
+    };
+
+    const fakeInstance = {
+      exports: {
+        memory,
+        tracera_alloc: alloc,
+        tracera_free: free,
+        tracera_last_error: () => (lastErr ? pack(enc.encode(lastErr)) : 0n),
+        tracera_eval_json: () => 0n,
+        tracera_lint_kicad_json: () => 0n,
+        tracera_render_png: () => 0n,
+        tracera_render_svg: () => 0n,
+        tracera_export_gerber_zip: () => 0n,
+        tracera_export_kicad_pcb: () => 0n,
+      },
+    } as unknown as WebAssembly.Instance;
+
+    const api = createTraceraWasm(fakeInstance);
+    // Second alloc fails -> pcbBuf MUST be freed (zero leak!)
+    expect(() => api.lintKicadJson("(kicad_pcb)", '{"board":{}}')).toThrow("tracera_alloc");
+    expect(live.size).toBe(0);
+
+    // packed === 0n surfaces tracera_last_error() instead of SyntaxError
+    expect(() => api.evalJson("board(10,10)")).toThrow("oom or empty output");
+    expect(live.size).toBe(0);
+
+    expect(() => api.lintKicadJson("(kicad_pcb)")).toThrow("oom or empty output");
     expect(live.size).toBe(0);
   });
 

@@ -71,7 +71,8 @@ enum Val {
         pos: Pt,
         drill_nm: Option<i64>,
         od_nm: Option<i64>,
-        tented: Option<bool>,
+        tented_top: Option<bool>,
+        tented_bottom: Option<bool>,
         to_layer: Option<Layer>,
     },
 }
@@ -90,6 +91,19 @@ impl Val {
             return Err(CoreError::new(format!("line {}: expected integer for {}", line, ctx)));
         }
         Ok(v.round() as i64)
+    }
+
+    fn as_pos_usize(&self, line: usize, ctx: &str) -> Result<usize, CoreError> {
+        let n = self.as_int(line, ctx)?;
+        if n < 1 {
+            return Err(CoreError::new(format!(
+                "line {}: {} must be >= 1 (got {})",
+                line, ctx, n
+            )));
+        }
+        usize::try_from(n).map_err(|_| {
+            CoreError::new(format!("line {}: {} out of range ({})", line, ctx, n))
+        })
     }
 
     fn as_bool(&self, line: usize, ctx: &str) -> Result<bool, CoreError> {
@@ -382,6 +396,12 @@ impl<'a> Evaluator<'a> {
         unused_nc: bool,
         line: usize,
     ) -> Result<(), CoreError> {
+        if refdes.trim().is_empty() {
+            return Err(CoreError::new(format!(
+                "line {}: component refdes cannot be empty",
+                line
+            )));
+        }
         if self.state.components.contains_key(&refdes) {
             return Err(CoreError::new(format!(
                 "line {}: component '{}' already exists (use `remove({})` before replacing, or `{} | ...` to modify)",
@@ -504,6 +524,13 @@ impl<'a> Evaluator<'a> {
                 let rv = self.eval_expr(rhs)?;
                 if matches!(op, BinOp::Add) {
                     if let (Val::Str(a), Val::Str(b)) = (&lv, &rv) {
+                        const MAX_STR_CONCAT_BYTES: usize = 65_536;
+                        if a.len().saturating_add(b.len()) > MAX_STR_CONCAT_BYTES {
+                            return Err(CoreError::new(format!(
+                                "line {}: string concatenation exceeds {} byte limit",
+                                line, MAX_STR_CONCAT_BYTES
+                            )));
+                        }
                         return Ok(Val::Str(format!("{}{}", a, b)));
                     }
                 }
@@ -935,6 +962,12 @@ impl<'a> Evaluator<'a> {
                 }
                 let (rules_name, layer_count, stackup) =
                     resolve_board_stackup_and_rules(&kw, line)?;
+                if layer_count < 4 && state_has_inner_layer_geometry(self.state) {
+                    return Err(CoreError::new(format!(
+                        "line {}: cannot downgrade 4-layer board to 2-layer while In1/In2 geometry exists",
+                        line
+                    )));
+                }
                 let copper_oz = kw
                     .get("copper_oz")
                     .map(|v| v.as_int(line, "copper_oz"))
@@ -1023,6 +1056,12 @@ impl<'a> Evaluator<'a> {
                 }
                 let (rules_name, layer_count, stackup) =
                     resolve_board_stackup_and_rules(&kw, line)?;
+                if layer_count < 4 && state_has_inner_layer_geometry(self.state) {
+                    return Err(CoreError::new(format!(
+                        "line {}: cannot downgrade 4-layer board to 2-layer while In1/In2 geometry exists",
+                        line
+                    )));
+                }
                 let copper_oz = kw
                     .get("copper_oz")
                     .map(|v| v.as_int(line, "copper_oz"))
@@ -1107,9 +1146,9 @@ impl<'a> Evaluator<'a> {
                 let n = pos
                     .first()
                     .or_else(|| kw.get("pins"))
-                    .map(|v| v.as_int(line, "pins"))
+                    .map(|v| v.as_pos_usize(line, "pins"))
                     .transpose()?
-                    .unwrap_or(3) as usize;
+                    .unwrap_or(3);
                 let mut comp = sot23(n, &self.state.rules)?;
                 apply_common_comp_kwargs(&mut comp, &kw, line)?;
                 let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
@@ -1148,7 +1187,7 @@ impl<'a> Evaluator<'a> {
                     .first()
                     .or_else(|| kw.get("pins"))
                     .ok_or_else(|| CoreError::new(format!("line {}: {}(n) requires pin count", line, name)))?
-                    .as_int(line, "pins")? as usize;
+                    .as_pos_usize(line, "pins")?;
                 let def_pitch = if name == "soic" { 1.27 } else { 0.65 };
                 let def_bw = if name == "soic" { 3.9 } else { 4.4 };
                 let pitch = mm_to_nm(
@@ -1184,7 +1223,7 @@ impl<'a> Evaluator<'a> {
                     .first()
                     .or_else(|| kw.get("pins"))
                     .ok_or_else(|| CoreError::new(format!("line {}: qfn(n, ...) requires pin count", line)))?
-                    .as_int(line, "pins")? as usize;
+                    .as_pos_usize(line, "pins")?;
                 let pitch = mm_to_nm(
                     kw.get("pitch")
                         .map(|v| v.as_num(line, "pitch"))
@@ -1224,7 +1263,7 @@ impl<'a> Evaluator<'a> {
                     .first()
                     .or_else(|| kw.get("pins"))
                     .ok_or_else(|| CoreError::new(format!("line {}: dfn(n, ...) requires pin count", line)))?
-                    .as_int(line, "pins")? as usize;
+                    .as_pos_usize(line, "pins")?;
                 let pitch = mm_to_nm(
                     kw.get("pitch")
                         .map(|v| v.as_num(line, "pitch"))
@@ -1260,7 +1299,7 @@ impl<'a> Evaluator<'a> {
                     .first()
                     .or_else(|| kw.get("pins"))
                     .ok_or_else(|| CoreError::new(format!("line {}: lqfp(n, ...) requires pin count", line)))?
-                    .as_int(line, "pins")? as usize;
+                    .as_pos_usize(line, "pins")?;
                 let pitch = mm_to_nm(
                     kw.get("pitch")
                         .map(|v| v.as_num(line, "pitch"))
@@ -1336,9 +1375,9 @@ impl<'a> Evaluator<'a> {
                 let n = pos
                     .first()
                     .or_else(|| kw.get("pins"))
-                    .map(|v| v.as_int(line, "pins"))
+                    .map(|v| v.as_pos_usize(line, "pins"))
                     .transpose()?
-                    .unwrap_or(2) as usize;
+                    .unwrap_or(2);
                 let mut comp = jst_ph(n, &self.state.rules)?;
                 apply_common_comp_kwargs(&mut comp, &kw, line)?;
                 let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
@@ -1354,9 +1393,9 @@ impl<'a> Evaluator<'a> {
                 let n = pos
                     .first()
                     .or_else(|| kw.get("pins"))
-                    .map(|v| v.as_int(line, "pins"))
+                    .map(|v| v.as_pos_usize(line, "pins"))
                     .transpose()?
-                    .unwrap_or(2) as usize;
+                    .unwrap_or(2);
                 let pitch = mm_to_nm(
                     kw.get("pitch")
                         .map(|v| v.as_num(line, "pitch"))
@@ -1816,12 +1855,12 @@ impl<'a> Evaluator<'a> {
                     .first()
                     .or_else(|| kw.get("rows"))
                     .ok_or_else(|| CoreError::new(format!("line {}: header(rows, cols) requires rows", line)))?
-                    .as_int(line, "rows")? as usize;
+                    .as_pos_usize(line, "rows")?;
                 let cols = pos
                     .get(1)
                     .or_else(|| kw.get("cols"))
                     .ok_or_else(|| CoreError::new(format!("line {}: header(rows, cols) requires cols", line)))?
-                    .as_int(line, "cols")? as usize;
+                    .as_pos_usize(line, "cols")?;
                 let pitch = mm_to_nm(
                     kw.get("pitch")
                         .map(|v| v.as_num(line, "pitch"))
@@ -1922,9 +1961,9 @@ impl<'a> Evaluator<'a> {
                 let n = pos
                     .first()
                     .or_else(|| kw.get("pins"))
-                    .map(|v| v.as_int(line, "pins"))
+                    .map(|v| v.as_pos_usize(line, "pins"))
                     .transpose()?
-                    .unwrap_or(4) as usize;
+                    .unwrap_or(4);
                 let mut comp = jst_sh(n, &self.state.rules)?;
                 apply_common_comp_kwargs(&mut comp, &kw, line)?;
                 let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
@@ -2045,6 +2084,12 @@ impl<'a> Evaluator<'a> {
                         .transpose()?
                         .unwrap_or(2.0),
                 )?;
+                if max_skew < 0 {
+                    return Err(CoreError::new(format!(
+                        "line {}: diff_pair max_skew must be >= 0",
+                        line
+                    )));
+                }
                 let dp = Arc::make_mut(&mut self.state.diff_pairs);
                 dp.retain(|d| !(d.net_p == np && d.net_n == nn));
                 dp.push(DiffPair {
@@ -2062,26 +2107,18 @@ impl<'a> Evaluator<'a> {
                     "panelize",
                     line,
                 )?;
-                let cols_i = pos
+                let cols = pos
                     .first()
                     .or_else(|| kw.get("cols"))
-                    .map(|v| v.as_int(line, "cols"))
+                    .map(|v| v.as_pos_usize(line, "cols"))
                     .transpose()?
                     .unwrap_or(2);
-                let rows_i = pos
+                let rows = pos
                     .get(1)
                     .or_else(|| kw.get("rows"))
-                    .map(|v| v.as_int(line, "rows"))
+                    .map(|v| v.as_pos_usize(line, "rows"))
                     .transpose()?
                     .unwrap_or(2);
-                if cols_i < 1 || rows_i < 1 {
-                    return Err(CoreError::new(format!(
-                        "line {}: panelize cols and rows must both be >= 1",
-                        line
-                    )));
-                }
-                let cols = cols_i as usize;
-                let rows = rows_i as usize;
                 if cols.saturating_mul(rows) > 64 {
                     return Err(CoreError::new(format!(
                         "line {}: panelize cols*rows ({}) exceeds limit (64)",
@@ -2161,6 +2198,12 @@ impl<'a> Evaluator<'a> {
                     .ok_or_else(|| CoreError::new(format!("line {}: pour(net, ...) requires net name", line)))?
                     .as_str(line, "net")?
                     .to_string();
+                if net_name.trim().is_empty() {
+                    return Err(CoreError::new(format!(
+                        "line {}: pour net name cannot be empty",
+                        line
+                    )));
+                }
                 let layer_str = kw
                     .get("layer")
                     .map(|v| v.as_str(line, "layer"))
@@ -2174,6 +2217,12 @@ impl<'a> Evaluator<'a> {
                         .transpose()?
                         .unwrap_or(0.25),
                 )?;
+                if clearance <= 0 {
+                    return Err(CoreError::new(format!(
+                        "line {}: pour clearance must be > 0",
+                        line
+                    )));
+                }
                 let thermal = kw
                     .get("thermal")
                     .map(|v| v.as_bool(line, "thermal"))
@@ -2185,6 +2234,12 @@ impl<'a> Evaluator<'a> {
                         .transpose()?
                         .unwrap_or(0.25),
                 )?;
+                if spoke_w <= 0 {
+                    return Err(CoreError::new(format!(
+                        "line {}: pour spoke_w must be > 0",
+                        line
+                    )));
+                }
                 let bounds = if let Some(rv) = kw.get("rect") {
                     match rv {
                         Val::Tuple(v) if v.len() == 4 => {
@@ -2297,11 +2352,18 @@ impl<'a> Evaluator<'a> {
                 let layer = parse_board_layer(layer_str, self.state.layer_count(), line)?;
                 Arc::make_mut(&mut self.state.plane_intents)
                     .retain(|p| !(p.layer == layer && p.net == net_name));
+                Arc::make_mut(&mut self.state.pours)
+                    .retain(|p| !(p.layer == layer && p.net == net_name));
                 self.state.pours_dirty = true;
                 Ok(Val::Unit)
             }
             "via" => {
-                reject_unknown_kwargs(&kw, &["drill", "dia", "od", "tented", "to"], "via", line)?;
+                reject_unknown_kwargs(
+                    &kw,
+                    &["drill", "dia", "od", "tented", "tented_top", "tented_bottom", "to"],
+                    "via",
+                    line,
+                )?;
                 let x = mm_to_nm(
                     pos.first()
                         .ok_or_else(|| CoreError::new(format!("line {}: via(x, y) requires x, y", line)))?
@@ -2325,6 +2387,16 @@ impl<'a> Evaluator<'a> {
                     .get("tented")
                     .map(|v| v.as_bool(line, "tented"))
                     .transpose()?;
+                let tented_top = kw
+                    .get("tented_top")
+                    .map(|v| v.as_bool(line, "tented_top"))
+                    .transpose()?
+                    .or(tented);
+                let tented_bottom = kw
+                    .get("tented_bottom")
+                    .map(|v| v.as_bool(line, "tented_bottom"))
+                    .transpose()?
+                    .or(tented);
                 let to_layer = kw
                     .get("to")
                     .map(|v| parse_board_layer(v.as_str(line, "to")?, self.state.layer_count(), line))
@@ -2333,7 +2405,8 @@ impl<'a> Evaluator<'a> {
                     pos: Pt::new(x, y),
                     drill_nm,
                     od_nm,
-                    tented,
+                    tented_top,
+                    tented_bottom,
                     to_layer,
                 })
             }
@@ -2450,7 +2523,8 @@ impl<'a> Evaluator<'a> {
                             pos: vpt,
                             drill_nm,
                             od_nm,
-                            tented,
+                            tented_top,
+                            tented_bottom,
                             to_layer,
                         } => {
                             if let Some(a) = prev {
@@ -2474,15 +2548,14 @@ impl<'a> Evaluator<'a> {
                                     line
                                 )));
                             }
-                            let tent = tented.unwrap_or(true);
                             new_vias.push(Via {
                                 pos: *vpt,
                                 drill_nm: drill,
                                 outer_dia_nm: od,
                                 net: net_name.clone(),
                                 origin: origin.clone(),
-                                tented_top: tent,
-                                tented_bottom: tent,
+                                tented_top: tented_top.unwrap_or(true),
+                                tented_bottom: tented_bottom.unwrap_or(true),
                                 locked: lock,
                             });
                             cur_layer = to_layer.unwrap_or_else(|| cur_layer.opposite());
@@ -2521,6 +2594,10 @@ impl<'a> Evaluator<'a> {
                     let net_match = target_net.as_deref().is_none_or(|n| v.net == n);
                     !(net_match && (include_locked || !v.locked))
                 });
+                Arc::make_mut(&mut self.state.teardrops).retain(|td| {
+                    let net_match = target_net.as_deref().is_none_or(|n| td.net == n);
+                    !net_match
+                });
                 self.state.pours_dirty = true;
                 Ok(Val::Unit)
             }
@@ -2535,6 +2612,9 @@ impl<'a> Evaluator<'a> {
                         )))
                     }
                 };
+                if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
+                    resolve_placement(self.state, false)?;
+                }
                 let Some(removed_comp) = Arc::make_mut(&mut self.state.components).remove(&refdes) else {
                     return Err(CoreError::new(format!(
                         "line {}: component '{}' does not exist",
@@ -2630,6 +2710,9 @@ impl<'a> Evaluator<'a> {
                     }
                     true
                 });
+                Arc::make_mut(&mut self.state.teardrops).retain(|td| {
+                    !ghost_nets.contains(&td.net) && !affected_nets.contains(&td.net)
+                });
                 // Prune stale CompRef/PadRefs entries in scalars and locals
                 {
                     let scalars = Arc::make_mut(&mut self.state.scalars);
@@ -2714,6 +2797,12 @@ impl<'a> Evaluator<'a> {
                             })?
                             .as_num(line, "h")?,
                     )?;
+                    if w <= 0 || h <= 0 {
+                        return Err(CoreError::new(format!(
+                            "line {}: keepout width and height must be > 0",
+                            line
+                        )));
+                    }
                     KeepoutShape::Rect(RectNm::from_center_size(at, w, h))
                 };
                 let layers = match kw.get("layers").map(|v| v.as_str(line, "layers")).transpose()? {
@@ -3199,6 +3288,12 @@ impl<'a> Evaluator<'a> {
                         .transpose()?
                         .unwrap_or(3.5),
                 )?;
+                if head_dia <= 0 || inset <= 0 {
+                    return Err(CoreError::new(format!(
+                        "line {}: mount_holes head_dia and inset must be > 0",
+                        line
+                    )));
+                }
                 let plated = kw
                     .get("plated")
                     .map(|v| v.as_bool(line, "plated"))
@@ -3230,8 +3325,24 @@ impl<'a> Evaluator<'a> {
                         }
                     };
                     let mut hcomp = hole(dia, plated, &rules)?;
-                    let idx = self.state.components.len() + 1;
-                    let refdes = format!("H_{}_{}", c.to_uppercase(), idx);
+                    if self.state.components.len() >= MAX_COMPONENTS {
+                        return Err(CoreError::new(format!(
+                            "line {}: component limit ({}) exceeded",
+                            line, MAX_COMPONENTS
+                        )));
+                    }
+                    if self.state.total_pad_count() + hcomp.pads.len() > MAX_PADS {
+                        return Err(CoreError::new(format!(
+                            "line {}: pad limit ({}) exceeded",
+                            line, MAX_PADS
+                        )));
+                    }
+                    let mut idx = self.state.components.len() + 1;
+                    let mut refdes = format!("H_{}_{}", c.to_uppercase(), idx);
+                    while self.state.components.contains_key(&refdes) {
+                        idx += 1;
+                        refdes = format!("H_{}_{}", c.to_uppercase(), idx);
+                    }
                     hcomp.refdes = refdes.clone();
                     hcomp.pos = pt;
                     hcomp.locked = true;
@@ -3328,12 +3439,18 @@ impl<'a> Evaluator<'a> {
         match op {
             "ref" => {
                 reject_unknown_kwargs(kw, &[], "ref", line)?;
-                *custom_ref = Some(
-                    pos.first()
-                        .ok_or_else(|| CoreError::new(format!("line {}: ref(name) requires string", line)))?
-                        .as_str(line, "ref")?
-                        .to_string(),
-                );
+                let r = pos
+                    .first()
+                    .ok_or_else(|| CoreError::new(format!("line {}: ref(name) requires string", line)))?
+                    .as_str(line, "ref")?
+                    .to_string();
+                if r.trim().is_empty() {
+                    return Err(CoreError::new(format!(
+                        "line {}: ref(name) cannot be empty",
+                        line
+                    )));
+                }
+                *custom_ref = Some(r);
                 Ok(())
             }
             "value" => {
@@ -3519,8 +3636,8 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &["grid", "drill", "net"], "thermal_vias", line)?;
                 let (rows, cols) = match kw.get("grid") {
                     Some(Val::Tuple(xs)) if xs.len() == 2 => (
-                        xs[0].as_int(line, "grid rows")? as usize,
-                        xs[1].as_int(line, "grid cols")? as usize,
+                        xs[0].as_pos_usize(line, "grid rows")?,
+                        xs[1].as_pos_usize(line, "grid cols")?,
                     ),
                     _ => (1, 1),
                 };
@@ -3838,11 +3955,50 @@ impl<'a> Evaluator<'a> {
                         net.class.clearance_nm = Some(ec);
                     }
 
-                    if let Some(v) = kw.get("via_drill") {
-                        net.class.via_drill_nm = Some(mm_to_nm(v.as_num(line, "via_drill")?)?);
+                    let new_via_drill = kw
+                        .get("via_drill")
+                        .map(|v| {
+                            let vd = mm_to_nm(v.as_num(line, "via_drill")?)?;
+                            if vd <= 0 {
+                                return Err(CoreError::new(format!(
+                                    "line {}: via_drill must be > 0",
+                                    line
+                                )));
+                            }
+                            Ok(vd)
+                        })
+                        .transpose()?;
+                    let new_via_od = kw
+                        .get("via_dia")
+                        .or_else(|| kw.get("via_od"))
+                        .map(|v| {
+                            let vo = mm_to_nm(v.as_num(line, "via_dia")?)?;
+                            if vo <= 0 {
+                                return Err(CoreError::new(format!(
+                                    "line {}: via_dia must be > 0",
+                                    line
+                                )));
+                            }
+                            Ok(vo)
+                        })
+                        .transpose()?;
+                    let eff_drill = new_via_drill.or(net.class.via_drill_nm);
+                    let eff_od = new_via_od.or(net.class.via_od_nm);
+                    if let (Some(d), Some(o)) = (eff_drill, eff_od) {
+                        if d >= o {
+                            return Err(CoreError::new(format!(
+                                "line {}: via_drill ({}) must be < via_dia ({})",
+                                line,
+                                fmt_nm_mm(d, 3),
+                                fmt_nm_mm(o, 3)
+                            )));
+                        }
                     }
-                    if let Some(v) = kw.get("via_dia").or_else(|| kw.get("via_od")) {
-                        net.class.via_od_nm = Some(mm_to_nm(v.as_num(line, "via_dia")?)?);
+                    if let Some(vd) = new_via_drill {
+                        net.class.via_drill_nm = Some(vd);
+                    }
+                    if let Some(vo) = new_via_od {
+                        net.class.via_od_nm = Some(vo);
                     }
                 }
                 "priority" => {
@@ -3851,7 +4007,9 @@ impl<'a> Evaluator<'a> {
                         .first()
                         .ok_or_else(|| CoreError::new(format!("line {}: priority(n) requires int", line)))?
                         .as_int(line, "priority")?;
-                    net.class.priority = p as i32;
+                    net.class.priority = i32::try_from(p).map_err(|_| {
+                        CoreError::new(format!("line {}: priority {} out of i32 range", line, p))
+                    })?;
                 }
                 "power_source" => {
                     reject_unknown_kwargs(kw, &[], "power_source", line)?;
@@ -4108,6 +4266,17 @@ fn parse_stackup_kind(s: &str, line: usize) -> Result<StackupKind, CoreError> {
             line, other
         ))),
     }
+}
+
+fn state_has_inner_layer_geometry(state: &BoardState) -> bool {
+    state.tracks.iter().any(|t| !t.layer.is_outer())
+        || state.plane_intents.iter().any(|p| !p.layer.is_outer())
+        || state.pours.iter().any(|p| !p.layer.is_outer())
+        || state.teardrops.iter().any(|t| !t.layer.is_outer())
+        || state
+            .keepouts
+            .iter()
+            .any(|k| matches!(k.layers, KeepoutLayers::In1 | KeepoutLayers::In2))
 }
 
 fn resolve_board_stackup_and_rules(
@@ -4736,5 +4905,215 @@ panelize(cols=2, rows=2, rail=5.0, gap=2.0, style="mousebite")
         assert_eq!(pv.rows, 2);
         assert_eq!(pv.gap_nm, 0);
         assert_eq!(pv.style, PanelStyle::VScore);
+    }
+
+    #[test]
+    fn test_negative_count_casts_and_string_concat_oom_guard() {
+        let mut hooks = NoopHooks;
+        for bad in [
+            "board(20, 20)\nU1 = sot23(-3) | at(10, 10)\n",
+            "board(20, 20)\nU1 = soic(-8) | at(10, 10)\n",
+            "board(20, 20)\nU1 = qfn(-16) | at(10, 10)\n",
+            "board(20, 20)\nU1 = dfn(-8) | at(10, 10)\n",
+            "board(20, 20)\nU1 = lqfp(-32) | at(10, 10)\n",
+            "board(20, 20)\nJ1 = jst_ph(-2) | at(10, 10)\n",
+            "board(20, 20)\nJ1 = screw_terminal(-2) | at(10, 10)\n",
+            "board(20, 20)\nJ1 = header(-1, 2) | at(10, 10)\n",
+            "board(20, 20)\nJ1 = header(1, -2) | at(10, 10)\n",
+            "board(20, 20)\nJ1 = jst_sh(-4) | at(10, 10)\n",
+            "board(20, 20)\nU1 = qfn(16, pitch=0.5, body=3.0, epad=1.6) | thermal_vias(grid=(-1, 2)) | at(10, 10)\n",
+        ] {
+            let mut st = BoardState::new();
+            assert!(eval_script(&mut st, bad, &mut hooks).is_err(), "must reject: {}", bad);
+        }
+
+        // Exponential string doubling bomb must be stopped cleanly at 65_536 bytes
+        let mut st = BoardState::new();
+        let bomb = r#"
+s = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+s = s + s
+s = s + s
+s = s + s
+s = s + s
+s = s + s
+s = s + s
+s = s + s
+s = s + s
+s = s + s
+s = s + s
+s = s + s
+s = s + s
+"#;
+        let err = eval_script(&mut st, bomb, &mut hooks).unwrap_err();
+        assert!(err.msg.contains("65536"), "expected string limit error, got: {}", err.msg);
+    }
+
+    #[test]
+    fn test_turn2_mutations_validations_and_asymmetric_via_tenting() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        eval_script(
+            &mut st,
+            r#"
+board(40, 30, rules="jlcpcb_4l", layers=4, stackup="7628")
+U1 = res("0603", "10k") | at(10, 15)
+R1 = res("0603", "10k") | near(U1.2, gap=1.0, side="east")
+net("GND", [U1.1, R1.1])
+net("SIG", [U1.2, R1.2])
+pour("GND", layer="in1")
+route("GND", layer="in1", pts=[(10, 15), via(15, 15, tented_top=false, tented_bottom=true), (20, 15)])
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+
+        // Asymmetric via tenting preserved
+        assert_eq!(st.vias.len(), 1);
+        assert!(!st.vias[0].tented_top);
+        assert!(st.vias[0].tented_bottom);
+
+        // 4L -> 2L downgrade rejected while In1 geometry exists
+        assert!(eval_script(&mut st, "board(40, 30, rules=\"jlcpcb_2l\")\n", &mut hooks).is_err());
+
+        // Seed materialized pour and teardrop to verify unpour/unroute/remove cleanup
+        Arc::make_mut(&mut st.pours).push(tracera_core::CopperPour {
+            net: "GND".into(),
+            layer: Layer::In1,
+            clearance_nm: 250_000,
+            shapes: vec![],
+            spokes: vec![],
+        });
+        Arc::make_mut(&mut st.teardrops).push(tracera_core::Teardrop {
+            layer: Layer::In1,
+            net: "GND".into(),
+            poly: [Pt::new(15_000_000, 15_000_000); 5],
+        });
+        Arc::make_mut(&mut st.teardrops).push(tracera_core::Teardrop {
+            layer: Layer::Top,
+            net: "SIG".into(),
+            poly: [Pt::new(10_000_000, 15_000_000); 5],
+        });
+
+        // unpour clears both plane_intents AND materialized pours
+        eval_script(&mut st, "unpour(\"GND\", layer=\"in1\")\n", &mut hooks).unwrap();
+        assert!(st.plane_intents.is_empty());
+        assert!(st.pours.is_empty());
+
+        // unroute clears matching teardrops
+        eval_script(&mut st, "unroute(\"GND\", include_locked=true)\n", &mut hooks).unwrap();
+        assert_eq!(st.teardrops.len(), 1);
+        assert_eq!(st.teardrops[0].net, "SIG");
+
+        // Move U1 dirty, then remove(U1) in same turn -> R1 must resolve before being frozen & SIG teardrop pruned
+        eval_script(&mut st, "U1 | at(25, 15)\nremove(U1)\n", &mut hooks).unwrap();
+        assert!(st.teardrops.is_empty(), "remove must prune affected teardrops");
+        assert!(
+            st.components["R1"].pos.x > 25_000_000,
+            "R1 must freeze at updated pos near moved U1 (25mm), got {:?}",
+            st.components["R1"].pos
+        );
+
+        // Validation guards
+        for bad in [
+            "pour(\"\", layer=\"bottom\")\n",
+            "pour(\"GND\", layer=\"bottom\", clearance=0)\n",
+            "pour(\"GND\", layer=\"bottom\", spoke_w=-0.1)\n",
+            "keepout(0, 5, at=(10, 10))\n",
+            "keepout(5, -2, at=(10, 10))\n",
+            "board(30, 30) | mount_holes(head_dia=0)\n",
+            "board(30, 30) | mount_holes(inset=-1)\n",
+            "net(\"A\", [R1.1]) | class(via_drill=0)\n",
+            "net(\"A\", [R1.1]) | class(via_dia=-0.5)\n",
+            "net(\"A\", [R1.1]) | class(via_drill=0.6, via_dia=0.5)\n",
+            "net(\"A\", [R1.1]) | priority(5000000000)\n",
+            "X1 = res(\"0603\", \"1k\") | ref(\"\") | at(5, 5)\n",
+            "diff_pair(\"P\", \"N\", max_skew=-0.5)\n",
+        ] {
+            assert!(eval_script(&mut st, bad, &mut hooks).is_err(), "must reject: {}", bad);
+        }
+
+        // mount_holes collision-free refdes after remove
+        eval_script(&mut st, "board(30, 30) | mount_holes(corners=[\"nw\"])\n", &mut hooks).unwrap();
+        let count_before = st.components.len();
+        eval_script(&mut st, "board(30, 30) | mount_holes(corners=[\"nw\"])\n", &mut hooks).unwrap();
+        assert_eq!(st.components.len(), count_before + 1, "second mount_holes must not overwrite existing refdes");
+    }
+
+    #[test]
+    fn test_placer_bottom_auto_orient_and_edge_explicit_rot() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        eval_script(
+            &mut st,
+            r#"
+board(40, 30)
+U1 = res("0603", "10k") | at(20, 15)
+R_BOT = res("0603", "10k") | side("bottom") | near(U1.2, gap=1.0, side="east")
+net("SIG", [U1.2, R_BOT.1])
+J_USB = usb_c("16p_m12") | edge("west", inset=0.0) | rot(90)
+legalize()
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+
+        // On bottom side, R_BOT.1 (pad 0, local -X -> mirrored +X at rot=0) must be rotated 180°
+        // so R_BOT.1 faces WEST toward U1.2 (closer to U1.2 than R_BOT.2 is!)
+        let u1 = &st.components["U1"];
+        let rbot = &st.components["R_BOT"];
+        let u1_p2 = u1.pad_world_pos(&u1.pads[1]);
+        let rbot_p1 = rbot.pad_world_pos(&rbot.pads[0]);
+        let rbot_p2 = rbot.pad_world_pos(&rbot.pads[1]);
+        let d1 = tracera_core::dist_sq128(u1_p2, rbot_p1);
+        let d2 = tracera_core::dist_sq128(u1_p2, rbot_p2);
+        assert!(d1 < d2, "bottom-side auto_orient_passive must put matching pad closer to target (d1={}, d2={})", d1, d2);
+
+        // Explicit rot(90) on edge("west") overhanging usb_c must not be overwritten to 270°
+        assert_eq!(st.components["J_USB"].rot_mdeg, 90_000);
+    }
+
+    #[test]
+    fn test_all_eleven_boards_eval_and_decompile_cleanly() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let boards = [
+            "examples/sensor_breakout.trc",
+            "examples/usbc_uart_bridge.trc",
+            "exercises/ex01_blinky_indicator.trc",
+            "exercises/ex02_usbc_ldo_psu.trc",
+            "exercises/ex03_qwiic_i2c_eeprom.trc",
+            "exercises/ex04_qfn24_mcu_mini.trc",
+            "exercises/ex05_usbc_pro_controller.trc",
+            "exercises/ex06_4l_mixed_signal.trc",
+            "exercises/ex07_4l_industrial_daq_lqfp32.trc",
+            "exercises/ex08_2l_motor_driver_24v.trc",
+            "exercises/ex09_4l_compact_imu_hub_3313.trc",
+        ];
+        for rel in boards {
+            let src = std::fs::read_to_string(root.join(rel)).unwrap();
+            let mut st = BoardState::new();
+            let mut hooks = NoopHooks;
+            eval_script(&mut st, &src, &mut hooks)
+                .unwrap_or_else(|e| panic!("failed to eval {}: {}", rel, e));
+            let dec = tracera_fp::decompile_board_to_trc(&st);
+            let mut st2 = BoardState::new();
+            eval_script(&mut st2, &dec, &mut hooks)
+                .unwrap_or_else(|e| panic!("failed to re-eval decompiled {}: {}\n{}", rel, e, dec));
+            assert_eq!(
+                st.outline.as_ref().unwrap().layer_count,
+                st2.outline.as_ref().unwrap().layer_count,
+                "layer_count round-trip mismatch on {}",
+                rel
+            );
+            assert_eq!(
+                st.outline.as_ref().unwrap().stackup,
+                st2.outline.as_ref().unwrap().stackup,
+                "stackup round-trip mismatch on {}",
+                rel
+            );
+        }
     }
 }

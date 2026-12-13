@@ -10,6 +10,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   rust-and-bun:
     name: Rust, Bun SDK & Fab Verification
@@ -29,6 +32,11 @@ jobs:
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Run Rust workspace tests (release)
         run: cargo test --workspace --release
@@ -62,6 +70,44 @@ jobs:
         run: |
           bun packages/scripts/stage-binary.mjs
           cd packages/tracera && bun test
+
+      - name: Smoke-test Node.js ESM SDK & symlinked npx CLI launcher
+        run: |
+          node --input-type=module -e '
+            import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+            import { spawnSync } from "node:child_process";
+            import { tmpdir } from "node:os";
+            import { join, resolve } from "node:path";
+            import { getSpec, lintBoard, TraceraSession } from "./packages/tracera/src/index.mjs";
+
+            const spec = getSpec("core");
+            if (!spec.includes("Tracera-Pipe Core") || spec.length >= 2200) {
+              throw new Error(`unexpected spec len=${spec.length}`);
+            }
+            const rep = lintBoard("board(20,15)\nR1=res(\"0603\",\"10k\")|at(6,7.5)\nR2=res(\"0603\",\"10k\")|at(14,7.5)\nnet(\"S\",[R1.1,R2.1])\nnet(\"GND\",[R1.2,R2.2])\nautoroute()\n");
+            if (!rep.clean || rep.layers !== 2) {
+              throw new Error(`unexpected lintBoard report: ${JSON.stringify(rep)}`);
+            }
+            const dir = mkdtempSync(join(tmpdir(), "tracera-node-smoke-"));
+            try {
+              const sym = join(dir, "tracera-cli.mjs");
+              symlinkSync(resolve("packages/tracera/bin/tracera.mjs"), sym);
+              const cli = spawnSync(process.execPath, [sym, "spec"], { encoding: "utf8" });
+              if (cli.status !== 0 || !cli.stdout.includes("Tracera-Pipe Core")) {
+                throw new Error(`symlinked CLI failed: status=${cli.status} stderr=${cli.stderr}`);
+              }
+              const s = await TraceraSession.open({ root: dir });
+              try {
+                const ev = await s.eval("board(20,15)");
+                if (ev.isError) throw new Error(`MCP eval error: ${ev.text}`);
+              } finally {
+                await s.close();
+              }
+            } finally {
+              rmSync(dir, { recursive: true, force: true });
+            }
+            console.log("Node.js ESM + symlinked bin/tracera.mjs smoke test OK");
+          '
 
       - name: Build tracera-wasm (wasm32-unknown-unknown release) & run WASM Bun tests
         run: |

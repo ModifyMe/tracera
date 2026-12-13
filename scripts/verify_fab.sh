@@ -5,7 +5,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-TRACERA_BIN="${TRACERA_BIN:-$REPO_ROOT/target/release/tracera}"
+DEFAULT_TRACERA_BIN="$REPO_ROOT/target/release/tracera"
+TRACERA_BIN="${TRACERA_BIN:-$DEFAULT_TRACERA_BIN}"
 EXPORT_KICAD_DIR=""
 USER_BOARDS=()
 
@@ -40,16 +41,21 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 if [[ ! -x "$TRACERA_BIN" ]]; then
-  echo "[verify_fab] Release binary missing at $TRACERA_BIN — building with cargo build --release..."
-  (cd "$REPO_ROOT" && cargo build --release)
+  if [[ "$TRACERA_BIN" == "$DEFAULT_TRACERA_BIN" ]]; then
+    echo "[verify_fab] Release binary missing at $TRACERA_BIN — building with cargo build --release..."
+    (cd "$REPO_ROOT" && cargo build --release)
+  else
+    echo "ERROR: custom TRACERA_BIN is missing or not executable: $TRACERA_BIN" >&2
+    exit 1
+  fi
 fi
 
 if [[ -n "$EXPORT_KICAD_DIR" ]]; then
   mkdir -p "$EXPORT_KICAD_DIR"
 fi
 
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 HAS_KICAD_CLI=0
 if command -v kicad-cli >/dev/null 2>&1; then
@@ -71,6 +77,8 @@ if [[ ${#USER_BOARDS[@]} -gt 0 ]]; then
   for b in "${USER_BOARDS[@]}"; do
     if [[ "$b" = /* ]]; then
       BOARDS+=("$b")
+    elif [[ -f "$b" ]]; then
+      BOARDS+=("$(cd "$(dirname "$b")" && pwd)/$(basename "$b")")
     else
       BOARDS+=("$REPO_ROOT/$b")
     fi
@@ -91,8 +99,12 @@ echo "[verify_fab] Verifying ${#BOARDS[@]} board(s)..."
 for trc in "${BOARDS[@]}"; do
   rel="${trc#"$REPO_ROOT"/}"
   name="$(basename "$trc" .trc)"
-  run1="$TMPDIR/${name}_run1"
-  run2="$TMPDIR/${name}_run2"
+  slug="${rel%.trc}"
+  slug="${slug#/}"
+  slug="${slug//\//__}"
+  slug="${slug//[^A-Za-z0-9._-]/_}"
+  run1="$WORK_DIR/${slug}_run1"
+  run2="$WORK_DIR/${slug}_run2"
   mkdir -p "$run1" "$run2"
 
   # Run 1: strict eval + full fab/KiCad/assembly exports
@@ -347,13 +359,13 @@ PY
 
   # Optional: export verified KiCad files for downstream CI jobs (e.g. kicad/kicad:8.0 container)
   if [[ -n "$EXPORT_KICAD_DIR" ]]; then
-    cp "$run1/${name}.kicad_pcb" "$EXPORT_KICAD_DIR/${name}.kicad_pcb"
-    cp "$run1/${name}.kicad_pro" "$EXPORT_KICAD_DIR/${name}.kicad_pro"
+    cp "$run1/${name}.kicad_pcb" "$EXPORT_KICAD_DIR/${slug}.kicad_pcb"
+    cp "$run1/${name}.kicad_pro" "$EXPORT_KICAD_DIR/${slug}.kicad_pro"
   fi
 
   # Optional external tool 1: kicad-cli DRC with zone refill (KiCad 8.0 / 8.0.x / 9.0)
   if [[ $HAS_KICAD_CLI -eq 1 ]]; then
-    drc_rpt="$TMPDIR/${name}.drc.rpt"
+    drc_rpt="$WORK_DIR/${slug}.drc.rpt"
     refill_args=()
     if kicad-cli pcb drc --help 2>&1 | grep -q -- "--refill-zones"; then
       refill_args=(--refill-zones)
@@ -370,13 +382,13 @@ PY
 
   # Optional external tool 2: gerbv parse & SVG export check
   if [[ $HAS_GERBV -eq 1 ]]; then
-    gdir="$TMPDIR/gerbv_${name}"
+    gdir="$WORK_DIR/gerbv_${slug}"
     mkdir -p "$gdir"
     python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$run1/${name}.zip" "$gdir"
-    gsvg="$TMPDIR/${name}.gerbv.svg"
-    if ! gerbv --export=svg --output="$gsvg" "$gdir"/* >/dev/null 2>"$TMPDIR/${name}.gerbv.err"; then
+    gsvg="$WORK_DIR/${slug}.gerbv.svg"
+    if ! gerbv --export=svg --output="$gsvg" "$gdir"/* >/dev/null 2>"$WORK_DIR/${slug}.gerbv.err"; then
       echo "FAIL [$rel]: gerbv parse check failed:" >&2
-      cat "$TMPDIR/${name}.gerbv.err" >&2
+      cat "$WORK_DIR/${slug}.gerbv.err" >&2
       exit 1
     fi
     if [[ ! -s "$gsvg" ]]; then
@@ -388,7 +400,7 @@ PY
 done
 
 # 4. Dedicated Excellon probe: verify empty -NPTH.drl is omitted when no NPTH drills exist
-NO_NPTH_TRC="$TMPDIR/no_npth_probe.trc"
+NO_NPTH_TRC="$WORK_DIR/no_npth_probe.trc"
 cat > "$NO_NPTH_TRC" <<'TRC'
 board(18, 12) | corner_radius(1.0)
 R1 = res("0603", "10k") | lcsc("C25804") | at(6.0, 6.0)
@@ -399,8 +411,8 @@ pour("GND", layer="bottom")
 autoroute()
 TRC
 
-"$TRACERA_BIN" eval --strict --out "$TMPDIR/no_npth_probe.zip" "$NO_NPTH_TRC" >/dev/null
-python3 - "$TMPDIR/no_npth_probe.zip" <<'PY'
+"$TRACERA_BIN" eval --strict --out "$WORK_DIR/no_npth_probe.zip" "$NO_NPTH_TRC" >/dev/null
+python3 - "$WORK_DIR/no_npth_probe.zip" <<'PY'
 import sys, zipfile
 names = zipfile.ZipFile(sys.argv[1], "r").namelist()
 if any(n.endswith("-NPTH.drl") for n in names):

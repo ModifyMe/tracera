@@ -1,9 +1,9 @@
 //! Newline-delimited JSON-RPC 2.0 stdio MCP server (< 950 o200k tokens for 4 tools) (§7).
 //! - Zero non-JSON output on stdout (diagnostics to stderr only).
-//! - Panic isolation via `catch_unwind` against Arc-CoW cloned state.
+//! - Panic isolation via `catch_unwind` against full `Session` snapshot (Arc-CoW `BoardState`).
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -29,28 +29,61 @@ pub fn run_mcp_stdio_with_log(root: Option<PathBuf>, log_path: Option<PathBuf>) 
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut reader = io::BufReader::new(stdin.lock());
-    let mut line = String::new();
+    run_mcp_loop(&mut reader, &mut out, &mut session, log_file.as_mut())
+}
+
+fn drain_to_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = buf.len();
+        reader.consume(len);
+    }
+    Ok(())
+}
+
+fn run_mcp_loop<R: BufRead, W: Write>(
+    reader: &mut R,
+    out: &mut W,
+    session: &mut Session,
+    mut log_file: Option<&mut File>,
+) -> io::Result<()> {
+    let mut raw = Vec::new();
 
     loop {
-        line.clear();
+        raw.clear();
         let n = {
-            let mut limited = (&mut reader).take((MAX_PAYLOAD_BYTES + 1) as u64);
-            limited.read_line(&mut line)?
+            let mut limited = (&mut *reader).take((MAX_PAYLOAD_BYTES + 1) as u64);
+            limited.read_until(b'\n', &mut raw)?
         };
         if n == 0 {
             break;
         }
-        if line.len() > MAX_PAYLOAD_BYTES {
-            // Drain remainder of oversized line until '\n' or EOF so the stream never desyncs!
-            if !line.ends_with('\n') {
-                let mut discard = Vec::new();
-                let _ = reader.read_until(b'\n', &mut discard);
+        if raw.len() > MAX_PAYLOAD_BYTES {
+            // Drain remainder of oversized line in place (zero allocation) until '\n' or EOF.
+            if !raw.ends_with(b"\n") {
+                drain_to_newline(reader)?;
             }
             let err = jsonrpc_error(Json::Null, -32700, "message exceeds 1 MiB limit");
             writeln!(out, "{}", err.to_json_line())?;
             out.flush()?;
             continue;
         }
+        let line = match std::str::from_utf8(&raw) {
+            Ok(s) => s,
+            Err(e) => {
+                let err = jsonrpc_error(Json::Null, -32700, &format!("invalid UTF-8: {}", e));
+                writeln!(out, "{}", err.to_json_line())?;
+                out.flush()?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -64,15 +97,33 @@ pub fn run_mcp_stdio_with_log(root: Option<PathBuf>, log_path: Option<PathBuf>) 
                 continue;
             }
         };
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        let params = req.get("params");
-
-        // Notifications (no id or notifications/*) receive NO reply per JSON-RPC 2.0 / MCP!
-        if id.is_none() || method.starts_with("notifications/") {
+        if req.as_obj().is_none() {
+            let err = jsonrpc_error(Json::Null, -32600, "Invalid Request: expected JSON object");
+            writeln!(out, "{}", err.to_json_line())?;
+            out.flush()?;
             continue;
         }
-        let id_val = id.unwrap();
+        let id = req.get("id").cloned();
+        let method = match req.get("method").and_then(|v| v.as_str()) {
+            Some(m) if !m.is_empty() => m,
+            _ => {
+                let err = jsonrpc_error(
+                    id.unwrap_or(Json::Null),
+                    -32600,
+                    "Invalid Request: missing or non-string 'method'",
+                );
+                writeln!(out, "{}", err.to_json_line())?;
+                out.flush()?;
+                continue;
+            }
+        };
+        let params = req.get("params");
+
+        // True notifications (absent id) receive NO reply per JSON-RPC 2.0 / MCP.
+        // Requests carrying an id ALWAYS receive a reply (even for notifications/* methods).
+        let Some(id_val) = id else {
+            continue;
+        };
 
         let resp = match method {
             "initialize" => {
@@ -88,7 +139,7 @@ pub fn run_mcp_stdio_with_log(root: Option<PathBuf>, log_path: Option<PathBuf>) 
                 res.insert(
                     "instructions".into(),
                     Json::Str(
-                        "Tracera 2L PCB engine (4 tools: eval, inspect, tx, export). Call inspect(topic=\"core\") once for DSL syntax. Declare pour(\"GND\", layer=\"bottom\") BEFORE autoroute(). Check ERC=0 DRC=0 UNROUTED=0 and inspect rendered PNGs before fab export."
+                        "Tracera 2L/4L PCB engine (4 tools: eval, inspect, tx, export). Call inspect(topic=\"core\") once for DSL syntax. Declare pour(\"GND\", layer=\"bottom\") BEFORE autoroute(). Check ERC=0 DRC=0 UNROUTED=0 and inspect rendered PNGs before fab export."
                             .into(),
                     ),
                 );
@@ -101,19 +152,31 @@ pub fn run_mcp_stdio_with_log(root: Option<PathBuf>, log_path: Option<PathBuf>) 
                 jsonrpc_ok(id_val, Json::Obj(res))
             }
             "tools/call" => {
-                let tool_name = params
-                    .and_then(|p| p.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let args = params.and_then(|p| p.get("arguments"));
-                let backup = session.state.clone();
+                let Some(p_obj) = params.and_then(|p| p.as_obj()) else {
+                    let err = jsonrpc_error(id_val, -32602, "Invalid params: expected object");
+                    writeln!(out, "{}", err.to_json_line())?;
+                    out.flush()?;
+                    continue;
+                };
+                let Some(tool_name) = p_obj.get("name").and_then(|v| v.as_str()) else {
+                    let err = jsonrpc_error(
+                        id_val,
+                        -32602,
+                        "Invalid params: missing or non-string 'name'",
+                    );
+                    writeln!(out, "{}", err.to_json_line())?;
+                    out.flush()?;
+                    continue;
+                };
+                let args = p_obj.get("arguments");
+                let backup = session.clone();
                 let call_res = catch_unwind(AssertUnwindSafe(|| {
-                    handle_tool_call(&mut session, tool_name, args)
+                    handle_tool_call(session, tool_name, args)
                 }));
                 match call_res {
                     Ok((text, is_err)) => jsonrpc_ok(id_val, mcp_text_result(&text, is_err)),
                     Err(_) => {
-                        session.state = backup;
+                        *session = backup;
                         jsonrpc_ok(
                             id_val,
                             mcp_text_result("ERR_EVAL (rolled back) | internal panic isolated", true),
@@ -139,89 +202,144 @@ pub fn run_mcp_stdio_with_log(root: Option<PathBuf>, log_path: Option<PathBuf>) 
     Ok(())
 }
 
+fn opt_bool(args: Option<&BTreeMap<String, Json>>, key: &str, default: bool) -> Result<bool, String> {
+    match args.and_then(|a| a.get(key)) {
+        None | Some(Json::Null) => Ok(default),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("'{}' must be a boolean", key)),
+    }
+}
+
+fn opt_str<'a>(
+    args: Option<&'a BTreeMap<String, Json>>,
+    key: &str,
+) -> Result<Option<&'a str>, String> {
+    match args.and_then(|a| a.get(key)) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("'{}' must be a string", key)),
+    }
+}
+
+fn opt_str_arr(
+    args: Option<&BTreeMap<String, Json>>,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    match args.and_then(|a| a.get(key)) {
+        None | Some(Json::Null) => Ok(Vec::new()),
+        Some(Json::Arr(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item.as_str() {
+                    Some(s) => out.push(s.to_string()),
+                    None => return Err(format!("'{}' must be an array of strings", key)),
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("'{}' must be an array of strings", key)),
+    }
+}
+
 fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (String, bool) {
+    let args_map = match args {
+        None | Some(Json::Null) => None,
+        Some(Json::Obj(m)) => Some(m),
+        Some(_) => return ("ERR | 'arguments' must be a JSON object".into(), true),
+    };
     match name {
         "eval" => {
-            let code = match args.and_then(|a| a.get("code")).and_then(|v| v.as_str()) {
-                Some(s) => s,
-                None => return ("ERR_EVAL | missing required 'code' string".into(), true),
+            let code = match opt_str(args_map, "code") {
+                Ok(Some(s)) => s,
+                Ok(None) => return ("ERR_EVAL | missing required 'code' string".into(), true),
+                Err(e) => return (format!("ERR_EVAL | {}", e), true),
             };
-            let strict = args
-                .and_then(|a| a.get("strict"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let view_s = args
-                .and_then(|a| a.get("view"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("both");
+            let strict = match opt_bool(args_map, "strict", true) {
+                Ok(b) => b,
+                Err(e) => return (format!("ERR_EVAL | {}", e), true),
+            };
+            let view_s = match opt_str(args_map, "view") {
+                Ok(Some(s)) => s,
+                Ok(None) => "both",
+                Err(e) => return (format!("ERR_EVAL | {}", e), true),
+            };
             let view = match RenderView::parse(view_s) {
                 Ok(v) => v,
                 Err(e) => return (format!("ERR_EVAL | {}", e.msg), true),
             };
-            let out_paths: Vec<String> = args
-                .and_then(|a| a.get("out"))
-                .and_then(|v| v.as_arr())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let out_paths = match opt_str_arr(args_map, "out") {
+                Ok(v) => v,
+                Err(e) => return (format!("ERR_EVAL | {}", e), true),
+            };
             match session.eval(code, strict, &out_paths, view) {
                 Ok(res) => (session.format_eval_summary(&res, true), false),
                 Err(e) => (format!("ERR_EVAL (rolled back) | {}", e.msg), true),
             }
         }
         "inspect" => {
-            let view = args.and_then(|a| a.get("view")).and_then(|v| v.as_str());
-            let part = args.and_then(|a| a.get("part")).and_then(|v| v.as_str());
-            let net = args.and_then(|a| a.get("net")).and_then(|v| v.as_str());
-            let lint = args
-                .and_then(|a| a.get("lint"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let topic = args.and_then(|a| a.get("topic")).and_then(|v| v.as_str());
+            let view = match opt_str(args_map, "view") {
+                Ok(v) => v,
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
+            let part = match opt_str(args_map, "part") {
+                Ok(v) => v,
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
+            let net = match opt_str(args_map, "net") {
+                Ok(v) => v,
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
+            let lint = match opt_bool(args_map, "lint", false) {
+                Ok(b) => b,
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
+            let topic = match opt_str(args_map, "topic") {
+                Ok(v) => v,
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
             match session.inspect(view, part, net, lint, topic) {
                 Ok(text) => (text, false),
                 Err(e) => (format!("ERR | {}", e.msg), true),
             }
         }
         "tx" => {
-            let action = match args.and_then(|a| a.get("action")).and_then(|v| v.as_str()) {
-                Some(s) => s,
-                None => return ("ERR | missing 'action' (checkpoint|rollback|undo|reset)".into(), true),
+            let action = match opt_str(args_map, "action") {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    return ("ERR | missing 'action' (checkpoint|rollback|undo|reset)".into(), true)
+                }
+                Err(e) => return (format!("ERR | {}", e), true),
             };
-            let tag = args.and_then(|a| a.get("tag")).and_then(|v| v.as_str());
+            let tag = match opt_str(args_map, "tag") {
+                Ok(v) => v,
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
             match session.tx(action, tag) {
                 Ok(msg) => (msg, false),
                 Err(e) => (format!("ERR | {}", e.msg), true),
             }
         }
         "export" => {
-            let paths: Vec<String> = args
-                .and_then(|a| a.get("paths"))
-                .and_then(|v| v.as_arr())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let paths = match opt_str_arr(args_map, "paths") {
+                Ok(v) => v,
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
             if paths.is_empty() {
                 return ("ERR | export requires non-empty 'paths' array".into(), true);
             }
-            let view_s = args
-                .and_then(|a| a.get("view"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("both");
+            let view_s = match opt_str(args_map, "view") {
+                Ok(Some(s)) => s,
+                Ok(None) => "both",
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
             let view = match RenderView::parse(view_s) {
                 Ok(v) => v,
                 Err(e) => return (format!("ERR | {}", e.msg), true),
             };
-            let strict = args
-                .and_then(|a| a.get("strict"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let strict = match opt_bool(args_map, "strict", true) {
+                Ok(b) => b,
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
             match session.export_paths(&paths, view, strict, None) {
                 Ok(r) => {
                     let mut parts = Vec::new();
@@ -352,4 +470,97 @@ fn tool_schemas() -> Json {
             &["paths"],
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_wire(input: &[u8]) -> Vec<Json> {
+        let mut reader = io::Cursor::new(input);
+        let mut out = Vec::new();
+        let mut session = Session::new(None);
+        run_mcp_loop(&mut reader, &mut out, &mut session, None).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        s.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| parse_json(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_utf8_split_oversized_line_and_invalid_utf8_recovery() {
+        // Construct oversized line where byte MAX_PAYLOAD_BYTES splits a 2-byte UTF-8 char 'µ' (0xC2 0xB5)
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&vec![b'a'; MAX_PAYLOAD_BYTES]);
+        wire.extend_from_slice("µ".as_bytes());
+        wire.extend_from_slice(&[b'b'; 128]);
+        wire.push(b'\n');
+        // Followed by invalid UTF-8 short line
+        wire.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        // Followed by valid ping request -> server MUST still be alive!
+        wire.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        wire.push(b'\n');
+
+        let resps = run_wire(&wire);
+        assert_eq!(resps.len(), 3);
+        assert_eq!(resps[0].get("error").unwrap().get("code"), Some(&Json::Int(-32700)));
+        assert_eq!(resps[1].get("error").unwrap().get("code"), Some(&Json::Int(-32700)));
+        assert_eq!(resps[2].get("id"), Some(&Json::Int(7)));
+        assert!(resps[2].get("result").is_some());
+    }
+
+    #[test]
+    fn test_jsonrpc_validation_and_notifications_with_id() {
+        let wire = concat!(
+            "123\n",
+            "[]\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{}}\n",
+        );
+        let resps = run_wire(wire.as_bytes());
+        // 5 responses: 123 (-32600), [] (-32600), id=1 missing method (-32600),
+        // notification without id -> NO response,
+        // id=2 notifications/* -> -32601 (never hung!),
+        // id=3 initialize -> ok with 2L/4L text.
+        assert_eq!(resps.len(), 5);
+        assert_eq!(resps[0].get("error").unwrap().get("code"), Some(&Json::Int(-32600)));
+        assert_eq!(resps[1].get("error").unwrap().get("code"), Some(&Json::Int(-32600)));
+        assert_eq!(resps[2].get("id"), Some(&Json::Int(1)));
+        assert_eq!(resps[2].get("error").unwrap().get("code"), Some(&Json::Int(-32600)));
+        assert_eq!(resps[3].get("id"), Some(&Json::Int(2)));
+        assert_eq!(resps[3].get("error").unwrap().get("code"), Some(&Json::Int(-32601)));
+        let instr = resps[4]
+            .get("result")
+            .unwrap()
+            .get("instructions")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(instr.contains("Tracera 2L/4L PCB engine"), "instr={}", instr);
+    }
+
+    #[test]
+    fn test_strict_tool_argument_type_checking() {
+        let wire = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20,20)\",\"strict\":\"false\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20,20)\",\"out\":\"a.png\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20,20)\",\"out\":[123]}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"a.png\",123]}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"a.png\"],\"strict\":\"no\"}}}\n",
+        );
+        let resps = run_wire(wire.as_bytes());
+        assert_eq!(resps.len(), 5);
+        for (idx, r) in resps.iter().enumerate() {
+            assert_eq!(
+                r.get("result").unwrap().get("isError"),
+                Some(&Json::Bool(true)),
+                "case {} must reject wrong-typed arg: {:?}",
+                idx + 1,
+                r
+            );
+        }
+    }
 }

@@ -120,6 +120,7 @@ pub fn parse_json(src: &str) -> Result<Json, CoreError> {
         return Err(CoreError::new("JSON payload exceeds 1 MiB limit"));
     }
     let mut p = JsonParser {
+        src,
         b: src.as_bytes(),
         i: 0,
         depth: 0,
@@ -134,6 +135,7 @@ pub fn parse_json(src: &str) -> Result<Json, CoreError> {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
     b: &'a [u8],
     i: usize,
     depth: usize,
@@ -297,10 +299,11 @@ impl<'a> JsonParser<'a> {
                     }
                     _ => return Err(CoreError::new("invalid JSON escape sequence")),
                 }
+            } else if c < 0x80 {
+                s.push(c as char);
+                self.i += 1;
             } else {
-                let rest = std::str::from_utf8(&self.b[self.i..])
-                    .map_err(|_| CoreError::new("invalid UTF-8 in JSON"))?;
-                let ch = rest.chars().next().unwrap();
+                let ch = self.src[self.i..].chars().next().unwrap();
                 s.push(ch);
                 self.i += ch.len_utf8();
             }
@@ -312,8 +315,11 @@ impl<'a> JsonParser<'a> {
         if self.i + 4 > self.b.len() {
             return Err(CoreError::new("truncated \\uXXXX escape"));
         }
-        let hex = std::str::from_utf8(&self.b[self.i..self.i + 4])
-            .map_err(|_| CoreError::new("invalid \\uXXXX escape"))?;
+        let raw = &self.b[self.i..self.i + 4];
+        if !raw.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CoreError::new("invalid hex in \\uXXXX"));
+        }
+        let hex = &self.src[self.i..self.i + 4];
         self.i += 4;
         u16::from_str_radix(hex, 16).map_err(|_| CoreError::new("invalid hex in \\uXXXX"))
     }
@@ -323,13 +329,28 @@ impl<'a> JsonParser<'a> {
         if self.peek() == Some(b'-') {
             self.i += 1;
         }
-        let mut is_float = false;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.i += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.i += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(CoreError::new("leading zero in JSON number"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.i += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            _ => return Err(CoreError::new("invalid JSON number")),
         }
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
             is_float = true;
             self.i += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(CoreError::new("expected digit after decimal point"));
+            }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.i += 1;
             }
@@ -340,12 +361,14 @@ impl<'a> JsonParser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.i += 1;
             }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(CoreError::new("expected digit in exponent"));
+            }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.i += 1;
             }
         }
-        let text = std::str::from_utf8(&self.b[start..self.i])
-            .map_err(|_| CoreError::new("invalid number"))?;
+        let text = &self.src[start..self.i];
         if !is_float {
             if let Ok(iv) = text.parse::<i64>() {
                 return Ok(Json::Int(iv));
@@ -356,5 +379,52 @@ impl<'a> JsonParser<'a> {
             return Err(CoreError::new("non-finite JSON number"));
         }
         Ok(Json::Num(fv))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_string_linear_time_and_unicode() {
+        // 256 KiB string with multibyte UTF-8 characters parses in linear time
+        let mut big = String::with_capacity(260_000);
+        big.push('"');
+        for _ in 0..40_000 {
+            big.push_str("10µF/Ω");
+        }
+        big.push('"');
+        let v = parse_json(&big).expect("large UTF-8 string must parse cleanly");
+        assert_eq!(v.as_str().unwrap().len(), 40_000 * "10µF/Ω".len());
+    }
+
+    #[test]
+    fn test_parse_hex4_rejects_plus_sign() {
+        assert!(parse_json(r#""\u+041""#).is_err());
+        assert!(parse_json(r#""\u-041""#).is_err());
+        assert_eq!(
+            parse_json(r#""\u0041""#).unwrap().as_str(),
+            Some("A")
+        );
+    }
+
+    #[test]
+    fn test_parse_num_rfc8259_strict() {
+        for bad in ["01", "-01", "00", "1.", "-1.", ".5", "-.5", "-", "1e", "1e+", "1E-"] {
+            assert!(
+                parse_json(bad).is_err(),
+                "expected RFC 8259 rejection for '{}'",
+                bad
+            );
+        }
+        assert_eq!(parse_json("0").unwrap(), Json::Int(0));
+        assert_eq!(parse_json("-0").unwrap(), Json::Int(0));
+        assert_eq!(parse_json("42").unwrap(), Json::Int(42));
+        assert_eq!(parse_json("-123").unwrap(), Json::Int(-123));
+        assert_eq!(parse_json("0.5").unwrap(), Json::Num(0.5));
+        assert_eq!(parse_json("-0.25").unwrap(), Json::Num(-0.25));
+        assert_eq!(parse_json("1e3").unwrap(), Json::Num(1000.0));
+        assert_eq!(parse_json("1.5E-2").unwrap(), Json::Num(0.015));
     }
 }

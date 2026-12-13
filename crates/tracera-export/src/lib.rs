@@ -753,4 +753,342 @@ mod tests {
         assert!(pro.contains("\"netclass\": \"Tracera_HV_BUS\""));
         assert!(pro.contains("\"pattern\": \"HV_BUS\""));
     }
+
+    #[test]
+    fn test_gerber_negative_mask_expansion_and_punctuation_glyphs() {
+        let mut st = base_board(20, 20);
+        Arc::make_mut(&mut st.rules).mask_expansion_nm = -250_000;
+
+        // Pad whose mask shrinks <= 0 (skipped), and pad whose rounded corner clamps to 0
+        let mut p_vanish = make_pad(
+            "1",
+            Pt::new(-2 * NM_PER_MM, 0),
+            400_000,
+            400_000,
+            PadShape::RoundedRect { radius_nm: 100_000 },
+        );
+        p_vanish.mask_expansion_nm = Some(-250_000);
+        let mut p_clamp = make_pad(
+            "2",
+            Pt::new(2 * NM_PER_MM, 0),
+            600_000,
+            600_000,
+            PadShape::RoundedRect { radius_nm: 50_000 },
+        );
+        p_clamp.mask_expansion_nm = Some(-100_000);
+
+        let mut comps = BTreeMap::new();
+        comps.insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                "0402",
+                MountType::Smd,
+                Layer::Top,
+                Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                0,
+                vec![p_vanish, p_clamp],
+            ),
+        );
+        st.components = Arc::new(comps);
+        st.vias = Arc::new(vec![Via {
+            pos: Pt::new(5 * NM_PER_MM, 5 * NM_PER_MM),
+            drill_nm: 200_000,
+            outer_dia_nm: 400_000,
+            net: "N1".into(),
+            origin: CopperOrigin::Auto,
+            tented_top: false,
+            tented_bottom: false,
+            locked: false,
+        }]);
+        st.labels = Arc::new(vec![SilkLabel {
+            text: ",:#()".into(),
+            pos: Pt::new(10 * NM_PER_MM, 16 * NM_PER_MM),
+            layer: Layer::Top,
+            size_nm: 1_200_000,
+            stroke_nm: 150_000,
+            rot_mdeg: 0,
+            auto_refdes: None,
+        }]);
+
+        let files: BTreeMap<String, String> =
+            export_gerber_set(&st, "board").unwrap().into_iter().collect();
+        let gts = &files["board.GTS"];
+        // Via (400k - 500k <= 0) and p_vanish (400k - 500k <= 0) omitted; p_clamp emits 0.4000X0.4000
+        assert!(gts.contains("R,0.4000X0.4000*%"), "gts:\n{}", gts);
+        assert!(!gts.contains("ViaPad"), "negative-diameter via mask must be skipped:\n{}", gts);
+        for line in gts.lines() {
+            if line.starts_with("%ADD") {
+                assert!(!line.contains('-'), "illegal negative aperture in GTS: {}", line);
+                assert!(!line.contains(",0.0000"), "illegal zero aperture in GTS: {}", line);
+            }
+        }
+
+        // Verify punctuation glyphs `,:#()` are distinct from `?` fallback
+        let mut st_q = base_board(20, 20);
+        st_q.labels = Arc::new(vec![SilkLabel {
+            text: "?????".into(),
+            pos: Pt::new(10 * NM_PER_MM, 16 * NM_PER_MM),
+            layer: Layer::Top,
+            size_nm: 1_200_000,
+            stroke_nm: 150_000,
+            rot_mdeg: 0,
+            auto_refdes: None,
+        }]);
+        let gto_punct = &files["board.GTO"];
+        let gto_q = &export_gerber_set(&st_q, "board")
+            .unwrap()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()["board.GTO"];
+        assert_ne!(gto_punct, gto_q, "punctuation glyphs must not fall back to '?'");
+        assert!(gto_punct.contains("D01*"));
+    }
+
+    #[test]
+    fn test_excellon_x2_file_function_2l_and_4l_pth_npth() {
+        let mut st2 = base_board(20, 20);
+        let pth2 = export_excellon_pth(&st2);
+        let npth2 = export_excellon_npth(&st2);
+        assert!(pth2.contains(";#@! TF.FileFunction,Plated,1,2,PTH\n"), "pth2:\n{}", pth2);
+        assert!(npth2.contains(";#@! TF.FileFunction,NonPlated,1,2,NPTH\n"), "npth2:\n{}", npth2);
+
+        let mut ol4 = BoardOutline::rect(20 * NM_PER_MM, 20 * NM_PER_MM, 1_600_000, 1);
+        ol4.layer_count = 4;
+        ol4.stackup = tracera_core::StackupKind::Jlc04161h7628;
+        st2.outline = Some(Arc::new(ol4));
+        let pth4 = export_excellon_pth(&st2);
+        let npth4 = export_excellon_npth(&st2);
+        assert!(pth4.contains(";#@! TF.FileFunction,Plated,1,4,PTH\n"), "pth4:\n{}", pth4);
+        assert!(npth4.contains(";#@! TF.FileFunction,NonPlated,1,4,NPTH\n"), "npth4:\n{}", npth4);
+    }
+
+    #[test]
+    fn test_kicad8_layers_npth_size_dnp_4l_stackup_and_zone_clip() {
+        // 4L 0.8mm board with Standard2L fallback -> should default to Jlc04161h7628 and derive core = 0.259mm
+        let mut outline = BoardOutline::rect(30 * NM_PER_MM, 20 * NM_PER_MM, 800_000, 1);
+        outline.layer_count = 4;
+        outline.stackup = tracera_core::StackupKind::Standard2L;
+        outline.vscore_lines.push((Pt::new(15 * NM_PER_MM, 0), Pt::new(15 * NM_PER_MM, 20 * NM_PER_MM)));
+
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(outline));
+        Arc::make_mut(&mut st.rules).mask_expansion_nm = -350_000;
+
+        // NPTH round hole with size (0,0) and NPTH slot with size (0,0)
+        let mut npth_round = make_pad("H1", Pt::new(0, 0), 0, 0, PadShape::Circle);
+        npth_round.hole_type = HoleType::Npth;
+        npth_round.drill_nm = 3_200_000;
+        npth_round.paste_apertures.clear();
+
+        let mut npth_slot = make_pad("H2", Pt::new(5 * NM_PER_MM, 0), 0, 0, PadShape::Obround);
+        npth_slot.hole_type = HoleType::Npth;
+        npth_slot.drill_nm = 1_000_000;
+        npth_slot.slot_nm = Some((2_400_000, 1_000_000));
+        npth_slot.paste_apertures.clear();
+
+        // DNP SMD component with both normal pad and segmented custom paste pad
+        let mut dnp_epad = make_pad("ep", Pt::new(0, 0), 3_000_000, 3_000_000, PadShape::Rect);
+        dnp_epad.paste_apertures = vec![
+            RectNm::from_center_size(Pt::new(-600_000, 0), 800_000, 800_000),
+            RectNm::from_center_size(Pt::new(600_000, 0), 800_000, 800_000),
+        ];
+        let mut u_dnp = make_comp(
+            "U_DNP",
+            "QFN-16",
+            MountType::Smd,
+            Layer::Top,
+            Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM),
+            0,
+            vec![
+                make_pad("1", Pt::new(-2 * NM_PER_MM, 0), 600_000, 600_000, PadShape::Rect),
+                dnp_epad,
+            ],
+        );
+        u_dnp.dnp = true;
+
+        let mut comps = BTreeMap::new();
+        comps.insert(
+            "H_M3".into(),
+            make_comp(
+                "H_M3",
+                "MountingHole_M3",
+                MountType::Mech,
+                Layer::Top,
+                Pt::new(4 * NM_PER_MM, 4 * NM_PER_MM),
+                0,
+                vec![npth_round, npth_slot],
+            ),
+        );
+        comps.insert("U_DNP".into(), u_dnp);
+        st.components = Arc::new(comps);
+
+        // Untented via with negative mask_r = 300k - 350k = -50k <= 0 -> must emit 0 gr_circle
+        st.vias = Arc::new(vec![Via {
+            pos: Pt::new(12 * NM_PER_MM, 10 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Auto,
+            tented_top: false,
+            tented_bottom: false,
+            locked: false,
+        }]);
+
+        // One degenerate zero-area bounded zone (touching only x == 0 edge) + one valid zone
+        st.plane_intents = Arc::new(vec![
+            PlaneIntent {
+                net: "GND".into(),
+                layer: Layer::Bottom,
+                clearance_nm: 250_000,
+                thermal: true,
+                spoke_width_nm: 300_000,
+                bounds: Some(RectNm::new(-5 * NM_PER_MM, 0, 0, 20 * NM_PER_MM)),
+            },
+            PlaneIntent {
+                net: "GND".into(),
+                layer: Layer::In1,
+                clearance_nm: 250_000,
+                thermal: true,
+                spoke_width_nm: 300_000,
+                bounds: Some(RectNm::new(0, 0, 15 * NM_PER_MM, 20 * NM_PER_MM)),
+            },
+        ]);
+
+        let pcb = export_kicad_pcb(&st).unwrap();
+        // KiCad 8 canonical technical layer IDs
+        assert!(pcb.contains("    (34 \"B.Paste\" user)\n"));
+        assert!(pcb.contains("    (35 \"F.Paste\" user)\n"));
+        assert!(pcb.contains("    (36 \"B.SilkS\" user)\n"));
+        assert!(pcb.contains("    (37 \"F.SilkS\" user)\n"));
+        assert!(pcb.contains("    (38 \"B.Mask\" user)\n"));
+        assert!(pcb.contains("    (39 \"F.Mask\" user)\n"));
+        assert!(pcb.contains("    (40 \"User.Drawings\" user)\n"));
+
+        // 4L 0.8mm stackup fallback to 7628 (prepreg 0.2104, derived core 0.259)
+        assert!(pcb.contains("(thickness 0.2104) (material \"FR4\") (epsilon_r 4.6)"), "pcb:\n{}", pcb);
+        assert!(pcb.contains("(type \"core\") (thickness 0.259)"), "pcb:\n{}", pcb);
+
+        // NPTH non-zero sizes
+        assert!(!pcb.contains("(size 0.0000 0.0000)"), "NPTH pad must never emit 0x0 size");
+        assert!(pcb.contains("(pad \"H1\" np_thru_hole circle (at 0.0000 0.0000 0) (size 3.2000 3.2000)"));
+        assert!(pcb.contains("(pad \"H2\" np_thru_hole oval (at 5.0000 0.0000 0) (size 2.4000 1.0000)"));
+
+        // DNP footprint emits (attr smd dnp), omits F.Paste, and emits 0 paste-only sub-pads
+        assert!(pcb.contains("    (attr smd dnp)\n"));
+        assert!(!pcb.contains("\"F.Paste\" \"F.Mask\""));
+        assert_eq!(pcb.matches("(pad \"\" smd rect ").count(), 0);
+
+        // Negative via mask radius -> 0 gr_circle on F.Mask/B.Mask
+        assert_eq!(pcb.matches("(gr_circle ").count(), 0);
+
+        // Degenerate zero-area zone skipped; only 1 valid zone emitted
+        assert_eq!(pcb.matches("  (zone (net ").count(), 1);
+    }
+
+    #[test]
+    fn test_gltf_step_empty_guards_dnp_exclusion_and_exact_min_max() {
+        // 1. Degenerate zero-area outline with no components -> glTF & STEP both return Err
+        let mut empty = BoardState::new();
+        let mut empty_ol = BoardOutline::rect(10 * NM_PER_MM, 10 * NM_PER_MM, 1_600_000, 1);
+        empty_ol.outer = vec![Pt::new(0, 0), Pt::new(10 * NM_PER_MM, 0), Pt::new(5 * NM_PER_MM, 0)];
+        empty.outline = Some(Arc::new(empty_ol));
+        assert!(export_gltf(&empty).is_err(), "empty glTF mesh must return Err");
+        assert!(export_step(&empty).is_err(), "empty STEP B-Rep must return Err");
+
+        // 2. Valid board with non-roundable nm coordinate, degenerate cutout, and DNP component
+        let mut st = BoardState::new();
+        let mut outline = BoardOutline::rect(12_345_678, 9_876_543, 1_600_000, 1);
+        // Zero-area collinear cutout (must be safely skipped in both glTF and STEP)
+        outline.cutouts.push(vec![
+            Pt::new(2 * NM_PER_MM, 2 * NM_PER_MM),
+            Pt::new(4 * NM_PER_MM, 2 * NM_PER_MM),
+            Pt::new(3 * NM_PER_MM, 2 * NM_PER_MM),
+        ]);
+        st.outline = Some(Arc::new(outline));
+
+        let mut dnp_comp = make_comp(
+            "R_DNP",
+            "0603",
+            MountType::Smd,
+            Layer::Top,
+            Pt::new(5 * NM_PER_MM, 5 * NM_PER_MM),
+            0,
+            vec![],
+        );
+        dnp_comp.dnp = true;
+        let pop_comp = make_comp(
+            "R_POP",
+            "0603",
+            MountType::Smd,
+            Layer::Top,
+            Pt::new(8 * NM_PER_MM, 5 * NM_PER_MM),
+            0,
+            vec![],
+        );
+        let mut comps = BTreeMap::new();
+        comps.insert("R_DNP".into(), dnp_comp);
+        comps.insert("R_POP".into(), pop_comp);
+        st.components = Arc::new(comps);
+
+        let gltf = export_gltf(&st).unwrap();
+        // Exact shortest round-trip f32 max X must equal ((12_345_678e-9) as f32) bit-for-bit
+        let expected_max_x = (12_345_678_f64 * 1e-9) as f32;
+        assert!(
+            gltf.contains(&format!("{}", expected_max_x)),
+            "glTF POSITION max X must match exact f32 {}: \n{}",
+            expected_max_x,
+            &gltf[..gltf.len().min(2000)]
+        );
+        assert!(!gltf.contains("-0,") && !gltf.contains("-0]"), "glTF must never emit -0");
+
+        let step = export_step(&st).unwrap();
+        assert!(step.contains("R_POP_0603"), "populated component must appear in STEP");
+        assert!(!step.contains("R_DNP"), "DNP component must NOT be extruded in STEP");
+        assert!(!step.contains("NaN") && !step.contains("inf"));
+    }
+
+    #[test]
+    fn test_assembly_natural_sort_panelized_and_rotation_360_wrap() {
+        let mut st = base_board(40, 20);
+        let mut comps = BTreeMap::new();
+        for (rd, rot) in [
+            ("P1x1_R10", 359_960),
+            ("P1x1_R2", 359_999),
+            ("P10x1_R1", 359_940),
+            ("P2x1_R1", 45_500),
+            ("R10", 0),
+            ("R2", 90_000),
+        ] {
+            comps.insert(
+                rd.into(),
+                make_comp(
+                    rd,
+                    "0603",
+                    MountType::Smd,
+                    Layer::Top,
+                    Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                    rot,
+                    vec![],
+                ),
+            );
+        }
+        st.components = Arc::new(comps);
+
+        let bom = export_bom_csv(&st).unwrap();
+        assert!(
+            bom.contains("\"P1x1_R2,P1x1_R10,P2x1_R1,P10x1_R1,R2,R10\""),
+            "BOM natural sort order mismatch:\n{}",
+            bom
+        );
+
+        let cpl = export_cpl_csv(&st).unwrap();
+        let lines: Vec<&str> = cpl.lines().skip(1).collect();
+        let order: Vec<&str> = lines.iter().map(|l| l.split(',').next().unwrap()).collect();
+        assert_eq!(order, vec!["P1x1_R2", "P1x1_R10", "P2x1_R1", "P10x1_R1", "R2", "R10"]);
+        assert!(!cpl.contains(",360.0\n") && !cpl.contains(",360\n"), "CPL must never emit 360:\n{}", cpl);
+        assert!(cpl.contains("P1x1_R2,10.000mm,10.000mm,Top,0\n"), "cpl:\n{}", cpl);
+        assert!(cpl.contains("P1x1_R10,10.000mm,10.000mm,Top,0\n"), "cpl:\n{}", cpl);
+        assert!(cpl.contains("P10x1_R1,10.000mm,10.000mm,Top,359.9\n"), "cpl:\n{}", cpl);
+        assert!(cpl.contains("P2x1_R1,10.000mm,10.000mm,Top,45.5\n"), "cpl:\n{}", cpl);
+    }
 }

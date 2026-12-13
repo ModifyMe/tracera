@@ -115,6 +115,9 @@ unsafe fn read_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<&'a str, CoreE
     if ptr.is_null() {
         return Err(CoreError::new("null input pointer with non-zero length"));
     }
+    if len > isize::MAX as usize || (ptr as usize).checked_add(len).is_none() {
+        return Err(CoreError::new("invalid input buffer length"));
+    }
     let bytes = slice::from_raw_parts(ptr, len);
     str::from_utf8(bytes).map_err(|e| CoreError::new(format!("invalid UTF-8 input: {}", e)))
 }
@@ -132,15 +135,17 @@ unsafe fn read_opt_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<Option<&'a
 }
 
 /// Convert integer ABI view code into [`RenderView`]:
-/// `0 = both`, `1 = layers`, `2 = top`, `3 = bottom`.
+/// `0 = both`, `1 = layers`, `2 = top`, `3 = bottom`, `4 = in1`, `5 = in2`.
 pub fn view_from_code(view_code: u32) -> Result<RenderView, CoreError> {
     match view_code {
         0 => Ok(RenderView::Both),
         1 => Ok(RenderView::Layers),
         2 => Ok(RenderView::Top),
         3 => Ok(RenderView::Bottom),
+        4 => Ok(RenderView::In1),
+        5 => Ok(RenderView::In2),
         other => Err(CoreError::new(format!(
-            "invalid view_code {} (expected 0=both, 1=layers, 2=top, 3=bottom)",
+            "invalid view_code {} (expected 0=both, 1=layers, 2=top, 3=bottom, 4=in1, 5=in2)",
             other
         ))),
     }
@@ -256,6 +261,8 @@ fn build_eval_json(session: &Session, res: &SessionEvalResult) -> String {
     );
     root.insert("width_mm".into(), Json::Str(fmt_nm_mm(bb.width(), 2)));
     root.insert("height_mm".into(), Json::Str(fmt_nm_mm(bb.height(), 2)));
+    root.insert("layers".into(), Json::Int(session.state.layer_count() as i64));
+    root.insert("stackup".into(), Json::Str(session.state.stackup().as_str().into()));
     root.insert("rules".into(), Json::Str(session.state.rules.name.clone()));
     root.insert("part_count".into(), Json::Int(parts_arr.len() as i64));
     root.insert("net_count".into(), Json::Int(nets_arr.len() as i64));
@@ -366,14 +373,22 @@ pub fn export_kicad_pcb_string(src: &str) -> Result<String, CoreError> {
 // ============================================================================
 
 /// Allocate `len` zero-initialized bytes in linear memory (`align = 1`).
-/// Returns `null` when `len == 0`.
+/// Returns `null` when `len == 0`, `len > isize::MAX`, or allocation fails.
 #[no_mangle]
 pub extern "C" fn tracera_alloc(len: usize) -> *mut u8 {
-    if len == 0 {
-        return ptr::null_mut();
-    }
-    let boxed: Box<[u8]> = vec![0u8; len].into_boxed_slice();
-    Box::into_raw(boxed) as *mut u8
+    catch_unwind(AssertUnwindSafe(|| {
+        if len == 0 || len > isize::MAX as usize {
+            return ptr::null_mut();
+        }
+        let mut v: Vec<u8> = Vec::new();
+        if v.try_reserve_exact(len).is_err() {
+            return ptr::null_mut();
+        }
+        v.resize(len, 0);
+        let boxed: Box<[u8]> = v.into_boxed_slice();
+        Box::into_raw(boxed) as *mut u8
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 /// Free a buffer previously allocated by [`tracera_alloc`] or returned by a `tracera_*` entry point.
@@ -383,30 +398,36 @@ pub extern "C" fn tracera_alloc(len: usize) -> *mut u8 {
 /// exact same `len`, or unpacked from a `tracera_*` return value and freed at most once.
 #[no_mangle]
 pub unsafe extern "C" fn tracera_free(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    #[cfg(not(target_pointer_width = "32"))]
-    {
-        let addr = ptr as usize;
-        if addr <= u32::MAX as usize && host64_handles::take(addr as u32).is_some() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if ptr.is_null() || len == 0 || len > isize::MAX as usize {
             return;
         }
-    }
-    let slice = ptr::slice_from_raw_parts_mut(ptr, len);
-    drop(Box::from_raw(slice));
+        #[cfg(not(target_pointer_width = "32"))]
+        {
+            let addr = ptr as usize;
+            if addr <= u32::MAX as usize {
+                let _ = host64_handles::take(addr as u32);
+                return;
+            }
+        }
+        let slice = ptr::slice_from_raw_parts_mut(ptr, len);
+        drop(Box::from_raw(slice));
+    }));
 }
 
 /// Return the last error message from a binary/artifact entry point as packed `(ptr << 32) | len`,
 /// or `0` if no error is recorded. Caller must free the returned buffer with [`tracera_free`].
 #[no_mangle]
 pub extern "C" fn tracera_last_error() -> u64 {
-    let msg = get_last_error();
-    if msg.is_empty() {
-        0
-    } else {
-        pack_bytes(msg.into_bytes())
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let msg = get_last_error();
+        if msg.is_empty() {
+            0
+        } else {
+            pack_bytes(msg.into_bytes())
+        }
+    }))
+    .unwrap_or(0)
 }
 
 /// Evaluate `.trc` or `.kicad_pcb` UTF-8 input and return packed `(ptr << 32) | len` UTF-8 JSON.
@@ -415,15 +436,18 @@ pub extern "C" fn tracera_last_error() -> u64 {
 /// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
 #[no_mangle]
 pub unsafe extern "C" fn tracera_eval_json(src_ptr: *const u8, src_len: usize) -> u64 {
-    clear_last_error();
-    let json = match catch_unwind(AssertUnwindSafe(|| match read_utf8_arg(src_ptr, src_len) {
-        Ok(src) => eval_json(src),
-        Err(e) => build_error_json(&e.msg),
-    })) {
-        Ok(s) => s,
-        Err(_) => build_error_json("internal panic during tracera_eval_json"),
-    };
-    pack_bytes(json.into_bytes())
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let json = match catch_unwind(AssertUnwindSafe(|| match read_utf8_arg(src_ptr, src_len) {
+            Ok(src) => eval_json(src),
+            Err(e) => build_error_json(&e.msg),
+        })) {
+            Ok(s) => s,
+            Err(_) => build_error_json("internal panic during tracera_eval_json"),
+        };
+        pack_bytes(json.into_bytes())
+    }))
+    .unwrap_or(0)
 }
 
 /// Lint a KiCad `.kicad_pcb` UTF-8 input with optional `.kicad_pro` UTF-8 input (`pro_ptr=0, pro_len=0`
@@ -439,25 +463,28 @@ pub unsafe extern "C" fn tracera_lint_kicad_json(
     pro_ptr: *const u8,
     pro_len: usize,
 ) -> u64 {
-    clear_last_error();
-    let json = match catch_unwind(AssertUnwindSafe(|| {
-        let pcb = match read_utf8_arg(pcb_ptr, pcb_len) {
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let json = match catch_unwind(AssertUnwindSafe(|| {
+            let pcb = match read_utf8_arg(pcb_ptr, pcb_len) {
+                Ok(s) => s,
+                Err(e) => return build_error_json(&e.msg),
+            };
+            let pro = match read_opt_utf8_arg(pro_ptr, pro_len) {
+                Ok(p) => p,
+                Err(e) => return build_error_json(&e.msg),
+            };
+            lint_kicad_json(pcb, pro)
+        })) {
             Ok(s) => s,
-            Err(e) => return build_error_json(&e.msg),
+            Err(_) => build_error_json("internal panic during tracera_lint_kicad_json"),
         };
-        let pro = match read_opt_utf8_arg(pro_ptr, pro_len) {
-            Ok(p) => p,
-            Err(e) => return build_error_json(&e.msg),
-        };
-        lint_kicad_json(pcb, pro)
-    })) {
-        Ok(s) => s,
-        Err(_) => build_error_json("internal panic during tracera_lint_kicad_json"),
-    };
-    pack_bytes(json.into_bytes())
+        pack_bytes(json.into_bytes())
+    }))
+    .unwrap_or(0)
 }
 
-/// Render `.trc` or `.kicad_pcb` UTF-8 input to PNG bytes (`0=both, 1=layers, 2=top, 3=bottom`).
+/// Render `.trc` or `.kicad_pcb` UTF-8 input to PNG bytes (`0=both, 1=layers, 2=top, 3=bottom, 4=in1, 5=in2`).
 /// Returns packed `(ptr << 32) | len`, or `0` on error (see [`tracera_last_error`]).
 ///
 /// # Safety
@@ -468,23 +495,26 @@ pub unsafe extern "C" fn tracera_render_png(
     src_len: usize,
     view_code: u32,
 ) -> u64 {
-    clear_last_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let src = read_utf8_arg(src_ptr, src_len)?;
-        let view = view_from_code(view_code)?;
-        render_png_bytes(src, view)
-    }));
-    match res {
-        Ok(Ok(bytes)) => pack_bytes(bytes),
-        Ok(Err(e)) => {
-            set_last_error(e.msg);
-            0
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let src = read_utf8_arg(src_ptr, src_len)?;
+            let view = view_from_code(view_code)?;
+            render_png_bytes(src, view)
+        }));
+        match res {
+            Ok(Ok(bytes)) => pack_bytes(bytes),
+            Ok(Err(e)) => {
+                set_last_error(e.msg);
+                0
+            }
+            Err(_) => {
+                set_last_error("internal panic during tracera_render_png");
+                0
+            }
         }
-        Err(_) => {
-            set_last_error("internal panic during tracera_render_png");
-            0
-        }
-    }
+    }))
+    .unwrap_or(0)
 }
 
 /// Render `.trc` or `.kicad_pcb` UTF-8 input to an SVG string.
@@ -494,22 +524,25 @@ pub unsafe extern "C" fn tracera_render_png(
 /// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
 #[no_mangle]
 pub unsafe extern "C" fn tracera_render_svg(src_ptr: *const u8, src_len: usize) -> u64 {
-    clear_last_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let src = read_utf8_arg(src_ptr, src_len)?;
-        render_svg_string(src)
-    }));
-    match res {
-        Ok(Ok(svg)) => pack_bytes(svg.into_bytes()),
-        Ok(Err(e)) => {
-            set_last_error(e.msg);
-            0
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let src = read_utf8_arg(src_ptr, src_len)?;
+            render_svg_string(src)
+        }));
+        match res {
+            Ok(Ok(svg)) => pack_bytes(svg.into_bytes()),
+            Ok(Err(e)) => {
+                set_last_error(e.msg);
+                0
+            }
+            Err(_) => {
+                set_last_error("internal panic during tracera_render_svg");
+                0
+            }
         }
-        Err(_) => {
-            set_last_error("internal panic during tracera_render_svg");
-            0
-        }
-    }
+    }))
+    .unwrap_or(0)
 }
 
 /// Export `.trc` or `.kicad_pcb` UTF-8 input to a deterministic Gerber X2 + Excellon ZIP bundle.
@@ -519,22 +552,25 @@ pub unsafe extern "C" fn tracera_render_svg(src_ptr: *const u8, src_len: usize) 
 /// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
 #[no_mangle]
 pub unsafe extern "C" fn tracera_export_gerber_zip(src_ptr: *const u8, src_len: usize) -> u64 {
-    clear_last_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let src = read_utf8_arg(src_ptr, src_len)?;
-        export_gerber_zip_bytes(src)
-    }));
-    match res {
-        Ok(Ok(bytes)) => pack_bytes(bytes),
-        Ok(Err(e)) => {
-            set_last_error(e.msg);
-            0
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let src = read_utf8_arg(src_ptr, src_len)?;
+            export_gerber_zip_bytes(src)
+        }));
+        match res {
+            Ok(Ok(bytes)) => pack_bytes(bytes),
+            Ok(Err(e)) => {
+                set_last_error(e.msg);
+                0
+            }
+            Err(_) => {
+                set_last_error("internal panic during tracera_export_gerber_zip");
+                0
+            }
         }
-        Err(_) => {
-            set_last_error("internal panic during tracera_export_gerber_zip");
-            0
-        }
-    }
+    }))
+    .unwrap_or(0)
 }
 
 /// Export `.trc` or `.kicad_pcb` UTF-8 input to a KiCad 8 `.kicad_pcb` S-expression.
@@ -544,22 +580,25 @@ pub unsafe extern "C" fn tracera_export_gerber_zip(src_ptr: *const u8, src_len: 
 /// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
 #[no_mangle]
 pub unsafe extern "C" fn tracera_export_kicad_pcb(src_ptr: *const u8, src_len: usize) -> u64 {
-    clear_last_error();
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let src = read_utf8_arg(src_ptr, src_len)?;
-        export_kicad_pcb_string(src)
-    }));
-    match res {
-        Ok(Ok(pcb)) => pack_bytes(pcb.into_bytes()),
-        Ok(Err(e)) => {
-            set_last_error(e.msg);
-            0
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let src = read_utf8_arg(src_ptr, src_len)?;
+            export_kicad_pcb_string(src)
+        }));
+        match res {
+            Ok(Ok(pcb)) => pack_bytes(pcb.into_bytes()),
+            Ok(Err(e)) => {
+                set_last_error(e.msg);
+                0
+            }
+            Err(_) => {
+                set_last_error("internal panic during tracera_export_kicad_pcb");
+                0
+            }
         }
-        Err(_) => {
-            set_last_error("internal panic during tracera_export_kicad_pcb");
-            0
-        }
-    }
+    }))
+    .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -870,12 +909,59 @@ net("SIG", [R1.1, R2.1])
         assert_eq!(val.get("status").and_then(Json::as_str), Some("ok"));
         assert_eq!(val.get("clean").and_then(Json::as_bool), Some(true));
 
-        // Verify direct tracera_free on a packed output buffer works cleanly
+        // Verify direct tracera_free on a packed output buffer works cleanly AND double-free is safe
         let (p2, n2) = alloc_copy(SIMPLE_TRC.as_bytes());
         let packed2 = unsafe { tracera_eval_json(p2, n2) };
         unsafe { tracera_free(p2, n2) };
         let ptr2 = ((packed2 >> 32) as usize) as *mut u8;
         let len2 = (packed2 & 0xFFFF_FFFF) as usize;
         unsafe { tracera_free(ptr2, len2) };
+        // Double-free & invalid handle on 64-bit host must NOT segfault/UB
+        unsafe { tracera_free(ptr2, len2) };
+        unsafe { tracera_free(ptr::dangling_mut::<u8>(), 16) };
+        unsafe { tracera_free(ptr::dangling_mut::<u8>(), (isize::MAX as usize) + 1) };
+    }
+
+    #[test]
+    fn test_ffi_bounds_guards_and_4l_views_and_json_fields() {
+        // 1. Oversized allocation (> isize::MAX) returns null without panicking across extern "C"
+        assert!(tracera_alloc((isize::MAX as usize) + 1).is_null());
+
+        // 2. read_utf8_arg rejects len > isize::MAX and address wraparound cleanly
+        let dummy = b"board(20, 20)";
+        let p_big = unsafe { tracera_eval_json(dummy.as_ptr(), (isize::MAX as usize) + 1) };
+        let txt_big = String::from_utf8(take_packed(p_big)).unwrap();
+        let val_big = parse_json(&txt_big).unwrap();
+        assert_eq!(val_big.get("status").and_then(Json::as_str), Some("error"));
+
+        let p_wrap = unsafe { tracera_eval_json(usize::MAX as *const u8, 16) };
+        let txt_wrap = String::from_utf8(take_packed(p_wrap)).unwrap();
+        let val_wrap = parse_json(&txt_wrap).unwrap();
+        assert_eq!(val_wrap.get("status").and_then(Json::as_str), Some("error"));
+
+        // 3. 4L board emits layers=4, stackup, and supports view_code 4 (in1) and 5 (in2)
+        let trc_4l = r#"
+board(20, 15, rules="jlcpcb_4l", layers=4)
+R1 = res("0603", "10k") | at(6, 7.5)
+R2 = res("0603", "10k") | at(14, 7.5)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+pour("GND", layer="in1")
+autoroute()
+"#;
+        let (ptr, len) = alloc_copy(trc_4l.as_bytes());
+        let packed = unsafe { tracera_eval_json(ptr, len) };
+        let txt = String::from_utf8(take_packed(packed)).unwrap();
+        let val = parse_json(&txt).unwrap();
+        assert_eq!(val.get("layers"), Some(&Json::Int(4)));
+        assert!(val.get("stackup").and_then(Json::as_str).is_some());
+
+        for view_code in [4u32, 5u32] {
+            let p_png = unsafe { tracera_render_png(ptr, len, view_code) };
+            assert_ne!(p_png, 0, "4L view_code={} failed", view_code);
+            let png = take_packed(p_png);
+            assert_eq!(&png[..8], PNG_MAGIC);
+        }
+        unsafe { tracera_free(ptr, len) };
     }
 }

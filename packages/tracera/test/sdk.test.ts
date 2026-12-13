@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   evalBoard,
   getSpec,
@@ -116,6 +118,52 @@ describe("tracera precompiled Bun/npm package", () => {
       expect(mcpRes.text).toContain("ERC=0 DRC=0 UNROUTED=0");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("LintReport includes layers/stackup, evalBoard supports gltf/step, and spawn error rejects cleanly", async () => {
+    const rep = lintBoard(SIMPLE_BOARD);
+    expect(rep.layers).toBe(2);
+    expect(typeof rep.stackup).toBe("string");
+
+    const dir = mkdtempSync(join(tmpdir(), "tracera-sdk-ext-"));
+    try {
+      const gltfPath = join(dir, "board.gltf");
+      const stepPath = join(dir, "board.step");
+      const r = evalBoard(SIMPLE_BOARD, { strict: true, gltf: gltfPath, step: stepPath });
+      expect(r.exitCode).toBe(0);
+      expect(existsSync(gltfPath)).toBe(true);
+      expect(existsSync(stepPath)).toBe(true);
+
+      // Verify symlinked bin/tracera.mjs runs directly under Node.js (npx / global install case)
+      const nodeCheck = spawnSync("node", ["--version"], { encoding: "utf8" });
+      if (nodeCheck.status === 0) {
+        const here = dirname(fileURLToPath(import.meta.url));
+        const realBin = resolve(here, "..", "bin", "tracera.mjs");
+        const symBin = join(dir, "tracera-symlink.mjs");
+        symlinkSync(realBin, symBin);
+        const run = spawnSync("node", [symBin, "spec"], { encoding: "utf8" });
+        expect(run.status).toBe(0);
+        expect(run.stdout).toContain("Tracera-Pipe Core");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Spawn failure on missing binary rejects TraceraSession.open cleanly (no uncaught error)
+    const prev = process.env.TRACERA_BINARY;
+    process.env.TRACERA_BINARY = "/nonexistent/tracera-missing-binary";
+    try {
+      let rejected = false;
+      try {
+        await TraceraSession.open();
+      } catch {
+        rejected = true;
+      }
+      expect(rejected).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.TRACERA_BINARY;
+      else process.env.TRACERA_BINARY = prev;
     }
   });
 });

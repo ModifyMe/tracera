@@ -9,7 +9,7 @@ use std::fmt::Write;
 
 use tracera_core::{
     expand_panel, fmt_nm_mm, norm_mdeg, rotate_pt, BoardState, CoreError, HoleType, KeepoutLayers,
-    KeepoutShape, Layer, MountType, PadShape, Pt, RectNm, SilkLabel, SilkPrimitive,
+    KeepoutShape, Layer, MountType, PadShape, Pt, RectNm, SilkLabel, SilkPrimitive, StackupKind,
     TeardropConfig, NM_PER_MM,
 };
 
@@ -163,7 +163,17 @@ fn clip_poly_to_rect(poly: &[Pt], r: RectNm) -> Vec<Pt> {
     let p = clip_edge(poly, |p| p.x >= r.min_x, |a, b| lerp_x(a, b, r.min_x));
     let p = clip_edge(&p, |p| p.x <= r.max_x, |a, b| lerp_x(a, b, r.max_x));
     let p = clip_edge(&p, |p| p.y >= r.min_y, |a, b| lerp_y(a, b, r.min_y));
-    clip_edge(&p, |p| p.y <= r.max_y, |a, b| lerp_y(a, b, r.max_y))
+    let p = clip_edge(&p, |p| p.y <= r.max_y, |a, b| lerp_y(a, b, r.max_y));
+    let mut dedup: Vec<Pt> = Vec::with_capacity(p.len());
+    for pt in p {
+        if dedup.last().copied() != Some(pt) {
+            dedup.push(pt);
+        }
+    }
+    while dedup.len() >= 2 && dedup.first() == dedup.last() {
+        dedup.pop();
+    }
+    dedup
 }
 
 pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
@@ -233,24 +243,36 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         let _ = writeln!(out, "    (2 \"In2.Cu\" signal)");
     }
     let _ = writeln!(out, "    (31 \"B.Cu\" signal)");
-    let _ = writeln!(out, "    (36 \"B.Paste\" user)");
-    let _ = writeln!(out, "    (37 \"F.Paste\" user)");
-    let _ = writeln!(out, "    (38 \"B.SilkS\" user)");
-    let _ = writeln!(out, "    (39 \"F.SilkS\" user)");
-    let _ = writeln!(out, "    (40 \"B.Mask\" user)");
-    let _ = writeln!(out, "    (41 \"F.Mask\" user)");
+    let _ = writeln!(out, "    (34 \"B.Paste\" user)");
+    let _ = writeln!(out, "    (35 \"F.Paste\" user)");
+    let _ = writeln!(out, "    (36 \"B.SilkS\" user)");
+    let _ = writeln!(out, "    (37 \"F.SilkS\" user)");
+    let _ = writeln!(out, "    (38 \"B.Mask\" user)");
+    let _ = writeln!(out, "    (39 \"F.Mask\" user)");
     if !outline.vscore_lines.is_empty() {
-        let _ = writeln!(out, "    (42 \"User.Drawings\" user)");
+        let _ = writeln!(out, "    (40 \"User.Drawings\" user)");
     }
     let _ = writeln!(out, "    (44 \"Edge.Cuts\" user)");
     let _ = writeln!(out, "    (46 \"B.CrtYd\" user)");
     let _ = writeln!(out, "    (47 \"F.CrtYd\" user)");
     let _ = writeln!(out, "  )");
     if outline.layer_count >= 4 {
+        let stackup = match outline.stackup {
+            StackupKind::Standard2L => StackupKind::Jlc04161h7628,
+            other => other,
+        };
+        let outer_cu_nm: i64 = if outline.copper_oz >= 2 { 70_000 } else { 35_000 };
         let outer_cu = if outline.copper_oz >= 2 { "0.07" } else { "0.035" };
-        let prepreg_mm = fmt_nm_mm(outline.stackup.prepreg_nm(), 4);
-        let prepreg_er = outline.stackup.prepreg_er();
-        let core_mm = fmt_nm_mm(outline.stackup.core_nm(), 3);
+        let prepreg_nm = stackup.prepreg_nm();
+        let prepreg_mm = fmt_nm_mm(prepreg_nm, 4);
+        let prepreg_er = stackup.prepreg_er();
+        let core_nm = if outline.thickness_nm == 1_600_000 {
+            stackup.core_nm()
+        } else {
+            (outline.thickness_nm - 2 * outer_cu_nm - 2 * prepreg_nm - 2 * 15_200 - 20_000)
+                .max(100_000)
+        };
+        let core_mm = fmt_nm_mm(core_nm, 3);
         let _ = writeln!(out, "  (setup");
         let _ = writeln!(out, "    (stackup");
         let _ = writeln!(out, "      (layer \"F.SilkS\" (type \"Top Silk Screen\"))");
@@ -391,6 +413,14 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             det_uuid(&format!("fp:{}:val", comp.refdes)),
             mirror_j
         );
+        if comp.dnp {
+            let mount_attr = match comp.mount_type {
+                MountType::Smd => "smd dnp",
+                MountType::Tht => "through_hole dnp",
+                MountType::Mech => "board_only dnp",
+            };
+            let _ = writeln!(out, "    (attr {})", mount_attr);
+        }
 
         // Footprint courtyard rectangle (F.CrtYd / B.CrtYd)
         if comp.courtyard.width() > 0 && comp.courtyard.height() > 0 {
@@ -472,7 +502,8 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 PadShape::Circle => "circle",
                 PadShape::Obround => "oval",
             };
-            let custom_paste = pad.hole_type == HoleType::None
+            let custom_paste = !comp.dnp
+                && pad.hole_type == HoleType::None
                 && !pad.paste_apertures.is_empty()
                 && !(pad.paste_apertures.len() == 1
                     && pad.paste_apertures[0].center() == Pt::new(0, 0)
@@ -483,12 +514,12 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 HoleType::Npth => "\"*.Cu\" \"*.Mask\"".to_string(),
                 HoleType::None => {
                     if comp.is_bottom() {
-                        if pad.paste_apertures.is_empty() || custom_paste {
+                        if comp.dnp || pad.paste_apertures.is_empty() || custom_paste {
                             "\"B.Cu\" \"B.Mask\"".to_string()
                         } else {
                             "\"B.Cu\" \"B.Paste\" \"B.Mask\"".to_string()
                         }
-                    } else if pad.paste_apertures.is_empty() || custom_paste {
+                    } else if comp.dnp || pad.paste_apertures.is_empty() || custom_paste {
                         "\"F.Cu\" \"F.Mask\"".to_string()
                     } else {
                         "\"F.Cu\" \"F.Paste\" \"F.Mask\"".to_string()
@@ -536,6 +567,14 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                     extra.push_str(td);
                 }
             }
+            let (size_x, size_y) =
+                if pad.hole_type == HoleType::Npth && (pad.size.0 <= 0 || pad.size.1 <= 0) {
+                    pad.slot_nm
+                        .filter(|&(w, l)| w > 0 && l > 0)
+                        .unwrap_or((pad.drill_nm, pad.drill_nm))
+                } else {
+                    pad.size
+                };
             let _ = writeln!(
                 out,
                 "    (pad \"{}\" {} {} (at {} {} {}) (size {} {}){} (layers {}) (uuid \"{}\"))",
@@ -545,8 +584,8 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 fmt_nm_mm(px, 4),
                 fmt_nm_mm(py, 4),
                 fmt_deg_kicad(prot),
-                fmt_nm_mm(pad.size.0, 4),
-                fmt_nm_mm(pad.size.1, 4),
+                fmt_nm_mm(size_x, 4),
+                fmt_nm_mm(size_y, 4),
                 extra,
                 layers_s,
                 det_uuid(&format!("fp:{}:pad:{}:{}", comp.refdes, pad.id, pi))
@@ -610,28 +649,30 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             det_uuid(&format!("via:{}:{}", v.net, vi))
         );
         let mask_r = v.outer_dia_nm / 2 + state.rules.mask_expansion_nm;
-        let (ex, ey) = to_k(Pt::new(v.pos.x + mask_r, v.pos.y));
-        if !v.tented_top {
-            let _ = writeln!(
-                out,
-                "  (gr_circle (center {} {}) (end {} {}) (stroke (width 0) (type default)) (fill solid) (layer \"F.Mask\") (uuid \"{}\"))",
-                vx,
-                vy,
-                ex,
-                ey,
-                det_uuid(&format!("via:{}:{}:fmask", v.net, vi))
-            );
-        }
-        if !v.tented_bottom {
-            let _ = writeln!(
-                out,
-                "  (gr_circle (center {} {}) (end {} {}) (stroke (width 0) (type default)) (fill solid) (layer \"B.Mask\") (uuid \"{}\"))",
-                vx,
-                vy,
-                ex,
-                ey,
-                det_uuid(&format!("via:{}:{}:bmask", v.net, vi))
-            );
+        if mask_r > 0 {
+            let (ex, ey) = to_k(Pt::new(v.pos.x + mask_r, v.pos.y));
+            if !v.tented_top {
+                let _ = writeln!(
+                    out,
+                    "  (gr_circle (center {} {}) (end {} {}) (stroke (width 0) (type default)) (fill solid) (layer \"F.Mask\") (uuid \"{}\"))",
+                    vx,
+                    vy,
+                    ex,
+                    ey,
+                    det_uuid(&format!("via:{}:{}:fmask", v.net, vi))
+                );
+            }
+            if !v.tented_bottom {
+                let _ = writeln!(
+                    out,
+                    "  (gr_circle (center {} {}) (end {} {}) (stroke (width 0) (type default)) (fill solid) (layer \"B.Mask\") (uuid \"{}\"))",
+                    vx,
+                    vy,
+                    ex,
+                    ey,
+                    det_uuid(&format!("via:{}:{}:bmask", v.net, vi))
+                );
+            }
         }
     }
 
@@ -648,7 +689,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             Some(b) => clip_poly_to_rect(&outline.outer, b),
             None => outline.outer.clone(),
         };
-        if zone_poly.len() < 3 {
+        if zone_poly.len() < 3 || tracera_core::polygon_area_2x(&zone_poly) == 0 {
             continue;
         }
         let _ = writeln!(

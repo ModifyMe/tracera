@@ -5,6 +5,7 @@
 //! - Protects mid-segment T-taps (same-net pads, vias, or tracks touching a segment interior).
 //! - Verifies `net_connected_components` does not increase before committing each meander bump.
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -434,6 +435,7 @@ pub fn match_diff_pair_lengths(state: &mut BoardState) {
         }
         if v.is_empty() {
             v.push(Layer::Top);
+            v.push(Layer::Bottom);
         }
         v
     };
@@ -461,14 +463,15 @@ pub fn match_diff_pair_lengths(state: &mut BoardState) {
             let before_comps = tracera_drc::net_connected_components(state, shorter_net).0;
 
             // Collect eligible straight horizontal/vertical segments on preferred (non-plane) layers
-            let mut candidates: Vec<(i64, usize)> = Vec::new();
+            let mut candidates: Vec<(usize, i64, usize)> = Vec::new();
             for (idx, trk) in state.tracks.iter().enumerate() {
                 if trk.net != shorter_net || trk.locked {
                     continue;
                 }
-                if !preferred_layers.contains(&trk.layer) {
+                let Some(layer_priority) = preferred_layers.iter().position(|&l| l == trk.layer)
+                else {
                     continue;
-                }
+                };
                 if trk.a.x != trk.b.x && trk.a.y != trk.b.y {
                     continue;
                 }
@@ -477,13 +480,13 @@ pub fn match_diff_pair_lengths(state: &mut BoardState) {
                 if seg_len < min_span {
                     continue;
                 }
-                candidates.push((seg_len, idx));
+                candidates.push((layer_priority, seg_len, idx));
             }
-            // Longest segments first, deterministic tie-break by index
-            candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            // Preferred layer first, then longest segments first, deterministic tie-break by index
+            candidates.sort_by_key(|&(layer_prio, seg_len, idx)| (layer_prio, Reverse(seg_len), idx));
 
             let mut committed = false;
-            'cand: for (seg_len, seg_idx) in candidates {
+            'cand: for (_, seg_len, seg_idx) in candidates {
                 let orig = state.tracks[seg_idx].clone();
                 let taps = mid_segment_t_tap_positions(state, &all_vias, seg_idx, &orig);
                 let w = orig.width_nm;
@@ -571,6 +574,7 @@ pub fn match_diff_pair_lengths(state: &mut BoardState) {
                                 tracera_drc::net_electrical_path_length_nm(state, &dp.net_n);
                             let new_skew = (new_lp - new_ln).abs();
                             if after_comps <= before_comps && new_skew < skew {
+                                state.pours_dirty = true;
                                 committed = true;
                                 break 'cand;
                             } else {

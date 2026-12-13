@@ -1,22 +1,25 @@
 // Zero-dependency ESM wrapper for `tracera-wasm` (Browser, Edge Workers, Deno, Bun, Node 18+).
 // Mirrors `src/index.ts` without TypeScript syntax.
 
-const VIEW_CODES = {
+const VIEW_CODES = Object.assign(Object.create(null), {
   both: 0,
   layers: 1,
   top: 2,
   bottom: 3,
-};
+  in1: 4,
+  in2: 5,
+});
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
 
 function viewToCode(view) {
-  const code = VIEW_CODES[view];
-  if (code === undefined) {
-    throw new Error(`Invalid RenderView '${String(view)}' (expected both|layers|top|bottom)`);
+  if (!Object.prototype.hasOwnProperty.call(VIEW_CODES, view)) {
+    throw new Error(
+      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1|in2)`
+    );
   }
-  return code;
+  return VIEW_CODES[view];
 }
 
 function isBufferSource(v) {
@@ -115,19 +118,28 @@ export function createTraceraWasm(instance) {
       } finally {
         freeBuf(inBuf);
       }
+      if (BigInt.asUintN(64, packed) === 0n) {
+        throw new Error(readLastError("Tracera WASM evalJson failed"));
+      }
       const out = readAndFreePacked(packed);
       return JSON.parse(decoder.decode(out));
     },
 
     lintKicadJson(kicadPcb, kicadPro) {
       const pcbBuf = allocUtf8(kicadPcb);
-      const proBuf = kicadPro ? allocUtf8(kicadPro) : { ptr: 0, len: 0 };
+      let proBuf = { ptr: 0, len: 0 };
       let packed;
       try {
+        if (kicadPro) {
+          proBuf = allocUtf8(kicadPro);
+        }
         packed = exports.tracera_lint_kicad_json(pcbBuf.ptr, pcbBuf.len, proBuf.ptr, proBuf.len);
       } finally {
         freeBuf(proBuf);
         freeBuf(pcbBuf);
+      }
+      if (BigInt.asUintN(64, packed) === 0n) {
+        throw new Error(readLastError("Tracera WASM lintKicadJson failed"));
       }
       const out = readAndFreePacked(packed);
       return JSON.parse(decoder.decode(out));

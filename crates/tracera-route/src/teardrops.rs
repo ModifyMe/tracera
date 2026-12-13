@@ -316,7 +316,10 @@ fn teardrop_is_clear(
 /// when `state.teardrops_cfg.is_some()`. Clears `state.teardrops` when `None`.
 pub fn materialize_teardrops(state: &mut BoardState) {
     let (Some(cfg), Some(outline)) = (state.teardrops_cfg, state.outline.clone()) else {
-        Arc::make_mut(&mut state.teardrops).clear();
+        if !state.teardrops.is_empty() {
+            Arc::make_mut(&mut state.teardrops).clear();
+            state.pours_dirty = true;
+        }
         return;
     };
 
@@ -418,5 +421,8 @@ pub fn materialize_teardrops(state: &mut BoardState) {
             td.poly[2].y,
         )
     });
-    *Arc::make_mut(&mut state.teardrops) = accepted;
+    if accepted != *state.teardrops {
+        *Arc::make_mut(&mut state.teardrops) = accepted;
+        state.pours_dirty = true;
+    }
 }

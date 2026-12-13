@@ -3,7 +3,7 @@
 // Works with `bunx tracera`, `npx tracera`, and direct execution in Bun or Node.
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,10 +29,10 @@ export function resolveTraceraBinary() {
   }
 
   const here = dirname(fileURLToPath(import.meta.url));
-  // 1. Local node_modules (fast fs check without triggering Bun auto-install!)
+  // 1. Local & hoisted node_modules (fast fs check without triggering Bun auto-install!)
   const nmCandidate = resolve(here, "..", "node_modules", info.pkg, "bin", info.bin);
   if (existsSync(nmCandidate)) return nmCandidate;
-  const parentNmCandidate = resolve(here, "..", "..", "node_modules", info.pkg, "bin", info.bin);
+  const parentNmCandidate = resolve(here, "..", "..", info.pkg, "bin", info.bin);
   if (existsSync(parentNmCandidate)) return parentNmCandidate;
 
   // 2. Monorepo staged platform package (packages/tracera-<os>-<arch>/bin/tracera)
@@ -58,11 +58,26 @@ export function resolveTraceraBinary() {
   );
 }
 
-// Execute CLI only when invoked directly as a script
-const isMain =
-  typeof Bun !== "undefined"
-    ? import.meta.main
-    : process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// Execute CLI only when invoked directly as a script (resolving npm/npx symlinks & Windows case)
+function isExecutedDirectly() {
+  if (typeof Bun !== "undefined") {
+    return Boolean(import.meta.main);
+  }
+  if (!process.argv[1]) return false;
+  try {
+    let argPath = realpathSync(process.argv[1]);
+    let selfPath = realpathSync(fileURLToPath(import.meta.url));
+    if (process.platform === "win32") {
+      argPath = argPath.toLowerCase();
+      selfPath = selfPath.toLowerCase();
+    }
+    return argPath === selfPath;
+  } catch {
+    return false;
+  }
+}
+
+const isMain = isExecutedDirectly();
 
 if (isMain) {
   let binPath;

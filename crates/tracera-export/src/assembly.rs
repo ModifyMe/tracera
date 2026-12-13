@@ -26,14 +26,33 @@ fn csv_escape(s: &str) -> String {
     out
 }
 
-/// Natural refdes sort key (R1 < R2 < R10).
-fn natural_ref_key(s: &str) -> (String, u64, String) {
-    let split = s
-        .find(|c: char| c.is_ascii_digit())
-        .unwrap_or(s.len());
-    let prefix = s[..split].to_string();
-    let num: u64 = s[split..].parse().unwrap_or(0);
-    (prefix, num, s.to_string())
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NatChunk {
+    Text(String),
+    Num(u128),
+}
+
+/// Natural refdes sort key (R1 < R2 < R10, P1x1_R2 < P1x1_R10).
+fn natural_ref_key(s: &str) -> (Vec<NatChunk>, String) {
+    let mut chunks = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        if bytes[i].is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let n = s[start..i].parse::<u128>().unwrap_or(u128::MAX);
+            chunks.push(NatChunk::Num(n));
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            chunks.push(NatChunk::Text(s[start..i].to_string()));
+        }
+    }
+    (chunks, s.to_string())
 }
 
 /// Export JLCPCB-compatible grouped BOM CSV (excludes Mech & DNP parts).
@@ -117,11 +136,11 @@ pub fn export_cpl_csv(state: &BoardState) -> Result<String, CoreError> {
         } else {
             norm_mdeg(comp.rot_mdeg + comp.cpl_rot_offset_mdeg)
         };
-        let rot_deg = (raw_rot as f64) / 1000.0;
-        let rot_str = if (rot_deg - rot_deg.round()).abs() < 1e-3 {
-            format!("{}", rot_deg.round() as i32)
+        let tenths = ((raw_rot + 50) / 100).rem_euclid(3600);
+        let rot_str = if tenths % 10 == 0 {
+            format!("{}", tenths / 10)
         } else {
-            format!("{:.1}", rot_deg)
+            format!("{}.{}", tenths / 10, tenths % 10)
         };
         let _ = writeln!(
             out,

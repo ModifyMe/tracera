@@ -24,7 +24,7 @@ use tracera_core::{
     BoardOutline, BoardState, CopperOrigin, CoreError, HoleType, Keepout, KeepoutShape, Layer,
     OrientedRoundRect, Pt, RectNm, RouteConfig, SpatialHash, TrackSegment, Via, DEFAULT_CELL_NM,
     MAX_ASTAR_POPS_GLOBAL, MAX_ASTAR_POPS_PER_PAIR, MAX_SPLIT_PLANE_HEAL_ROUNDS,
-    ROUTER_WATCHDOG_MS,
+    POUR_GUARD_BAND_NM, ROUTER_WATCHDOG_MS,
 };
 
 use crate::meander::match_diff_pair_lengths;
@@ -137,6 +137,7 @@ struct DynSeg {
 #[derive(Clone)]
 struct DynVia {
     net_id: u16,
+    via_id: Option<(usize, usize)>,
     pos: Pt,
     r: i64,
     drill_r: i64,
@@ -795,6 +796,7 @@ fn route_single_net(
     ctx: &RouteCtx<'_>,
     terms: &[PadTerminal],
     plane_mask: u8,
+    plane_bounds: Option<RectNm>,
     existing_vias: &[Via],
     dyn_grid: &DynSegGrid,
     dyn_vias: &[DynVia],
@@ -821,14 +823,12 @@ fn route_single_net(
         let has_tht = terms.iter().any(|t| t.layers[0] && t.layers[1]);
         let multi_plane = plane_mask.count_ones() >= 2;
         let has_link_via = !plane_vias_here.is_empty() || has_tht;
+        let poured_layers_with_terms = (0..n_layers)
+            .filter(|&li| (plane_mask & (1u8 << li)) != 0 && terms.iter().any(|t| t.layers[li]))
+            .count();
         let mut need_link_via = multi_plane
             && !has_link_via
-            && (0..n_layers)
-                .filter(|&li| {
-                    (plane_mask & (1u8 << li)) != 0 && terms.iter().any(|t| t.layers[li])
-                })
-                .count()
-                >= 2;
+            && ((plane_mask & 0b1100) != 0 || poured_layers_with_terms >= 2);
 
         for term in terms {
             let touches_plane = (0..n_layers)
@@ -857,9 +857,9 @@ fn route_single_net(
             };
 
             if !need_link_via
-                && plane_vias_here.iter().any(|&vp| {
-                    point_to_oriented_roundrect_dist(vp, &term.rect) <= ctx.v_od / 2 + 10_000
-                })
+                && plane_vias_here
+                    .iter()
+                    .any(|&vp| point_to_oriented_roundrect_dist(vp, &term.rect) <= ctx.v_od / 2)
             {
                 continue;
             }
@@ -868,9 +868,11 @@ fn route_single_net(
                 ctx,
                 escape_layer,
                 term,
+                plane_bounds,
                 &plane_vias_here,
                 dyn_grid,
                 dyn_vias,
+                &out_vias,
                 scratch,
                 global_pops,
                 negotiate,
@@ -913,6 +915,7 @@ fn route_single_net(
             &target,
             dyn_grid,
             dyn_vias,
+            &out_vias,
             scratch,
             global_pops,
             pair_pop_cap,
@@ -925,7 +928,16 @@ fn route_single_net(
                 let polished = if negotiate {
                     merge_collinear_segments(segs)
                 } else {
-                    smooth_path_drc_gated(grid, ctx, segs, dyn_grid, dyn_vias, scratch)
+                    let mut pinned: Vec<Pt> = terms.iter().map(|t| t.pos).collect();
+                    pinned.extend(
+                        existing_vias
+                            .iter()
+                            .filter(|v| v.net == ctx.net)
+                            .map(|v| v.pos),
+                    );
+                    pinned.extend(out_vias.iter().map(|v| v.pos));
+                    pinned.extend(vias.iter().map(|v| v.pos));
+                    smooth_path_drc_gated(grid, ctx, segs, &pinned, dyn_grid, dyn_vias, scratch)
                 };
                 for s in &polished {
                     let li = s.layer.idx();
@@ -1012,12 +1024,29 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     };
 
     let mut plane_nets: BTreeMap<String, u8> = BTreeMap::new();
+    let mut plane_bounds: BTreeMap<String, RectNm> = BTreeMap::new();
     let mut poured_layer_mask: u8 = 0;
     for p in state.plane_intents.iter() {
         let bit = 1u8 << p.layer.idx();
-        if (bit & all_layer_mask) != 0 && net_covered_by_intent(p) {
-            *plane_nets.entry(p.net.clone()).or_insert(0) |= bit;
+        if (bit & all_layer_mask) != 0 {
             poured_layer_mask |= bit;
+            if net_covered_by_intent(p) {
+                *plane_nets.entry(p.net.clone()).or_insert(0) |= bit;
+                if let Some(b) = p.bounds {
+                    plane_bounds
+                        .entry(p.net.clone())
+                        .and_modify(|acc| {
+                            let ix0 = acc.min_x.max(b.min_x);
+                            let iy0 = acc.min_y.max(b.min_y);
+                            let ix1 = acc.max_x.min(b.max_x);
+                            let iy1 = acc.max_y.min(b.max_y);
+                            if ix0 < ix1 && iy0 < iy1 {
+                                *acc = RectNm::new(ix0, iy0, ix1, iy1);
+                            }
+                        })
+                        .or_insert(b);
+                }
+            }
         }
     }
 
@@ -1134,10 +1163,15 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 continue;
             }
             let rect = comp.pad_world_oriented(pad);
-            let mut mask = 0u8;
+            let mut outer_mask = 0u8;
+            let mut inner_mask = 0u8;
             for &l in active_layers {
                 if pad.occupies_layer(l, comp.side) {
-                    mask |= 1u8 << l.idx();
+                    if l.is_outer() {
+                        outer_mask |= 1u8 << l.idx();
+                    } else {
+                        inner_mask |= 1u8 << l.idx();
+                    }
                 }
             }
             let mask_clr = pad
@@ -1145,13 +1179,38 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 .filter(|&m| m > rules.mask_expansion_nm)
                 .map(|m| m + rules.min_mask_bridge_nm + 50_000)
                 .unwrap_or(0);
-            static_obs.push(StaticObs {
-                layer_mask: mask,
-                net_id,
-                bbox: rect.bbox(),
-                kind: StaticObsKind::Pad(rect),
-                clearance_nm: net_clr.max(mask_clr),
-            });
+            let outer_clr = net_clr.max(mask_clr);
+            if outer_clr == net_clr {
+                let mask = outer_mask | inner_mask;
+                if mask != 0 {
+                    static_obs.push(StaticObs {
+                        layer_mask: mask,
+                        net_id,
+                        bbox: rect.bbox(),
+                        kind: StaticObsKind::Pad(rect),
+                        clearance_nm: net_clr,
+                    });
+                }
+            } else {
+                if outer_mask != 0 {
+                    static_obs.push(StaticObs {
+                        layer_mask: outer_mask,
+                        net_id,
+                        bbox: rect.bbox(),
+                        kind: StaticObsKind::Pad(rect),
+                        clearance_nm: outer_clr,
+                    });
+                }
+                if inner_mask != 0 {
+                    static_obs.push(StaticObs {
+                        layer_mask: inner_mask,
+                        net_id,
+                        bbox: rect.bbox(),
+                        kind: StaticObsKind::Pad(rect),
+                        clearance_nm: net_clr,
+                    });
+                }
+            }
         }
     }
     for trk in state.tracks.iter() {
@@ -1358,6 +1417,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     let mut best_tracks: Vec<TrackSegment> = Vec::new();
     let mut best_vias: Vec<Via> = Vec::new();
     let mut best_unrouted = usize::MAX;
+    let mut best_split_excess = usize::MAX;
     let mut last_bottleneck: Option<String> = None;
 
     let mut total_iters = 0usize;
@@ -1409,6 +1469,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         let mut cur_vias: Vec<Via> = Vec::new();
         let mut dyn_vias: Vec<DynVia> = Vec::new();
         let mut unrouted: usize = usize::MAX;
+        let mut round_best_tracks: Vec<TrackSegment> = Vec::new();
+        let mut round_best_vias: Vec<Via> = Vec::new();
+        let mut round_best_unrouted: usize = usize::MAX;
 
         // =========================================================================
         // PHASE 1: Fast strict-legal pass (`negotiate = false`, ZERO `occ` allocation)
@@ -1427,16 +1490,18 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
 
             for (_, _, net_name, terms) in &net_list {
                 if global_pops >= global_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
-                    unrouted += 1;
+                    unrouted += terms.len().saturating_sub(1).max(1);
                     continue;
                 }
                 let ctx = build_ctx!(net_name);
                 let pmask = plane_nets.get(net_name).copied().unwrap_or(0);
+                let pbounds = plane_bounds.get(net_name).copied();
                 let (ntrks, nvias, nunr, nbneck, ncorrs) = route_single_net(
                     &mut grid,
                     &ctx,
                     terms,
                     pmask,
+                    pbounds,
                     &existing_vias,
                     &dyn_grid,
                     &dyn_vias,
@@ -1468,6 +1533,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 for v in nvias {
                     dyn_vias.push(DynVia {
                         net_id: ctx.net_id,
+                        via_id: None,
                         pos: v.pos,
                         r: v.outer_dia_nm / 2,
                         drill_r: v.drill_nm / 2,
@@ -1485,10 +1551,10 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
             }
 
-            if unrouted < best_unrouted {
-                best_unrouted = unrouted;
-                best_tracks = cur_tracks.clone();
-                best_vias = cur_vias.clone();
+            if unrouted < round_best_unrouted {
+                round_best_unrouted = unrouted;
+                round_best_tracks = cur_tracks.clone();
+                round_best_vias = cur_vias.clone();
             }
             if unrouted == 0 {
                 break;
@@ -1556,11 +1622,13 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     let (_, _, ref net_name, ref terms) = net_list[ni];
                     let ctx = build_ctx!(net_name);
                     let pmask = plane_nets.get(net_name).copied().unwrap_or(0);
+                    let pbounds = plane_bounds.get(net_name).copied();
                     let (ntrks, nvias, nunr, nbneck, _) = route_single_net(
                         &mut grid,
                         &ctx,
                         terms,
                         pmask,
+                        pbounds,
                         &existing_vias,
                         &dyn_grid,
                         &dyn_vias,
@@ -1608,9 +1676,10 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                             clearance_nm: clr,
                         });
                     }
-                    for v in &net_routes[ni].vias {
+                    for (vi, v) in net_routes[ni].vias.iter().enumerate() {
                         dyn_vias.push(DynVia {
                             net_id: nid,
+                            via_id: Some((ni, vi)),
                             pos: v.pos,
                             r: v.outer_dia_nm / 2,
                             drill_r: v.drill_nm / 2,
@@ -1640,8 +1709,14 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                             bump_seg_history(&mut grid, s.layer.idx(), s.a, s.b, h_inc);
                         }
                     }
-                    for v in &net_routes[ni].vias {
-                        if !ctx.dyn_via_is_clear(&grid, v.pos, &dyn_grid, &dyn_vias) {
+                    for (vi, v) in net_routes[ni].vias.iter().enumerate() {
+                        if !ctx.dyn_via_is_clear(
+                            &grid,
+                            v.pos,
+                            &dyn_grid,
+                            &dyn_vias,
+                            Some((ni, vi)),
+                        ) {
                             has_conflict = true;
                             bump_via_history(&mut grid, v.pos, h_inc);
                         }
@@ -1698,14 +1773,27 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                             &mut scratch,
                         )
                     })
-                    && nr.vias.iter().all(|v| {
+                    && nr.vias.iter().enumerate().all(|(vi, v)| {
                         ctx.via_is_clear(&grid, v.pos, &dyn_grid, &dyn_vias, &mut scratch)
+                            && nr.vias[(vi + 1)..].iter().all(|vj| {
+                                let req = ctx.v_drill + ctx.min_drill_same;
+                                dist_sq128(v.pos, vj.pos) >= (req as i128) * (req as i128)
+                            })
                     });
                 if all_legal {
+                    let mut pinned: Vec<Pt> = net_list[ni].3.iter().map(|t| t.pos).collect();
+                    pinned.extend(
+                        existing_vias
+                            .iter()
+                            .filter(|v| v.net == *net_name)
+                            .map(|v| v.pos),
+                    );
+                    pinned.extend(nr.vias.iter().map(|v| v.pos));
                     let polished = smooth_path_drc_gated(
                         &grid,
                         &ctx,
                         nr.tracks.clone(),
+                        &pinned,
                         &dyn_grid,
                         &dyn_vias,
                         &mut scratch,
@@ -1730,6 +1818,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     for v in &nr.vias {
                         dyn_vias.push(DynVia {
                             net_id: ctx.net_id,
+                            via_id: None,
                             pos: v.pos,
                             r: v.outer_dia_nm / 2,
                             drill_r: v.drill_nm / 2,
@@ -1745,17 +1834,19 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             let mut final_unrouted = 0usize;
             for ni in dirty_nets {
                 if global_pops >= global_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
-                    final_unrouted += 1;
+                    final_unrouted += net_list[ni].3.len().saturating_sub(1).max(1);
                     continue;
                 }
                 let (_, _, ref net_name, ref terms) = net_list[ni];
                 let ctx = build_ctx!(net_name);
                 let pmask = plane_nets.get(net_name).copied().unwrap_or(0);
+                let pbounds = plane_bounds.get(net_name).copied();
                 let (ntrks, nvias, nunr, nbneck, _) = route_single_net(
                     &mut grid,
                     &ctx,
                     terms,
                     pmask,
+                    pbounds,
                     &existing_vias,
                     &dyn_grid,
                     &dyn_vias,
@@ -1786,6 +1877,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 for v in nvias {
                     dyn_vias.push(DynVia {
                         net_id: ctx.net_id,
+                        via_id: None,
                         pos: v.pos,
                         r: v.outer_dia_nm / 2,
                         drill_r: v.drill_nm / 2,
@@ -1801,21 +1893,25 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
             }
 
-            if final_unrouted <= best_unrouted {
-                best_unrouted = final_unrouted;
-                best_tracks = final_tracks;
-                best_vias = final_vias;
+            if final_unrouted <= round_best_unrouted {
+                round_best_unrouted = final_unrouted;
+                round_best_tracks = final_tracks;
+                round_best_vias = final_vias;
             }
         }
 
-        // Commit tracks & vias while PRESERVING unselected auto-routed nets!
+        if round_best_unrouted == usize::MAX {
+            break;
+        }
+
+        // Commit round tracks & vias while PRESERVING unselected auto-routed nets!
         let mut tracks_all: Vec<TrackSegment> = state
             .tracks
             .iter()
             .filter(|t| !is_selected(&t.net) || t.locked || !matches!(t.origin, CopperOrigin::Auto))
             .cloned()
             .collect();
-        tracks_all.extend(merge_collinear_segments(best_tracks.clone()));
+        tracks_all.extend(merge_collinear_segments(round_best_tracks.clone()));
         *Arc::make_mut(&mut state.tracks) = tracks_all;
 
         let mut vias_all: Vec<Via> = state
@@ -1828,19 +1924,19 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             })
             .cloned()
             .collect();
-        vias_all.extend(best_vias.clone());
+        vias_all.extend(round_best_vias.clone());
         *Arc::make_mut(&mut state.vias) = vias_all;
 
         state.pours_dirty = true;
         materialize_pours(state)?;
 
         // Generalized 2L/4L split-plane heal across all poured plane nets!
-        let mut split_found = false;
+        let mut split_excess = 0usize;
         for (pname, &pmask) in &plane_nets {
             let (ncomp, _) = tracera_drc::net_connected_components(state, pname);
             if ncomp > 1 {
-                split_found = true;
-                for seg in &best_tracks {
+                split_excess += ncomp - 1;
+                for seg in &round_best_tracks {
                     let li = seg.layer.idx();
                     if (pmask & (1u8 << li)) != 0 {
                         bump_seg_history(&mut grid, li, seg.a, seg.b, 35);
@@ -1848,10 +1944,39 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
             }
         }
-        if !split_found || total_iters >= max_iters {
+        if (round_best_unrouted, split_excess) < (best_unrouted, best_split_excess) {
+            best_unrouted = round_best_unrouted;
+            best_split_excess = split_excess;
+            best_tracks = round_best_tracks;
+            best_vias = round_best_vias;
+        }
+        if split_excess == 0 || total_iters >= max_iters {
             break;
         }
     }
+
+    // Commit global best (unrouted, split_component_excess) solution before post-route pipeline!
+    let mut tracks_all: Vec<TrackSegment> = state
+        .tracks
+        .iter()
+        .filter(|t| !is_selected(&t.net) || t.locked || !matches!(t.origin, CopperOrigin::Auto))
+        .cloned()
+        .collect();
+    tracks_all.extend(merge_collinear_segments(best_tracks));
+    *Arc::make_mut(&mut state.tracks) = tracks_all;
+
+    let mut vias_all: Vec<Via> = state
+        .vias
+        .iter()
+        .filter(|v| {
+            !is_selected(&v.net)
+                || v.locked
+                || !matches!(v.origin, CopperOrigin::Auto | CopperOrigin::Stitch)
+        })
+        .cloned()
+        .collect();
+    vias_all.extend(best_vias);
+    *Arc::make_mut(&mut state.vias) = vias_all;
 
     // Locked post-route pipeline order:
     // 1. Diff-pair octilinear meandering (before teardrops & pours!)
@@ -2246,9 +2371,13 @@ impl<'a> RouteCtx<'a> {
         pos: Pt,
         dyn_grid: &DynSegGrid,
         dyn_vias: &[DynVia],
+        skip_via: Option<(usize, usize)>,
     ) -> bool {
         let r = self.v_od / 2;
         for dv in dyn_vias {
+            if skip_via.is_some() && dv.via_id == skip_via {
+                continue;
+            }
             let same = dv.net_id != 0 && dv.net_id == self.net_id;
             let wall = if same {
                 self.min_drill_same
@@ -2289,7 +2418,7 @@ impl<'a> RouteCtx<'a> {
         dyn_vias: &[DynVia],
         scratch: &mut Scratch,
     ) -> bool {
-        self.dyn_via_is_clear(grid, pos, dyn_grid, dyn_vias)
+        self.dyn_via_is_clear(grid, pos, dyn_grid, dyn_vias, None)
             && self.static_via_is_clear(grid, pos, scratch)
     }
 
@@ -2300,9 +2429,16 @@ impl<'a> RouteCtx<'a> {
         pos: Pt,
         dyn_grid: &DynSegGrid,
         dyn_vias: &[DynVia],
+        same_net_vias: &[Via],
         scratch: &mut Scratch,
         negotiate: bool,
     ) -> bool {
+        for sv in same_net_vias {
+            let req = self.v_drill / 2 + sv.drill_nm / 2 + self.min_drill_same;
+            if dist_sq128(pos, sv.pos) < (req as i128) * (req as i128) {
+                return false;
+            }
+        }
         if negotiate {
             self.static_via_is_clear(grid, pos, scratch)
         } else {
@@ -2402,9 +2538,11 @@ fn route_plane_via_drop(
     ctx: &RouteCtx<'_>,
     escape_layer: Layer,
     term: &PadTerminal,
+    plane_bounds: Option<RectNm>,
     existing_plane_pts: &[Pt],
     dyn_grid: &DynSegGrid,
     dyn_vias: &[DynVia],
+    same_net_vias: &[Via],
     scratch: &mut Scratch,
     global_pops: &mut usize,
     negotiate: bool,
@@ -2412,6 +2550,16 @@ fn route_plane_via_drop(
 ) -> Option<(Vec<TrackSegment>, Option<Via>)> {
     let li_esc = escape_layer.idx();
     let stub_w = if term.fine_pitch { ctx.neck_w } else { ctx.full_w };
+    let via_in_bounds = |p: Pt| -> bool {
+        let Some(b) = plane_bounds else {
+            return true;
+        };
+        let inset = ctx.v_od / 2 + POUR_GUARD_BAND_NM;
+        p.x >= b.min_x + inset
+            && p.x <= b.max_x - inset
+            && p.y >= b.min_y + inset
+            && p.y <= b.max_y - inset
+    };
 
     // 1. Try short octilinear tie to an existing nearby plane via/pad within 2.5 mm
     let mut near_pts: Vec<Pt> = existing_plane_pts
@@ -2495,7 +2643,16 @@ fn route_plane_via_drop(
 
     // 2. For solid non-thermal pads (e.g. QFN ePad with !thermal_relief), allow via directly inside pad if clear!
     if !term.thermal_relief
-        && ctx.via_is_clear_mode(grid, term.pos, dyn_grid, dyn_vias, scratch, negotiate)
+        && via_in_bounds(term.pos)
+        && ctx.via_is_clear_mode(
+            grid,
+            term.pos,
+            dyn_grid,
+            dyn_vias,
+            same_net_vias,
+            scratch,
+            negotiate,
+        )
     {
         return Some((
             Vec::new(),
@@ -2557,7 +2714,16 @@ fn route_plane_via_drop(
         let via_pad_ok = !term.thermal_relief
             || point_to_oriented_roundrect_dist(p, &term.rect) >= ctx.v_od / 2 + 120_000;
         if via_pad_ok
-            && ctx.via_is_clear_mode(grid, p, dyn_grid, dyn_vias, scratch, negotiate)
+            && via_in_bounds(p)
+            && ctx.via_is_clear_mode(
+                grid,
+                p,
+                dyn_grid,
+                dyn_vias,
+                same_net_vias,
+                scratch,
+                negotiate,
+            )
             && (!negotiate || (0..grid.n_layers).all(|l| grid.occ[l][ci] == 0) || local_pops > 400)
         {
             found_cell = Some((cx, cy));
@@ -2659,6 +2825,7 @@ fn route_reversed_multi_terminal(
     target: &PadTerminal,
     dyn_grid: &DynSegGrid,
     dyn_vias: &[DynVia],
+    same_net_vias: &[Via],
     scratch: &mut Scratch,
     global_pops: &mut usize,
     pair_pop_cap: usize,
@@ -2859,7 +3026,38 @@ fn route_reversed_multi_terminal(
                     continue;
                 }
                 let ok = *via_ok.get_or_insert_with(|| {
-                    ctx.via_is_clear_mode(grid, cur_pt, dyn_grid, dyn_vias, scratch, negotiate)
+                    if !ctx.via_is_clear_mode(
+                        grid,
+                        cur_pt,
+                        dyn_grid,
+                        dyn_vias,
+                        same_net_vias,
+                        scratch,
+                        negotiate,
+                    ) {
+                        return false;
+                    }
+                    // Also prevent two vias within the same A* path from violating min_drill_same
+                    let req_same_via2 = ((ctx.v_drill + ctx.min_drill_same) as i128).pow(2);
+                    let mut walk_li = li;
+                    let mut walk_ci = ci;
+                    for _ in 0..12 {
+                        let p = grid.parent[walk_li][walk_ci];
+                        if p == u32::MAX {
+                            break;
+                        }
+                        let pli = (p >> 30) as usize;
+                        let pci = (p & 0x3FFF_FFFF) as usize;
+                        if pli != walk_li {
+                            let vpt = grid.cell_pt(pci % grid.cols, pci / grid.cols);
+                            if dist_sq128(cur_pt, vpt) < req_same_via2 {
+                                return false;
+                            }
+                        }
+                        walk_li = pli;
+                        walk_ci = pci;
+                    }
+                    true
                 });
                 if !ok {
                     break;
@@ -2975,23 +3173,50 @@ fn route_reversed_multi_terminal(
 
 /// Strictly octilinear (`0°/45°/90°`) DRC-gated path shortcut smoother with `>= 90°` bend angle
 /// verification against neighboring segments (zero arbitrary-angle jogs, zero `< 60°` acid traps!).
+/// Preserves all pinned vertices (pads, vias, T-junctions >= 3 incident endpoints, and mid-segment T-taps).
 fn smooth_path_drc_gated(
     grid: &RouteGrid,
     ctx: &RouteCtx<'_>,
     segs: Vec<TrackSegment>,
+    pinned_pts: &[Pt],
     dyn_grid: &DynSegGrid,
     dyn_vias: &[DynVia],
     scratch: &mut Scratch,
 ) -> Vec<TrackSegment> {
+    let mut pre_deg: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    for s in &segs {
+        *pre_deg.entry((s.a.x, s.a.y)).or_insert(0) += 1;
+        *pre_deg.entry((s.b.x, s.b.y)).or_insert(0) += 1;
+    }
+    let mut base_pinned: Vec<Pt> = pinned_pts.to_vec();
+    for (&(x, y), &deg) in &pre_deg {
+        if deg >= 3 {
+            base_pinned.push(Pt::new(x, y));
+        }
+    }
+
     let mut cur = merge_collinear_segments(segs);
     if cur.len() < 2 {
         return cur;
     }
+    let pin_tol2 = 5_000_i128 * 5_000_i128;
     let mut changed = true;
     let mut passes = 0;
     while changed && passes < 3 {
         changed = false;
         passes += 1;
+        let mut deg_map: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        for s in &cur {
+            *deg_map.entry((s.a.x, s.a.y)).or_insert(0) += 1;
+            *deg_map.entry((s.b.x, s.b.y)).or_insert(0) += 1;
+        }
+        let mut pinned_all: Vec<Pt> = base_pinned.clone();
+        for (&(x, y), &deg) in &deg_map {
+            if deg >= 3 {
+                pinned_all.push(Pt::new(x, y));
+            }
+        }
+
         let mut out: Vec<TrackSegment> = Vec::with_capacity(cur.len());
         let mut i = 0;
         while i < cur.len() {
@@ -3001,7 +3226,28 @@ fn smooth_path_drc_gated(
                 && cur[i].b == cur[i + 1].a
             {
                 let a = cur[i].a;
+                let b = cur[i].b;
                 let c = cur[i + 1].b;
+                let layer = cur[i].layer;
+                let tap_tol = cur[i].width_nm / 2 + 5_000;
+                let tap_tol2 = (tap_tol as i128) * (tap_tol as i128);
+                let b_is_pinned = pinned_all.iter().any(|&p| dist_sq128(b, p) <= pin_tol2);
+                let preserves_taps = !b_is_pinned
+                    && pinned_all.iter().all(|&p| {
+                        let touched_old = point_to_segment_dist_sq(p, a, b) <= tap_tol2
+                            || point_to_segment_dist_sq(p, b, c) <= tap_tol2;
+                        !touched_old || point_to_segment_dist_sq(p, a, c) <= tap_tol2
+                    })
+                    && cur.iter().enumerate().all(|(j, other)| {
+                        if j == i || j == i + 1 || other.layer != layer {
+                            return true;
+                        }
+                        [other.a, other.b].into_iter().all(|p| {
+                            let touched_old = point_to_segment_dist_sq(p, a, b) <= tap_tol2
+                                || point_to_segment_dist_sq(p, b, c) <= tap_tol2;
+                            !touched_old || point_to_segment_dist_sq(p, a, c) <= tap_tol2
+                        })
+                    });
                 let d2 = dist_sq128(a, c);
                 // Strictly octilinear + <= 4 mm + >= 90 deg bend angle against prev/next segments!
                 let prev_angle_ok = out.last().is_none_or(|prev| {
@@ -3023,6 +3269,7 @@ fn smooth_path_drc_gated(
                     true
                 };
                 if a != c
+                    && preserves_taps
                     && is_octilinear(a, c)
                     && prev_angle_ok
                     && next_angle_ok
@@ -3950,5 +4197,875 @@ mod tests {
         assert_eq!(rep.erc_count(), 0, "{:?}", rep.erc_errors);
         assert_eq!(rep.drc_count(), 0, "{:?}", rep.drc_errors);
         assert_eq!(rep.unrouted_count(), 0, "{:?}", rep.airwires);
+    }
+
+    fn base_board_4l(w_mm: i64, h_mm: i64) -> BoardState {
+        let mut st = BoardState::new();
+        let mut out = BoardOutline::rect(w_mm * NM_PER_MM, h_mm * NM_PER_MM, 1_600_000, 1);
+        out.layer_count = 4;
+        st.outline = Some(Arc::new(out));
+        st.rules = Arc::new(DesignRules::jlcpcb_4l());
+        st
+    }
+
+    #[test]
+    fn test_phase2_dyn_via_skip_self_preserves_same_net_collision() {
+        let st = base_board(20, 20);
+        let outline = st.outline.as_ref().unwrap();
+        let bb = outline.bbox();
+        let grid = RouteGrid::new(bb, 250_000, 2);
+        let dyn_grid = DynSegGrid::new(bb, 2);
+        let static_obs = Vec::new();
+        let static_hash = SpatialHash::new(bb, 2_000_000);
+        let static_drills = Vec::new();
+        let drill_hash = SpatialHash::new(bb, 2_000_000);
+        let via_keepouts = Vec::new();
+        let ctx = RouteCtx {
+            net: "NET1",
+            net_id: 1,
+            full_w: 200_000,
+            neck_w: 150_000,
+            clr: 200_000,
+            v_drill: 300_000,
+            v_od: 600_000,
+            via_cost: 80,
+            layer_mult: [1, 1, 1, 1],
+            edge_clear: 300_000,
+            min_pth_to_copper: 250_000,
+            min_drill_diff: 500_000,
+            min_drill_same: 250_000,
+            max_static_extra_clear: 0,
+            max_static_drill_r: 0,
+            board_bb: bb,
+            is_simple_rect: true,
+            outline,
+            static_obs: &static_obs,
+            static_hash: &static_hash,
+            static_drills: &static_drills,
+            drill_hash: &drill_hash,
+            via_keepouts: &via_keepouts,
+        };
+        let p0 = Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM);
+        let v0 = DynVia {
+            net_id: 1,
+            via_id: Some((0, 0)),
+            pos: p0,
+            r: 300_000,
+            drill_r: 150_000,
+            clearance_nm: 200_000,
+        };
+        // Skipping self (0,0) must NOT self-collide
+        assert!(ctx.dyn_via_is_clear(&grid, p0, &dyn_grid, std::slice::from_ref(&v0), Some((0, 0))));
+        // Without skip_via (new placement), colliding with same-net via MUST return false
+        assert!(!ctx.dyn_via_is_clear(&grid, p0, &dyn_grid, std::slice::from_ref(&v0), None));
+
+        // Second same-net via (0,1) only 0.25mm away (< 0.30 + 0.25 = 0.55mm) MUST still collide!
+        let v1 = DynVia {
+            net_id: 1,
+            via_id: Some((0, 1)),
+            pos: Pt::new(p0.x + 250_000, p0.y),
+            r: 300_000,
+            drill_r: 150_000,
+            clearance_nm: 200_000,
+        };
+        assert!(!ctx.dyn_via_is_clear(&grid, p0, &dyn_grid, &[v0, v1], Some((0, 0))));
+    }
+
+    #[test]
+    fn test_smooth_path_drc_gated_preserves_pinned_and_t_junctions() {
+        let st = base_board(20, 20);
+        let outline = st.outline.as_ref().unwrap();
+        let bb = outline.bbox();
+        let grid = RouteGrid::new(bb, 250_000, 2);
+        let dyn_grid = DynSegGrid::new(bb, 2);
+        let static_obs = Vec::new();
+        let static_hash = SpatialHash::new(bb, 2_000_000);
+        let static_drills = Vec::new();
+        let drill_hash = SpatialHash::new(bb, 2_000_000);
+        let via_keepouts = Vec::new();
+        let mut scratch = Scratch::new();
+        let ctx = RouteCtx {
+            net: "SIG",
+            net_id: 1,
+            full_w: 200_000,
+            neck_w: 150_000,
+            clr: 200_000,
+            v_drill: 300_000,
+            v_od: 600_000,
+            via_cost: 80,
+            layer_mult: [1, 1, 1, 1],
+            edge_clear: 300_000,
+            min_pth_to_copper: 250_000,
+            min_drill_diff: 500_000,
+            min_drill_same: 250_000,
+            max_static_extra_clear: 0,
+            max_static_drill_r: 0,
+            board_bb: bb,
+            is_simple_rect: true,
+            outline,
+            static_obs: &static_obs,
+            static_hash: &static_hash,
+            static_drills: &static_drills,
+            drill_hash: &drill_hash,
+            via_keepouts: &via_keepouts,
+        };
+        let a = Pt::new(4 * NM_PER_MM, 4 * NM_PER_MM);
+        let b = Pt::new(6 * NM_PER_MM, 4 * NM_PER_MM);
+        let c = Pt::new(6 * NM_PER_MM, 6 * NM_PER_MM);
+        let d = Pt::new(8 * NM_PER_MM, 4 * NM_PER_MM);
+        let seg = |p0: Pt, p1: Pt| TrackSegment {
+            layer: Layer::Top,
+            a: p0,
+            b: p1,
+            width_nm: 200_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        };
+
+        // 1. Unpinned L-bend shortcuts cleanly to 45° A->C
+        let res_free = smooth_path_drc_gated(
+            &grid,
+            &ctx,
+            vec![seg(a, b), seg(b, c)],
+            &[a, c],
+            &dyn_grid,
+            &[],
+            &mut scratch,
+        );
+        assert_eq!(res_free.len(), 1);
+        assert_eq!((res_free[0].a, res_free[0].b), (a, c));
+
+        // 2. Pinned vertex at B (pad/via center) forbids shortcutting past B!
+        let res_pin = smooth_path_drc_gated(
+            &grid,
+            &ctx,
+            vec![seg(a, b), seg(b, c)],
+            &[a, b, c],
+            &dyn_grid,
+            &[],
+            &mut scratch,
+        );
+        assert_eq!(res_pin.len(), 2, "must not shortcut past pinned pad/via B");
+
+        // 3. Degree-3 T-junction at B (without B in pinned_pts) forbids shortcutting past B!
+        let res_t = smooth_path_drc_gated(
+            &grid,
+            &ctx,
+            vec![seg(a, b), seg(b, c), seg(b, d)],
+            &[a, c, d],
+            &dyn_grid,
+            &[],
+            &mut scratch,
+        );
+        assert_eq!(res_t.len(), 3, "must not shortcut past degree-3 T-junction B");
+    }
+
+    #[test]
+    fn test_pour_materialization_uses_net_class_clearance_and_outer_only_mask() {
+        let mut st = base_board_4l(30, 20);
+        let hv_class = NetClass {
+            clearance_nm: Some(1_200_000),
+            ..NetClass::default()
+        };
+        // Foreign PTH pad at (15, 10) with huge 1.0mm mask expansion
+        let mut pth = make_pth_pad("1", Pt::new(0, 0), 1_200_000, 600_000, false);
+        pth.mask_expansion_nm = Some(1_000_000);
+        Arc::make_mut(&mut st.components).insert(
+            "J1".into(),
+            make_comp("J1", Layer::Top, Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM), vec![pth]),
+        );
+        // HV_GND PTH anchor at (6, 10)
+        Arc::make_mut(&mut st.components).insert(
+            "J2".into(),
+            make_comp(
+                "J2",
+                Layer::Top,
+                Pt::new(6 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_pth_pad("1", Pt::new(0, 0), 1_400_000, 700_000, false)],
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "SIG".into(),
+            Net {
+                name: "SIG".into(),
+                pads: vec![PadRef::new("J1", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "HV_GND".into(),
+            Net {
+                name: "HV_GND".into(),
+                pads: vec![PadRef::new("J2", "1")],
+                class: hv_class,
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "HV_GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000, // smaller than HV class 1.2mm
+            thermal: false,
+            spoke_width_nm: 300_000,
+            bounds: None,
+        });
+        materialize_pours(&mut st).unwrap();
+        assert_eq!(st.pours[0].clearance_nm, 1_200_000);
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+
+        // Now test mask_expansion_nm is outer-only on a normal-clearance 4L board
+        let mut st2 = base_board_4l(30, 20);
+        let mut pth2 = make_pth_pad("1", Pt::new(0, 0), 1_200_000, 600_000, false);
+        pth2.mask_expansion_nm = Some(1_000_000);
+        Arc::make_mut(&mut st2.components).insert(
+            "J1".into(),
+            make_comp("J1", Layer::Top, Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM), vec![pth2]),
+        );
+        Arc::make_mut(&mut st2.components).insert(
+            "J2".into(),
+            make_comp(
+                "J2",
+                Layer::Top,
+                Pt::new(6 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_pth_pad("1", Pt::new(0, 0), 1_400_000, 700_000, false)],
+            ),
+        );
+        Arc::make_mut(&mut st2.nets).insert(
+            "SIG".into(),
+            Net {
+                name: "SIG".into(),
+                pads: vec![PadRef::new("J1", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st2.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("J2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st2.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Top,
+            clearance_nm: 200_000,
+            thermal: false,
+            spoke_width_nm: 300_000,
+            bounds: None,
+        });
+        Arc::make_mut(&mut st2.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::In1,
+            clearance_nm: 200_000,
+            thermal: false,
+            spoke_width_nm: 300_000,
+            bounds: None,
+        });
+        materialize_pours(&mut st2).unwrap();
+        // Probe point at (15.0 + 1.15, 10.0) = 0.55mm from pad copper edge (pad radius 0.6mm):
+        // On In1 (no solder mask), 0.55mm > 0.20mm -> MUST be inside In1 pour!
+        // On Top (solder mask expansion 1.0mm + bridge), 0.55mm < 1.15mm -> MUST be outside Top pour!
+        let probe = Pt::new(16_150_000, 10 * NM_PER_MM);
+        let in_pour = |layer: Layer| {
+            st2.pours
+                .iter()
+                .filter(|p| p.layer == layer)
+                .flat_map(|p| p.shapes.iter())
+                .any(|s| {
+                    point_in_polygon(probe, &s.outer)
+                        && !s.holes.iter().any(|h| point_in_polygon(probe, h))
+                })
+        };
+        assert!(in_pour(Layer::In1), "In1 must not apply outer-layer mask_expansion_nm");
+        assert!(!in_pour(Layer::Top), "Top must apply mask_expansion_nm");
+    }
+
+    #[test]
+    fn test_stitch_vias_rejects_non_positive_pitch_and_protects_foreign_pours_and_spokes() {
+        let mut st = base_board_4l(30, 30);
+        // GND PTH anchors on (5,5) and (25,25)
+        Arc::make_mut(&mut st.components).insert(
+            "J1".into(),
+            make_comp(
+                "J1",
+                Layer::Top,
+                Pt::new(5 * NM_PER_MM, 5 * NM_PER_MM),
+                vec![make_pth_pad("1", Pt::new(0, 0), 1_600_000, 800_000, true)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "J2".into(),
+            make_comp(
+                "J2",
+                Layer::Top,
+                Pt::new(25 * NM_PER_MM, 25 * NM_PER_MM),
+                vec![make_pth_pad("1", Pt::new(0, 0), 1_600_000, 800_000, true)],
+            ),
+        );
+        // Foreign 3V3 thermal-relieved PTH pad at (15, 15) connected to In1 3V3 pour via spokes!
+        Arc::make_mut(&mut st.components).insert(
+            "J3".into(),
+            make_comp(
+                "J3",
+                Layer::Top,
+                Pt::new(15 * NM_PER_MM, 15 * NM_PER_MM),
+                vec![make_pth_pad("1", Pt::new(0, 0), 1_600_000, 800_000, true)],
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("J1", "1"), PadRef::new("J2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "3V3".into(),
+            Net {
+                name: "3V3".into(),
+                pads: vec![PadRef::new("J3", "1")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        for layer in [Layer::Top, Layer::Bottom] {
+            Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+                net: "GND".into(),
+                layer,
+                clearance_nm: 250_000,
+                thermal: true,
+                spoke_width_nm: 300_000,
+                bounds: None,
+            });
+        }
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "3V3".into(),
+            layer: Layer::In1,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: None,
+        });
+        materialize_pours(&mut st).unwrap();
+
+        // pitch_nm <= 0 must error immediately (no infinite loop!)
+        assert!(crate::pours::stitch_vias(
+            &mut st,
+            tracera_core::StitchConfig {
+                net: "GND".into(),
+                pitch_nm: 0,
+            }
+        )
+        .is_err());
+        assert!(crate::pours::stitch_vias(
+            &mut st,
+            tracera_core::StitchConfig {
+                net: "GND".into(),
+                pitch_nm: -500_000,
+            }
+        )
+        .is_err());
+
+        // Valid stitch_vias MUST re-materialize foreign In1 pour with clean anti-pads & protect 3V3 spokes!
+        let added = crate::pours::stitch_vias(
+            &mut st,
+            tracera_core::StitchConfig {
+                net: "GND".into(),
+                pitch_nm: 3 * NM_PER_MM,
+            },
+        )
+        .unwrap();
+        assert!(added > 0);
+        // Verify WITHOUT calling materialize_pours again!
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+        assert_eq!(rep.unrouted_count(), 0, "airwires={:?}", rep.airwires);
+    }
+
+    #[test]
+    fn test_4l_top_plus_in1_outer_only_smd_drops_link_via() {
+        let mut st = base_board_4l(25, 20);
+        Arc::make_mut(&mut st.components).insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                Layer::Top,
+                Pt::new(6 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "R2".into(),
+            make_comp(
+                "R2",
+                Layer::Top,
+                Pt::new(19 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("R1", "1"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        for layer in [Layer::Top, Layer::In1] {
+            Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+                net: "GND".into(),
+                layer,
+                clearance_nm: 200_000,
+                thermal: true,
+                spoke_width_nm: 250_000,
+                bounds: None,
+            });
+        }
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        assert!(
+            st.vias.iter().any(|v| v.net == "GND"),
+            "4L Top+In1 outer-only SMD net must drop a link via to tie In1 plane"
+        );
+        assert!(
+            st.pours
+                .iter()
+                .any(|p| p.layer == Layer::In1 && p.net == "GND" && !p.shapes.is_empty()),
+            "In1 GND pour must survive dead-island pruning via link via"
+        );
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+        assert_eq!(rep.unrouted_count(), 0, "airwires={:?}", rep.airwires);
+    }
+
+    #[test]
+    fn test_bounded_plane_via_drop_stays_inside_pour_bounds() {
+        let mut st = base_board(30, 20);
+        // Bounded Bottom GND pour [4..12] x [4..16]
+        let bounds = RectNm::new(4 * NM_PER_MM, 4 * NM_PER_MM, 12 * NM_PER_MM, 16 * NM_PER_MM);
+        // Two Top SMD GND pads near right edge of bounded pour (at x=11.0 and x=6.0)
+        Arc::make_mut(&mut st.components).insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                Layer::Top,
+                Pt::new(11 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "R2".into(),
+            make_comp(
+                "R2",
+                Layer::Top,
+                Pt::new(6 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        // Foreign Top track just to the left of R1 to tempt via-drop rightwards outside `bounds`!
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(10_200_000, 8 * NM_PER_MM),
+            b: Pt::new(10_200_000, 12 * NM_PER_MM),
+            width_nm: 300_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: true,
+        });
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("R1", "1"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: Some(bounds),
+        });
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        let (_, v_od) = st.net_via_spec("GND");
+        let inset = v_od / 2 + POUR_GUARD_BAND_NM;
+        assert!(!st.vias.is_empty(), "expected plane-drop vias");
+        for v in st.vias.iter().filter(|v| v.net == "GND") {
+            assert!(
+                v.pos.x >= bounds.min_x + inset
+                    && v.pos.x <= bounds.max_x - inset
+                    && v.pos.y >= bounds.min_y + inset
+                    && v.pos.y <= bounds.max_y - inset,
+                "via {:?} landed outside bounded pour {:?} (inset {})",
+                v.pos,
+                bounds,
+                inset
+            );
+        }
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+        assert_eq!(rep.unrouted_count(), 0, "airwires={:?}", rep.airwires);
+    }
+
+    #[test]
+    fn test_plane_via_touch_tolerance_matches_connectivity() {
+        let mut st = base_board(25, 20);
+        // Top SMD pad at (10, 10), size 0.8x0.8 -> right edge at x=10.4mm
+        Arc::make_mut(&mut st.components).insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                Layer::Top,
+                Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "J1".into(),
+            make_comp(
+                "J1",
+                Layer::Top,
+                Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_pth_pad("1", Pt::new(0, 0), 1_400_000, 800_000, true)],
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("R1", "1"), PadRef::new("J1", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        // Manual GND via with od=0.6mm (r=0.3mm) placed at x = 10.4 + 0.3 + 0.008 = 10.708mm:
+        // distance to pad rect = 0.308mm > r + 5um (connectivity air gap!) yet < r + 10um (old bug!).
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(10_708_000, 10 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: true,
+            tented_bottom: true,
+            locked: true,
+        });
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: None,
+        });
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(
+            rep.unrouted_count(),
+            0,
+            "router must connect R1 to via/plane despite 8um gap; airwires={:?}",
+            rep.airwires
+        );
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+    }
+
+    #[test]
+    fn test_meander_4l_all_poured_layers_fallback_and_pours_dirty() {
+        let mut st = base_board_4l(40, 25);
+        // Pour ALL 4 layers so preferred_layers must fall back to [Top, Bottom]!
+        for layer in [Layer::Top, Layer::Bottom, Layer::In1, Layer::In2] {
+            Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+                net: "GND".into(),
+                layer,
+                clearance_nm: 200_000,
+                thermal: true,
+                spoke_width_nm: 250_000,
+                bounds: None,
+            });
+        }
+        Arc::make_mut(&mut st.components).insert(
+            "U1".into(),
+            make_comp(
+                "U1",
+                Layer::Bottom,
+                Pt::new(6 * NM_PER_MM, 12 * NM_PER_MM),
+                vec![
+                    make_smd_pad("1", Pt::new(0, -2_000_000), 600_000, 600_000),
+                    make_smd_pad("2", Pt::new(0, 2_000_000), 600_000, 600_000),
+                ],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "U2".into(),
+            make_comp(
+                "U2",
+                Layer::Bottom,
+                Pt::new(34 * NM_PER_MM, 12 * NM_PER_MM),
+                vec![
+                    make_smd_pad("1", Pt::new(0, -2_000_000), 600_000, 600_000),
+                    make_smd_pad("2", Pt::new(0, 2_000_000), 600_000, 600_000),
+                ],
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "DP".into(),
+            Net {
+                name: "DP".into(),
+                pads: vec![PadRef::new("U1", "1"), PadRef::new("U2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "DN".into(),
+            Net {
+                name: "DN".into(),
+                pads: vec![PadRef::new("U1", "2"), PadRef::new("U2", "2")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.diff_pairs).push(DiffPair {
+            net_p: "DP".into(),
+            net_n: "DN".into(),
+            max_skew_nm: 200_000,
+        });
+        // Shorter straight Bottom track for DP (28mm) vs longer detoured Bottom track for DN (32mm)
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(6 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(34 * NM_PER_MM, 10 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "DP".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(6 * NM_PER_MM, 14 * NM_PER_MM),
+            b: Pt::new(6 * NM_PER_MM, 16 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "DN".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(6 * NM_PER_MM, 16 * NM_PER_MM),
+            b: Pt::new(34 * NM_PER_MM, 16 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "DN".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(34 * NM_PER_MM, 16 * NM_PER_MM),
+            b: Pt::new(34 * NM_PER_MM, 14 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "DN".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+
+        let skew_before = (tracera_drc::net_electrical_path_length_nm(&st, "DP")
+            - tracera_drc::net_electrical_path_length_nm(&st, "DN"))
+        .abs();
+        st.pours_dirty = false;
+        match_diff_pair_lengths(&mut st);
+        let skew_after = (tracera_drc::net_electrical_path_length_nm(&st, "DP")
+            - tracera_drc::net_electrical_path_length_nm(&st, "DN"))
+        .abs();
+        assert!(
+            skew_after < skew_before,
+            "meander must fall back to Bottom when all 4L layers are poured: {} -> {}",
+            skew_before,
+            skew_after
+        );
+        assert!(st.pours_dirty, "committed meander bump must mark pours_dirty = true");
+    }
+
+    #[test]
+    fn test_teardrops_sets_pours_dirty_only_when_changed() {
+        let mut st = base_board(25, 20);
+        st.teardrops_cfg = Some(TeardropConfig::default());
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(8 * NM_PER_MM, 10 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 650_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: true,
+            tented_bottom: true,
+            locked: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(8 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(18 * NM_PER_MM, 10 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+
+        st.pours_dirty = false;
+        materialize_teardrops(&mut st);
+        assert!(!st.teardrops.is_empty());
+        assert!(st.pours_dirty, "new teardrops must mark pours_dirty = true");
+
+        // Second call with identical state must NOT dirty pours
+        st.pours_dirty = false;
+        materialize_teardrops(&mut st);
+        assert!(!st.pours_dirty, "unchanged teardrops must keep pours_dirty = false");
+
+        // Disabling teardrops clears them and marks pours_dirty = true
+        st.teardrops_cfg = None;
+        st.pours_dirty = false;
+        materialize_teardrops(&mut st);
+        assert!(st.teardrops.is_empty());
+        assert!(st.pours_dirty, "clearing teardrops must mark pours_dirty = true");
+    }
+
+    #[test]
+    fn test_same_net_plane_vias_respect_min_drill_same() {
+        let mut st = base_board(25, 20);
+        // Two very close Top SMD GND pads with a Top foreign track between them forcing two separate via drops
+        Arc::make_mut(&mut st.components).insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                Layer::Top,
+                Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 600_000, 600_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "R2".into(),
+            make_comp(
+                "R2",
+                Layer::Top,
+                Pt::new(10 * NM_PER_MM, 12_200_000),
+                vec![make_smd_pad("1", Pt::new(0, 0), 600_000, 600_000)],
+            ),
+        );
+        // Manual Top barrier track separating R1 and R2 on Top
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(4 * NM_PER_MM, 11_100_000),
+            b: Pt::new(20 * NM_PER_MM, 11_100_000),
+            width_nm: 400_000,
+            net: "BARRIER".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: true,
+        });
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("R1", "1"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: None,
+        });
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+        assert_eq!(rep.unrouted_count(), 0, "airwires={:?}", rep.airwires);
+    }
+
+    #[test]
+    fn test_split_plane_heal_commits_healed_route() {
+        let mut st = base_board(20, 20);
+        // Bottom GND plane with two GND PTH anchors at top (10, 4) and bottom (10, 16)
+        Arc::make_mut(&mut st.components).insert(
+            "J1".into(),
+            make_comp(
+                "J1",
+                Layer::Top,
+                Pt::new(10 * NM_PER_MM, 4 * NM_PER_MM),
+                vec![make_pth_pad("1", Pt::new(0, 0), 1_400_000, 800_000, true)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "J2".into(),
+            make_comp(
+                "J2",
+                Layer::Top,
+                Pt::new(10 * NM_PER_MM, 16 * NM_PER_MM),
+                vec![make_pth_pad("1", Pt::new(0, 0), 1_400_000, 800_000, true)],
+            ),
+        );
+        // SIG pads on Bottom near left/right edges (2,10) -> (18,10), with a Top bridge corridor open!
+        // Routing straight across Bottom splits the Bottom GND plane horizontally; healing lifts it to Top!
+        Arc::make_mut(&mut st.components).insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                Layer::Bottom,
+                Pt::new(2 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 1_600_000, 1_600_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "R2".into(),
+            make_comp(
+                "R2",
+                Layer::Bottom,
+                Pt::new(18 * NM_PER_MM, 10 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 1_600_000, 1_600_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("J1", "1"), PadRef::new("J2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "SIG".into(),
+            Net {
+                name: "SIG".into(),
+                pads: vec![PadRef::new("R1", "1"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: None,
+        });
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        let (gnd_comps, gnd_aws) = tracera_drc::net_connected_components(&st, "GND");
+        assert_eq!(gnd_comps, 1, "split-plane heal must keep GND connected: {:?}", gnd_aws);
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+        assert_eq!(rep.unrouted_count(), 0, "airwires={:?}", rep.airwires);
     }
 }

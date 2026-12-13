@@ -13,19 +13,20 @@ enum DrillHit {
     Slot(Pt, Pt),
 }
 
-fn export_drl(hits_by_dia: BTreeMap<i64, Vec<DrillHit>>, plated: bool) -> String {
+fn export_drl(hits_by_dia: BTreeMap<i64, Vec<DrillHit>>, plated: bool, layer_count: u8) -> String {
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "M48");
-    let _ = writeln!(
-        out,
-        "; DRILL file {{Tracera 0.1.0}} ({})",
-        if plated { "PTH" } else { "NPTH" }
-    );
+    let (plating, kind) = if plated {
+        ("Plated", "PTH")
+    } else {
+        ("NonPlated", "NPTH")
+    };
+    let _ = writeln!(out, "; DRILL file {{Tracera 0.1.0}} ({})", kind);
     let _ = writeln!(out, "; FORMAT={{-:-/ absolute / metric / decimal}}");
     let _ = writeln!(
         out,
-        ";#@! TF.FileFunction,{},1,2",
-        if plated { "Plated" } else { "NonPlated" }
+        ";#@! TF.FileFunction,{},1,{},{}",
+        plating, layer_count, kind
     );
     let _ = writeln!(out, "FMAT,2");
     let _ = writeln!(out, ";FILE_FORMAT=3:3");
@@ -102,7 +103,7 @@ pub fn export_excellon_pth(state: &BoardState) -> String {
             }
         }
     }
-    export_drl(map, true)
+    export_drl(map, true, st.layer_count())
 }
 
 pub fn has_npth_drills(state: &BoardState) -> bool {
@@ -155,5 +156,5 @@ pub fn export_excellon_npth(state: &BoardState) -> String {
             }
         }
     }
-    export_drl(map, false)
+    export_drl(map, false, st.layer_count())
 }

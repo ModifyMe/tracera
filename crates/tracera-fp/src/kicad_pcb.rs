@@ -14,12 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tracera_core::{
-    dist_sq128, fmt_nm_mm, isqrt128, mm_to_nm, norm_mdeg, point_in_polygon, polygon_area_2x,
-    polygon_bbox, rect_with_corner_radius_poly, rotate_pt, BoardOutline, BoardState, Component,
-    CopperOrigin, CopperPour, CoreError, DesignRules, HoleType, Keepout, KeepoutLayers,
-    KeepoutShape, Layer, MountType, Net, NetClass, Pad, PadRef, PadShape, PinType,
+    cross128, deg_to_mdeg, dist_sq128, fmt_nm_mm, isqrt128, mm_to_nm, norm_mdeg, point_in_polygon,
+    polygon_area_2x, polygon_bbox, rect_with_corner_radius_poly, rotate_pt, BoardOutline,
+    BoardState, Component, CopperOrigin, CopperPour, CoreError, DesignRules, HoleType, Keepout,
+    KeepoutLayers, KeepoutShape, Layer, MountType, Net, NetClass, Pad, PadRef, PadShape, PinType,
     PlacementConstraint, PlaneIntent, PourShape, Pt, RectNm, SilkLabel, SilkPrimitive, StackupKind,
-    TrackSegment, Via,
+    TrackSegment, Via, MAX_COORD_NM,
 };
 
 use crate::kicad_mod::{find_child, parse_f64, parse_mm, parse_sexpr, parse_sexprs, SExpr};
@@ -469,7 +469,7 @@ pub fn parse_kicad_pcb_with_notes(
                         via_layers.join("-")
                     };
                     notes.push(format!(
-                        "kicad_pcb: {} via at ({}, {})mm ({}) imported as through-via (2L engine)",
+                        "kicad_pcb: {} via at ({}, {})mm ({}) imported as through-via (through-hole engine)",
                         kind,
                         fmt_nm_mm(pos.x, 2),
                         fmt_nm_mm(pos.y, 2),
@@ -477,7 +477,7 @@ pub fn parse_kicad_pcb_with_notes(
                     ));
                 } else if non_through_layers {
                     notes.push(format!(
-                        "kicad_pcb: non-through via at ({}, {})mm ({}) imported as through-via (2L engine)",
+                        "kicad_pcb: non-through via at ({}, {})mm ({}) imported as through-via (through-hole engine)",
                         fmt_nm_mm(pos.x, 2),
                         fmt_nm_mm(pos.y, 2),
                         via_layers.join("-")
@@ -509,6 +509,8 @@ pub fn parse_kicad_pcb_with_notes(
                     &to_pt,
                     &net_id_map,
                     &effective_rules,
+                    layer_count,
+                    obb,
                     &mut keepouts,
                     &mut pours,
                     &mut plane_intents,
@@ -592,7 +594,9 @@ pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
         let colon = rest.find(':')?;
         let after = rest[colon + 1..].trim_start();
         let end = after
-            .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+')
+            .find(|c: char| {
+                !c.is_ascii_digit() && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E'
+            })
             .unwrap_or(after.len());
         let v: f64 = after[..end].parse().ok()?;
         if v.is_finite() && v > 0.0 {
@@ -641,6 +645,14 @@ fn strip_dru_hash_comments(src: &str) -> String {
         } else if c == '"' {
             in_str = true;
             out.push(c);
+        } else if c == ';' {
+            out.push(c);
+            for nc in chars.by_ref() {
+                out.push(nc);
+                if nc == '\n' {
+                    break;
+                }
+            }
         } else if c == '#' {
             for nc in chars.by_ref() {
                 if nc == '\n' {
@@ -687,27 +699,30 @@ fn parse_dru_dim_nm(atom: &str, unit_atom: Option<&str>) -> Option<i64> {
         "mm" | "" => mm_to_nm(val).ok()?,
         "mil" | "th" => {
             let n = (val * 25_400.0).round();
-            if n.abs() > 1e12 {
+            if n.abs() > MAX_COORD_NM as f64 {
                 return None;
             }
             n as i64
         }
         "in" => {
             let n = (val * 25_400_000.0).round();
-            if n.abs() > 1e12 {
+            if n.abs() > MAX_COORD_NM as f64 {
                 return None;
             }
             n as i64
         }
         "um" | "µm" => {
             let n = (val * 1_000.0).round();
-            if n.abs() > 1e12 {
+            if n.abs() > MAX_COORD_NM as f64 {
                 return None;
             }
             n as i64
         }
         _ => return None,
     };
+    if nm > MAX_COORD_NM {
+        return None;
+    }
     Some(nm)
 }
 
@@ -782,14 +797,20 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
             }
         }
 
-        if let Some(cond) = find_child(rule_node, "condition")
-            .and_then(|c| c.get(1))
-            .and_then(|e| e.as_atom())
-        {
-            if !cond.trim().is_empty() {
+        if let Some(cond_node) = find_child(rule_node, "condition") {
+            let is_explicit_empty = cond_node.len() == 2
+                && cond_node
+                    .get(1)
+                    .and_then(|e| e.as_atom())
+                    .is_some_and(|s| s.trim().is_empty());
+            if !is_explicit_empty {
+                let cond_desc = cond_node
+                    .get(1)
+                    .and_then(|e| e.as_atom())
+                    .unwrap_or("<complex>");
                 notes.push(format!(
                     "dru: unsupported conditional rule '{}' skipped (condition: \"{}\")",
-                    rule_name, cond
+                    rule_name, cond_desc
                 ));
                 continue;
             }
@@ -799,7 +820,7 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
             .and_then(|l| l.get(1))
             .and_then(|e| e.as_atom())
         {
-            if !matches!(layer_spec, "*" | "*.Cu" | "outer") {
+            if !matches!(layer_spec, "*" | "*.Cu") {
                 notes.push(format!(
                     "dru: unsupported layer-scoped rule '{}' skipped (layer: \"{}\")",
                     rule_name, layer_spec
@@ -1432,6 +1453,8 @@ fn parse_pcb_zone(
     to_pt: &dyn Fn(f64, f64) -> Result<Pt, CoreError>,
     net_id_map: &BTreeMap<i64, String>,
     rules: &DesignRules,
+    board_layer_count: u8,
+    board_bb: RectNm,
     keepouts: &mut Vec<Keepout>,
     pours: &mut Vec<CopperPour>,
     plane_intents: &mut Vec<PlaneIntent>,
@@ -1504,7 +1527,7 @@ fn parse_pcb_zone(
         return Ok(());
     }
 
-    // 2. Copper pours
+    // 2. Copper pours (single-layer `(layer ...)` or multi-layer `(layers ...)` including `"*.Cu"`)
     let net_name = find_child(sub, "net_name")
         .and_then(|v| v.get(1))
         .and_then(|e| e.as_atom())
@@ -1514,13 +1537,76 @@ fn parse_pcb_zone(
     if net_name.is_empty() {
         return Ok(());
     }
-    let layer_s = find_child(sub, "layer")
-        .and_then(|v| v.get(1))
-        .and_then(|e| e.as_atom())
-        .unwrap_or("");
-    let Some(layer) = parse_copper_layer(layer_s) else {
-        return Ok(());
+    let mut zone_layers: Vec<Layer> = Vec::new();
+    let push_layer = |dst: &mut Vec<Layer>, l: Layer| {
+        if !dst.contains(&l) {
+            dst.push(l);
+        }
     };
+    if let Some(layers_node) = find_child(sub, "layers") {
+        for e in &layers_node[1..] {
+            if let Some(atom) = e.as_atom() {
+                if atom == "*.Cu" {
+                    for &l in Layer::all(board_layer_count) {
+                        push_layer(&mut zone_layers, l);
+                    }
+                } else if atom == "F&B.Cu" {
+                    push_layer(&mut zone_layers, Layer::Top);
+                    push_layer(&mut zone_layers, Layer::Bottom);
+                } else if let Some(l) = parse_copper_layer(atom) {
+                    push_layer(&mut zone_layers, l);
+                }
+            }
+        }
+    }
+    if zone_layers.is_empty() {
+        if let Some(atom) = find_child(sub, "layer")
+            .and_then(|v| v.get(1))
+            .and_then(|e| e.as_atom())
+        {
+            if atom == "*.Cu" {
+                for &l in Layer::all(board_layer_count) {
+                    push_layer(&mut zone_layers, l);
+                }
+            } else if atom == "F&B.Cu" {
+                push_layer(&mut zone_layers, Layer::Top);
+                push_layer(&mut zone_layers, Layer::Bottom);
+            } else if let Some(l) = parse_copper_layer(atom) {
+                push_layer(&mut zone_layers, l);
+            }
+        }
+    }
+    if zone_layers.is_empty() {
+        return Ok(());
+    }
+
+    let zone_bounds: Option<RectNm> = find_child(sub, "polygon")
+        .and_then(|p| find_child(p, "pts"))
+        .and_then(|pts_node| {
+            let pts_mm = parse_pts_mm(pts_node);
+            let mut pts = Vec::with_capacity(pts_mm.len());
+            for (x, y) in pts_mm {
+                pts.push(to_pt(x, y).ok()?);
+            }
+            if pts.len() < 3 {
+                return None;
+            }
+            let zbb = polygon_bbox(&pts);
+            if zbb.width() <= 0 || zbb.height() <= 0 {
+                return None;
+            }
+            const TOL: i64 = 10_000;
+            let strictly_smaller = zbb.min_x > board_bb.min_x + TOL
+                || zbb.min_y > board_bb.min_y + TOL
+                || zbb.max_x < board_bb.max_x - TOL
+                || zbb.max_y < board_bb.max_y - TOL;
+            if strictly_smaller {
+                Some(zbb)
+            } else {
+                None
+            }
+        });
+
     let clearance_nm = find_child(sub, "connect_pads")
         .and_then(|cp| find_child(cp, "clearance"))
         .and_then(|c| c.get(1))
@@ -1536,18 +1622,9 @@ fn parse_pcb_zone(
         .and_then(|e| parse_mm(e, "thermal_bridge_width").ok())
         .unwrap_or(BoardState::DEFAULT_SPOKE_WIDTH_NM);
 
-    if !plane_intents.iter().any(|p| p.layer == layer && p.net == net_name) {
-        plane_intents.push(PlaneIntent {
-            net: net_name.clone(),
-            layer,
-            clearance_nm,
-            thermal,
-            spoke_width_nm: spoke_w,
-            bounds: None,
-        });
-    }
-
-    let mut raw_polys: Vec<Vec<Pt>> = Vec::new();
+    // Group `(filled_polygon ...)` contours by copper layer
+    let default_layer = zone_layers[0];
+    let mut polys_by_layer: BTreeMap<Layer, Vec<Vec<Pt>>> = BTreeMap::new();
     for item in &sub[1..] {
         let Some(node) = item.as_list() else {
             continue;
@@ -1559,8 +1636,8 @@ fn parse_pcb_zone(
             .and_then(|v| v.get(1))
             .and_then(|e| e.as_atom())
             .and_then(parse_copper_layer)
-            .unwrap_or(layer);
-        if fp_layer != layer {
+            .unwrap_or(default_layer);
+        if !zone_layers.contains(&fp_layer) {
             continue;
         }
         if let Some(pts_node) = find_child(node, "pts") {
@@ -1576,24 +1653,144 @@ fn parse_pcb_zone(
                 poly.pop();
             }
             if poly.len() >= 3 && polygon_area_2x(&poly) != 0 {
-                raw_polys.push(poly);
+                polys_by_layer.entry(fp_layer).or_default().push(poly);
             }
         }
     }
 
-    let shapes = reconstruct_pour_shapes(raw_polys);
-    if shapes.is_empty() {
-        *any_unfilled_zone = true;
-    } else {
-        pours.push(CopperPour {
-            net: net_name,
-            layer,
-            clearance_nm,
-            shapes,
-            spokes: Vec::new(),
-        });
+    for layer in zone_layers {
+        if !plane_intents
+            .iter()
+            .any(|p| p.layer == layer && p.net == net_name && p.bounds == zone_bounds)
+        {
+            plane_intents.push(PlaneIntent {
+                net: net_name.clone(),
+                layer,
+                clearance_nm,
+                thermal,
+                spoke_width_nm: spoke_w,
+                bounds: zone_bounds,
+            });
+        }
+        let raw_polys = polys_by_layer.remove(&layer).unwrap_or_default();
+        let shapes = reconstruct_pour_shapes(raw_polys);
+        if shapes.is_empty() {
+            *any_unfilled_zone = true;
+        } else {
+            pours.push(CopperPour {
+                net: net_name.clone(),
+                layer,
+                clearance_nm,
+                shapes,
+                spokes: Vec::new(),
+            });
+        }
     }
     Ok(())
+}
+
+fn rect_contains_rect(outer: &RectNm, inner: &RectNm) -> bool {
+    outer.min_x <= inner.min_x
+        && outer.max_x >= inner.max_x
+        && outer.min_y <= inner.min_y
+        && outer.max_y >= inner.max_y
+}
+
+fn point_in_or_on_ccw_tri(p: Pt, a: Pt, b: Pt, c: Pt) -> bool {
+    cross128(b.x - a.x, b.y - a.y, p.x - a.x, p.y - a.y) >= 0
+        && cross128(c.x - b.x, c.y - b.y, p.x - b.x, p.y - b.y) >= 0
+        && cross128(a.x - c.x, a.y - c.y, p.x - c.x, p.y - c.y) >= 0
+}
+
+/// Find the exact 3x-scaled barycenter `(a + b + c)` of a valid non-degenerate ear triangle
+/// of `poly`, guaranteed strictly interior to `poly` with zero integer truncation.
+fn ear_barycenter_3x(poly: &[Pt]) -> Option<(i128, i128)> {
+    if poly.len() < 3 {
+        return None;
+    }
+    let mut ccw: Vec<Pt> = poly.to_vec();
+    if polygon_area_2x(&ccw) < 0 {
+        ccw.reverse();
+    }
+    // Strip consecutive collinear vertices so every convex corner has strict cross > 0
+    loop {
+        let m = ccw.len();
+        if m < 3 {
+            return None;
+        }
+        let mut stripped = Vec::with_capacity(m);
+        for i in 0..m {
+            let a = ccw[(i + m - 1) % m];
+            let b = ccw[i];
+            let c = ccw[(i + 1) % m];
+            if cross128(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y) != 0 {
+                stripped.push(b);
+            }
+        }
+        if stripped.len() == m {
+            break;
+        }
+        ccw = stripped;
+    }
+    let m = ccw.len();
+    for k in 0..m {
+        let prev = (k + m - 1) % m;
+        let next = (k + 1) % m;
+        let a = ccw[prev];
+        let b = ccw[k];
+        let c = ccw[next];
+        if cross128(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y) <= 0 {
+            continue;
+        }
+        let has_inside_vertex = (0..m).any(|idx| {
+            if idx == prev || idx == k || idx == next {
+                return false;
+            }
+            let v = ccw[idx];
+            v != a && v != b && v != c && point_in_or_on_ccw_tri(v, a, b, c)
+        });
+        if !has_inside_vertex {
+            return Some((
+                a.x as i128 + b.x as i128 + c.x as i128,
+                a.y as i128 + b.y as i128 + c.y as i128,
+            ));
+        }
+    }
+    None
+}
+
+/// Exact strict boundary-exclusive point-in-polygon check in 3x-scaled `i128` coordinates.
+fn point_strictly_in_polygon_scaled3(px3: i128, py3: i128, poly: &[Pt]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let ax = (poly[i].x as i128) * 3;
+        let ay = (poly[i].y as i128) * 3;
+        let bx = (poly[(i + 1) % n].x as i128) * 3;
+        let by = (poly[(i + 1) % n].y as i128) * 3;
+        let cross = (bx - ax) * (py3 - ay) - (by - ay) * (px3 - ax);
+        if cross == 0
+            && px3 >= ax.min(bx)
+            && px3 <= ax.max(bx)
+            && py3 >= ay.min(by)
+            && py3 <= ay.max(by)
+        {
+            return false;
+        }
+        if (ay > py3) != (by > py3) {
+            let dy = by - ay;
+            let lhs = (px3 - ax) * dy;
+            let rhs = (py3 - ay) * (bx - ax);
+            let crosses = if dy > 0 { lhs < rhs } else { lhs > rhs };
+            if crosses {
+                inside = !inside;
+            }
+        }
+    }
+    inside
 }
 
 /// Reconstruct `PourShape { outer, holes }` hierarchy from unordered KiCad `(filled_polygon ...)`
@@ -1624,11 +1821,18 @@ fn reconstruct_pour_shapes(raw_polys: Vec<Vec<Pt>>) -> Vec<PourShape> {
     let mut parent: Vec<Option<usize>> = vec![None; n];
     let mut depth: Vec<usize> = vec![0; n];
     for i in 0..n {
-        let probe = entries[i].2[0];
+        let (area_i, bb_i, ref poly_i) = entries[i];
+        let probe3 = ear_barycenter_3x(poly_i);
         let mut enclosing = None;
-        for (j, (_, bb_j, poly_j)) in entries[..i].iter().enumerate() {
-            if bb_j.contains_pt(probe) && point_in_polygon(probe, poly_j) {
-                enclosing = Some(j);
+        if let Some((px3, py3)) = probe3 {
+            for (j, (area_j, bb_j, poly_j)) in entries[..i].iter().enumerate() {
+                if *area_j > area_i
+                    && rect_contains_rect(bb_j, &bb_i)
+                    && point_strictly_in_polygon_scaled3(px3, py3, poly_j)
+                    && poly_i.iter().all(|&v| point_in_polygon(v, poly_j))
+                {
+                    enclosing = Some(j);
+                }
             }
         }
         parent[i] = enclosing;
@@ -1869,7 +2073,7 @@ fn parse_at_xyr(list: &[SExpr], tag: &str) -> Option<(f64, f64, i32)> {
     let rot = c
         .get(3)
         .and_then(|e| parse_f64(e, "rot").ok())
-        .map(|d| norm_mdeg((d * 1000.0).round() as i32))
+        .and_then(|d| deg_to_mdeg(d).ok())
         .unwrap_or(0);
     Some((x, y, rot))
 }
@@ -1976,6 +2180,9 @@ fn linearize_arc_3pt(
         + (x3 * x3 + y3 * y3) * (x2 - x1))
         / d;
     let r = (x1 - ux).hypot(y1 - uy);
+    if !r.is_finite() || r > 10_000.0 {
+        return vec![s, m, e];
+    }
     let a1 = (y1 - uy).atan2(x1 - ux);
     let a2 = (y2 - uy).atan2(x2 - ux);
     let a3 = (y3 - uy).atan2(x3 - ux);
@@ -2148,5 +2355,110 @@ mod tests {
         assert_eq!(r.min_clearance_nm, 127_000);
         assert_eq!(r.min_via_od_nm, 500_000);
         assert_eq!(r.min_copper_to_edge_nm, 381_000);
+
+        // Scientific notation support (e.g. 1.5e-1 = 0.15 mm)
+        apply_kicad_pro_rules(r#"{ "min_track_width": 1.5e-1, "min_clearance": 2.0E-1 }"#, &mut r);
+        assert_eq!(r.min_trace_nm, 150_000);
+        assert_eq!(r.min_clearance_nm, 200_000);
+    }
+
+    #[test]
+    fn test_reconstruct_pour_shapes_touching_islands_and_true_holes() {
+        // Large L-shaped copper island whose bbox encloses a touching square island in its concave notch
+        let l_island = vec![
+            Pt::new(0, 0),
+            Pt::new(10_000_000, 0),
+            Pt::new(10_000_000, 4_000_000),
+            Pt::new(4_000_000, 4_000_000),
+            Pt::new(4_000_000, 10_000_000),
+            Pt::new(0, 10_000_000),
+        ];
+        // Second island sits in the notch [4..9, 4..9], touching L-island along x=4 and y=4!
+        let touching_island = vec![
+            Pt::new(4_000_000, 4_000_000),
+            Pt::new(9_000_000, 4_000_000),
+            Pt::new(9_000_000, 9_000_000),
+            Pt::new(4_000_000, 9_000_000),
+        ];
+        // Genuine hole strictly inside L-island [1..3, 1..3]
+        let true_hole = vec![
+            Pt::new(1_000_000, 1_000_000),
+            Pt::new(3_000_000, 1_000_000),
+            Pt::new(3_000_000, 3_000_000),
+            Pt::new(1_000_000, 3_000_000),
+        ];
+
+        let shapes = reconstruct_pour_shapes(vec![l_island, touching_island, true_hole]);
+        assert_eq!(shapes.len(), 2, "touching island must remain separate outer shape, not a hole");
+        let total_holes: usize = shapes.iter().map(|s| s.holes.len()).sum();
+        assert_eq!(total_holes, 1, "only true interior hole should be classified as a hole");
+    }
+
+    #[test]
+    fn test_multilayer_and_regional_zones_and_arc_fallback() {
+        let pcb = r#"(kicad_pcb (version 20240108)
+          (layers
+            (0 "F.Cu" signal)
+            (1 "In1.Cu" signal)
+            (2 "In2.Cu" signal)
+            (31 "B.Cu" signal)
+          )
+          (net 0 "")
+          (net 1 "GND")
+          (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+          (zone (net 1) (net_name "GND") (layers "*.Cu")
+            (connect_pads (clearance 0.25))
+            (polygon (pts (xy 100 100) (xy 110 100) (xy 110 110) (xy 100 110)))
+            (filled_polygon (layer "F.Cu") (pts (xy 101 101) (xy 109 101) (xy 109 109) (xy 101 109)))
+            (filled_polygon (layer "In1.Cu") (pts (xy 101 101) (xy 109 101) (xy 109 109) (xy 101 109)))
+          )
+        )"#;
+        let rules = DesignRules::jlcpcb_4l();
+        let st = parse_kicad_pcb(pcb, &rules).unwrap();
+        // "*.Cu" on 4L expands to all 4 copper layers
+        assert_eq!(st.plane_intents.len(), 4);
+        // Regional zone (10x10 inside 20x20 board) stores bounds
+        for pi in st.plane_intents.iter() {
+            assert!(pi.bounds.is_some(), "regional zone must store Some(bounds)");
+        }
+        // Only F.Cu and In1.Cu had filled_polygons; In2.Cu & B.Cu were unfilled -> pours_dirty
+        assert_eq!(st.pours.len(), 2);
+        assert!(st.pours_dirty);
+
+        // Near-collinear arc with huge radius falls back cleanly to 3 points
+        let pts = linearize_arc_3pt((0.0, 0.0), (5.0, 1e-6), (10.0, 0.0), 8);
+        assert_eq!(pts.len(), 3);
+    }
+
+    #[test]
+    fn test_kicad_dru_comments_bounds_conditions_and_outer_layer() {
+        let dru = r#"
+        (version 1)
+        ; semicolon comment with "unmatched quote and # hash
+        # hash comment
+        (rule "global_ok"
+          (constraint clearance (min 0.2mm))
+        )
+        (rule "cond_list"
+          (condition (A.NetClass == 'HV'))
+          (constraint clearance (min 0.9mm))
+        )
+        (rule "outer_only"
+          (layer "outer")
+          (constraint track_width (min 0.5mm))
+        )
+        (rule "huge_overflow"
+          (constraint via_diameter (min 50000in))
+        )
+        "#;
+        let mut r = DesignRules::jlcpcb_4l();
+        let orig_trace = r.min_trace_nm;
+        let orig_via_od = r.min_via_od_nm;
+        let notes = apply_kicad_dru_rules(dru, &mut r);
+        assert_eq!(r.min_clearance_nm, 200_000, "global rule must apply after ; comment with quote");
+        assert_eq!(r.min_trace_nm, orig_trace, "layer 'outer' rule must be skipped");
+        assert_eq!(r.min_via_od_nm, orig_via_od, "dimension > MAX_COORD_NM must be rejected");
+        assert!(notes.iter().any(|n| n.contains("cond_list")));
+        assert!(notes.iter().any(|n| n.contains("outer_only")));
     }
 }

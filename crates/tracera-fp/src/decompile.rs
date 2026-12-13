@@ -8,7 +8,8 @@ use std::fmt::Write;
 
 use tracera_core::{
     fmt_nm_mm, norm_mdeg, polygon_bbox, BoardState, Component, DesignRules, HoleType,
-    KeepoutLayers, KeepoutShape, Layer, MountType, Pad, PadShape, Pt, MAX_OUTLINE_VERTS,
+    KeepoutLayers, KeepoutShape, Layer, MountType, Pad, PadShape, Pt, StackupKind,
+    MAX_OUTLINE_VERTS,
 };
 
 use crate::parametric::{fiducial, hole, smd_chip};
@@ -19,8 +20,18 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
     let _ = writeln!(out, "# Decompiled by Tracera KiCad Oracle Pro");
 
     // 1. Board outline + corner_radius + cutouts + teardrops
+    let (ox, oy) = state
+        .outline
+        .as_ref()
+        .map(|o| {
+            let b = o.bbox();
+            (b.min_x, b.min_y)
+        })
+        .unwrap_or((0, 0));
     let rules_name = if DesignRules::from_preset(&state.rules.name).is_ok() {
         state.rules.name.as_str()
+    } else if state.outline.as_ref().is_some_and(|o| o.layer_count >= 4) {
+        "jlcpcb_4l"
     } else {
         "jlcpcb_2l"
     };
@@ -31,15 +42,26 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
             && outline.outer.iter().all(|p| {
                 (p.x == bb.min_x || p.x == bb.max_x) && (p.y == bb.min_y || p.y == bb.max_y)
             });
+        let stackup_arg = if outline.layer_count >= 4 {
+            let su = if outline.stackup == StackupKind::Standard2L {
+                "7628"
+            } else {
+                outline.stackup.as_str()
+            };
+            format!(", layers={}, stackup=\"{}\"", outline.layer_count, su)
+        } else {
+            String::new()
+        };
 
         if is_simple_rect || outline.corner_radius_nm > 0 || outline.outer.len() > MAX_OUTLINE_VERTS
         {
             let _ = write!(
                 out,
-                "board({}, {}, rules=\"{}\", thickness={}, copper_oz={})",
+                "board({}, {}, rules=\"{}\"{}, thickness={}, copper_oz={})",
                 fmt_mm(bb.width()),
                 fmt_mm(bb.height()),
                 escape_str(rules_name),
+                stackup_arg,
                 fmt_mm(outline.thickness_nm),
                 outline.copper_oz.clamp(1, 2),
             );
@@ -50,13 +72,14 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
             let verts: Vec<String> = outline
                 .outer
                 .iter()
-                .map(|p| format!("({}, {})", fmt_mm(p.x - bb.min_x), fmt_mm(p.y - bb.min_y)))
+                .map(|p| format!("({}, {})", fmt_mm(p.x - ox), fmt_mm(p.y - oy)))
                 .collect();
             let _ = write!(
                 out,
-                "board_poly([{}], rules=\"{}\", thickness={}, copper_oz={})",
+                "board_poly([{}], rules=\"{}\"{}, thickness={}, copper_oz={})",
                 verts.join(", "),
                 escape_str(rules_name),
+                stackup_arg,
                 fmt_mm(outline.thickness_nm),
                 outline.copper_oz.clamp(1, 2),
             );
@@ -80,8 +103,8 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                     " | cutout({}, {}, at=({}, {}))",
                     fmt_mm(cbb.width()),
                     fmt_mm(cbb.height()),
-                    fmt_mm(c.x - bb.min_x),
-                    fmt_mm(c.y - bb.min_y),
+                    fmt_mm(c.x - ox),
+                    fmt_mm(c.y - oy),
                 );
             }
         }
@@ -127,8 +150,8 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                         "keepout({}, {}, at=({}, {}), layers=\"{}\"{})",
                         fmt_mm(r.width()),
                         fmt_mm(r.height()),
-                        fmt_mm(c.x),
-                        fmt_mm(c.y),
+                        fmt_mm(c.x - ox),
+                        fmt_mm(c.y - oy),
                         layers_s,
                         extra,
                     );
@@ -138,8 +161,8 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                         out,
                         "keepout(dia={}, at=({}, {}), layers=\"{}\"{})",
                         fmt_mm(radius_nm * 2),
-                        fmt_mm(center.x),
-                        fmt_mm(center.y),
+                        fmt_mm(center.x - ox),
+                        fmt_mm(center.y - oy),
                         layers_s,
                         extra,
                     );
@@ -148,10 +171,13 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
         }
     }
 
-    // 3. Components (build deterministic refdes -> DSL var mapping)
+    // 3. Components (build deterministic refdes -> DSL var mapping; skip 0-pad mechanical footprints)
     let mut ref_to_var: BTreeMap<String, String> = BTreeMap::new();
     let mut used_vars: BTreeSet<String> = BTreeSet::new();
-    for refdes in state.components.keys() {
+    for (refdes, comp) in state.components.iter() {
+        if comp.pads.is_empty() {
+            continue;
+        }
         let var = make_dsl_var(refdes, &mut used_vars);
         ref_to_var.insert(refdes.clone(), var);
     }
@@ -164,12 +190,15 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
         }
     }
 
-    if !state.components.is_empty() {
+    if !ref_to_var.is_empty() {
         let _ = writeln!(out);
         for (refdes, comp) in state.components.iter() {
+            if comp.pads.is_empty() {
+                continue;
+            }
             let var = &ref_to_var[refdes];
             let (ctor, already_has_val, already_has_at, implicit_nc_1) =
-                emit_component_ctor(comp, &state.rules);
+                emit_component_ctor(comp, &state.rules, ox, oy);
             let _ = write!(out, "{} = {}", var, ctor);
             if var != refdes {
                 let _ = write!(out, " | ref(\"{}\")", escape_str(refdes));
@@ -194,7 +223,12 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                 let _ = write!(out, " | side(\"bottom\")");
             }
             if !already_has_at {
-                let _ = write!(out, " | at({}, {})", fmt_mm(comp.pos.x), fmt_mm(comp.pos.y));
+                let _ = write!(
+                    out,
+                    " | at({}, {})",
+                    fmt_mm(comp.pos.x - ox),
+                    fmt_mm(comp.pos.y - oy)
+                );
             }
             let rot = norm_mdeg(comp.rot_mdeg);
             if rot != 0 {
@@ -297,14 +331,26 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
     if !state.plane_intents.is_empty() {
         let _ = writeln!(out);
         for p in state.plane_intents.iter() {
+            let rect_arg = if let Some(r) = p.bounds {
+                format!(
+                    ", rect=({}, {}, {}, {})",
+                    fmt_mm(r.min_x - ox),
+                    fmt_mm(r.min_y - oy),
+                    fmt_mm(r.max_x - ox),
+                    fmt_mm(r.max_y - oy),
+                )
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "pour(\"{}\", layer=\"{}\", clearance={}, thermal={}, spoke_w={})",
+                "pour(\"{}\", layer=\"{}\", clearance={}, thermal={}, spoke_w={}{})",
                 escape_str(&p.net),
                 p.layer.as_str(),
                 fmt_mm(p.clearance_nm),
                 p.thermal,
                 fmt_mm(p.spoke_width_nm),
+                rect_arg,
             );
         }
     }
@@ -336,7 +382,7 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                 for chunk in split_chain(&chain, 200) {
                     let pts_s: Vec<String> = chunk
                         .iter()
-                        .map(|p| format!("({}, {})", fmt_mm(p.x), fmt_mm(p.y)))
+                        .map(|p| format!("({}, {})", fmt_mm(p.x - ox), fmt_mm(p.y - oy)))
                         .collect();
                     let _ = writeln!(
                         out,
@@ -350,17 +396,22 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
             }
         }
         for v in all_vias {
-            let tent_arg = if !v.tented_top && !v.tented_bottom {
-                ", tented=false"
+            let tent_arg = if v.tented_top && v.tented_bottom {
+                String::new()
+            } else if !v.tented_top && !v.tented_bottom {
+                ", tented=false".to_string()
             } else {
-                ""
+                format!(
+                    ", tented_top={}, tented_bottom={}",
+                    v.tented_top, v.tented_bottom
+                )
             };
             let _ = writeln!(
                 out,
                 "route(\"{}\", layer=\"top\", pts=[via({}, {}, drill={}, dia={}{})], lock=true)",
                 escape_str(&v.net),
-                fmt_mm(v.pos.x),
-                fmt_mm(v.pos.y),
+                fmt_mm(v.pos.x - ox),
+                fmt_mm(v.pos.y - oy),
                 fmt_mm(v.drill_nm),
                 fmt_mm(v.outer_dia_nm),
                 tent_arg,
@@ -387,13 +438,27 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                 out,
                 "label(\"{}\", at=({}, {}), layer=\"{}\", size={}{})",
                 escape_str(&lbl.text),
-                fmt_mm(lbl.pos.x),
-                fmt_mm(lbl.pos.y),
+                fmt_mm(lbl.pos.x - ox),
+                fmt_mm(lbl.pos.y - oy),
                 lbl.layer.as_str(),
                 fmt_mm(lbl.size_nm),
                 rot_arg,
             );
         }
+    }
+
+    // 8. Panelization configuration
+    if let Some(cfg) = state.panel {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "panelize(cols={}, rows={}, rail={}, gap={}, style=\"{}\")",
+            cfg.cols,
+            cfg.rows,
+            fmt_mm(cfg.rail_nm),
+            fmt_mm(cfg.gap_nm),
+            cfg.style.as_str(),
+        );
     }
 
     out
@@ -402,7 +467,12 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
 /// Emit either a trivial builtin (`hole`, `fiducial`, `res`, `cap`) when geometry matches
 /// Tracera's exact generator, or `custom_footprint(...)` preserving exact pads & courtyard.
 /// Returns `(expr, already_has_val, already_has_at, implicit_nc_1)`.
-fn emit_component_ctor(comp: &Component, rules: &DesignRules) -> (String, bool, bool, bool) {
+fn emit_component_ctor(
+    comp: &Component,
+    rules: &DesignRules,
+    ox: i64,
+    oy: i64,
+) -> (String, bool, bool, bool) {
     // 1. Trivial single-pad fiducial
     if comp.mount_type == MountType::Mech && comp.pads.len() == 1 {
         let fid_ref = fiducial(rules);
@@ -413,8 +483,8 @@ fn emit_component_ctor(comp: &Component, rules: &DesignRules) -> (String, bool, 
             return (
                 format!(
                     "fiducial(at=({}, {}))",
-                    fmt_mm(comp.pos.x),
-                    fmt_mm(comp.pos.y)
+                    fmt_mm(comp.pos.x - ox),
+                    fmt_mm(comp.pos.y - oy)
                 ),
                 comp.value == "FID",
                 true,
@@ -712,8 +782,12 @@ fn make_dsl_var(refdes: &str, used: &mut BTreeSet<String>) -> String {
 }
 
 fn format_pad_ref(var: &str, pad_id: &str) -> String {
-    if (!pad_id.is_empty() && pad_id.chars().all(|c| c.is_ascii_digit())) || is_valid_ident(pad_id)
-    {
+    let is_canonical_int = pad_id == "0"
+        || (!pad_id.is_empty()
+            && !pad_id.starts_with('0')
+            && pad_id.chars().all(|c| c.is_ascii_digit())
+            && pad_id.parse::<i64>().is_ok());
+    if is_canonical_int || is_valid_ident(pad_id) {
         format!("{}.{}", var, pad_id)
     } else {
         format!("{}[\"{}\"]", var, escape_str(pad_id))
@@ -769,4 +843,160 @@ fn escape_str(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tracera_core::{
+        BoardOutline, CopperOrigin, Net, NetClass, PadRef, PanelConfig, PanelStyle, PinType,
+        PlaneIntent, RectNm, Via, NM_PER_MM,
+    };
+
+    #[test]
+    fn test_decompile_4l_bounded_pours_panelize_leading_zero_zero_pad_origin_and_tenting() {
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_4l_3313());
+        // Non-zero origin polygon starting at (10, 20) mm
+        let poly = vec![
+            Pt::new(10 * NM_PER_MM, 20 * NM_PER_MM),
+            Pt::new(40 * NM_PER_MM, 20 * NM_PER_MM),
+            Pt::new(40 * NM_PER_MM, 40 * NM_PER_MM),
+            Pt::new(20 * NM_PER_MM, 40 * NM_PER_MM),
+            Pt::new(10 * NM_PER_MM, 30 * NM_PER_MM),
+        ];
+        st.outline = Some(Arc::new(BoardOutline {
+            width_nm: 30 * NM_PER_MM,
+            height_nm: 20 * NM_PER_MM,
+            corner_radius_nm: 0,
+            outer: poly,
+            cutouts: Vec::new(),
+            thickness_nm: 1_600_000,
+            copper_oz: 1,
+            layer_count: 4,
+            stackup: StackupKind::Jlc04161h3313,
+            vscore_lines: Vec::new(),
+        }));
+        // Component with leading-zero pad "01" and "0" placed at (15, 25) mm -> shifted to (5, 5)
+        let comp = Component {
+            refdes: "J1".into(),
+            footprint_name: "Conn_2".into(),
+            value: "HDR".into(),
+            lcsc: None,
+            mpn: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(15 * NM_PER_MM, 25 * NM_PER_MM),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            courtyard: RectNm::from_center_size(Pt::new(0, 0), 4 * NM_PER_MM, 2 * NM_PER_MM),
+            body: RectNm::from_center_size(Pt::new(0, 0), 3 * NM_PER_MM, 1_500_000),
+            pads: vec![
+                Pad {
+                    id: "01".into(),
+                    pos: Pt::new(-NM_PER_MM, 0),
+                    size: (800_000, 800_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+                Pad {
+                    id: "0".into(),
+                    pos: Pt::new(NM_PER_MM, 0),
+                    size: (800_000, 800_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+            ],
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: vec![],
+            thermal_vias: vec![],
+        };
+        // 0-pad mechanical logo footprint must be skipped
+        let mut logo = comp.clone();
+        logo.refdes = "LOGO1".into();
+        logo.mount_type = MountType::Mech;
+        logo.pads.clear();
+        Arc::make_mut(&mut st.components).insert("J1".into(), comp);
+        Arc::make_mut(&mut st.components).insert("LOGO1".into(), logo);
+
+        Arc::make_mut(&mut st.nets).insert(
+            "SIG".into(),
+            Net {
+                name: "SIG".into(),
+                pads: vec![PadRef::new("J1", "01"), PadRef::new("J1", "0")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::In1,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: Some(RectNm::new(
+                11 * NM_PER_MM,
+                21 * NM_PER_MM,
+                25 * NM_PER_MM,
+                35 * NM_PER_MM,
+            )),
+        });
+        Arc::make_mut(&mut st.vias).push(Via {
+            pos: Pt::new(20 * NM_PER_MM, 25 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: false,
+            tented_bottom: true,
+            locked: true,
+        });
+        st.panel = Some(PanelConfig {
+            cols: 2,
+            rows: 2,
+            rail_nm: 5 * NM_PER_MM,
+            gap_nm: 2 * NM_PER_MM,
+            style: PanelStyle::MouseBite,
+        });
+
+        let trc = decompile_board_to_trc(&st);
+        assert!(trc.contains("layers=4, stackup=\"3313\""), "must emit 4L stackup: {}", trc);
+        assert!(!trc.contains("LOGO1"), "0-pad mechanical footprint must be skipped");
+        assert!(trc.contains("J1[\"01\"]"), "leading-zero pad ID must use bracket notation");
+        assert!(trc.contains("J1.0"), "canonical '0' pad ID may use dot notation");
+        assert!(trc.contains("at(5, 5)"), "component pos must shift by board origin");
+        assert!(trc.contains("rect=(1, 1, 15, 15)"), "bounded pour rect must shift by origin");
+        assert!(
+            trc.contains("via(10, 5, drill=0.3, dia=0.6, tented_top=false, tented_bottom=true)"),
+            "asymmetric via tenting and origin shift must be preserved: {}",
+            trc
+        );
+        assert!(
+            trc.contains("panelize(cols=2, rows=2, rail=5, gap=2, style=\"mousebite\")"),
+            "panelize config must be emitted"
+        );
+    }
 }

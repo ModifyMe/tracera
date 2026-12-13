@@ -1,14 +1,14 @@
 // Zero-dependency Browser / Edge / Bun / Node TypeScript wrapper for `tracera-wasm`.
 // Uses only standard WebAssembly + TextEncoder/TextDecoder APIs (zero wasm-bindgen glue).
 
-export type RenderView = "both" | "layers" | "top" | "bottom";
+export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2";
 export type WasmSource = BufferSource | WebAssembly.Module | Response | URL | string;
 
 export interface WasmViolation {
   severity: "Error" | "Warning";
   kind: string;
   message: string;
-  layer?: "top" | "bottom";
+  layer?: "top" | "bottom" | "in1" | "in2";
   pos?: { x_mm: string; y_mm: string };
   hint?: string;
 }
@@ -49,6 +49,8 @@ export interface WasmEvalResult {
   error?: string;
   width_mm?: string;
   height_mm?: string;
+  layers?: number;
+  stackup?: string;
   rules?: string;
   part_count: number;
   net_count: number;
@@ -93,22 +95,25 @@ export interface TraceraWasm {
   exportKicadPcb(src: string): string;
 }
 
-const VIEW_CODES: Record<RenderView, number> = {
+const VIEW_CODES: Record<RenderView, number> = Object.assign(Object.create(null), {
   both: 0,
   layers: 1,
   top: 2,
   bottom: 3,
-};
+  in1: 4,
+  in2: 5,
+});
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
 
 function viewToCode(view: RenderView): number {
-  const code = VIEW_CODES[view];
-  if (code === undefined) {
-    throw new Error(`Invalid RenderView '${String(view)}' (expected both|layers|top|bottom)`);
+  if (!Object.prototype.hasOwnProperty.call(VIEW_CODES, view)) {
+    throw new Error(
+      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1|in2)`
+    );
   }
-  return code;
+  return VIEW_CODES[view];
 }
 
 function isBufferSource(v: unknown): v is BufferSource {
@@ -216,19 +221,28 @@ export function createTraceraWasm(instance: WebAssembly.Instance): TraceraWasm {
       } finally {
         freeBuf(inBuf);
       }
+      if (BigInt.asUintN(64, packed) === 0n) {
+        throw new Error(readLastError("Tracera WASM evalJson failed"));
+      }
       const out = readAndFreePacked(packed);
       return JSON.parse(decoder.decode(out)) as WasmEvalResult;
     },
 
     lintKicadJson(kicadPcb: string, kicadPro?: string): WasmEvalResult {
       const pcbBuf = allocUtf8(kicadPcb);
-      const proBuf = kicadPro ? allocUtf8(kicadPro) : { ptr: 0, len: 0 };
+      let proBuf = { ptr: 0, len: 0 };
       let packed: bigint;
       try {
+        if (kicadPro) {
+          proBuf = allocUtf8(kicadPro);
+        }
         packed = exports.tracera_lint_kicad_json(pcbBuf.ptr, pcbBuf.len, proBuf.ptr, proBuf.len);
       } finally {
         freeBuf(proBuf);
         freeBuf(pcbBuf);
+      }
+      if (BigInt.asUintN(64, packed) === 0n) {
+        throw new Error(readLastError("Tracera WASM lintKicadJson failed"));
       }
       const out = readAndFreePacked(packed);
       return JSON.parse(decoder.decode(out)) as WasmEvalResult;

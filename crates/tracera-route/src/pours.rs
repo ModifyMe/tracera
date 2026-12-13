@@ -283,6 +283,31 @@ fn point_in_pour_with_inset(p: Pt, shape: &PourShape, inset_nm: i64) -> bool {
     true
 }
 
+fn point_clears_pour_shape(p: Pt, shape: &PourShape, clear_nm: i64) -> bool {
+    if point_in_pour_shape(p, shape) {
+        return false;
+    }
+    let r2 = (clear_nm as i128) * (clear_nm as i128);
+    let n = shape.outer.len();
+    for i in 0..n {
+        if point_to_segment_dist_sq(p, shape.outer[i], shape.outer[(i + 1) % n]) < r2 {
+            return false;
+        }
+    }
+    for hole in &shape.holes {
+        let hn = hole.len();
+        if hn < 3 {
+            continue;
+        }
+        for i in 0..hn {
+            if point_to_segment_dist_sq(p, hole[i], hole[(i + 1) % hn]) < r2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Materialize all declared `PlaneIntent`s into exact `CopperPour` polygons & thermal spokes.
 /// Also refreshes `state.teardrops` if `state.teardrops_cfg.is_some()` so standalone pour calls stay consistent.
 pub fn materialize_pours(state: &mut BoardState) -> Result<(), CoreError> {
@@ -318,7 +343,10 @@ fn build_single_pour(
 ) -> CopperPour {
     let rules = &state.rules;
     let layer = intent.layer;
-    let pour_clear = intent.clearance_nm.max(rules.min_clearance_nm);
+    let pour_clear = intent
+        .clearance_nm
+        .max(rules.min_clearance_nm)
+        .max(state.net_clearance(&intent.net));
     let edge_clear = rules.min_copper_to_edge_nm;
 
     // 1a. Eroded board outline (outer - (edge_clear + 1um)), minus inflated cutouts
@@ -401,11 +429,14 @@ fn build_single_pour(
                     same_net_solid_pts.push(pos);
                 }
             } else {
-                let mask_clr = pad
-                    .mask_expansion_nm
-                    .filter(|&m| m > rules.mask_expansion_nm)
-                    .map(|m| m + rules.min_mask_bridge_nm + 50_000)
-                    .unwrap_or(0);
+                let mask_clr = if layer.is_outer() {
+                    pad.mask_expansion_nm
+                        .filter(|&m| m > rules.mask_expansion_nm)
+                        .map(|m| m + rules.min_mask_bridge_nm + 50_000)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 let clr = pour_clear
                     .max(state.net_clearance(pad_net))
                     .max(mask_clr)
@@ -617,6 +648,12 @@ fn build_single_pour(
 
 /// Insert a deterministic grid of stitching vias connecting pours of `cfg.net` across any `>= 2` poured layers.
 pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, CoreError> {
+    if cfg.pitch_nm <= 0 {
+        return Err(CoreError::new(format!(
+            "stitch_vias(\"{}\") requires positive pitch_nm (got {})",
+            cfg.net, cfg.pitch_nm
+        )));
+    }
     let mut layer_pours: Vec<(Layer, Vec<PourShape>)> = Vec::new();
     for &layer in state.active_layers() {
         let shapes: Vec<PourShape> = state
@@ -781,6 +818,31 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
                     let td_clr = base_clr.max(state.net_clearance(&td.net));
                     seg_to_poly_dist(pt, pt, &td.poly) >= od / 2 + td_clr
                 });
+                let clear_spokes = state.pours.iter().all(|p| {
+                    if p.net == cfg.net {
+                        return true;
+                    }
+                    let sp_clr = base_clr.max(state.net_clearance(&p.net));
+                    p.spokes.iter().all(|sp| {
+                        let req = sp.width_nm / 2 + od / 2 + sp_clr;
+                        point_to_segment_dist_sq(pt, sp.a, sp.b) >= (req as i128).pow(2)
+                    })
+                });
+                // If pours are manually populated without PlaneIntents, we cannot re-punch anti-pads
+                // via materialize_pours(), so protect foreign pours directly.
+                let clear_manual_foreign_pours = !state.plane_intents.is_empty()
+                    || state.pours.iter().all(|p| {
+                        if p.net == cfg.net {
+                            return true;
+                        }
+                        let p_clr = base_clr
+                            .max(p.clearance_nm)
+                            .max(state.net_clearance(&p.net));
+                        let req = od / 2 + p_clr;
+                        p.shapes
+                            .iter()
+                            .all(|s| point_clears_pour_shape(pt, s, req))
+                    });
 
                 if clear_keepouts
                     && clear_vias
@@ -788,6 +850,8 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
                     && clear_pads
                     && clear_tracks
                     && clear_teardrops
+                    && clear_spokes
+                    && clear_manual_foreign_pours
                 {
                     added.push(Via {
                         pos: pt,
@@ -810,6 +874,9 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
     if count > 0 {
         Arc::make_mut(&mut state.vias).extend(added);
         state.pours_dirty = true;
+        if !state.plane_intents.is_empty() {
+            materialize_pours(state)?;
+        }
     }
     Ok(count)
 }

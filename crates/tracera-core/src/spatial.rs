@@ -20,14 +20,20 @@ pub struct SpatialHash {
 
 impl SpatialHash {
     pub fn new(bounds: RectNm, cell_nm: i64) -> Self {
-        let cell = cell_nm.max(500_000); // >= 0.5 mm
+        let bw = bounds.width().max(0) as i128;
+        let bh = bounds.height().max(0) as i128;
+        let max_span = bw.max(bh);
+        // Ensure (span + 2 * pad) = (span + 4 * cell) fits within 512 cells:
+        // span + 4 * cell <= 512 * cell  <=>  cell >= ceil(span / 508).
+        let min_cell_for_grid = ((max_span + 507) / 508) as i64;
+        let cell = cell_nm.max(500_000).max(min_cell_for_grid); // >= 0.5 mm
         let pad = cell * 2;
-        let origin_x = bounds.min_x - pad;
-        let origin_y = bounds.min_y - pad;
-        let w = (bounds.width() + 2 * pad).max(cell);
-        let h = (bounds.height() + 2 * pad).max(cell);
-        let cols = ((w + cell - 1) / cell).clamp(1, 512) as usize;
-        let rows = ((h + cell - 1) / cell).clamp(1, 512) as usize;
+        let origin_x = bounds.min_x.saturating_sub(pad);
+        let origin_y = bounds.min_y.saturating_sub(pad);
+        let w = (bw + 2 * (pad as i128)).max(cell as i128);
+        let h = (bh + 2 * (pad as i128)).max(cell as i128);
+        let cols = ((w + cell as i128 - 1) / cell as i128).clamp(1, 512) as usize;
+        let rows = ((h + cell as i128 - 1) / cell as i128).clamp(1, 512) as usize;
         Self {
             origin_x,
             origin_y,
@@ -50,6 +56,9 @@ impl SpatialHash {
         if c1 < 0 || r1 < 0 || c0 >= self.cols as isize || r0 >= self.rows as isize {
             self.overflow.push(id);
             return;
+        }
+        if c0 < 0 || r0 < 0 || c1 >= self.cols as isize || r1 >= self.rows as isize {
+            self.overflow.push(id);
         }
         let cx0 = c0.max(0) as usize;
         let cx1 = c1.min(self.cols as isize - 1) as usize;
@@ -123,11 +132,81 @@ impl SpatialHash {
 
     #[inline]
     fn col_of(&self, x: i64) -> isize {
-        (x - self.origin_x).div_euclid(self.cell_nm) as isize
+        let q = (x as i128 - self.origin_x as i128).div_euclid(self.cell_nm as i128);
+        q.clamp(isize::MIN as i128, isize::MAX as i128) as isize
     }
 
     #[inline]
     fn row_of(&self, y: i64) -> isize {
-        (y - self.origin_y).div_euclid(self.cell_nm) as isize
+        let q = (y as i128 - self.origin_y as i128).div_euclid(self.cell_nm as i128);
+        q.clamp(isize::MIN as i128, isize::MAX as i128) as isize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_spatial_hash_boundary_straddling_no_false_negative() {
+        let bounds = RectNm::new(0, 0, 20 * NM_PER_MM, 20 * NM_PER_MM);
+        let mut sh = SpatialHash::new(bounds, 2 * NM_PER_MM);
+        // Item straddling the negative X grid boundary (origin_x = -4mm)
+        sh.insert(0, RectNm::new(-10 * NM_PER_MM, 0, 2 * NM_PER_MM, 5 * NM_PER_MM));
+        // Item straddling the positive X grid boundary (> 24mm)
+        sh.insert(1, RectNm::new(20 * NM_PER_MM, 0, 35 * NM_PER_MM, 5 * NM_PER_MM));
+
+        let mut out = Vec::new();
+        let mut epochs = Vec::new();
+        let mut ep = 0u32;
+
+        // Query wholly outside negative X boundary, overlapping item 0
+        sh.query(
+            RectNm::new(-9 * NM_PER_MM, NM_PER_MM, -6 * NM_PER_MM, 3 * NM_PER_MM),
+            &mut out,
+            &mut epochs,
+            &mut ep,
+        );
+        assert!(out.contains(&0), "straddling item 0 must not be missed");
+
+        // Query wholly outside positive X boundary, overlapping item 1
+        sh.query(
+            RectNm::new(30 * NM_PER_MM, NM_PER_MM, 34 * NM_PER_MM, 3 * NM_PER_MM),
+            &mut out,
+            &mut epochs,
+            &mut ep,
+        );
+        assert!(out.contains(&1), "straddling item 1 must not be missed");
+
+        // Query inside grid overlapping item 0 must deduplicate
+        sh.query(
+            RectNm::new(0, 0, 2 * NM_PER_MM, 2 * NM_PER_MM),
+            &mut out,
+            &mut epochs,
+            &mut ep,
+        );
+        assert_eq!(out.iter().filter(|&&id| id == 0).count(), 1);
+    }
+
+    #[test]
+    fn test_spatial_hash_enlarges_cell_for_large_bounds() {
+        // 1500 mm wide board with 1 mm requested cell would otherwise overflow 512 cells
+        let bounds = RectNm::new(0, 0, 1500 * NM_PER_MM, 100 * NM_PER_MM);
+        let mut sh = SpatialHash::new(bounds, NM_PER_MM);
+        assert!(sh.cols <= 512 && sh.rows <= 512);
+        // Item near far right edge (1490 mm) must sit inside grid (not overflow)
+        sh.insert(7, RectNm::new(1485 * NM_PER_MM, 10 * NM_PER_MM, 1495 * NM_PER_MM, 20 * NM_PER_MM));
+        assert!(sh.overflow.is_empty(), "item within bounds must fit in 512-cell grid");
+
+        let mut out = Vec::new();
+        let mut epochs = Vec::new();
+        let mut ep = 0u32;
+        sh.query(
+            RectNm::new(1488 * NM_PER_MM, 12 * NM_PER_MM, 1492 * NM_PER_MM, 18 * NM_PER_MM),
+            &mut out,
+            &mut epochs,
+            &mut ep,
+        );
+        assert_eq!(out, vec![7]);
     }
 }

@@ -91,9 +91,10 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
     let _ = writeln!(s, "<rect width=\"100%\" height=\"100%\" fill=\"#0f1218\"/>");
     let _ = writeln!(
         s,
-        "<text x=\"32\" y=\"36\" fill=\"#e8edf5\" font-family=\"monospace\" font-size=\"18\" font-weight=\"bold\">TRACERA FAB BLUEPRINT — {} x {} mm (2L {})</text>",
+        "<text x=\"32\" y=\"36\" fill=\"#e8edf5\" font-family=\"monospace\" font-size=\"18\" font-weight=\"bold\">TRACERA FAB BLUEPRINT — {} x {} mm ({}L {})</text>",
         fmt_nm_mm(bb.width(), 1),
         fmt_nm_mm(bb.height(), 1),
+        state.layer_count(),
         xml_escape(&state.rules.name)
     );
 
@@ -447,7 +448,7 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
     let lines = [
         format!("Rules: {}", state.rules.name),
         format!("Size: {}x{} mm", fmt_nm_mm(bb.width(), 1), fmt_nm_mm(bb.height(), 1)),
-        format!("Stack: 2L {}mm {}oz", fmt_nm_mm(outline.thickness_nm, 1), outline.copper_oz),
+        format!("Stack: {}L {}mm {}oz", state.layer_count(), fmt_nm_mm(outline.thickness_nm, 1), outline.copper_oz),
         format!("Parts: {}  Nets: {}", state.components.len(), state.nets.len()),
         format!("Tracks: {} mm", fmt_nm_mm(state.total_track_length_nm(), 1)),
         format!("Vias: {}  Pours: {}", all_vias.len(), state.pours.len()),

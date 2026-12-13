@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use crate::board::{BoardState, KeepoutLayers, KeepoutShape, Layer, MountType, SilkLabel};
 use crate::geom_exact::{
-    dist_sq128, point_in_polygon, point_to_segment_dist_sq, polygon_bbox, Pt, RectNm,
+    dist_sq128, point_in_polygon, polygon_bbox, segment_to_segment_lt, OrientedRoundRect, Pt,
+    RectNm,
 };
 use crate::guardrails::NM_PER_UM;
 
@@ -16,13 +17,7 @@ pub fn label_ink_bbox(text: &str, pos: Pt, size_nm: i64, stroke_nm: i64, rot_mde
     let gap_w = (size_nm * 30) / 100;
     let total_w = n * char_w + (n - 1).max(0) * gap_w + stroke_nm;
     let total_h = size_nm + stroke_nm;
-    let rot = crate::geom_exact::norm_mdeg(rot_mdeg) % 180_000;
-    let (w, h) = if rot == 90_000 {
-        (total_h, total_w)
-    } else {
-        (total_w, total_h)
-    };
-    RectNm::from_center_size(pos, w, h)
+    OrientedRoundRect::new(pos, total_w, total_h, 0, rot_mdeg).bbox()
 }
 
 /// Recompute collision-free auto-refdes labels into `state.labels`, preserving all user labels.
@@ -64,11 +59,21 @@ pub fn refresh_auto_refdes(state: &mut BoardState) {
                 if pad.occupies_layer(Layer::Bottom, comp.side) {
                     mask_obs[1].push(bb);
                 }
-            } else if pad.drill_nm > 0 {
-                // NPTH hole opening
-                let c = comp.pad_world_pos(pad);
-                let r = pad.drill_nm / 2 + 150 * NM_PER_UM;
-                let bb = RectNm::new(c.x - r, c.y - r, c.x + r, c.y + r);
+            } else if pad.drill_nm > 0 || pad.slot_nm.is_some() {
+                // NPTH hole / slotted NPTH opening
+                let bb = if let Some((p0, p1, w)) = comp.pad_slot_capsule(pad) {
+                    let r = w / 2 + 150 * NM_PER_UM;
+                    RectNm::new(
+                        p0.x.min(p1.x) - r,
+                        p0.y.min(p1.y) - r,
+                        p0.x.max(p1.x) + r,
+                        p0.y.max(p1.y) + r,
+                    )
+                } else {
+                    let c = comp.pad_world_pos(pad);
+                    let r = pad.drill_nm / 2 + 150 * NM_PER_UM;
+                    RectNm::new(c.x - r, c.y - r, c.x + r, c.y + r)
+                };
                 mask_obs[0].push(bb);
                 mask_obs[1].push(bb);
             }
@@ -143,7 +148,13 @@ pub fn refresh_auto_refdes(state: &mut BoardState) {
             Pt::new(bb.min_x, bb.max_y),
             bb.center(),
         ];
-        let inset_sq = (edge_inset as i128) * (edge_inset as i128);
+        let bb_edges = [
+            (corners[0], corners[1]),
+            (corners[1], corners[2]),
+            (corners[2], corners[3]),
+            (corners[3], corners[0]),
+        ];
+        let expanded = bb.expand(edge_inset);
         for &p in &corners {
             if !point_in_polygon(p, &outline.outer) {
                 return false;
@@ -154,27 +165,32 @@ pub fn refresh_auto_refdes(state: &mut BoardState) {
                 }
             }
         }
-        // Check corners clear outer edges by edge_inset
+        // Check label edges clear outer boundary by edge_inset (also catches concave corners)
         let n = outline.outer.len();
         for i in 0..n {
             let a = outline.outer[i];
             let b = outline.outer[(i + 1) % n];
-            for &p in &corners[..4] {
-                if point_to_segment_dist_sq(p, a, b) < inset_sq {
+            for &(e0, e1) in &bb_edges {
+                if segment_to_segment_lt(a, b, e0, e1, edge_inset) {
                     return false;
                 }
             }
         }
+        // Check cutout vertices & edges against bb + edge_inset (catches small cutouts inside bb
+        // and cutout edges crossing through bb between corners)
         for (ci, cut) in outline.cutouts.iter().enumerate() {
-            if !bb.expand(edge_inset).intersects(&cutout_bbs[ci]) {
+            if !expanded.intersects(&cutout_bbs[ci]) {
                 continue;
             }
             let m = cut.len();
             for i in 0..m {
                 let a = cut[i];
+                if expanded.contains_pt(a) {
+                    return false;
+                }
                 let b = cut[(i + 1) % m];
-                for &p in &corners[..4] {
-                    if point_to_segment_dist_sq(p, a, b) < inset_sq {
+                for &(e0, e1) in &bb_edges {
+                    if segment_to_segment_lt(a, b, e0, e1, edge_inset) {
                         return false;
                     }
                 }
@@ -431,5 +447,62 @@ mod tests {
         // local half (0.5, 0) rotated 90 -> (0, 0.5) => (10, 18.5) .. (10, 19.5)
         assert_eq!(q0, Pt::new(10_000_000, 18_500_000));
         assert_eq!(q1, Pt::new(10_000_000, 19_500_000));
+    }
+
+    #[test]
+    fn test_label_ink_bbox_arbitrary_angle() {
+        let bb0 = label_ink_bbox("U10", Pt::new(0, 0), 1_000_000, 150_000, 0);
+        let bb45 = label_ink_bbox("U10", Pt::new(0, 0), 1_000_000, 150_000, 45_000);
+        // Rotated 45° bounding box must be taller than unrotated 0° box
+        assert!(bb45.height() > bb0.height());
+        assert!(bb45.width() > 1_500_000);
+    }
+
+    #[test]
+    fn test_auto_refdes_avoids_small_interior_cutout_and_slotted_npth() {
+        let mut st = BoardState::new();
+        let mut ol = BoardOutline::rect(30_000_000, 30_000_000, 1_600_000, 1);
+        // Small 0.5 mm x 0.5 mm cutout directly north of R1 (at y = 16.5..17.0) where Tier-1 prefers placing refdes
+        let cut = vec![
+            Pt::new(14_750_000, 16_300_000),
+            Pt::new(15_250_000, 16_300_000),
+            Pt::new(15_250_000, 16_800_000),
+            Pt::new(14_750_000, 16_800_000),
+        ];
+        let cut_bb = polygon_bbox(&cut);
+        ol.cutouts.push(cut);
+        st.outline = Some(Arc::new(ol));
+
+        let comps = Arc::make_mut(&mut st.components);
+        comps.insert(
+            "R1".to_string(),
+            dummy_comp("R1", Pt::new(15_000_000, 15_000_000), Layer::Top, MountType::Smd),
+        );
+        // Slotted NPTH directly south of R1 (spanning x = 13..17 mm, y = 13.5 mm)
+        let mut slot_mech = dummy_comp("H1", Pt::new(15_000_000, 13_500_000), Layer::Top, MountType::Mech);
+        slot_mech.pads = vec![Pad {
+            id: "1".to_string(),
+            pos: Pt::new(0, 0),
+            size: (0, 0),
+            rot_mdeg: 0,
+            shape: PadShape::Obround,
+            hole_type: HoleType::Npth,
+            drill_nm: 600_000,
+            slot_nm: Some((4_000_000, 600_000)),
+            mask_expansion_nm: None,
+            paste_apertures: vec![],
+            pin_type: PinType::Nc,
+            thermal_relief: false,
+            fine_pitch: false,
+        }];
+        comps.insert("H1".to_string(), slot_mech);
+
+        refresh_auto_refdes(&mut st);
+        assert_eq!(st.labels.len(), 1);
+        let lbl = &st.labels[0];
+        let lbb = label_ink_bbox(&lbl.text, lbl.pos, lbl.size_nm, lbl.stroke_nm, lbl.rot_mdeg);
+        assert!(!lbb.intersects(&cut_bb), "auto-refdes must not straddle small interior cutout");
+        let slot_bb = RectNm::new(13_000_000, 13_200_000, 17_000_000, 13_800_000);
+        assert!(!lbb.intersects(&slot_bb), "auto-refdes must not overlap slotted NPTH");
     }
 }
