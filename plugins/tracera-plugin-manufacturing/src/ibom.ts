@@ -849,7 +849,7 @@ html[data-theme="light"] .side-bot{color:#2563eb}
 .layer-btn.on{opacity:1;color:var(--text);border-color:var(--accent);background:var(--accent-bg)}
 .swatch{width:8px;height:8px;border-radius:2px;display:inline-block}
 .canvas-wrap{flex:1;position:relative;overflow:hidden;min-height:0}
-#pcb-canvas{display:block;width:100%;height:100%;cursor:grab}
+#pcb-canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
 #pcb-canvas.dragging{cursor:grabbing}
 .hud-tooltip{position:absolute;top:10px;right:10px;width:270px;max-width:calc(100% - 20px);
   background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:9px 11px;
@@ -2188,6 +2188,98 @@ canvas.addEventListener("wheel", e => {
 }, { passive: false });
 
 canvas.addEventListener("dblclick", fitBoard);
+
+// Dedicated mobile touch pan, pinch-to-zoom, and tap-to-inspect
+let touchMode = "none", tLastX = 0, tLastY = 0, tStartX = 0, tStartY = 0, tMoved = false, tPinchDist = 0;
+function applyTapAt(clientX, clientY){
+  const rect = canvas.getBoundingClientRect();
+  const mx = clientX - rect.left;
+  const my = clientY - rect.top;
+  if(mx < 0 || my < 0 || mx > rect.width || my > rect.height) return;
+  const hit = hitTest(mx, my);
+  if(!hit){
+    clearSelection();
+  } else if(hit.kind === "dfm"){
+    selectDfm(hit.di, false);
+  } else if(hit.kind === "pad"){
+    selectComponent(hit.ci, hit.pi, false);
+  } else if(hit.kind === "comp"){
+    selectComponent(hit.ci, null, false);
+  } else if(hit.kind === "via"){
+    const v = DATA.vias[hit.vi];
+    state.highlightNetIdx = v[4];
+    state.spotlightComps.clear();
+    state.selectedBomIdx = -1;
+    state.selectedDfmIdx = -1;
+    state.pinnedInspect = hit;
+    updateSelectionBanner(); renderTooltip(); renderPane(); renderCanvas();
+  } else if(hit.kind === "track"){
+    const t = DATA.tracks[hit.ti];
+    state.highlightNetIdx = t[6];
+    state.spotlightComps.clear();
+    state.selectedBomIdx = -1;
+    state.selectedDfmIdx = -1;
+    state.pinnedInspect = hit;
+    updateSelectionBanner(); renderTooltip(); renderPane(); renderCanvas();
+  }
+}
+canvas.addEventListener("touchstart", e => {
+  e.preventDefault();
+  if(e.touches.length === 1){
+    touchMode = "pan"; tMoved = false;
+    tStartX = tLastX = e.touches[0].clientX;
+    tStartY = tLastY = e.touches[0].clientY;
+  } else if(e.touches.length >= 2){
+    touchMode = "pinch"; tMoved = true;
+    const a = e.touches[0], b = e.touches[1];
+    tLastX = (a.clientX + b.clientX) * 0.5;
+    tLastY = (a.clientY + b.clientY) * 0.5;
+    tPinchDist = Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY) || 1;
+  }
+}, { passive: false });
+canvas.addEventListener("touchmove", e => {
+  e.preventDefault();
+  if(touchMode === "pan" && e.touches.length === 1){
+    const t = e.touches[0];
+    const dx = t.clientX - tLastX, dy = t.clientY - tLastY;
+    tLastX = t.clientX; tLastY = t.clientY;
+    if(Math.hypot(t.clientX - tStartX, t.clientY - tStartY) > 6) tMoved = true;
+    state.cam.x -= dx / state.cam.zoom;
+    state.cam.y += dy / state.cam.zoom;
+    renderCanvas();
+  } else if(e.touches.length >= 2){
+    const a = e.touches[0], b = e.touches[1];
+    const mxC = (a.clientX + b.clientX) * 0.5;
+    const myC = (a.clientY + b.clientY) * 0.5;
+    const dist = Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY) || 1;
+    const rect = canvas.getBoundingClientRect();
+    const mx = mxC - rect.left, my = myC - rect.top;
+    const cw = canvas.clientWidth || 1, ch = canvas.clientHeight || 1;
+    const vx0 = state.cam.x + (mx - cw * 0.5) / state.cam.zoom;
+    const by0 = state.cam.y - (my - ch * 0.5) / state.cam.zoom;
+    const factor = dist / (tPinchDist || dist);
+    const z1 = Math.max(0.5, Math.min(350, state.cam.zoom * factor));
+    state.cam.zoom = z1;
+    state.cam.x = vx0 - (mx - cw * 0.5) / z1 - (mxC - tLastX) / z1;
+    state.cam.y = by0 + (my - ch * 0.5) / z1 + (myC - tLastY) / z1;
+    tLastX = mxC; tLastY = myC; tPinchDist = dist; tMoved = true;
+    updateZoomLabel();
+    renderCanvas();
+  }
+}, { passive: false });
+canvas.addEventListener("touchend", e => {
+  e.preventDefault();
+  if(e.touches.length === 0){
+    if(touchMode === "pan" && !tMoved && e.changedTouches && e.changedTouches.length > 0){
+      applyTapAt(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
+    }
+    touchMode = "none";
+  } else if(e.touches.length === 1){
+    touchMode = "pan"; tMoved = true;
+    tLastX = e.touches[0].clientX; tLastY = e.touches[0].clientY;
+  }
+}, { passive: false });
+canvas.addEventListener("touchcancel", () => { touchMode = "none"; });
 
 // ---------------------------------------------------------------------------
 // Toolbar, Tabs, Search & Keyboard Shortcuts
