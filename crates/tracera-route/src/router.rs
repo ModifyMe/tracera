@@ -1428,7 +1428,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         };
         net_list.push((prio, terms.len(), name.clone(), terms));
     }
-    net_list.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    tracera_core::compact_sort_by(&mut net_list, |a, b| {
+        a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+    });
 
     let existing_vias = state.all_vias();
     let watchdog = Watchdog::start();
@@ -1600,7 +1602,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 break;
             }
             let fset: BTreeSet<String> = failed_nets.into_iter().collect();
-            net_list.sort_by(|a, b| {
+            tracera_core::compact_sort_by(&mut net_list, |a, b| {
                 let fa = !fset.contains(&a.2);
                 let fb = !fset.contains(&b.2);
                 fa.cmp(&fb).then(a.0.cmp(&b.0)).then(a.2.cmp(&b.2))
@@ -1782,7 +1784,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
                 ripup_set = conflicts.into_iter().collect();
                 // Deterministic priority order: highest priority nets first
-                ripup_set.sort_by(|&a, &b| {
+                tracera_core::compact_sort_by(&mut ripup_set, |&a, &b| {
                     net_list[a]
                         .0
                         .cmp(&net_list[b].0)
@@ -2641,7 +2643,9 @@ fn live_pad_entry_cells(
             }
         }
     }
-    seeds.sort_by_key(|&(rank, d2, li, cx, cy, _)| (rank, d2, li, cy, cx));
+    tracera_core::compact_sort_by(&mut seeds, |a, b| {
+        (a.0, a.1, a.2, a.4, a.3).cmp(&(b.0, b.1, b.2, b.4, b.3))
+    });
     seeds.truncate(20);
     seeds
         .into_iter()
@@ -2685,7 +2689,9 @@ fn route_plane_via_drop(
         .copied()
         .filter(|&p| dist_sq128(p, term.pos) <= (2_500_000_i128).pow(2))
         .collect();
-    near_pts.sort_by_key(|&p| dist_sq128(p, term.pos));
+    tracera_core::compact_sort_by(&mut near_pts, |&a, &b| {
+        dist_sq128(a, term.pos).cmp(&dist_sq128(b, term.pos))
+    });
     for np in near_pts {
         if is_octilinear(term.pos, np) {
             if ctx.seg_is_clear_mode(
@@ -3535,7 +3541,7 @@ fn rasterize_net_occ(
         }
     }
 
-    cells.sort_unstable();
+    tracera_core::compact_sort(&mut cells);
     cells.dedup();
     for &(li, ci) in &cells {
         grid.occ[li][ci] = grid.occ[li][ci].saturating_add(1);

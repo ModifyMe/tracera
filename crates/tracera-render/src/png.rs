@@ -1243,7 +1243,7 @@ fn fill_polygons_even_odd(polys: &[&[Pt]], tf: &ViewTransform, dst: &mut [u8]) {
             if xs.len() < 2 {
                 continue;
             }
-            xs.sort_by(|a, b| a.total_cmp(b));
+            tracera_core::compact_sort_by(&mut xs, |a, b| a.total_cmp(b));
             for pair in xs.as_chunks::<2>().0 {
                 let left = pair[0];
                 let right = pair[1];

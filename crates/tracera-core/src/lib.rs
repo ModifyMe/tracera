@@ -23,3 +23,105 @@ pub use rules::*;
 pub use schematic::*;
 pub use spatial::*;
 pub use verify::*;
+
+/// Compact, deterministic, stable in-place merge sort.
+///
+/// Erases the comparator closure behind `&mut dyn FnMut` so each element type `T`
+/// monomorphizes one tiny machine-code body instead of `std::slice::sort`'s
+/// per-closure `driftsort` instantiation.
+pub fn compact_sort_by<T, F: FnMut(&T, &T) -> std::cmp::Ordering>(s: &mut [T], mut cmp: F) {
+    compact_sort_by_dyn(s, &mut cmp);
+}
+
+/// Compact, deterministic, stable key-based sort built on [`compact_sort_by`].
+pub fn compact_sort_by_key<T, K: Ord, F: FnMut(&T) -> K>(s: &mut [T], mut f: F) {
+    compact_sort_by_dyn(s, &mut |a, b| f(a).cmp(&f(b)));
+}
+
+/// Compact, deterministic, stable ascending sort for `Ord` slices built on [`compact_sort_by`].
+pub fn compact_sort<T: Ord>(s: &mut [T]) {
+    compact_sort_by_dyn(s, &mut Ord::cmp);
+}
+
+#[inline(never)]
+fn compact_sort_by_dyn<T>(s: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> std::cmp::Ordering) {
+    let n = s.len();
+    if n <= 1 {
+        return;
+    }
+    let mid = n / 2;
+    compact_sort_by_dyn(&mut s[..mid], cmp);
+    compact_sort_by_dyn(&mut s[mid..], cmp);
+    merge_in_place(s, mid, cmp);
+}
+
+#[inline(never)]
+fn merge_in_place<T>(
+    s: &mut [T],
+    mid: usize,
+    cmp: &mut dyn FnMut(&T, &T) -> std::cmp::Ordering,
+) {
+    use std::cmp::Ordering;
+    let n = s.len();
+    if mid == 0 || mid == n || cmp(&s[mid - 1], &s[mid]) != Ordering::Greater {
+        return;
+    }
+    if n == 2 {
+        s.swap(0, 1);
+        return;
+    }
+    let a = mid / 2;
+    let mut lo = mid;
+    let mut hi = n;
+    while lo < hi {
+        let m = lo + (hi - lo) / 2;
+        if cmp(&s[m], &s[a]) == Ordering::Less {
+            lo = m + 1;
+        } else {
+            hi = m;
+        }
+    }
+    if mid < lo {
+        s[a..mid].reverse();
+        s[mid..lo].reverse();
+        s[a..lo].reverse();
+    }
+    let new_mid = a + (lo - mid);
+    merge_in_place(&mut s[..new_mid], a, cmp);
+    merge_in_place(&mut s[new_mid + 1..], mid - a - 1, cmp);
+}
+
+#[cfg(test)]
+mod compact_sort_tests {
+    use super::*;
+
+    #[test]
+    fn compact_sort_matches_std_and_is_stable() {
+        for n in [0usize, 1, 2, 3, 4, 5, 7, 16, 63, 257, 1024] {
+            let mut x: u64 = 0x9e37_79b9_7f4a_7c15 ^ (n as u64);
+            let mut input: Vec<(i32, usize)> = Vec::with_capacity(n);
+            for idx in 0..n {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Deliberately small key range to heavily exercise stability on ties
+                let key = ((x % 17) as i32) - 8;
+                input.push((key, idx));
+            }
+            let mut expected = input.clone();
+            expected.sort_by_key(|a| a.0);
+
+            let mut actual = input.clone();
+            compact_sort_by(&mut actual, |a, b| a.0.cmp(&b.0));
+            assert_eq!(actual, expected, "stability mismatch for n={}", n);
+
+            let mut actual_key = input.clone();
+            compact_sort_by_key(&mut actual_key, |x| x.0);
+            assert_eq!(actual_key, expected, "key sort stability mismatch for n={}", n);
+        }
+
+        let mut rev: Vec<i32> = (0..200).rev().collect();
+        compact_sort(&mut rev);
+        assert_eq!(rev, (0..200).collect::<Vec<_>>());
+    }
+}

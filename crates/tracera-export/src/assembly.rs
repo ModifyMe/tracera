@@ -84,7 +84,7 @@ pub fn export_bom_csv(state: &BoardState) -> Result<String, CoreError> {
 
     let mut out = String::from("Comment,Designator,Footprint,LCSC Part #,Quantity\n");
     for ((comment, fp, lcsc), mut refs) in groups {
-        refs.sort_by_key(|r| natural_ref_key(r));
+        tracera_core::compact_sort_by_key(&mut refs, |r| natural_ref_key(r));
         let qty = refs.len();
         let des = refs.join(",");
         let _ = writeln!(
@@ -117,7 +117,7 @@ pub fn export_cpl_csv(state: &BoardState) -> Result<String, CoreError> {
         .values()
         .filter(|c| !c.dnp && c.mount_type == MountType::Smd)
         .collect();
-    rows.sort_by_key(|c| natural_ref_key(&c.refdes));
+    tracera_core::compact_sort_by_key(&mut rows, |c| natural_ref_key(&c.refdes));
 
     let mut out = String::from("Designator,Mid X,Mid Y,Layer,Rotation\n");
     for comp in rows {

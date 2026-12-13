@@ -23,7 +23,7 @@ pub fn export_gerber_zip(state: &BoardState, base_name: &str) -> Result<Vec<u8>,
         files.push((format!("{}-NPTH.drl", base_name), export_excellon_npth(st)));
     }
     // Deterministic lexicographical sort!
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    tracera_core::compact_sort_by(&mut files, |a, b| a.0.cmp(&b.0));
 
     let pairs: Vec<(&str, &[u8])> = files.iter().map(|(k, v)| (k.as_str(), v.as_bytes())).collect();
     Ok(write_deterministic_zip(&pairs))

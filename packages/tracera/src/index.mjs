@@ -113,7 +113,7 @@ export class TraceraSession {
       await s._rpc("initialize", {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "tracera-js-sdk", version: "1.3.0" },
+        clientInfo: { name: "tracera-js-sdk", version: "2.0.0" },
       });
     } catch (err) {
       await s.close().catch(() => {});

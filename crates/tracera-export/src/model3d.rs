@@ -376,7 +376,7 @@ fn join_holes_into_outer(outer_ccw: &[Pt], cutouts: &[Vec<Pt>]) -> Vec<Pt> {
             .unwrap();
         holes.push((m_pt.x, m_pt.y, m_idx, h));
     }
-    holes.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    tracera_core::compact_sort_by(&mut holes, |a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
 
     let mut poly = outer_ccw.to_vec();
     for (_, _, m_idx, h) in holes {

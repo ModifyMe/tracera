@@ -729,7 +729,7 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
                 on_seg.push((proj, vi));
             }
         }
-        on_seg.sort_by_key(|&(proj, vi)| (proj, vi));
+        tracera_core::compact_sort_by(&mut on_seg, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         for win in on_seg.windows(2) {
             let a_idx = win[0].1;
             let b_idx = win[1].1;

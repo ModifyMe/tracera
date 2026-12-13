@@ -359,18 +359,17 @@ pub fn verify_board(state: &BoardState) -> VerifyReport {
     }
 
     // Deterministic sort & cap at MAX_DRC_COLLECTED
-    let sort_key = |v: &DrcViolation| {
-        (
-            v.severity,
-            v.kind,
-            v.layer,
-            v.pos.map(|p| (p.x, p.y)),
-            v.message.clone(),
-        )
+    let cmp_viol = |a: &DrcViolation, b: &DrcViolation| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.layer.cmp(&b.layer))
+            .then_with(|| a.pos.map(|p| (p.x, p.y)).cmp(&b.pos.map(|p| (p.x, p.y))))
+            .then_with(|| a.message.cmp(&b.message))
     };
-    rep.erc_errors.sort_by_key(sort_key);
-    rep.drc_errors.sort_by_key(sort_key);
-    rep.lint_warnings.sort_by_key(sort_key);
+    tracera_core::compact_sort_by(&mut rep.erc_errors, cmp_viol);
+    tracera_core::compact_sort_by(&mut rep.drc_errors, cmp_viol);
+    tracera_core::compact_sort_by(&mut rep.lint_warnings, cmp_viol);
     rep.drc_errors.truncate(MAX_DRC_COLLECTED);
     rep
 }
@@ -2596,7 +2595,7 @@ fn check_stubs(
                 // (when all branches are leaves) or ANY leaf branch whose length > 2.5 mm when another longer
                 // branch exists is a T-stub!
                 let non_leaf_count = adj[u].len() - leaf_branches.len();
-                leaf_branches.sort_by_key(|a| std::cmp::Reverse(a.0));
+                tracera_core::compact_sort_by(&mut leaf_branches, |a, b| b.0.cmp(&a.0));
                 let skip_main = 2usize.saturating_sub(non_leaf_count);
                 for (idx, &(blen, leaf_v, _)) in leaf_branches.iter().enumerate() {
                     if idx < skip_main {

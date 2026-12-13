@@ -850,9 +850,9 @@ pub fn segmented_epad_paste_rect(
         ys.push(ky0);
         ys.push(ky1);
     }
-    xs.sort_unstable();
+    tracera_core::compact_sort(&mut xs);
     xs.dedup();
-    ys.sort_unstable();
+    tracera_core::compact_sort(&mut ys);
     ys.dedup();
 
     let nx = xs.len().saturating_sub(1);

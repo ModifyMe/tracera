@@ -488,7 +488,9 @@ pub fn match_diff_pair_lengths(state: &mut BoardState) {
                 candidates.push((layer_priority, seg_len, idx));
             }
             // Preferred layer first, then longest segments first, deterministic tie-break by index
-            candidates.sort_by_key(|&(layer_prio, seg_len, idx)| (layer_prio, Reverse(seg_len), idx));
+            tracera_core::compact_sort_by(&mut candidates, |a, b| {
+                (a.0, Reverse(a.1), a.2).cmp(&(b.0, Reverse(b.1), b.2))
+            });
 
             let mut committed = false;
             'cand: for (_, seg_len, seg_idx) in candidates {

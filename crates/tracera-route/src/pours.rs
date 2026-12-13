@@ -627,7 +627,7 @@ fn build_single_pour(
         .collect();
 
     // Deterministic descending-area sort for %LPD/%LPC Gerber emission (§6)
-    kept_shapes.sort_by(|a, b| {
+    tracera_core::compact_sort_by(&mut kept_shapes, |a, b| {
         let aa = polygon_area_2x(&a.outer).abs();
         let ab = polygon_area_2x(&b.outer).abs();
         let ba = polygon_bbox(&a.outer);

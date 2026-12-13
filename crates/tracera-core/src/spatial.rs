@@ -75,7 +75,7 @@ impl SpatialHash {
     /// Deterministic query returning unique sorted object IDs whose bboxes intersect `query`.
     pub fn query(&self, query: RectNm, out: &mut Vec<u32>, epochs: &mut Vec<u32>, cur_epoch: &mut u32) {
         self.query_unsorted(query, out, epochs, cur_epoch);
-        out.sort_unstable();
+        crate::compact_sort(out);
     }
 
     /// Deterministic query returning unique object IDs in cell-traversal order (no sort).

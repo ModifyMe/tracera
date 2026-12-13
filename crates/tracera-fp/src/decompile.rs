@@ -440,7 +440,7 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
     }
 
     let mut all_vias = state.all_vias();
-    all_vias.sort_by(|a, b| {
+    tracera_core::compact_sort_by(&mut all_vias, |a, b| {
         a.net
             .cmp(&b.net)
             .then_with(|| (a.pos.x, a.pos.y).cmp(&(b.pos.x, b.pos.y)))

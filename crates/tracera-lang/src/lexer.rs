@@ -31,6 +31,35 @@ pub enum TokenKind {
     Eof,
 }
 
+impl TokenKind {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            TokenKind::Def => "'def'",
+            TokenKind::Bool(_) => "bool",
+            TokenKind::Ident(_) => "identifier",
+            TokenKind::Int(_) => "integer",
+            TokenKind::Float(_) => "float",
+            TokenKind::Str(_) => "string",
+            TokenKind::LParen => "'('",
+            TokenKind::RParen => "')'",
+            TokenKind::LBracket => "'['",
+            TokenKind::RBracket => "']'",
+            TokenKind::Comma => "','",
+            TokenKind::Dot => "'.'",
+            TokenKind::Pipe => "'|'",
+            TokenKind::Eq => "'='",
+            TokenKind::Plus => "'+'",
+            TokenKind::Minus => "'-'",
+            TokenKind::Star => "'*'",
+            TokenKind::Slash => "'/'",
+            TokenKind::Percent => "'%'",
+            TokenKind::Semi => "';'",
+            TokenKind::Newline => "newline",
+            TokenKind::Eof => "end of file",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Token {
     pub kind: TokenKind,

@@ -22,8 +22,8 @@ Built for LLM coding agents, automated hardware pipelines, and engineers who wan
 
 ## Quick Start
 
-### 1. Precompiled Releases (`v1.3.0`)
-Download standalone binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`), npm tarballs, or `tracera-v1.3.0-wasm32-unknown-unknown.wasm` from [GitHub Releases](https://github.com/ModifyMe/tracera/releases/tag/v1.3.0), or build from source:
+### 1. Precompiled Releases (`v2.0.0`)
+Download standalone binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`), npm tarballs, or `tracera-v2.0.0-wasm32-unknown-unknown.wasm` from [GitHub Releases](https://github.com/ModifyMe/tracera/releases/tag/v2.0.0), or build from source:
 
 ```bash
 cargo build --release

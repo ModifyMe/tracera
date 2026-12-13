@@ -45,7 +45,7 @@ fn export_drl(
     let mut tool_ids: Vec<(u32, i64, Vec<DrillHit>)> = Vec::new();
     for (idx, (dia, mut hits)) in hits_by_dia.into_iter().enumerate() {
         let tid = (idx + 1) as u32;
-        hits.sort();
+        tracera_core::compact_sort(&mut hits);
         let _ = writeln!(out, "T{:02}C{}", tid, fmt_nm_mm(dia, 3));
         tool_ids.push((tid, dia, hits));
     }

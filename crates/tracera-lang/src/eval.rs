@@ -132,6 +132,24 @@ enum Val {
 }
 
 impl Val {
+    fn kind_name(&self) -> &'static str {
+        match self {
+            Val::Unit => "unit",
+            Val::Num(_) => "number",
+            Val::Bool(_) => "bool",
+            Val::Str(_) => "string",
+            Val::Tuple(_) => "tuple",
+            Val::List(_) => "list",
+            Val::BoardRef => "board",
+            Val::CompDraft { .. } => "component_draft",
+            Val::CompRef(_) => "component",
+            Val::PadRefs(_) => "pads",
+            Val::NetRef(_) => "net",
+            Val::CustomPad(_) => "custom_pad",
+            Val::ViaWaypoint { .. } => "via_waypoint",
+        }
+    }
+
     #[inline(never)]
     fn as_num(&self, line: usize, ctx: &str) -> Result<f64, CoreError> {
         match *self {
@@ -2873,8 +2891,9 @@ impl<'a> Evaluator<'a> {
                     Val::NetRef(n) => n.clone(),
                     other => {
                         return Err(CoreError::new(format!(
-                            "line {}: str() cannot format {:?}",
-                            line, other
+                            "line {}: str() cannot format {}",
+                            line,
+                            other.kind_name()
                         )))
                     }
                 };

@@ -89,7 +89,7 @@ impl ApertureTable {
             .iter()
             .map(|((f, k), &d)| (d, *f, k))
             .collect();
-        ordered.sort_by_key(|(d, _, _)| *d);
+        tracera_core::compact_sort_by(&mut ordered, |a, b| a.0.cmp(&b.0));
 
         // Pass 1: Emit per-aperture literal %AM macros (zero $ variables, zero unary minus,
         // zero 5-param Prim 1 rotation, Prim 20 rot=0 on pre-rotated endpoints).
@@ -389,7 +389,7 @@ fn export_copper(state: &BoardState, layer: Layer) -> String {
         .filter(|p| p.layer == layer)
         .flat_map(|p| p.shapes.iter())
         .collect();
-    all_shapes.sort_by(|a, b| {
+    tracera_core::compact_sort_by(&mut all_shapes, |a, b| {
         let aa = polygon_area_2x(&a.outer).abs();
         let ab = polygon_area_2x(&b.outer).abs();
         let ba = polygon_bbox(&a.outer);
@@ -780,7 +780,7 @@ fn exclude_polygon_region(
             }
         }
     }
-    ts.sort_by(f64::total_cmp);
+    tracera_core::compact_sort_by(&mut ts, f64::total_cmp);
     for pair in ts.windows(2) {
         let t0 = pair[0];
         let t1 = pair[1];
@@ -1069,7 +1069,7 @@ impl<'a> SilkExclusions<'a> {
             return;
         }
 
-        excluded.sort_by(|x, y| x.0.total_cmp(&y.0));
+        tracera_core::compact_sort_by(excluded, |x, y| x.0.total_cmp(&y.0));
         let min_sq = (min_len_nm as i128) * (min_len_nm as i128);
         let mut cur = 0.0_f64;
         for idx in 0..=excluded.len() {

@@ -295,7 +295,7 @@ pub fn parse_kicad_pcb_with_notes(
             }
         }
     }
-    converted_loops.sort_by_key(|a| std::cmp::Reverse(a.0));
+    tracera_core::compact_sort_by(&mut converted_loops, |a, b| b.0.cmp(&a.0));
 
     let (outer, cutouts) = if let Some((_, main_outer)) = converted_loops.first() {
         let outer = main_outer.clone();
@@ -788,7 +788,7 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
         }
     }
 
-    parsed_rules.sort_by_key(|&(prio, idx, _)| (prio, idx));
+    tracera_core::compact_sort_by(&mut parsed_rules, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
 
     for (_, _, rule_node) in parsed_rules {
         let rule_name = rule_node
@@ -1841,7 +1841,7 @@ fn reconstruct_pour_shapes(raw_polys: Vec<Vec<Pt>>) -> Vec<PourShape> {
             Some((area, bb, poly))
         })
         .collect();
-    entries.sort_by(|a, b| {
+    tracera_core::compact_sort_by(&mut entries, |a, b| {
         b.0.cmp(&a.0).then_with(|| {
             (a.1.min_x, a.1.min_y, a.1.max_x, a.1.max_y)
                 .cmp(&(b.1.min_x, b.1.min_y, b.1.max_x, b.1.max_y))

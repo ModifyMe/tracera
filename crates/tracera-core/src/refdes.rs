@@ -122,7 +122,7 @@ pub fn refresh_auto_refdes(state: &mut BoardState) {
         .values()
         .filter(|c| c.mount_type != MountType::Mech)
         .collect();
-    comps.sort_by(|a, b| {
+    crate::compact_sort_by(&mut comps, |a, b| {
         let aa = (a.courtyard.width() as i128) * (a.courtyard.height() as i128);
         let ba = (b.courtyard.width() as i128) * (b.courtyard.height() as i128);
         aa.cmp(&ba).then_with(|| a.refdes.cmp(&b.refdes))

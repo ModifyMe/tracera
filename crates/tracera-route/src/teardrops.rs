@@ -418,15 +418,18 @@ pub fn materialize_teardrops(state: &mut BoardState) {
     }
 
     // Deterministic sort
-    accepted.sort_by_key(|td| {
-        (
-            td.layer,
-            td.net.clone(),
-            td.poly[0].x,
-            td.poly[0].y,
-            td.poly[2].x,
-            td.poly[2].y,
-        )
+    tracera_core::compact_sort_by(&mut accepted, |a, b| {
+        a.layer
+            .cmp(&b.layer)
+            .then_with(|| a.net.cmp(&b.net))
+            .then_with(|| {
+                (a.poly[0].x, a.poly[0].y, a.poly[2].x, a.poly[2].y).cmp(&(
+                    b.poly[0].x,
+                    b.poly[0].y,
+                    b.poly[2].x,
+                    b.poly[2].y,
+                ))
+            })
     });
     if accepted != *state.teardrops {
         *Arc::make_mut(&mut state.teardrops) = accepted;
