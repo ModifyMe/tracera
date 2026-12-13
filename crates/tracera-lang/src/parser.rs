@@ -212,6 +212,14 @@ impl<'a> Parser<'a> {
                         )));
                     }
                 };
+                if matches!(self.peek().kind, TokenKind::Eq) {
+                    let line = self.peek().line;
+                    self.leave();
+                    return Err(CoreError::new(format!(
+                        "line {}: expected '(' after pipe operator '{}', got '=' (use '| {}(...)' without '=')",
+                        line, op_name, op_name
+                    )));
+                }
                 self.expect(TokenKind::LParen, "'('")?;
                 let args = self.parse_arg_list()?;
                 self.expect(TokenKind::RParen, "')'")?;

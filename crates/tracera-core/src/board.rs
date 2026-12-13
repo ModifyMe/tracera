@@ -1500,14 +1500,27 @@ impl BoardState {
     }
 
     /// Effective via (drill_nm, outer_dia_nm) for a net.
+    /// Defaults respect the standard 10:1 PTH drill aspect ratio (e.g. 1.60 mm 6L/8L -> 0.20/0.40 mm)
+    /// unless overridden explicitly via `class(via_drill=...)`.
     pub fn net_via_spec(&self, net_name: &str) -> (i64, i64) {
         let nc = self.nets.get(net_name).map(|n| &n.class);
+        let thick_nm = self.outline.as_ref().map(|o| o.thickness_nm).unwrap_or(1_600_000);
+        let default_drill = if thick_nm > self.rules.min_via_drill_nm * 10 {
+            let min_10_1 = (thick_nm + 9) / 10;
+            ((min_10_1 + 49_999) / 50_000) * 50_000
+        } else {
+            self.rules.min_via_drill_nm
+        };
         let drill = nc
             .and_then(|c| c.via_drill_nm)
-            .unwrap_or(self.rules.min_via_drill_nm);
+            .unwrap_or(default_drill);
+        let min_od = self
+            .rules
+            .min_via_od_nm
+            .max(drill + 2 * self.rules.min_via_annular_nm);
         let od = nc
             .and_then(|c| c.via_od_nm)
-            .unwrap_or(self.rules.min_via_od_nm);
+            .unwrap_or(min_od);
         (drill, od)
     }
 

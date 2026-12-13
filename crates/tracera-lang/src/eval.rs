@@ -5085,7 +5085,7 @@ fn resolve_board_stackup_and_rules(
     if let (Some(rlc), Some(slc)) = (rules_lc, stackup_lc) {
         if rlc != slc {
             return Err(CoreError::new(format!(
-                "line {}: {}-layer rules conflict with {}-layer stackup",
+                "line {}: {}-layer rules conflict with {}-layer stackup (omit stackup= or use \"6l_3313\"|\"6l_2116\" for 6L, \"8l_3313\" for 8L)",
                 line, rlc, slc
             )));
         }
@@ -7174,5 +7174,27 @@ legalize()
             &mut hooks,
         )
         .expect("beside/align with PadRef must succeed");
+
+        // 7. 6L 1.6mm defaults to 0.20/0.40mm vias (8:1 aspect ratio, passes 10:1 DFM); 1.2mm keeps 0.15/0.35mm
+        let mut st6 = BoardState::new();
+        eval_script(&mut st6, "board(52,36,rules=\"jlcpcb_6l\",layers=6,thickness=1.6)\n", &mut hooks)
+            .unwrap();
+        assert_eq!(st6.net_via_spec("SIG"), (200_000, 400_000));
+        let mut st6_thin = BoardState::new();
+        eval_script(&mut st6_thin, "board(52,36,rules=\"jlcpcb_6l\",layers=6,thickness=1.2)\n", &mut hooks)
+            .unwrap();
+        assert_eq!(st6_thin.net_via_spec("SIG"), (150_000, 350_000));
+
+        // 8. Pipe '=' typo & stackup conflict emit actionable hints
+        let mut st_syn = BoardState::new();
+        let ep = eval_script(&mut st_syn, "board(30,20)\nF1=fiducial()|at=(4,4)\n", &mut hooks).unwrap_err();
+        assert!(ep.msg.contains("use '| at(...)' without '='"), "got: {}", ep.msg);
+        let es = eval_script(
+            &mut st_syn,
+            "board(52,36,rules=\"jlcpcb_6l\",layers=6,stackup=\"7628\")\n",
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(es.msg.contains("6l_3313"), "got: {}", es.msg);
     }
 }

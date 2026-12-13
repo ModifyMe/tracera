@@ -3057,13 +3057,60 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             total_iters, global_pops
         ))
     } else {
+        let mut bneck = last_bottleneck.unwrap_or_else(|| "congested".into());
+        append_bottleneck_components(state, &mut bneck);
         Ok(format!(
             "partial route: {} unrouted ({} iters; bottleneck: {})",
-            best_unrouted,
-            total_iters,
-            last_bottleneck.unwrap_or_else(|| "congested".into())
+            best_unrouted, total_iters, bneck
         ))
     }
+}
+
+/// Append nearest crowding component refdeses around `@ (X,Y)` so LLMs know WHICH parts to space apart.
+#[inline(never)]
+fn append_bottleneck_components(state: &BoardState, bneck: &mut String) {
+    let Some(at_idx) = bneck.rfind("@ (") else {
+        return;
+    };
+    let rest = &bneck[at_idx + 3..];
+    let Some(end_idx) = rest.find(')') else {
+        return;
+    };
+    let mut parts = rest[..end_idx].split(',');
+    let (Some(xs), Some(ys)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let (Ok(x_mm), Ok(y_mm)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>()) else {
+        return;
+    };
+    let pt = Pt::new((x_mm * 1e6).round() as i64, (y_mm * 1e6).round() as i64);
+    let mut near: Vec<(i128, &str)> = Vec::new();
+    for (refdes, comp) in state.components.iter() {
+        let bb = comp.world_courtyard_bbox().expand(2_500_000);
+        if bb.contains_pt(pt) {
+            let d2 = dist_sq128(pt, comp.pos);
+            near.push((d2, refdes.as_str()));
+        }
+    }
+    if near.is_empty() {
+        return;
+    }
+    // Simple deterministic insertion sort (tiny N <= ~10, zero extra sort monomorphization)
+    for i in 1..near.len() {
+        let mut j = i;
+        while j > 0 && near[j] < near[j - 1] {
+            near.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    bneck.push_str(" near ");
+    for (k, &(_, r)) in near.iter().take(3).enumerate() {
+        if k > 0 {
+            bneck.push_str(", ");
+        }
+        bneck.push_str(r);
+    }
+    bneck.push_str(" — increase spacing/gap");
 }
 
 #[derive(Clone, Copy)]
