@@ -644,6 +644,128 @@ function buildLeadlessIc(
 }
 
 // ---------------------------------------------------------------------------
+// Archetype 4b: RfShieldModule (Dark PCB Carrier + Brushed Silver RF Shield Can)
+// ---------------------------------------------------------------------------
+
+function buildRfShieldModule(
+  meshes: PrimMesh[],
+  comp: ComponentIr,
+  cls: ClassifiedComponent,
+  xform: LocalTransform,
+): void {
+  const body = effectiveBodyRect(comp);
+  const bx0 = body[0];
+  const by0 = body[1];
+  const bx1 = body[2];
+  const by1 = body[3];
+  const bcx = (bx0 + bx1) / 2;
+  const bcy = (by0 + by1) / 2;
+  const bw = bx1 - bx0;
+  const bh = by1 - by0;
+  const H = cls.heightNm;
+
+  const carrierH = clamp(Math.round(H * 0.25), 500_000, Math.max(550_000, Math.min(900_000, H - 500_000)));
+
+  // Dark PCB carrier base (watertight closed box)
+  meshes[MAT_IC_CHARCOAL].addBox(bx0, by0, 15_000, bx1, by1, carrierH, xform);
+
+  // Subtle castellated side tabs on peripheral SMD pads (skip PTH thermal vias & central ePad)
+  const smdEdgePads = (comp.pads ?? []).filter(
+    (p) => (p.hole_type ?? "none") === "none" && !isCentralThermalPad(p, body),
+  );
+  const tabH = Math.max(120_000, carrierH - 12_000);
+  const tabOut = 45_000;
+  const tabIn = 35_000;
+  for (const pad of smdEdgePads) {
+    const dx = pad.pos[0] - bcx;
+    const dy = pad.pos[1] - bcy;
+    const normX = bw > 0 ? Math.abs(dx) / (bw * 0.5) : 0;
+    const normY = bh > 0 ? Math.abs(dy) / (bh * 0.5) : 0;
+    if (Math.max(normX, normY) < 0.72) continue;
+
+    const pr = (((pad.rot_mdeg ?? 0) % 180_000) + 180_000) % 180_000;
+    const padWx = pr >= 45_000 && pr <= 135_000 ? pad.size[1] : pad.size[0];
+    const padWy = pr >= 45_000 && pr <= 135_000 ? pad.size[0] : pad.size[1];
+
+    if (normX >= normY) {
+      const hw = clamp(padWy * 0.34, 90_000, 320_000);
+      const ex = dx >= 0 ? bx1 : bx0;
+      const fx0 = dx >= 0 ? ex - tabIn : ex - tabOut;
+      const fx1 = dx >= 0 ? ex + tabOut : ex + tabIn;
+      meshes[MAT_METAL_SILVER].addBox(fx0, pad.pos[1] - hw, 5_000, fx1, pad.pos[1] + hw, tabH, xform);
+    } else {
+      const hw = clamp(padWx * 0.34, 90_000, 320_000);
+      const ey = dy >= 0 ? by1 : by0;
+      const fy0 = dy >= 0 ? ey - tabIn : ey - tabOut;
+      const fy1 = dy >= 0 ? ey + tabOut : ey + tabIn;
+      meshes[MAT_METAL_SILVER].addBox(pad.pos[0] - hw, fy0, 5_000, pad.pos[0] + hw, fy1, tabH, xform);
+    }
+  }
+
+  // Brushed silver metal RF shield can sitting cleanly atop the carrier PCB.
+  // For elongated RF modules (e.g., ESP32-WROOM), leave the pad-free PCB antenna end exposed.
+  const margin = clamp(Math.min(bw, bh) * 0.055, 220_000, 1_100_000);
+  let canX0 = bx0 + margin;
+  let canY0 = by0 + margin;
+  let canX1 = bx1 - margin;
+  let canY1 = by1 - margin;
+
+  if (bh > bw * 1.15 && smdEdgePads.length >= 6) {
+    const antZone = bh * 0.22;
+    const topZonePads = smdEdgePads.filter((p) => p.pos[1] > by1 - antZone).length;
+    const botZonePads = smdEdgePads.filter((p) => p.pos[1] < by0 + antZone).length;
+    if (topZonePads === 0 && botZonePads > 0) {
+      canY1 = by1 - Math.round(bh * 0.24);
+    } else if (botZonePads === 0 && topZonePads > 0) {
+      canY0 = by0 + Math.round(bh * 0.24);
+    }
+  } else if (bw > bh * 1.15 && smdEdgePads.length >= 6) {
+    const antZone = bw * 0.22;
+    const rightZonePads = smdEdgePads.filter((p) => p.pos[0] > bx1 - antZone).length;
+    const leftZonePads = smdEdgePads.filter((p) => p.pos[0] < bx0 + antZone).length;
+    if (rightZonePads === 0 && leftZonePads > 0) {
+      canX1 = bx1 - Math.round(bw * 0.24);
+    } else if (leftZonePads === 0 && rightZonePads > 0) {
+      canX0 = bx0 + Math.round(bw * 0.24);
+    }
+  }
+
+  // Ensure valid non-degenerate shield can bounds
+  if (canX1 - canX0 < 600_000) {
+    canX0 = bx0 + Math.min(margin, bw * 0.12);
+    canX1 = bx1 - Math.min(margin, bw * 0.12);
+  }
+  if (canY1 - canY0 < 600_000) {
+    canY0 = by0 + Math.min(margin, bh * 0.12);
+    canY1 = by1 - Math.min(margin, bh * 0.12);
+  }
+
+  const canBevel = clamp(Math.min(canX1 - canX0, canY1 - canY0) * 0.04, 80_000, 320_000);
+  meshes[MAT_METAL_SILVER].addBeveledBox(
+    canX0,
+    canY0,
+    carrierH + 5_000,
+    canX1,
+    canY1,
+    H,
+    canBevel,
+    0,
+    xform,
+  );
+
+  // Pin-1 laser dot on top of shield can
+  const pin1 = findPin1Pad(comp);
+  const markR = clamp(Math.min(canX1 - canX0, canY1 - canY0) * 0.045, 160_000, 520_000);
+  const mx = pin1
+    ? clamp(pin1.pos[0], canX0 + canBevel + markR * 1.5, canX1 - canBevel - markR * 1.5)
+    : canX0 + canBevel + markR * 1.8;
+  const my = pin1
+    ? clamp(pin1.pos[1], canY0 + canBevel + markR * 1.5, canY1 - canBevel - markR * 1.5)
+    : canY1 - canBevel - markR * 1.8;
+  meshes[MAT_PIN1_MARK].addCylinder(mx, my, markR, H + 5_000, H + 35_000, 12, xform);
+}
+
+// ---------------------------------------------------------------------------
 // Archetype 5: BgaPackage (Interposer + Dark Overmold + Pin-A1 + Solder Balls)
 // ---------------------------------------------------------------------------
 
@@ -1025,19 +1147,50 @@ function buildHeaderJstTerminal(
     meshes[MAT_PLASTIC_BLACK].addBox(bx0, by0, 10_000, bx1, by1, insH, xform);
   }
 
-  // Gold 0.64 x 0.64 mm square posts at every electrical pad
+  // Gold posts / contacts at electrical pads:
+  // - Only emit tall vertical posts (zTop = H) for genuine pin headers (PTH / THT / explicit header).
+  // - Never emit 8.5 mm spikes or back-side tails on SMD connectors (JST / Molex / SH1.0 / GH1.25 / FPC / SD).
+  const fp = (comp.footprint_name ?? "").toLowerCase();
+  const val = (comp.value ?? "").toLowerCase();
+  const hay = `${fp} ${val}`;
+  const smdPadCount = (comp.pads ?? []).filter((p) => (p.hole_type ?? "none") === "none").length;
+  const pthPadCount = (comp.pads ?? []).filter((p) => (p.hole_type ?? "none") === "pth").length;
+  const isSmdConnector =
+    (cls.headerKind === "jst" ||
+      hay.includes("jst") ||
+      hay.includes("molex") ||
+      hay.includes("sh1.0") ||
+      hay.includes("gh1.25") ||
+      hay.includes("fpc") ||
+      hay.includes("ffc") ||
+      hay.includes("tf-smd") ||
+      hay.includes("sd") ||
+      hay.includes("sim") ||
+      hay.includes("card")) &&
+    (smdPadCount > pthPadCount || (!isThtComp && pthPadCount === 0));
+
   for (const pad of comp.pads ?? []) {
     if ((pad.hole_type ?? "none") === "npth") continue;
     const minPad = Math.min(pad.size[0], pad.size[1]);
     const postW = clamp(minPad * 0.72, 240_000, 640_000);
-    const isPth = (pad.hole_type ?? "none") === "pth" || isThtComp;
-    const zBot = isPth ? thtTailBotZ : 5_000;
-    const zTop =
-      cls.headerKind === "jst"
-        ? Math.max(500_000, Math.round(H * 0.78))
-        : cls.headerKind === "terminal"
-          ? Math.max(500_000, Math.round(H * 0.35))
-          : H;
+    const padIsPth = (pad.hole_type ?? "none") === "pth";
+    const isTallPinHeaderPost =
+      cls.headerKind === "pin_header" &&
+      !isSmdConnector &&
+      (padIsPth || isThtComp || fp.includes("header"));
+    const zBot = !isSmdConnector && (padIsPth || isThtComp) ? thtTailBotZ : 5_000;
+    let zTop: number;
+    if (isSmdConnector) {
+      zTop = Math.min(1_200_000, Math.max(400_000, Math.round(H * 0.45)));
+    } else if (cls.headerKind === "jst") {
+      zTop = Math.min(1_200_000, Math.max(450_000, Math.round(H * 0.60)));
+    } else if (cls.headerKind === "terminal") {
+      zTop = Math.max(500_000, Math.round(H * 0.35));
+    } else if (isTallPinHeaderPost) {
+      zTop = H;
+    } else {
+      zTop = Math.min(1_200_000, Math.max(450_000, Math.round(H * 0.45)));
+    }
     meshes[MAT_GOLD_PIN].addBox(
       pad.pos[0] - postW * 0.5,
       pad.pos[1] - postW * 0.5,
@@ -1376,6 +1529,9 @@ export function exportGltfDetailed(
         break;
       case "LeadlessIc":
         buildLeadlessIc(meshes, comp, cls, xform);
+        break;
+      case "RfShieldModule":
+        buildRfShieldModule(meshes, comp, cls, xform);
         break;
       case "BgaPackage":
         buildBgaPackage(meshes, comp, cls, xform);

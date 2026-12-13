@@ -11,7 +11,7 @@ use tracera_core::CoreError;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum size for workspace `.kicad_pcb` / `.kicad_pro` / `.kicad_dru` reads (4 MiB).
-pub const MAX_KICAD_INPUT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_KICAD_INPUT_BYTES: usize = 32 * 1024 * 1024;
 
 const ALLOWED_EXTS: &[&str] = &[
     "png", "svg", "gltf", "glb", "step", "stp", "kicad_pcb", "kicad_pro", "kicad_sch", "cir",

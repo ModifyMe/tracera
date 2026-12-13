@@ -18,7 +18,6 @@
 
 import {
   classifyComponent,
-  hasThtPins,
   isPhysicalComponent,
   localMechanicalEnvelope,
   localPthEnvelope,
@@ -402,6 +401,11 @@ function emitComponentSolids(
         ? localPthEnvelope(comp) ?? insetRectNm(body, 0.15)
         : body;
     emitRectStep(`${comp.refdes}_Header_Upper`, upperRect, baseHMm, hMm);
+  } else if (cls.archetype === "RfShieldModule") {
+    // Stepped dual-solid: PCB carrier envelope + brushed metal RF shield can envelope
+    const carrierHMm = clamp(hMm * 0.25, 0.5, Math.max(0.55, Math.min(0.9, hMm - 0.5)));
+    emitRectStep(`${comp.refdes}_Module_Carrier`, env, 0, carrierHMm);
+    emitRectStep(`${comp.refdes}_RF_Shield_Can`, insetRectNm(body, 0.06), carrierHMm, hMm);
   } else if (cls.archetype === "UsbCReceptacle") {
     // Stepped dual-solid: full footprint terminal step + upper metal shell envelope
     const stepHMm = clamp(hMm * 0.22, 0.4, 0.8);
@@ -414,7 +418,7 @@ function emitComponentSolids(
   }
 
   // Bottom THT pin-tail protrusion keepout solid (-2.5 mm below opposite board surface)
-  if (includeThtKeepouts && hasThtPins(comp)) {
+  if (includeThtKeepouts && cls.hasThtPins) {
     const pthRect = localPthEnvelope(comp) ?? env;
     const corners = rectLocalToWorldCcw(pthRect, comp.pos, rot, bottom);
     const [kz0, kz1] = bottom

@@ -487,7 +487,7 @@ impl Session {
         self.commit_and_export(prev, candidate, outcome, report, strict, targets, view)
     }
 
-    /// Load a KiCad 6/7/8/9 `.kicad_pcb` S-expression directly into `Session` as a
+    /// Load a KiCad 6/7/8/9/10 `.kicad_pcb` S-expression directly into `Session` as a
     /// DRC / ERC / connectivity / render / export oracle!
     pub fn eval_kicad_with_rules(
         &mut self,
@@ -509,7 +509,7 @@ impl Session {
         )
     }
 
-    /// Load a KiCad 6/7/8/9 `.kicad_pcb` with optional sibling `.kicad_pro` and `.kicad_dru` custom rules.
+    /// Load a KiCad 6/7/8/9/10 `.kicad_pcb` with optional sibling `.kicad_pro` and `.kicad_dru` custom rules.
     #[allow(clippy::too_many_arguments)]
     pub fn eval_kicad_with_dru(
         &mut self,
@@ -522,20 +522,24 @@ impl Session {
         view: RenderView,
     ) -> Result<SessionEvalResult, CoreError> {
         let prev = self.state.clone();
-        let mut rules = match rules_preset {
+        let explicit_rules = rules_preset.is_some();
+        let base_rules = match rules_preset {
             Some(name) => tracera_core::DesignRules::from_preset(name)?,
             None => self.state.rules.as_ref().clone(),
         };
+        let (mut candidate, parse_notes) =
+            tracera_fp::parse_kicad_pcb_with_options(kicad_src, &base_rules, !explicit_rules)?;
         let mut notes = vec!["imported KiCad .kicad_pcb".to_string()];
-        if rules_preset.is_none() {
+        if !explicit_rules && (pro_src.is_some() || dru_src.is_some()) {
+            let mut eff = candidate.rules.as_ref().clone();
             if let Some(pro) = pro_src {
-                tracera_fp::apply_kicad_pro_rules(pro, &mut rules);
+                tracera_fp::apply_kicad_pro_rules(pro, &mut eff);
             }
             if let Some(dru) = dru_src {
-                notes.extend(tracera_fp::apply_kicad_dru_rules(dru, &mut rules));
+                notes.extend(tracera_fp::apply_kicad_dru_rules(dru, &mut eff));
             }
+            candidate.rules = Arc::new(eff);
         }
-        let (mut candidate, parse_notes) = tracera_fp::parse_kicad_pcb_with_notes(kicad_src, &rules)?;
         notes.extend(parse_notes);
         #[cfg(feature = "native")]
         let host = self.ensure_plugin_host();
@@ -2511,5 +2515,49 @@ for line in sys.stdin:
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_eval_kicad_10_multilayer_auto_rules_and_explicit_override() {
+        let pcb_6l = r#"(kicad_pcb (version 20260206)
+          (layers
+            (0 "F.Cu" signal)
+            (4 "In1.Cu" power)
+            (6 "In2.Cu" power)
+            (8 "In3.Cu" mixed)
+            (10 "In4.Cu" power)
+            (2 "B.Cu" signal)
+            (25 "Edge.Cuts" user)
+          )
+          (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+          (segment (start 105 110) (end 115 110) (width 0.12) (layer "F.Cu") (net "SIG"))
+        )"#;
+
+        // Default (no --rules preset) must auto-select jlcpcb_6l for 6L board
+        let mut s_auto = Session::new(None);
+        let res_auto = s_auto
+            .eval_kicad_with_dru(pcb_6l, None, None, None, false, &[], RenderView::Both)
+            .unwrap();
+        assert_eq!(s_auto.state.rules.name, "jlcpcb_6l");
+        assert_eq!(res_auto.report.drc_errors.len(), 0);
+
+        // Explicit --rules jlcpcb_2l must be respected and flag 0.12mm < 0.15mm!
+        let mut s_explicit = Session::new(None);
+        let res_explicit = s_explicit
+            .eval_kicad_with_dru(
+                pcb_6l,
+                None,
+                None,
+                Some("jlcpcb_2l"),
+                false,
+                &[],
+                RenderView::Both,
+            )
+            .unwrap();
+        assert_eq!(s_explicit.state.rules.name, "jlcpcb_2l");
+        assert!(
+            !res_explicit.report.drc_errors.is_empty(),
+            "explicit --rules jlcpcb_2l must flag 0.12mm trace < 0.15mm"
+        );
     }
 }

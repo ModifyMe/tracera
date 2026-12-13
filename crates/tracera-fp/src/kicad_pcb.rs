@@ -1,4 +1,4 @@
-//! Zero-dependency KiCad 6/7/8/9 `.kicad_pcb` S-expression reader.
+//! Zero-dependency KiCad 6/7/8/9/10 `.kicad_pcb` S-expression reader.
 //!
 //! Enables Tracera to act as a sub-50 ms headless ERC/DRC/connectivity/SI/PI oracle
 //! and zero-GPU PNG/SVG/Gerber/BOM/CPL engine directly on existing KiCad boards.
@@ -25,16 +25,27 @@ use tracera_core::{
 use crate::kicad_mod::{find_child, parse_f64, parse_mm, parse_sexpr, parse_sexprs, SExpr};
 use crate::parametric::{auto_detect_fine_pitch, pad_local_bbox, CRTYD_MARGIN, SILK_W};
 
-/// Parse a KiCad 6/7/8/9 (`.kicad_pcb`) S-expression file into a Tracera `BoardState`.
+/// Parse a KiCad 6/7/8/9/10 (`.kicad_pcb`) S-expression file into a Tracera `BoardState`.
 pub fn parse_kicad_pcb(src: &str, rules: &DesignRules) -> Result<BoardState, CoreError> {
     parse_kicad_pcb_with_notes(src, rules).map(|(state, _)| state)
 }
 
-/// Parse a KiCad 6/7/8/9 (`.kicad_pcb`) S-expression file into a Tracera `BoardState`,
+/// Parse a KiCad 6/7/8/9/10 (`.kicad_pcb`) S-expression file into a Tracera `BoardState`,
 /// also returning human-readable diagnostic notes (e.g., blind/micro via warnings).
 pub fn parse_kicad_pcb_with_notes(
     src: &str,
     rules: &DesignRules,
+) -> Result<(BoardState, Vec<String>), CoreError> {
+    parse_kicad_pcb_with_options(src, rules, true)
+}
+
+/// Parse a KiCad 6/7/8/9/10 (`.kicad_pcb`) S-expression file into a Tracera `BoardState`,
+/// optionally auto-selecting stackup-matched JLCPCB 4L/6L/8L rules when `rules` is still the
+/// default `jlcpcb_2l` preset and the caller did not explicitly override `--rules`.
+pub fn parse_kicad_pcb_with_options(
+    src: &str,
+    rules: &DesignRules,
+    auto_select_rules: bool,
 ) -> Result<(BoardState, Vec<String>), CoreError> {
     let root = parse_sexpr(src).map_err(|e| {
         CoreError::new(e.msg.replacen("kicad_mod:", "kicad_pcb:", 1))
@@ -57,6 +68,7 @@ pub fn parse_kicad_pcb_with_notes(
     let mut thickness_nm = BoardState::DEFAULT_THICKNESS_NM;
     let mut layer_count: u8 = 2;
     let mut first_prepreg_nm: Option<i64> = None;
+    let mut pad_to_mask_nm: Option<i64> = None;
     if let Some(gen) = find_child(items, "general") {
         if let Some(th) = find_child(gen, "thickness").and_then(|v| v.get(1)) {
             if let Ok(nm) = parse_mm(th, "thickness") {
@@ -81,7 +93,7 @@ pub fn parse_kicad_pcb_with_notes(
         if let Some(pm) = find_child(setup, "pad_to_mask_clearance").and_then(|v| v.get(1)) {
             if let Ok(nm) = parse_mm(pm, "pad_to_mask_clearance") {
                 if nm >= 0 {
-                    effective_rules.mask_expansion_nm = nm;
+                    pad_to_mask_nm = Some(nm);
                 }
             }
         }
@@ -115,6 +127,13 @@ pub fn parse_kicad_pcb_with_notes(
                 }
             }
         }
+    }
+    let can_auto_rules = auto_select_rules && *rules == DesignRules::jlcpcb_2l();
+    if can_auto_rules && layer_count >= 4 {
+        effective_rules = default_rules_for_layers(layer_count);
+    }
+    if let Some(nm) = pad_to_mask_nm {
+        effective_rules.mask_expansion_nm = nm;
     }
     let stackup = infer_stackup_for_layers(layer_count, first_prepreg_nm);
 
@@ -571,16 +590,35 @@ pub fn parse_kicad_pcb_with_notes(
         if max_lc > o.layer_count {
             o.layer_count = max_lc;
             o.stackup = infer_stackup_for_layers(max_lc, first_prepreg_nm);
+            if can_auto_rules && max_lc >= 4 {
+                let mut upgraded = default_rules_for_layers(max_lc);
+                if let Some(nm) = pad_to_mask_nm {
+                    upgraded.mask_expansion_nm = nm;
+                }
+                state.rules = Arc::new(upgraded);
+            }
         }
     }
 
-    // Prune empty nets that have zero pads, tracks, vias, or pours
+    // Register every non-empty net discovered on tracks, arcs, vias, pours, or plane intents
+    // (essential for KiCad 10.0 where top-level `(net <id> "<name>")` declarations are absent),
+    // and prune unused top-level KiCad 6–9 net declarations that have zero pads or copper.
     let used_copper_nets: BTreeSet<String> = tracks
         .iter()
         .map(|t| t.net.clone())
         .chain(vias.iter().map(|v| v.net.clone()))
         .chain(pours.iter().map(|p| p.net.clone()))
+        .chain(plane_intents.iter().map(|p| p.net.clone()))
+        .filter(|n| !n.is_empty())
         .collect();
+    for name in &used_copper_nets {
+        nets_map.entry(name.clone()).or_insert_with(|| Net {
+            name: name.clone(),
+            pads: Vec::new(),
+            class: NetClass::default(),
+            power_source: false,
+        });
+    }
     nets_map.retain(|k, v| !v.pads.is_empty() || used_copper_nets.contains(k));
 
     state.components = Arc::new(comps_map);
@@ -1093,7 +1131,14 @@ fn parse_pcb_footprint(
                     _ => continue,
                 };
                 // Skip paste-only / mask-only helper sub-pads (e.g. segmented QFN ePad paste windows)
+                // and opposite-side `connect` mounting-hole reinforcement rings (which would otherwise
+                // alias onto `comp.side` in Tracera's single-side Pad model).
                 if hole_type == HoleType::None && !has_cu_layer {
+                    continue;
+                }
+                let own_cu_layer = if is_bottom { "B.Cu" } else { "F.Cu" };
+                if ptype == "connect" && !layers.contains(&"*.Cu") && !layers.contains(&own_cu_layer)
+                {
                     continue;
                 }
 
@@ -1236,12 +1281,17 @@ fn parse_pcb_footprint(
                 used_pad_ids.insert(pad_id.clone());
 
                 let pnet = resolve_net_child(node, net_id_map);
-                if !pnet.is_empty() {
+                let is_nc_pad = pnet.is_empty()
+                    || pnet.starts_with("unconnected-")
+                    || find_child(node, "pintype")
+                        .and_then(|v| v.get(1))
+                        .and_then(|e| e.as_atom())
+                        .is_some_and(|pt| pt == "no_connect" || pt.ends_with("+no_connect"));
+                if !is_nc_pad {
                     pad_nets.push((pad_id.clone(), pnet));
                 } else {
-                    // KiCad `.kicad_pcb` does not carry schematic No-Connect flags:
-                    // pads with no assigned net (net 0 / omitted) are intentionally
-                    // unconnected at the PCB level (schematic ERC happens in eeschema).
+                    // KiCad `.kicad_pcb` represents schematic No-Connect pins with no net
+                    // (net 0 / omitted), synthetic `unconnected-(...)` nets, or `+no_connect` pintype.
                     nc_pads.insert(pad_id.clone());
                 }
 
@@ -1530,6 +1580,14 @@ fn parse_pcb_zone(
     plane_intents: &mut Vec<PlaneIntent>,
     any_unfilled_zone: &mut bool,
 ) -> Result<(), CoreError> {
+    // 0. Skip KiCad teardrop copper fillet zones (`(attr (teardrop ...))` / `(teardrop ...)`):
+    //    they are cosmetic pad/via-to-track fillets with 0 clearance, not board copper pours.
+    let is_teardrop_zone = find_child(sub, "teardrop").is_some()
+        || find_child(sub, "attr").is_some_and(|attr| find_child(attr, "teardrop").is_some());
+    if is_teardrop_zone {
+        return Ok(());
+    }
+
     // 1. Keepout rule areas
     if let Some(ko) = find_child(sub, "keepout") {
         let not_allowed = |k: &str| {
@@ -2154,6 +2212,15 @@ fn min_layers_for_keepout(kl: KeepoutLayers) -> u8 {
     }
 }
 
+fn default_rules_for_layers(layer_count: u8) -> DesignRules {
+    match layer_count {
+        8.. => DesignRules::jlcpcb_8l(),
+        6..=7 => DesignRules::jlcpcb_6l(),
+        4..=5 => DesignRules::jlcpcb_4l(),
+        _ => DesignRules::jlcpcb_2l(),
+    }
+}
+
 fn infer_stackup_for_layers(layer_count: u8, prepreg_nm: Option<i64>) -> StackupKind {
     match layer_count {
         8.. => StackupKind::Jlc08161h3313,
@@ -2175,20 +2242,50 @@ fn infer_stackup_for_layers(layer_count: u8, prepreg_nm: Option<i64>) -> Stackup
     }
 }
 
-fn resolve_net_child(list: &[SExpr], net_id_map: &BTreeMap<i64, String>) -> String {
-    let Some(n) = find_child(list, "net") else {
+/// Unified KiCad 6–9 and KiCad 10.0 `(net ...)` resolver:
+/// - `(net <int> "<str>")` (KiCad 6–9 pad): returns `<str>`, falling back to `net_id_to_name[<int>]`.
+/// - `(net <int>)` (KiCad 6–9 segment/arc/via/zone): looks up `<int>` in `net_id_to_name`.
+/// - `(net "<str>")` (KiCad 10.0 pad/segment/arc/via/zone — 1 non-integer string arg): returns `<str>`.
+fn resolve_kicad_net(node: &SExpr, net_id_to_name: &BTreeMap<i64, String>) -> String {
+    let Some(n) = node.as_list() else {
         return String::new();
     };
+    if n.first().and_then(|e| e.as_atom()) != Some("net") {
+        return String::new();
+    }
     if let Some(name) = n.get(2).and_then(|e| e.as_atom()) {
         if !name.is_empty() {
             return name.to_string();
         }
-    }
-    if let Some(id_s) = n.get(1).and_then(|e| e.as_atom()) {
-        if let Ok(id) = id_s.parse::<i64>() {
-            if let Some(name) = net_id_map.get(&id) {
-                return name.clone();
+        if let Some(id_s) = n.get(1).and_then(|e| e.as_atom()) {
+            if let Ok(id) = id_s.parse::<i64>() {
+                if let Some(mapped) = net_id_to_name.get(&id) {
+                    return mapped.clone();
+                }
             }
+        }
+        return String::new();
+    }
+    if let Some(arg) = n.get(1).and_then(|e| e.as_atom()) {
+        if let Ok(id) = arg.parse::<i64>() {
+            return net_id_to_name.get(&id).cloned().unwrap_or_default();
+        }
+        if !arg.is_empty() {
+            return arg.to_string();
+        }
+    }
+    String::new()
+}
+
+fn resolve_net_child(list: &[SExpr], net_id_map: &BTreeMap<i64, String>) -> String {
+    for item in list.iter().skip(1) {
+        if item
+            .as_list()
+            .and_then(|sub| sub.first())
+            .and_then(|e| e.as_atom())
+            == Some("net")
+        {
+            return resolve_kicad_net(item, net_id_map);
         }
     }
     String::new()
@@ -2730,5 +2827,129 @@ mod tests {
             "decompiled .trc must preserve model3d: {}",
             trc
         );
+    }
+
+    #[test]
+    fn test_kicad10_string_nets_6l_auto_rules_and_teardrop_zones() {
+        let pcb = r#"(kicad_pcb
+          (version 20260206)
+          (generator "pcbnew")
+          (generator_version "10.0")
+          (general (thickness 1.6) (legacy_teardrops no))
+          (layers
+            (0 "F.Cu" signal "F1.Cu")
+            (4 "In1.Cu" power "GND2.Cu")
+            (6 "In2.Cu" power "PWR3.Cu")
+            (8 "In3.Cu" mixed "SIG4.Cu")
+            (10 "In4.Cu" power "GND5.Cu")
+            (2 "B.Cu" signal "B6.Cu")
+            (25 "Edge.Cuts" user)
+          )
+          (setup
+            (pad_to_mask_clearance 0.04)
+            (stackup
+              (layer "F.Cu" (type "copper") (thickness 0.035))
+              (layer "dielectric 1" (type "prepreg") (thickness 0.1))
+              (layer "In1.Cu" (type "copper") (thickness 0.035))
+              (layer "In2.Cu" (type "copper") (thickness 0.035))
+              (layer "In3.Cu" (type "copper") (thickness 0.035))
+              (layer "In4.Cu" (type "copper") (thickness 0.035))
+              (layer "B.Cu" (type "copper") (thickness 0.035))
+            )
+          )
+
+          (gr_rect (start 100 100) (end 130 120) (layer "Edge.Cuts"))
+
+          (footprint "Resistor_SMD:R_0402"
+            (layer "F.Cu")
+            (at 108 110)
+            (property "Reference" "R1" (at 0 -1.2 0) (layer "F.SilkS") (hide yes))
+            (property "Value" "10k" (at 0 1.2 0) (layer "F.Fab") (hide yes))
+            (attr smd)
+            (pad "1" smd roundrect (at -0.5 0) (size 0.5 0.6) (layers "F.Cu" "F.Paste" "F.Mask") (net "/MCU/UART4.TX") (pintype "passive"))
+            (pad "2" smd roundrect (at 0.5 0) (size 0.5 0.6) (layers "F.Cu" "F.Paste" "F.Mask") (net "GND") (pintype "passive"))
+            (pad "3" smd rect (at 0 1.2) (size 0.3 0.3) (layers "F.Cu" "F.Mask") (net "unconnected-(R1-NC-Pad3)") (pintype "bidirectional+no_connect"))
+          )
+
+          (footprint "Resistor_SMD:R_0402"
+            (layer "F.Cu")
+            (at 120 110)
+            (property "Reference" "R2" (at 0 -1.2 0) (layer "F.SilkS") (hide yes))
+            (property "Value" "10k" (at 0 1.2 0) (layer "F.Fab") (hide yes))
+            (attr smd)
+            (pad "1" smd roundrect (at -0.5 0) (size 0.5 0.6) (layers "F.Cu" "F.Paste" "F.Mask") (net "/MCU/UART4.TX") (pintype "passive"))
+            (pad "2" smd roundrect (at 0.5 0) (size 0.5 0.6) (layers "F.Cu" "F.Paste" "F.Mask") (net "GND") (pintype "passive"))
+          )
+
+          ; KiCad 10.0 string-only (net "<name>") on segment, arc, via, and zone
+          (segment (start 107.5 110) (end 113 110) (width 0.146) (layer "F.Cu") (net "/MCU/UART4.TX"))
+          (via (at 113 110) (size 0.4) (drill 0.2) (layers "F.Cu" "B.Cu") (net "/MCU/UART4.TX"))
+          (arc (start 113 110) (mid 116 111) (end 119.5 110) (width 0.146) (layer "In3.Cu") (net "/MCU/UART4.TX"))
+          (via (at 119.5 110) (size 0.4) (drill 0.2) (layers "F.Cu" "B.Cu") (net "/MCU/UART4.TX"))
+          (segment (start 105 105) (end 110 105) (width 0.12) (layer "In2.Cu") (net "+3V3_ONLY_TRACK"))
+
+          ; KiCad 10.0 teardrop fillet zone: must be ignored (no PlaneIntent or CopperPour!)
+          (zone
+            (net "/MCU/UART4.TX")
+            (layer "F.Cu")
+            (priority 30017)
+            (attr (teardrop (type padvia)))
+            (connect_pads yes (clearance 0))
+            (polygon (pts (xy 112.8 109.8) (xy 113.2 109.8) (xy 113.2 110.2) (xy 112.8 110.2)))
+            (filled_polygon (layer "F.Cu") (pts (xy 112.8 109.8) (xy 113.2 109.8) (xy 113.2 110.2) (xy 112.8 110.2)))
+          )
+
+          ; Real GND copper pour zone using KiCad 10.0 string-only (net "GND")
+          (zone
+            (net "GND")
+            (layers "In1.Cu" "In4.Cu")
+            (connect_pads (clearance 0.15))
+            (polygon (pts (xy 100.5 100.5) (xy 129.5 100.5) (xy 129.5 119.5) (xy 100.5 119.5)))
+            (filled_polygon (layer "In1.Cu") (pts (xy 100.5 100.5) (xy 129.5 100.5) (xy 129.5 119.5) (xy 100.5 119.5)))
+            (filled_polygon (layer "In4.Cu") (pts (xy 100.5 100.5) (xy 129.5 100.5) (xy 129.5 119.5) (xy 100.5 119.5)))
+          )
+        )"#;
+
+        // Default jlcpcb_2l must auto-upgrade to jlcpcb_6l for a 6-layer board while preserving pad_to_mask_clearance!
+        let st = parse_kicad_pcb(pcb, &DesignRules::jlcpcb_2l()).unwrap();
+        let out = st.outline.as_ref().unwrap();
+        assert_eq!(out.layer_count, 6);
+        assert_eq!(st.rules.name, "jlcpcb_6l");
+        assert_eq!(st.rules.min_trace_nm, 90_000);
+        assert_eq!(st.rules.mask_expansion_nm, 40_000);
+
+        // String-only nets resolved across pads, segments, arcs, vias, and zones
+        assert!(st.nets.contains_key("/MCU/UART4.TX"));
+        assert!(st.nets.contains_key("GND"));
+        assert!(
+            st.nets.contains_key("+3V3_ONLY_TRACK"),
+            "track-only KiCad 10.0 net must be registered in state.nets"
+        );
+        assert!(
+            !st.nets.contains_key("unconnected-(R1-NC-Pad3)"),
+            "unconnected-* NC pad must not create a synthetic electrical net"
+        );
+        assert!(st.components["R1"].nc_pads.contains("3"));
+        assert_eq!(st.nets["/MCU/UART4.TX"].pads.len(), 2);
+        assert_eq!(st.nets["GND"].pads.len(), 2);
+        assert_eq!(st.vias.len(), 2);
+        assert!(st.vias.iter().all(|v| v.net == "/MCU/UART4.TX"));
+        assert_eq!(st.tracks.len(), 10); // 1 seg + 8 arc chords + 1 In2 seg
+        assert_eq!(st.tracks[0].net, "/MCU/UART4.TX");
+        assert_eq!(st.tracks[1].net, "/MCU/UART4.TX");
+        assert_eq!(st.tracks[9].net, "+3V3_ONLY_TRACK");
+
+        // Teardrop zone must be skipped; only the 2 GND plane layers (In1, In4) remain!
+        assert_eq!(st.plane_intents.len(), 2);
+        assert!(st.plane_intents.iter().all(|p| p.net == "GND"));
+        assert_eq!(st.pours.len(), 2);
+        assert!(st.pours.iter().all(|p| p.net == "GND"));
+        assert!(!st.pours_dirty);
+
+        // Explicit override (auto_select_rules = false) must keep jlcpcb_2l intact!
+        let (st_override, _) =
+            parse_kicad_pcb_with_options(pcb, &DesignRules::jlcpcb_2l(), false).unwrap();
+        assert_eq!(st_override.rules.name, "jlcpcb_2l");
+        assert_eq!(st_override.rules.min_trace_nm, 150_000);
     }
 }

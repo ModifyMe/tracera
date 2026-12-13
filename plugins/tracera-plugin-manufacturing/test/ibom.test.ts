@@ -738,7 +738,7 @@ describe("Interactive HTML BOM (ibom)", () => {
           (elListeners[ev] ??= []).push(fn);
         },
         dispatch(ev: string, e: unknown = {}) {
-          for (const fn of elListeners[ev] ?? []) fn(e);
+          for (const fn of elListeners[ev] ?? []) fn.call(this, e);
         },
         querySelector() { return null; },
         getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
@@ -967,7 +967,7 @@ describe("Interactive HTML BOM (ibom)", () => {
           (elListeners[ev] ??= []).push(fn);
         },
         dispatch(ev: string, e: unknown = {}) {
-          for (const fn of elListeners[ev] ?? []) fn(e);
+          for (const fn of elListeners[ev] ?? []) fn.call(this, e);
         },
         querySelector() { return null; },
         getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
@@ -1026,5 +1026,197 @@ describe("Interactive HTML BOM (ibom)", () => {
     // Progress bar counts disjoint sourced && !placed rows (1/3 = 33.3%)
     expect(byId.get("prog-fill-p")!.style.width).toBe("33.3%");
     expect(byId.get("prog-fill-s")!.style.width).toBe("33.3%");
+  });
+
+  test("DFM overlay defaults OFF until DFM tab/layer is activated, and mobile view switcher toggles Board/BOM/Nets/DFM cleanly", () => {
+    const board = makeRichBoard(4);
+    const html = generateIbomHtml(board);
+
+    // Responsive mobile CSS and switcher controls exist in HTML
+    expect(html).toContain("@media (max-width:900px)");
+    expect(html).toContain('id="mobile-nav"');
+    expect(html).toContain('data-mview="board"');
+    expect(html).toContain('data-mview="bom"');
+    expect(html).toContain('data-mview="nets"');
+    expect(html).toContain('data-mview="dfm"');
+    expect(html).toContain('id="btn-show-board"');
+    expect(html).toContain("-webkit-overflow-scrolling:touch");
+    expect(html).toContain("touch-action:pan-y");
+    expect(html).toContain('class="sidebar side-pane"');
+
+    const jsonMatch = html.match(/<script id="ibom-data" type="application\/json">([\s\S]*?)<\/script>/);
+    expect(jsonMatch).not.toBeNull();
+    const clientJs = extractClientScript(html);
+
+    const drawnTexts: string[] = [];
+    const mockCtx = {
+      setTransform() {},
+      fillRect() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      arc() {},
+      arcTo() {},
+      rect() {},
+      fill() {},
+      stroke() {},
+      fillText(txt: string) { drawnTexts.push(txt); },
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      setLineDash() {},
+    };
+
+    const makeEl = (id: string) => {
+      const attrs = new Map<string, string>();
+      const classes = new Set<string>();
+      const elListeners: Record<string, ((e: unknown) => void)[]> = {};
+      return {
+        id,
+        innerHTML: "",
+        textContent: "",
+        value: "",
+        style: {} as Record<string, string>,
+        clientWidth: 390,
+        clientHeight: 680,
+        width: 390,
+        height: 680,
+        parentElement: {},
+        classList: {
+          add(c: string) { classes.add(c); },
+          remove(c: string) { classes.delete(c); },
+          toggle(c: string, force?: boolean) {
+            if (force === undefined) {
+              if (classes.has(c)) classes.delete(c); else classes.add(c);
+            } else if (force) classes.add(c); else classes.delete(c);
+          },
+          contains(c: string) { return classes.has(c); },
+        },
+        setAttribute(k: string, v: string) { attrs.set(k, v); },
+        getAttribute(k: string) { return attrs.get(k) ?? null; },
+        addEventListener(ev: string, fn: (e: unknown) => void) {
+          (elListeners[ev] ??= []).push(fn);
+        },
+        dispatch(ev: string, e: unknown = {}) {
+          for (const fn of elListeners[ev] ?? []) fn.call(this, e);
+        },
+        querySelector() { return null; },
+        getBoundingClientRect() { return { left: 0, top: 0, width: 390, height: 680 }; },
+        getContext() { return mockCtx; },
+        focus() {},
+        select() {},
+        blur() {},
+      };
+    };
+
+    const byId = new Map<string, ReturnType<typeof makeEl>>();
+    for (const id of [
+      "app", "ibom-data", "pcb-canvas", "search-input", "search-clear", "pane-body",
+      "layer-bar", "hud-tooltip", "status-coords", "status-view", "zoom-label",
+      "sel-banner", "sel-banner-text", "btn-theme", "btn-zoom-in", "btn-zoom-out",
+      "btn-fit", "btn-autopan", "btn-clear-sel", "btn-reset-checks", "btn-show-board",
+      "prog-placed", "prog-sourced", "prog-fill-p", "prog-fill-s",
+    ]) {
+      byId.set(id, makeEl(id));
+    }
+    byId.get("app")!.setAttribute("data-mobile-view", "board");
+    byId.get("ibom-data")!.textContent = jsonMatch![1]!;
+
+    const viewBtns = ["front", "both", "back"].map((v) => {
+      const b = makeEl("view-" + v);
+      b.setAttribute("data-view", v);
+      return b;
+    });
+    const tabBtns = ["bom", "nets", "dfm"].map((t) => {
+      const b = makeEl("tab-" + t);
+      b.setAttribute("data-tab", t);
+      return b;
+    });
+    const mviewBtns = ["board", "bom", "nets", "dfm"].map((mv) => {
+      const b = makeEl("mview-" + mv);
+      b.setAttribute("data-mview", mv);
+      return b;
+    });
+
+    const mockDoc = {
+      documentElement: makeEl("html"),
+      getElementById(id: string) { return byId.get(id) ?? makeEl(id); },
+      querySelectorAll(sel: string) {
+        if (sel === "[data-view]") return viewBtns;
+        if (sel === "[data-tab]") return tabBtns;
+        if (sel === "[data-mview]") return mviewBtns;
+        return [];
+      },
+    };
+    const storageMap = new Map<string, string>();
+    const mockStorage = {
+      getItem(k: string) { return storageMap.get(k) ?? null; },
+      setItem(k: string, v: string) { storageMap.set(k, v); },
+    };
+    const mockWin = {
+      innerWidth: 390,
+      devicePixelRatio: 2,
+      addEventListener() {},
+    };
+
+    const fn = new Function("document", "window", "localStorage", "ResizeObserver", clientJs);
+    expect(() => fn(mockDoc, mockWin, mockStorage, undefined)).not.toThrow();
+
+    // 1. DFM markers MUST default OFF (no "!" diamonds drawn, layer button is NOT `.on`)
+    expect(drawnTexts).not.toContain("!");
+    expect(byId.get("layer-bar")!.innerHTML).toContain('class="layer-btn" data-layer-toggle="dfm"');
+    expect(byId.get("layer-bar")!.innerHTML).not.toContain('class="layer-btn on" data-layer-toggle="dfm"');
+
+    // 2. Mobile starts in "board" view; switching to "bom" updates data-mobile-view and renders BOM
+    expect(byId.get("app")!.getAttribute("data-mobile-view")).toBe("board");
+    mviewBtns[1]!.dispatch("click"); // BOM
+    expect(byId.get("app")!.getAttribute("data-mobile-view")).toBe("bom");
+    expect(mviewBtns[1]!.classList.contains("active")).toBe(true);
+    expect(byId.get("pane-body")!.innerHTML).toContain("R1, R2");
+
+    // 3. Clicking a BOM row on mobile with Auto-Pan ON switches back to Board view
+    byId.get("pane-body")!.dispatch("click", {
+      target: {
+        closest(sel: string) {
+          if (sel === "tr[data-bom-idx]") {
+            return { getAttribute: (k: string) => (k === "data-bom-idx" ? "0" : null) };
+          }
+          return null;
+        },
+      },
+    });
+    expect(byId.get("app")!.getAttribute("data-mobile-view")).toBe("board");
+    expect(byId.get("btn-show-board")!.classList.contains("vis")).toBe(true);
+
+    // 4. Switching to mobile "nets" renders Nets; disabling Auto-Pan keeps list open until "Show on Board" is tapped
+    mviewBtns[2]!.dispatch("click"); // Nets
+    expect(byId.get("app")!.getAttribute("data-mobile-view")).toBe("nets");
+    expect(byId.get("pane-body")!.innerHTML).toContain("VCC_3V3");
+
+    byId.get("btn-autopan")!.dispatch("click"); // Auto-Pan OFF
+    byId.get("pane-body")!.dispatch("click", {
+      target: {
+        closest(sel: string) {
+          if (sel === "[data-net-idx]") {
+            return { getAttribute: (k: string) => (k === "data-net-idx" ? "0" : null) };
+          }
+          return null;
+        },
+      },
+    });
+    expect(byId.get("app")!.getAttribute("data-mobile-view")).toBe("nets");
+    byId.get("btn-show-board")!.dispatch("click");
+    expect(byId.get("app")!.getAttribute("data-mobile-view")).toBe("board");
+
+    // 5. Clicking mobile "dfm" tab automatically enables DFM markers on the canvas!
+    mviewBtns[3]!.dispatch("click"); // DFM
+    expect(byId.get("app")!.getAttribute("data-mobile-view")).toBe("dfm");
+    expect(byId.get("pane-body")!.innerHTML).toContain("dfm.bom_missing");
+    expect(byId.get("layer-bar")!.innerHTML).toContain('class="layer-btn on" data-layer-toggle="dfm"');
+    drawnTexts.length = 0;
+    mviewBtns[0]!.dispatch("click"); // Back to Board -> DFM "!" pins now drawn
+    expect(drawnTexts).toContain("!");
   });
 });

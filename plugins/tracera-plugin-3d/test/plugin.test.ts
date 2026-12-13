@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { classifyComponent } from "../src/classify.ts";
 import {
   exportGltfDetailed,
   PBR_MATERIALS,
@@ -830,7 +831,7 @@ describe("tracera-plugin-3d", () => {
       const r = infoResp.result as Record<string, unknown>;
       expect(r.name).toBe("3d");
       expect((r.materials as string[]).length).toBe(12);
-      expect((r.archetypes as string[]).length).toBe(10);
+      expect((r.archetypes as string[]).length).toBe(11);
     }
 
     // 2. model3d/resolve_batch with explicit queries
@@ -1255,5 +1256,254 @@ describe("tracera-plugin-3d", () => {
     }
     proc.stdin.end();
     expect(await proc.exited).toBe(0);
+  });
+
+  test("ESP32-S3-WROOM-1 (with PTH thermal vias), SMD QFN with thermal vias, Bosch LGA, SMD JST/GH with PTH shield pegs, and flat motor/solder pads never sprout 8.5 mm gold pin spikes", () => {
+    // 1. ESP32-S3-WROOM-1 with 41 SMD pads + 12 PTH thermal vias
+    const wroomPads: PadIr[] = [];
+    for (let i = 0; i < 14; i++) {
+      wroomPads.push(makeRectPad(`${i + 1}`, -8.7, 7.0 - i * 1.27, 1.5, 0.9, { net: `IO${i}` }));
+      wroomPads.push(makeRectPad(`${i + 28}`, 8.7, -9.5 + i * 1.27, 1.5, 0.9, { net: `IO${i + 20}` }));
+    }
+    for (let i = 0; i < 12; i++) {
+      wroomPads.push(makeRectPad(`${i + 15}`, -7.0 + i * 1.27, -12.4, 0.9, 1.5, { net: `IO${i + 14}` }));
+    }
+    wroomPads.push(makeRectPad("41", 0, -2.0, 3.9, 3.9, { net: "GND" }));
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 4; c++) {
+        wroomPads.push(
+          makeRectPad("41", -1.5 + c * 1.0, -3.0 + r * 1.0, 0.7, 0.7, {
+            hole_type: "pth",
+            drill_nm: mm(0.35),
+            shape: "circle",
+            net: "GND",
+          }),
+        );
+      }
+    }
+    const wroomComp: ComponentIr = {
+      refdes: "U1",
+      footprint_name: "ESP32-S3-WROOM-1",
+      value: "ESP32-S3-WROOM-1-N16R8",
+      mount_type: "smd",
+      dnp: false,
+      side: "top",
+      pos: [mm(20), mm(20)],
+      rot_mdeg: 0,
+      height_nm: null,
+      body: [mm(-9.0), mm(-12.75), mm(9.0), mm(12.75)],
+      pads: wroomPads,
+    };
+
+    // 2. SMD QFN with 9 PTH thermal vias in ePad
+    const qfnPads: PadIr[] = [
+      makeRectPad("1", -2.0, 0.75, 0.7, 0.3, { net: "N1" }),
+      makeRectPad("2", -2.0, 0.25, 0.7, 0.3, { net: "N2" }),
+      makeRectPad("3", -2.0, -0.25, 0.7, 0.3, { net: "N3" }),
+      makeRectPad("4", -2.0, -0.75, 0.7, 0.3, { net: "N4" }),
+      makeRectPad("5", 2.0, -0.75, 0.7, 0.3, { net: "N5" }),
+      makeRectPad("6", 2.0, -0.25, 0.7, 0.3, { net: "N6" }),
+      makeRectPad("7", 2.0, 0.25, 0.7, 0.3, { net: "N7" }),
+      makeRectPad("8", 2.0, 0.75, 0.7, 0.3, { net: "N8" }),
+      makeRectPad("EP", 0, 0, 2.4, 2.4, { net: "GND" }),
+      makeRectPad("EP", -0.6, -0.6, 0.5, 0.5, { hole_type: "pth", drill_nm: mm(0.3), net: "GND" }),
+      makeRectPad("EP", 0.6, -0.6, 0.5, 0.5, { hole_type: "pth", drill_nm: mm(0.3), net: "GND" }),
+      makeRectPad("EP", 0.6, 0.6, 0.5, 0.5, { hole_type: "pth", drill_nm: mm(0.3), net: "GND" }),
+      makeRectPad("EP", -0.6, 0.6, 0.5, 0.5, { hole_type: "pth", drill_nm: mm(0.3), net: "GND" }),
+    ];
+    const qfnComp: ComponentIr = {
+      refdes: "U2",
+      footprint_name: "QFN-8_4x4mm",
+      value: "PMIC",
+      mount_type: "smd",
+      dnp: false,
+      side: "top",
+      pos: [mm(40), mm(15)],
+      rot_mdeg: 0,
+      body: [mm(-2.0), mm(-2.0), mm(2.0), mm(2.0)],
+      pads: qfnPads,
+    };
+
+    // 3. Bosch LGA sensor (must NOT match "osc" -> Crystal)
+    const boschLgaComp: ComponentIr = {
+      refdes: "U4",
+      footprint_name: "Bosch_LGA-14_3x2.5mm_P0.5mm",
+      value: "BMI270",
+      mount_type: "smd",
+      dnp: false,
+      side: "top",
+      pos: [mm(40), mm(25)],
+      rot_mdeg: 0,
+      body: [mm(-1.5), mm(-1.25), mm(1.5), mm(1.25)],
+      pads: [
+        makeRectPad("1", -1.2, 0.5, 0.5, 0.25),
+        makeRectPad("2", -1.2, 0.0, 0.5, 0.25),
+        makeRectPad("3", -1.2, -0.5, 0.5, 0.25),
+        makeRectPad("4", 1.2, -0.5, 0.5, 0.25),
+        makeRectPad("5", 1.2, 0.0, 0.5, 0.25),
+        makeRectPad("6", 1.2, 0.5, 0.5, 0.25),
+      ],
+    };
+
+    // 4. Generic U* SMD-majority IC with PTH thermal vias (no QFN/LGA keyword in footprint)
+    const genericIcComp: ComponentIr = {
+      refdes: "U5",
+      footprint_name: "Custom_Power_Driver_12P",
+      value: "DRV8833",
+      mount_type: "smd",
+      dnp: false,
+      side: "top",
+      pos: [mm(40), mm(35)],
+      rot_mdeg: 0,
+      body: [mm(-2.0), mm(-2.0), mm(2.0), mm(2.0)],
+      pads: [
+        makeRectPad("1", -1.8, 0.8, 0.6, 0.3),
+        makeRectPad("2", -1.8, 0.0, 0.6, 0.3),
+        makeRectPad("3", -1.8, -0.8, 0.6, 0.3),
+        makeRectPad("4", 1.8, -0.8, 0.6, 0.3),
+        makeRectPad("5", 1.8, 0.0, 0.6, 0.3),
+        makeRectPad("6", 1.8, 0.8, 0.6, 0.3),
+        makeRectPad("TH1", 0, -0.5, 0.6, 0.6, { hole_type: "pth", drill_nm: mm(0.3), net: "GND" }),
+        makeRectPad("TH2", 0, 0.5, 0.6, 0.6, { hole_type: "pth", drill_nm: mm(0.3), net: "GND" }),
+      ],
+    };
+
+    // 5. SMD JST-GH connector with 4 SMD signal pads + 2 PTH shield pegs
+    const jstGhComp: ComponentIr = {
+      refdes: "J3",
+      footprint_name: "JST_GH_SM04B-GHS-TB",
+      value: "UART_GH1.25",
+      mount_type: "smd",
+      dnp: false,
+      side: "top",
+      pos: [mm(55), mm(20)],
+      rot_mdeg: 0,
+      body: [mm(-3.5), mm(-2.2), mm(3.5), mm(2.2)],
+      pads: [
+        makeRectPad("1", -1.875, 2.0, 0.6, 1.4, { net: "VCC" }),
+        makeRectPad("2", -0.625, 2.0, 0.6, 1.4, { net: "TX" }),
+        makeRectPad("3", 0.625, 2.0, 0.6, 1.4, { net: "RX" }),
+        makeRectPad("4", 1.875, 2.0, 0.6, 1.4, { net: "GND" }),
+        makeRectPad("SH1", -3.4, -0.6, 1.2, 1.8, { hole_type: "pth", drill_nm: mm(0.6), net: "GND" }),
+        makeRectPad("SH2", 3.4, -0.6, 1.2, 1.8, { hole_type: "pth", drill_nm: mm(0.6), net: "GND" }),
+      ],
+    };
+
+    // 6. Flat motor solder pads & battery pad (non-DNP)
+    const motorPadComp: ComponentIr = {
+      refdes: "M1",
+      footprint_name: "Motor_SolderPad_2P",
+      value: "MOTOR_8520",
+      mount_type: "smd",
+      dnp: false,
+      side: "top",
+      pos: [mm(55), mm(32)],
+      rot_mdeg: 0,
+      body: [mm(-2.5), mm(-1.5), mm(2.5), mm(1.5)],
+      pads: [
+        makeRectPad("1", -1.5, 0, 1.8, 2.0, { net: "M1P" }),
+        makeRectPad("2", 1.5, 0, 1.8, 2.0, { net: "M1N" }),
+      ],
+    };
+    const battPadComp: ComponentIr = {
+      refdes: "PBp",
+      footprint_name: "Battery_Pad_1P",
+      value: "PAD_BATT",
+      mount_type: "smd",
+      dnp: false,
+      side: "bottom",
+      pos: [mm(55), mm(38)],
+      rot_mdeg: 0,
+      body: [mm(-1.5), mm(-1.5), mm(1.5), mm(1.5)],
+      pads: [makeRectPad("1", 0, 0, 2.5, 2.5, { net: "VBAT" })],
+    };
+
+    // Direct classification assertions
+    const wroomCls = classifyComponent(wroomComp);
+    expect(wroomCls.archetype).toBe("RfShieldModule");
+    expect(wroomCls.heightNm).toBe(mm(3.2));
+    expect(wroomCls.hasThtPins).toBe(false);
+    expect(wroomCls.thtTailNm).toBe(0);
+
+    const qfnCls = classifyComponent(qfnComp);
+    expect(qfnCls.archetype).toBe("LeadlessIc");
+    expect(qfnCls.hasThtPins).toBe(false);
+    expect(qfnCls.thtTailNm).toBe(0);
+
+    const boschCls = classifyComponent(boschLgaComp);
+    expect(boschCls.archetype).toBe("LeadlessIc");
+    expect(boschCls.hasThtPins).toBe(false);
+
+    const genericCls = classifyComponent(genericIcComp);
+    expect(genericCls.archetype).not.toBe("HeaderJstTerminal");
+    expect(genericCls.hasThtPins).toBe(false);
+    expect(genericCls.thtTailNm).toBe(0);
+
+    const jstCls = classifyComponent(jstGhComp);
+    expect(jstCls.archetype).toBe("HeaderJstTerminal");
+    expect(jstCls.headerKind).toBe("jst");
+    expect(jstCls.hasThtPins).toBe(false);
+    expect(jstCls.thtTailNm).toBe(0);
+
+    const motorCls = classifyComponent(motorPadComp);
+    expect(motorCls.archetype).not.toBe("HeaderJstTerminal");
+    expect(motorCls.heightNm).toBeLessThanOrEqual(mm(0.3));
+    expect(motorCls.hasThtPins).toBe(false);
+
+    const battCls = classifyComponent(battPadComp);
+    expect(battCls.archetype).not.toBe("HeaderJstTerminal");
+    expect(battCls.heightNm).toBeLessThanOrEqual(mm(0.3));
+    expect(battCls.hasThtPins).toBe(false);
+
+    // Export glTF for WROOM-only board -> ZERO Gold_Pin primitive, watertight silver RF shield can
+    const wroomBoard: BoardIrV1 = {
+      ir_version: 1,
+      outline: {
+        width_nm: mm(40),
+        height_nm: mm(40),
+        thickness_nm: mm(1.6),
+        outer: [[0, 0], [mm(40), 0], [mm(40), mm(40)], [0, mm(40)]],
+        cutouts: [],
+      },
+      components: [wroomComp, qfnComp, boschLgaComp, genericIcComp, motorPadComp, battPadComp],
+    };
+    const wroomGltf = exportGltfDetailed(wroomBoard, { include_copper: false });
+    const { doc: wroomDoc } = verifyGltfWatertightAndBounds(wroomGltf.gltf);
+    expect(wroomGltf.stats.archetypes["RfShieldModule"]).toBe(1);
+    expect(wroomGltf.stats.archetypes["HeaderJstTerminal"]).toBeUndefined();
+    const wroomGoldPrim = wroomDoc.meshes[0].primitives.find((p: { material: number }) => p.material === 7);
+    expect(wroomGoldPrim).toBeUndefined(); // ZERO gold pin spikes!
+    const wroomSilverPrim = wroomDoc.meshes[0].primitives.find((p: { material: number }) => p.material === 4);
+    expect(wroomSilverPrim).toBeDefined();
+    // Shield can top Z = 0.8 + 0.035 + 3.2 = 4.035 mm
+    expect(wroomDoc.accessors[wroomSilverPrim.attributes.POSITION].max[2]).toBeCloseTo(0.004035, 5);
+
+    // Export STEP for WROOM + QFN + JST-GH -> ZERO THT pin-tail keepouts, valid closed shells
+    const fullBoard: BoardIrV1 = {
+      ...wroomBoard,
+      outline: {
+        width_nm: mm(70),
+        height_nm: mm(50),
+        thickness_nm: mm(1.6),
+        outer: [[0, 0], [mm(70), 0], [mm(70), mm(50)], [0, mm(50)]],
+        cutouts: [],
+      },
+      components: [wroomComp, qfnComp, boschLgaComp, genericIcComp, jstGhComp, motorPadComp, battPadComp],
+    };
+    const stepRes = exportStepDetailed(fullBoard);
+    const { solidNames } = verifyStepClosedShells(stepRes.step);
+    expect(stepRes.stats.tht_keepout_count).toBe(0);
+    expect(solidNames).toContain("U1_Module_Carrier");
+    expect(solidNames).toContain("U1_RF_Shield_Can");
+
+    // Export glTF including SMD JST-GH with 2 PTH shield pegs:
+    // Gold_Pin must stay <= 1.2 mm above top copper and NEVER protrude below board bottom!
+    const fullGltf = exportGltfDetailed(fullBoard, { include_copper: false });
+    const { doc: fullDoc } = verifyGltfWatertightAndBounds(fullGltf.gltf);
+    const jstGoldPrim = fullDoc.meshes[0].primitives.find((p: { material: number }) => p.material === 7);
+    expect(jstGoldPrim).toBeDefined();
+    const jstGoldPos = fullDoc.accessors[jstGoldPrim.attributes.POSITION];
+    expect(jstGoldPos.min[2]).toBeGreaterThan(0.0008); // sits on top copper (0.84 mm), zero back protrusion
+    expect(jstGoldPos.max[2]).toBeLessThanOrEqual(0.00205); // <= 0.835 + 1.2 mm = 2.035 mm (NO 8.5 mm spike!)
   });
 });

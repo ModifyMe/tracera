@@ -24,10 +24,10 @@ use crate::sandbox::{
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_MODULE_BYTES: usize = 512 * 1024;
-pub const MAX_PLUGIN_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PLUGIN_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PLUGIN_STDERR_BYTES: usize = 64 * 1024;
 pub const MAX_PLUGIN_EXPORT_FILES: usize = 16;
-pub const MAX_PLUGIN_DECODED_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PLUGIN_DECODED_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_VIOLATIONS_PER_PLUGIN: usize = 256;
 pub const MAX_TRC_DELTA_BYTES: usize = 256 * 1024;
 pub const MAX_PART_CACHE_ENTRIES: usize = 512;

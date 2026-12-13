@@ -756,9 +756,15 @@ html[data-theme="light"]{
 html,body{margin:0;padding:0;height:100%;overflow:hidden;background:var(--bg);color:var(--text);
   font:13px/1.4 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.app{display:flex;flex-direction:column;height:100vh;width:100vw}
+.app{display:flex;flex-direction:column;height:100vh;height:100dvh;width:100vw}
 .topbar{display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--panel);
-  border-bottom:1px solid var(--border);flex-wrap:wrap;z-index:20}
+  border-bottom:1px solid var(--border);flex-wrap:wrap;z-index:20;flex-shrink:0}
+.mobile-nav{display:none;background:var(--panel2);border-bottom:1px solid var(--border);flex-shrink:0;z-index:19}
+.mnav-btn{flex:1;border:0;background:transparent;color:var(--muted);padding:8px 4px;font-size:12px;font-weight:600;
+  cursor:pointer;border-bottom:2px solid transparent;display:flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}
+.mnav-btn.active{color:var(--accent);border-bottom-color:var(--accent);background:var(--panel)}
+.mnav-btn.active .badge{background:var(--accent-bg);color:var(--accent)}
+.mobile-show-board{display:none;flex-shrink:0}
 .brand{display:flex;align-items:center;gap:6px;font-weight:700;font-size:14px;letter-spacing:.2px}
 .brand-dot{width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 8px var(--accent)}
 .meta-chips{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
@@ -872,10 +878,27 @@ html[data-theme="light"] .side-bot{color:#2563eb}
 .sel-banner{display:none;align-items:center;gap:6px;padding:2px 7px;border-radius:5px;
   background:var(--accent-bg);border:1px solid var(--accent);color:var(--accent);font-size:11px}
 .sel-banner.vis{display:inline-flex}
-@media (max-width:860px){
-  .main{flex-direction:column-reverse}
-  .sidebar{width:100%;max-width:100%;height:46%;border-right:0;border-top:1px solid var(--border)}
-  .viewport-col{height:54%}
+@media (max-width:900px){
+  .topbar{flex-wrap:nowrap;overflow-x:auto;gap:5px;padding:5px 8px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  .topbar::-webkit-scrollbar,.layer-bar::-webkit-scrollbar{display:none}
+  .meta-chips,.spacer,#zoom-label,.kbd-hints,.sidebar .tabs{display:none}
+  .brand{font-size:13px;flex-shrink:0}
+  .btn-group,.btn.standalone{flex-shrink:0}
+  .btn{padding:4px 7px;font-size:11.5px}
+  .mobile-nav{display:flex}
+  .main{flex-direction:column;flex:1;min-height:0;overflow:hidden}
+  .app[data-mobile-view="board"] .sidebar{display:none}
+  .app[data-mobile-view="board"] .viewport-col{display:flex;flex:1;min-height:0;height:auto;width:100%}
+  .app:not([data-mobile-view="board"]) .viewport-col{display:none}
+  .app:not([data-mobile-view="board"]) .sidebar{display:flex;flex:1;width:100%;max-width:100%;min-width:0;height:auto;min-height:0;border-right:0;border-top:0}
+  .layer-bar{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;flex-shrink:0;padding:5px 8px}
+  .layer-btn{flex-shrink:0;white-space:nowrap;padding:4px 8px}
+  .pane-body{flex:1;min-height:0;overflow-y:auto;overflow-x:auto;-webkit-overflow-scrolling:touch;touch-action:pan-y pan-x}
+  td,thead th{padding:6px 5px}
+  .cb-cell input{width:17px;height:17px}
+  .mobile-show-board.vis{display:inline-flex}
+  .statusbar{padding:3px 8px;font-size:10.5px}
+  .via-legend{bottom:6px;right:6px;padding:3px 6px;font-size:9.5px;gap:5px}
 }
 `;
 
@@ -957,6 +980,7 @@ const state = {
   theme: (function(){ try { return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark"; } catch(_) { return "dark"; } })(),
   view: "front", // "front" | "both" | "back"
   tab: "bom",    // "bom" | "nets" | "dfm"
+  mobileView: "board", // "board" | "bom" | "nets" | "dfm"
   query: "",
   autoPan: true,
   vis: {
@@ -965,7 +989,7 @@ const state = {
     courtyard: true,
     vias: true,
     outline: true,
-    dfm: true
+    dfm: false
   },
   expandedBom: new Set(),
   selectedBomIdx: -1,
@@ -980,6 +1004,7 @@ const state = {
 };
 
 // DOM references
+const appEl = document.getElementById("app");
 const canvas = document.getElementById("pcb-canvas");
 const ctx = canvas.getContext("2d");
 const searchInput = document.getElementById("search-input");
@@ -992,6 +1017,48 @@ const statusView = document.getElementById("status-view");
 const zoomLabel = document.getElementById("zoom-label");
 const selBanner = document.getElementById("sel-banner");
 const selBannerText = document.getElementById("sel-banner-text");
+const btnShowBoard = document.getElementById("btn-show-board");
+
+function isMobileLayout(){
+  return typeof window.innerWidth === "number" && window.innerWidth <= 900;
+}
+
+function setMobileView(mv){
+  state.mobileView = mv;
+  if(appEl) appEl.setAttribute("data-mobile-view", mv);
+  document.querySelectorAll("[data-mview]").forEach(el => {
+    el.classList.toggle("active", el.getAttribute("data-mview") === mv);
+  });
+  if(mv === "bom" || mv === "nets" || mv === "dfm"){
+    state.tab = mv;
+    document.querySelectorAll("[data-tab]").forEach(el => {
+      el.classList.toggle("active", el.getAttribute("data-tab") === mv);
+    });
+    if(mv === "dfm" && !state.vis.dfm){
+      state.vis.dfm = true;
+      renderLayerBar();
+    }
+    renderPane();
+  } else {
+    renderCanvas();
+    if(typeof requestAnimationFrame === "function"){
+      requestAnimationFrame(() => renderCanvas());
+    }
+  }
+}
+
+function setTab(tab){
+  state.tab = tab;
+  document.querySelectorAll("[data-tab]").forEach(el => {
+    el.classList.toggle("active", el.getAttribute("data-tab") === tab);
+  });
+  if(tab === "dfm" && !state.vis.dfm){
+    state.vis.dfm = true;
+    renderLayerBar();
+    renderCanvas();
+  }
+  renderPane();
+}
 
 function pal(){ return PALETTES[state.theme]; }
 function isMirrored(){ return state.view === "back"; }
@@ -1023,8 +1090,8 @@ function fitBoard(){
   renderCanvas();
 }
 
-function panToBox(minX, minY, maxX, maxY){
-  if(!state.autoPan) return;
+function panToBox(minX, minY, maxX, maxY, force){
+  if(!state.autoPan && !force) return;
   const w = canvas.clientWidth || 600, h = canvas.clientHeight || 400;
   const cx = (minX + maxX) * 0.5;
   const cy = (minY + maxY) * 0.5;
@@ -1040,8 +1107,8 @@ function panToBox(minX, minY, maxX, maxY){
   updateZoomLabel();
 }
 
-function panToComps(compIndices){
-  if(!state.autoPan || compIndices.length === 0) return;
+function panToComps(compIndices, force){
+  if((!state.autoPan && !force) || compIndices.length === 0) return;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for(const ci of compIndices){
     const c = DATA.comps[ci];
@@ -1052,17 +1119,30 @@ function panToComps(compIndices){
       if(x > maxX) maxX = x; if(y > maxY) maxY = y;
     }
   }
-  if(Number.isFinite(minX)) panToBox(minX, minY, maxX, maxY);
+  if(Number.isFinite(minX)) panToBox(minX, minY, maxX, maxY, force);
 }
 
-function panToNet(ni){
-  if(!state.autoPan || ni < 0) return;
+function panToNet(ni, force){
+  if((!state.autoPan && !force) || ni < 0) return;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   const add = (x, y) => { if(x < minX) minX = x; if(y < minY) minY = y; if(x > maxX) maxX = x; if(y > maxY) maxY = y; };
   for(const c of DATA.comps) for(const p of c.pads) if(p[12] === ni) add(p[1], p[2]);
   for(const t of DATA.tracks) if(t[6] === ni){ add(t[1], t[2]); add(t[3], t[4]); }
   for(const v of DATA.vias) if(v[4] === ni) add(v[0], v[1]);
-  if(Number.isFinite(minX)) panToBox(minX, minY, maxX, maxY);
+  if(Number.isFinite(minX)) panToBox(minX, minY, maxX, maxY, force);
+}
+
+function panToCurrentSelection(){
+  setMobileView("board");
+  if(state.selectedDfmIdx >= 0){
+    const d = DATA.dfm[state.selectedDfmIdx];
+    if(d && d.x !== null && d.y !== null) panToBox(d.x - 4, d.y - 4, d.x + 4, d.y + 4, true);
+  } else if(state.spotlightComps.size > 0){
+    panToComps(Array.from(state.spotlightComps), true);
+  } else if(state.highlightNetIdx >= 0){
+    panToNet(state.highlightNetIdx, true);
+  }
+  renderCanvas();
 }
 
 function updateZoomLabel(){
@@ -1145,8 +1225,10 @@ function updateSelectionBanner(){
   if(parts.length > 0){
     selBannerText.textContent = parts.join(" | ");
     selBanner.classList.add("vis");
+    if(btnShowBoard) btnShowBoard.classList.add("vis");
   } else {
     selBanner.classList.remove("vis");
+    if(btnShowBoard) btnShowBoard.classList.remove("vis");
   }
 }
 
@@ -1360,6 +1442,9 @@ paneBody.addEventListener("click", e => {
     else if(state.view === "back" && row.s === "top") setView("front");
     const first = DATA.comps[row.refs[0]];
     state.pinnedInspect = first ? { kind: "comp", ci: row.refs[0] } : null;
+    if(isMobileLayout() && state.autoPan && state.mobileView !== "board"){
+      setMobileView("board");
+    }
     panToComps(row.refs);
     updateSelectionBanner();
     renderTooltip();
@@ -1397,6 +1482,9 @@ function selectComponent(ci, padIdx, doPan){
     state.highlightNetIdx = -1;
   }
   state.pinnedInspect = padIdx !== null ? { kind: "pad", ci, pi: padIdx } : { kind: "comp", ci };
+  if(doPan && isMobileLayout() && state.autoPan && state.mobileView !== "board"){
+    setMobileView("board");
+  }
   if(doPan) panToComps([ci]);
   updateSelectionBanner();
   renderTooltip();
@@ -1411,6 +1499,9 @@ function selectNet(ni, doPan){
   state.spotlightComps.clear();
   state.selectedBomIdx = -1;
   state.pinnedInspect = { kind: "net", ni };
+  if(doPan && isMobileLayout() && state.autoPan && state.mobileView !== "board"){
+    setMobileView("board");
+  }
   if(doPan) panToNet(ni);
   updateSelectionBanner();
   renderTooltip();
@@ -1435,6 +1526,9 @@ function selectDfm(di, doPan){
   }
   state.vis.dfm = true;
   state.pinnedInspect = { kind: "dfm", di };
+  if(doPan && isMobileLayout() && state.autoPan && state.mobileView !== "board"){
+    setMobileView("board");
+  }
   if(doPan && d.x !== null && d.y !== null){
     panToBox(d.x - 4, d.y - 4, d.x + 4, d.y + 4);
   }
@@ -2316,11 +2410,19 @@ document.getElementById("btn-reset-checks").addEventListener("click", () => {
 
 document.querySelectorAll("[data-tab]").forEach(btn => {
   btn.addEventListener("click", () => {
-    state.tab = btn.getAttribute("data-tab");
-    document.querySelectorAll("[data-tab]").forEach(el => el.classList.toggle("active", el === btn));
-    renderPane();
+    setTab(btn.getAttribute("data-tab"));
   });
 });
+
+document.querySelectorAll("[data-mview]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    setMobileView(btn.getAttribute("data-mview"));
+  });
+});
+
+if(btnShowBoard){
+  btnShowBoard.addEventListener("click", panToCurrentSelection);
+}
 
 searchInput.addEventListener("input", () => {
   state.query = searchInput.value;
@@ -2407,7 +2509,7 @@ export function generateIbomHtml(board: BoardIrV1): string {
     `<style>${IBOM_CSS}</style>`,
     `</head>`,
     `<body>`,
-    `<div class="app">`,
+    `<div class="app" id="app" data-mobile-view="board">`,
     `<header class="topbar">`,
     `<div class="brand"><span class="brand-dot"></span>Tracera iBOM</div>`,
     `<div class="meta-chips">`,
@@ -2435,13 +2537,20 @@ export function generateIbomHtml(board: BoardIrV1): string {
     `<button class="btn standalone active" id="btn-autopan" title="Auto-pan canvas on BOM/Net click">Auto-Pan</button>`,
     `<button class="btn standalone" id="btn-theme" title="Toggle Dark/Light theme">Light</button>`,
     `</header>`,
+    `<nav class="mobile-nav" id="mobile-nav" role="tablist" aria-label="Mobile View">`,
+    `<button class="mnav-btn active" data-mview="board" role="tab">Board</button>`,
+    `<button class="mnav-btn" data-mview="bom" role="tab">BOM <span class="badge">${data.bom.length}</span></button>`,
+    `<button class="mnav-btn" data-mview="nets" role="tab">Nets <span class="badge">${data.nets.length}</span></button>`,
+    `<button class="mnav-btn" data-mview="dfm" role="tab">DFM <span class="badge">${data.dfm.length}</span></button>`,
+    `</nav>`,
     `<div class="main">`,
-    `<aside class="sidebar">`,
+    `<aside class="sidebar side-pane">`,
     `<div class="search-wrap">`,
     `<div class="search-box">`,
     `<input id="search-input" type="text" placeholder="Filter RefDes, Value, Footprint, LCSC, MPN, Net (/)" autocomplete="off" spellcheck="false"/>`,
     `<button class="search-clear" id="search-clear" title="Clear filter">&times;</button>`,
     `</div>`,
+    `<button class="btn standalone active mobile-show-board" id="btn-show-board" title="Show selection on Board">Show on Board</button>`,
     `</div>`,
     `<div class="progress-bar-wrap">`,
     `<div class="progress-head"><span><strong id="prog-placed">0 / 0 placed</strong> &middot; <span id="prog-sourced">0 / 0 sourced</span></span><button class="link-btn" id="btn-reset-checks">Reset</button></div>`,
@@ -2464,7 +2573,7 @@ export function generateIbomHtml(board: BoardIrV1): string {
     `<footer class="statusbar">`,
     `<span class="mono" id="status-coords">X: 0.00 mm  Y: 0.00 mm</span>`,
     `<span id="status-view">View: Front (Top)</span>`,
-    `<span>Shortcuts: <strong>/</strong> search &middot; <strong>F</strong> flip &middot; <strong>R</strong> fit &middot; <strong>+/-</strong> zoom &middot; <strong>Esc</strong> clear</span>`,
+    `<span class="kbd-hints">Shortcuts: <strong>/</strong> search &middot; <strong>F</strong> flip &middot; <strong>R</strong> fit &middot; <strong>+/-</strong> zoom &middot; <strong>Esc</strong> clear</span>`,
     `</footer>`,
     `</section>`,
     `</div>`,

@@ -17,6 +17,7 @@ export type ComponentArchetype =
   | "ChipLed"
   | "GullwingIc"
   | "LeadlessIc"
+  | "RfShieldModule"
   | "BgaPackage"
   | "ElectrolyticCan"
   | "UsbCReceptacle"
@@ -29,6 +30,7 @@ export const ALL_ARCHETYPES: readonly ComponentArchetype[] = [
   "ChipLed",
   "GullwingIc",
   "LeadlessIc",
+  "RfShieldModule",
   "BgaPackage",
   "ElectrolyticCan",
   "UsbCReceptacle",
@@ -74,8 +76,11 @@ export function isPhysicalComponent(comp: ComponentIr): boolean {
     fp.includes("mountinghole") ||
     fp.includes("toolinghole") ||
     fp.includes("mousebite") ||
-    fp.startsWith("hole") ||
-    fp.startsWith("testpoint")
+    fp.includes("testpoint") ||
+    fp.includes("solderjumper") ||
+    fp.includes("nettie") ||
+    fp.includes("net_tie") ||
+    fp.startsWith("hole")
   ) {
     return false;
   }
@@ -95,13 +100,11 @@ export function isPhysicalComponent(comp: ComponentIr): boolean {
 }
 
 /**
- * Check if a component has any plated through-hole pins (THT).
+ * Check if a component has true plated through-hole pins that protrude through the board
+ * (excluding SMD modules/ICs with thermal PTH vias and SMD-majority connectors with shield pegs).
  */
 export function hasThtPins(comp: ComponentIr): boolean {
-  if ((comp.mount_type ?? "").toLowerCase() === "tht") {
-    return (comp.pads ?? []).some((p) => (p.hole_type ?? "none") !== "npth");
-  }
-  return (comp.pads ?? []).some((p) => (p.hole_type ?? "none") === "pth");
+  return classifyComponent(comp).hasThtPins;
 }
 
 /**
@@ -216,23 +219,122 @@ function classifyPassiveKind(fp: string, baseRef: string, val: string): PassiveS
   return "resistor";
 }
 
-function classifyHeaderKind(fp: string): HeaderSubKind {
+function classifyHeaderKind(fp: string, val = ""): HeaderSubKind {
+  const hay = `${fp} ${val}`;
   if (
-    fp.includes("jst") ||
-    fp.includes("molex") ||
-    fp.includes("picoblade") ||
-    fp.includes("shroud") ||
-    fp.includes("gh_") ||
-    fp.includes("sh_") ||
-    fp.includes("ph_") ||
-    fp.includes("xh_")
+    hay.includes("jst") ||
+    hay.includes("molex") ||
+    hay.includes("picoblade") ||
+    hay.includes("shroud") ||
+    hay.includes("gh_") ||
+    hay.includes("gh-") ||
+    hay.includes("gh1.25") ||
+    hay.includes("sh_") ||
+    hay.includes("sh-") ||
+    hay.includes("sh1.0") ||
+    hay.includes("ph_") ||
+    hay.includes("ph2.0") ||
+    hay.includes("xh_") ||
+    hay.includes("fpc") ||
+    hay.includes("ffc") ||
+    hay.includes("tf-smd") ||
+    hay.includes("tf_smd") ||
+    hay.includes("microsd") ||
+    hay.includes("sd_card") ||
+    hay.includes("sdcard") ||
+    hay.includes("sim_card") ||
+    hay.includes("card")
   ) {
     return "jst";
   }
-  if (fp.includes("screw") || fp.includes("terminal") || fp.includes("tb_") || fp.includes("phoenix")) {
+  if (hay.includes("screw") || hay.includes("terminal") || hay.includes("tb_") || hay.includes("phoenix")) {
     return "terminal";
   }
   return "pin_header";
+}
+
+function isBareIcPackageFp(fp: string): boolean {
+  return (
+    fp.includes("qfn") ||
+    fp.includes("dfn") ||
+    fp.includes("lga") ||
+    fp.includes("wson") ||
+    fp.includes("vson") ||
+    fp.includes("bga") ||
+    fp.includes("wlcsp") ||
+    fp.includes("soic") ||
+    fp.includes("ssop") ||
+    fp.includes("tssop") ||
+    fp.includes("msop") ||
+    fp.includes("lqfp") ||
+    fp.includes("tqfp") ||
+    fp.includes("qfp") ||
+    fp.includes("sot-23") ||
+    fp.includes("sot23")
+  );
+}
+
+function isRfShieldModule(
+  fp: string,
+  baseRef: string,
+  val: string,
+  mpn: string,
+  pads: PadIr[],
+): boolean {
+  const fpMatches =
+    fp.includes("wroom") ||
+    fp.includes("wrover") ||
+    fp.includes("esp32") ||
+    fp.includes("esp8266") ||
+    fp.includes("esp-") ||
+    fp.includes("nrf52") ||
+    fp.includes("nrf53") ||
+    fp.includes("lora") ||
+    fp.includes("sx12") ||
+    fp.includes("rfm") ||
+    fp.includes("u-blox") ||
+    fp.includes("ublox") ||
+    fp.includes("gps") ||
+    fp.includes("gnss") ||
+    fp.includes("module") ||
+    fp.includes("hc-05") ||
+    fp.includes("sim800") ||
+    fp.includes("quectel") ||
+    (fp.includes("shield") &&
+      !fp.includes("shielded") &&
+      !fp.includes("clip") &&
+      !baseRef.startsWith("L") &&
+      pads.length !== 1);
+  if (fpMatches) return true;
+
+  if (isBareIcPackageFp(fp)) return false;
+
+  const meta = `${val} ${mpn}`;
+  return (
+    meta.includes("wroom") ||
+    meta.includes("wrover") ||
+    meta.includes("esp32") ||
+    meta.includes("esp8266") ||
+    meta.includes("esp-") ||
+    meta.includes("nrf52") ||
+    meta.includes("nrf53") ||
+    meta.includes("lora") ||
+    meta.includes("sx12") ||
+    meta.includes("rfm") ||
+    meta.includes("u-blox") ||
+    meta.includes("ublox") ||
+    meta.includes("gps") ||
+    meta.includes("gnss") ||
+    meta.includes("module") ||
+    meta.includes("hc-05") ||
+    meta.includes("sim800") ||
+    meta.includes("quectel") ||
+    (meta.includes("shield") &&
+      !meta.includes("shielded") &&
+      !fp.includes("clip") &&
+      !baseRef.startsWith("L") &&
+      pads.length > 1)
+  );
 }
 
 function chipSizeHeightNm(fp: string, minDimNm: number): number {
@@ -277,13 +379,66 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
   const minDim = Math.min(bw, bh);
   const maxDim = Math.max(bw, bh);
 
-  const pthPresent =
-    mt === "tht" || pads.some((p) => (p.hole_type ?? "none") === "pth");
+  let smdCount = 0;
+  let pthCount = 0;
+  for (const p of pads) {
+    const ht = (p.hole_type ?? "none").toLowerCase();
+    if (ht === "pth") pthCount++;
+    else if (ht !== "npth") smdCount++;
+  }
+  const pthPresent = pads.length > 0 ? pthCount > 0 : mt === "tht";
+
+  const hasExplicitConnKeyword =
+    fp.includes("header") ||
+    fp.includes("pinheader") ||
+    fp.includes("pin_header") ||
+    fp.includes("jst") ||
+    fp.includes("molex") ||
+    fp.includes("terminal") ||
+    fp.includes("conn") ||
+    fp.includes("usb") ||
+    fp.includes("socket") ||
+    fp.includes("rj45") ||
+    fp.includes("barrel") ||
+    fp.includes("fpc") ||
+    fp.includes("ffc") ||
+    fp.includes("tf-smd") ||
+    fp.includes("tf_smd") ||
+    fp.includes("microsd") ||
+    fp.includes("sdcard") ||
+    fp.includes("sd_card");
+
+  const isFlatPadFeature =
+    !hasExplicitConnKeyword &&
+    (fp.includes("testpoint") ||
+      fp.includes("test_point") ||
+      fp.includes("testpad") ||
+      fp.includes("solderjumper") ||
+      fp.includes("solder_jumper") ||
+      fp.includes("solderpad") ||
+      fp.includes("solder_pad") ||
+      fp.includes("nettie") ||
+      fp.includes("net_tie") ||
+      fp.includes("fiducial") ||
+      fp.includes("mounting") ||
+      fp.includes("pad") ||
+      val.includes("testpad") ||
+      val.includes("pad_batt") ||
+      val.includes("solderjumper") ||
+      val.includes("motor") ||
+      baseRef.startsWith("TP") ||
+      baseRef.startsWith("FID") ||
+      baseRef.startsWith("NT") ||
+      baseRef.startsWith("MH") ||
+      /^H\d/.test(baseRef) ||
+      /^M\d/.test(baseRef) ||
+      /^PB/.test(baseRef) ||
+      (pads.length === 1 && !fp.includes("shield_clip") && mt !== "mech"));
 
   let archetype: ComponentArchetype;
   let defaultHeightNm = 1_200_000;
   const passiveKind = classifyPassiveKind(fp, baseRef, val);
-  const headerKind = classifyHeaderKind(fp);
+  const headerKind = classifyHeaderKind(fp, val);
 
   // 1. USB-C / USB Receptacle
   if (
@@ -298,7 +453,12 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
     archetype = "UsbCReceptacle";
     defaultHeightNm = 3_200_000;
   }
-  // 2. Electrolytic Can
+  // 2. RF / MCU Shield Module (ESP32-WROOM / WROVER / nRF52 / LoRa / GPS / Quectel / RF shield cans)
+  else if (isRfShieldModule(fp, baseRef, val, mpn, pads)) {
+    archetype = "RfShieldModule";
+    defaultHeightNm = 3_200_000;
+  }
+  // 3. Electrolytic Can
   else if (
     fp.includes("elec") ||
     fp.includes("cp_") ||
@@ -313,7 +473,7 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
         ? Math.round(Math.max(4_500_000, Math.min(12_000_000, maxDim * 1.1)))
         : 6_500_000;
   }
-  // 3. Tactile Switch
+  // 4. Tactile Switch
   else if (
     fp.includes("tact") ||
     fp.includes("switch") ||
@@ -325,12 +485,12 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
     archetype = "TactSwitch";
     defaultHeightNm = 3_500_000;
   }
-  // 4. Crystal / Oscillator
+  // 5. Crystal / Oscillator (word-boundary `osc` avoids matching `bosch`)
   else if (
     fp.includes("xtal") ||
     fp.includes("crystal") ||
     fp.includes("resonator") ||
-    fp.includes("osc") ||
+    /(?:^|[^a-z])osc/.test(fp) ||
     fp.includes("3225") ||
     fp.includes("2016") ||
     fp.includes("2520") ||
@@ -342,7 +502,7 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
     archetype = "Crystal";
     defaultHeightNm = fp.includes("hc49") ? 3_500_000 : 900_000;
   }
-  // 5. BGA Package
+  // 6. BGA Package
   else if (
     fp.includes("bga") ||
     fp.includes("fbga") ||
@@ -355,7 +515,7 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
     archetype = "BgaPackage";
     defaultHeightNm = fp.includes("wlcsp") ? 650_000 : 1_200_000;
   }
-  // 6. Leadless IC (QFN / DFN / LGA / SON)
+  // 7. Leadless IC (QFN / DFN / LGA / SON)
   else if (
     fp.includes("qfn") ||
     fp.includes("dfn") ||
@@ -368,7 +528,7 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
     archetype = "LeadlessIc";
     defaultHeightNm = fp.includes("lga") ? 1_000_000 : 900_000;
   }
-  // 7. Gull-wing IC (SOIC / SSOP / TSSOP / MSOP / LQFP / QFP / SOT / DPAK / TO-252 / TO-263)
+  // 8. Gull-wing IC (SOIC / SSOP / TSSOP / MSOP / LQFP / QFP / SOT / DPAK / TO-252 / TO-263)
   else if (
     fp.includes("soic") ||
     fp.includes("ssop") ||
@@ -416,7 +576,7 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
       defaultHeightNm = 1_600_000;
     }
   }
-  // 8. Chip LED
+  // 9. Chip LED
   else if (
     fp.includes("led") ||
     baseRef.startsWith("LED") ||
@@ -442,7 +602,12 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
       defaultHeightNm = 900_000;
     }
   }
-  // 9. Header / JST / Screw Terminal / Connectors
+  // 10. Flat solder pads / motor pads / battery pads / test points / single-pad features
+  else if (isFlatPadFeature) {
+    archetype = "LeadlessIc";
+    defaultHeightNm = 200_000;
+  }
+  // 11. Header / JST / Screw Terminal / Connectors
   else if (
     fp.includes("header") ||
     fp.includes("pinheader") ||
@@ -457,18 +622,48 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
     fp.includes("dip") ||
     fp.includes("sip") ||
     fp.includes("socket") ||
-    baseRef.startsWith("J") ||
-    baseRef.startsWith("P") ||
+    fp.includes("fpc") ||
+    fp.includes("ffc") ||
+    fp.includes("tf-smd") ||
+    fp.includes("tf_smd") ||
+    fp.includes("microsd") ||
+    fp.includes("sdcard") ||
+    fp.includes("sd_card") ||
+    (baseRef.startsWith("J") && !baseRef.startsWith("JP")) ||
+    /^P\d/.test(baseRef) ||
     baseRef.startsWith("CN") ||
     baseRef.startsWith("CON")
   ) {
     archetype = "HeaderJstTerminal";
-    if (headerKind === "jst") defaultHeightNm = 4_500_000;
-    else if (headerKind === "terminal") defaultHeightNm = 10_000_000;
+    const hay = `${fp} ${val}`;
+    if (headerKind === "jst") {
+      if (
+        hay.includes("fpc") ||
+        hay.includes("ffc") ||
+        hay.includes("tf-smd") ||
+        hay.includes("tf_smd") ||
+        hay.includes("sd") ||
+        hay.includes("sim") ||
+        hay.includes("card")
+      ) {
+        defaultHeightNm = 2_200_000;
+      } else if (
+        hay.includes("sh1.0") ||
+        hay.includes("gh1.25") ||
+        hay.includes("sh_") ||
+        hay.includes("sh-") ||
+        hay.includes("gh_") ||
+        hay.includes("gh-")
+      ) {
+        defaultHeightNm = 3_200_000;
+      } else {
+        defaultHeightNm = 4_500_000;
+      }
+    } else if (headerKind === "terminal") defaultHeightNm = 10_000_000;
     else if (fp.includes("dip")) defaultHeightNm = 4_000_000;
     else defaultHeightNm = 8_500_000;
   }
-  // 10. Chip Passive (R / C / L / Diode / 0201..2512)
+  // 12. Chip Passive (R / C / L / Diode / 0201..2512)
   else if (
     fp.includes("0201") ||
     fp.includes("0402") ||
@@ -495,13 +690,46 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
     defaultHeightNm = chipSizeHeightNm(fp, minDim);
   }
   // Structural fallbacks from pads
-  else if (pthPresent) {
+  // Never let U*/IC* components, SMD-majority footprints (e.g., QFNs/LGAs/modules with thermal vias),
+  // or solder/pad/testpoint/mounting features fall through to 8.5 mm HeaderJstTerminal.
+  else if (
+    pthPresent &&
+    pthCount >= smdCount &&
+    !baseRef.startsWith("U") &&
+    !baseRef.startsWith("IC") &&
+    !baseRef.startsWith("TP") &&
+    !baseRef.startsWith("H") &&
+    !baseRef.startsWith("M") &&
+    !fp.includes("solder") &&
+    !fp.includes("pad") &&
+    !fp.includes("testpoint") &&
+    !fp.includes("fiducial") &&
+    !fp.includes("mounting")
+  ) {
     archetype = "HeaderJstTerminal";
     defaultHeightNm = 8_500_000;
-  } else if (pads.length === 2) {
+  } else if (pads.length === 2 && !baseRef.startsWith("U") && !baseRef.startsWith("IC")) {
     archetype = "ChipPassive";
     defaultHeightNm = chipSizeHeightNm(fp, minDim);
-  } else if (pads.length >= 4 && pads.some((p) => Math.abs(p.pos[0]) > bw * 0.45 || Math.abs(p.pos[1]) > bh * 0.45)) {
+  } else if (baseRef.startsWith("U") || baseRef.startsWith("IC") || smdCount > pthCount) {
+    if (
+      pads.length >= 4 &&
+      pads.some(
+        (p) =>
+          (p.hole_type ?? "none") === "none" &&
+          (Math.abs(p.pos[0]) > bw * 0.45 || Math.abs(p.pos[1]) > bh * 0.45),
+      )
+    ) {
+      archetype = "GullwingIc";
+      defaultHeightNm = 1_600_000;
+    } else {
+      archetype = "LeadlessIc";
+      defaultHeightNm = 1_200_000;
+    }
+  } else if (
+    pads.length >= 4 &&
+    pads.some((p) => Math.abs(p.pos[0]) > bw * 0.45 || Math.abs(p.pos[1]) > bh * 0.45)
+  ) {
     archetype = "GullwingIc";
     defaultHeightNm = 1_600_000;
   } else {
@@ -514,14 +742,28 @@ export function classifyPart(input: ClassificationInput): ClassifiedComponent {
       ? Math.round(input.height_nm)
       : defaultHeightNm;
 
-  const thtTailNm = pthPresent ? 2_500_000 : 0; // 2.5 mm STEP keepout protrusion
+  const suppressThtTail =
+    isFlatPadFeature ||
+    archetype === "RfShieldModule" ||
+    archetype === "LeadlessIc" ||
+    archetype === "GullwingIc" ||
+    archetype === "BgaPackage" ||
+    archetype === "ChipPassive" ||
+    archetype === "ChipLed" ||
+    archetype === "Crystal" ||
+    (archetype === "HeaderJstTerminal" &&
+      headerKind === "jst" &&
+      smdCount > pthCount &&
+      mt !== "tht");
+  const effectiveHasThtPins = pthPresent && !suppressThtTail;
+  const thtTailNm = effectiveHasThtPins ? 2_500_000 : 0; // 2.5 mm STEP keepout protrusion
 
   return {
     archetype,
     heightNm,
     passiveKind,
     headerKind,
-    hasThtPins: pthPresent,
+    hasThtPins: effectiveHasThtPins,
     thtTailNm,
   };
 }
