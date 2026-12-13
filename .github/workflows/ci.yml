@@ -191,9 +191,19 @@ jobs:
             fi
             drc_json="${f%.kicad_pcb}.drc.json"
             echo "=== KiCad 8 PCB DRC: ${base} ==="
-            if ! kicad-cli pcb drc $REFILL_FLAG --severity-error --exit-code-unconnected --exit-code-violations --format json -o "$drc_json" "$f"; then
+            if ! kicad-cli pcb drc $REFILL_FLAG --severity-error --exit-code-violations --format json -o "$drc_json" "$f"; then
               echo "::error::KiCad 8 PCB DRC failed for ${base}:"
               [ -f "$drc_json" ] && cat "$drc_json"
+              failed=1
+            elif command -v python3 >/dev/null 2>&1 && ! python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+u = d.get("unconnected_items", [])
+if u:
+    print(f"Unconnected items ({len(u)}):", u[:5])
+    sys.exit(1)
+' "$drc_json"; then
+              echo "::error::KiCad 8 PCB DRC found unconnected items for ${base}"
               failed=1
             else
               echo "PASS DRC: ${base}"
