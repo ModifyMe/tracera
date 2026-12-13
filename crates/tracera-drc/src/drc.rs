@@ -1,6 +1,6 @@
 //! Read-only ERC, exact-nm DRC (SpatialHash + i128), and craftsmanship lint (§5.4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use tracera_core::{
     cross128, dist_sq128, fmt_nm_mm, isqrt128, label_ink_bbox, local_to_board,
@@ -135,6 +135,84 @@ fn poly_to_poly_dist_nm(a: &[Pt], b: &[Pt]) -> i64 {
     isqrt128(min_d2)
 }
 
+struct NmMm(i64, u32);
+
+impl std::fmt::Display for NmMm {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&fmt_nm_mm(self.0, self.1))
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_viol_target(
+    out: &mut Vec<DrcViolation>,
+    severity: Severity,
+    kind: ViolationKind,
+    layer: Option<Layer>,
+    pos: Option<Pt>,
+    message: std::fmt::Arguments<'_>,
+    hint: Option<&str>,
+    refdes: Option<&str>,
+    pad_id: Option<&str>,
+    net: Option<&str>,
+) {
+    out.push(DrcViolation {
+        severity,
+        kind,
+        layer,
+        pos,
+        message: std::fmt::format(message),
+        hint: hint.map(str::to_string),
+        refdes: refdes.map(str::to_string),
+        pad_id: pad_id.map(str::to_string),
+        net: net.map(str::to_string),
+        plugin_code: None,
+    });
+}
+
+#[inline(never)]
+fn push_viol(
+    out: &mut Vec<DrcViolation>,
+    severity: Severity,
+    kind: ViolationKind,
+    layer: Option<Layer>,
+    pos: Option<Pt>,
+    message: std::fmt::Arguments<'_>,
+    hint: Option<&str>,
+) {
+    push_viol_target(out, severity, kind, layer, pos, message, hint, None, None, None);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_copper(
+    items: &mut Vec<CopperItem>,
+    layer: Layer,
+    net: &str,
+    label: std::fmt::Arguments<'_>,
+    bbox: RectNm,
+    geom: CopperGeom,
+    is_pad: bool,
+    allow_edge_overhang: bool,
+    clearance_nm: i64,
+    owner_drill_idx: Option<usize>,
+) {
+    items.push(CopperItem {
+        layer,
+        net: net.to_string(),
+        label: std::fmt::format(label),
+        bbox,
+        geom,
+        is_pad,
+        allow_edge_overhang,
+        clearance_nm,
+        owner_drill_idx,
+    });
+}
+
+#[inline(never)]
 fn copper_dist_nm(a: &CopperGeom, b: &CopperGeom) -> i64 {
     match (a, b) {
         (CopperGeom::Pad(ra), CopperGeom::Pad(rb)) => oriented_roundrect_dist(ra, rb),
@@ -204,6 +282,29 @@ fn point_in_pour(p: Pt, shape: &PourShape) -> bool {
     point_in_polygon(p, &shape.outer) && !shape.holes.iter().any(|h| point_in_polygon(p, h))
 }
 
+#[inline(never)]
+fn geom_to_ring_dist_nm(geom: &CopperGeom, ring: &[Pt], min_d: &mut i64) {
+    let n = ring.len();
+    if n < 3 {
+        return;
+    }
+    for i in 0..n {
+        let seg = CopperGeom::Segment {
+            a: ring[i],
+            b: ring[(i + 1) % n],
+            half_w: 0,
+        };
+        let d = copper_dist_nm(geom, &seg);
+        if d < *min_d {
+            *min_d = d;
+            if *min_d == 0 {
+                return;
+            }
+        }
+    }
+}
+
+#[inline(never)]
 fn geom_to_pour_dist_nm(geom: &CopperGeom, shape: &PourShape) -> i64 {
     // Check containment of sample points (center, endpoints, corners, vertices)
     match geom {
@@ -239,30 +340,10 @@ fn geom_to_pour_dist_nm(geom: &CopperGeom, shape: &PourShape) -> i64 {
 
     // Check exact distance to all outer and hole boundary edges
     let mut min_d = i64::MAX;
-    let check_ring = |ring: &[Pt], min_d: &mut i64| {
-        let n = ring.len();
-        if n < 3 {
-            return;
-        }
-        for i in 0..n {
-            let seg = CopperGeom::Segment {
-                a: ring[i],
-                b: ring[(i + 1) % n],
-                half_w: 0,
-            };
-            let d = copper_dist_nm(geom, &seg);
-            if d < *min_d {
-                *min_d = d;
-                if *min_d == 0 {
-                    return;
-                }
-            }
-        }
-    };
-    check_ring(&shape.outer, &mut min_d);
+    geom_to_ring_dist_nm(geom, &shape.outer, &mut min_d);
     if min_d > 0 {
         for hole in &shape.holes {
-            check_ring(hole, &mut min_d);
+            geom_to_ring_dist_nm(geom, hole, &mut min_d);
             if min_d == 0 {
                 break;
             }
@@ -271,6 +352,7 @@ fn geom_to_pour_dist_nm(geom: &CopperGeom, shape: &PourShape) -> i64 {
     min_d
 }
 
+#[inline(never)]
 fn pour_shapes_dist_nm(a: &PourShape, b: &PourShape) -> i64 {
     if a.outer.iter().any(|&p| point_in_pour(p, b))
         || b.outer.iter().any(|&p| point_in_pour(p, a))
@@ -318,6 +400,7 @@ fn pour_shapes_dist_nm(a: &PourShape, b: &PourShape) -> i64 {
     isqrt128(min_d2)
 }
 
+#[inline(never)]
 fn keepout_to_geom_dist_nm(shape: &KeepoutShape, geom: &CopperGeom) -> i64 {
     match shape {
         KeepoutShape::Circle { center, radius_nm } => copper_dist_nm(
@@ -377,7 +460,7 @@ pub fn verify_board(state: &BoardState) -> VerifyReport {
 fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
     let has_outline = state.outline.is_some();
     // 1. Check pad belonging to multiple distinct nets (hard short!), power conflicts, Out-vs-Out, NC wired
-    let mut pad_to_net: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut pad_to_net: Vec<((&str, &str), &str)> = Vec::new();
     for net in state.nets.values() {
         let is_gnd = BoardState::is_ground_net_name(&net.name);
         if net.pads.len() == 1 {
@@ -387,83 +470,87 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
             } else {
                 None
             };
-            rep.erc_errors.push(
-                DrcViolation::erc(
-                    ViolationKind::ErcSinglePinNet,
-                    format!("net '{}' has only 1 pad ({}.{})", net.name, pr.refdes, pr.pad_id),
-                    pos,
-                )
-                .with_hint("connect a second pad or remove the dangling net")
-                .with_target(
-                    Some(pr.refdes.clone()),
-                    Some(pr.pad_id.clone()),
-                    Some(net.name.clone()),
-                ),
+            push_viol_target(
+                &mut rep.erc_errors,
+                Severity::Error,
+                ViolationKind::ErcSinglePinNet,
+                None,
+                pos,
+                format_args!("net '{}' has only 1 pad ({}.{})", net.name, pr.refdes, pr.pad_id),
+                Some("connect a second pad or remove the dangling net"),
+                Some(&pr.refdes),
+                Some(&pr.pad_id),
+                Some(&net.name),
             );
         }
         let mut pwr_out_comps: BTreeSet<String> = BTreeSet::new();
-        let mut first_pwr_out: Option<(String, String)> = None;
+        let mut first_pwr_out: Option<(&str, &str)> = None;
         let mut out_pins: BTreeSet<String> = BTreeSet::new();
-        let mut first_out_pin: Option<(String, String)> = None;
-        let mut first_pwr_in: Option<(String, String)> = None;
+        let mut first_out_pin: Option<(&str, &str)> = None;
+        let mut first_pwr_in: Option<(&str, &str)> = None;
         for pr in &net.pads {
-            let key = (pr.refdes.clone(), pr.pad_id.clone());
-            if let Some(prev_net) = pad_to_net.get(&key) {
-                if prev_net != &net.name {
-                    let pos = if has_outline {
-                        state.resolve_pad(pr).map(|(_, _, p)| p)
-                    } else {
-                        None
-                    };
-                    rep.erc_errors.push(
-                        DrcViolation::erc(
+            let key = (pr.refdes.as_str(), pr.pad_id.as_str());
+            match pad_to_net.binary_search_by_key(&key, |e| e.0) {
+                Ok(idx) => {
+                    let prev_net = pad_to_net[idx].1;
+                    if prev_net != net.name.as_str() {
+                        let pos = if has_outline {
+                            state.resolve_pad(pr).map(|(_, _, p)| p)
+                        } else {
+                            None
+                        };
+                        push_viol_target(
+                            &mut rep.erc_errors,
+                            Severity::Error,
                             ViolationKind::ErcShort,
-                            format!(
+                            None,
+                            pos,
+                            format_args!(
                                 "pad {}.{} assigned to both '{}' and '{}'",
                                 pr.refdes, pr.pad_id, prev_net, net.name
                             ),
-                            pos,
-                        )
-                        .with_hint("remove the duplicate pad from one net")
-                        .with_target(
-                            Some(pr.refdes.clone()),
-                            Some(pr.pad_id.clone()),
-                            Some(net.name.clone()),
-                        ),
-                    );
+                            Some("remove the duplicate pad from one net"),
+                            Some(&pr.refdes),
+                            Some(&pr.pad_id),
+                            Some(&net.name),
+                        );
+                    }
                 }
-            } else {
-                pad_to_net.insert(key, net.name.clone());
+                Err(idx) => {
+                    let mut i = pad_to_net.len();
+                    pad_to_net.push((key, net.name.as_str()));
+                    while i > idx {
+                        pad_to_net.swap(i - 1, i);
+                        i -= 1;
+                    }
+                }
             }
             if let Some((comp, pad, pos)) = state.resolve_pad(pr) {
                 if pad.pin_type == PinType::Nc || comp.nc_pads.contains(&pad.id) {
-                    let mut v = DrcViolation::erc(
+                    push_viol_target(
+                        &mut rep.erc_errors,
+                        Severity::Error,
                         ViolationKind::ErcShort,
-                        format!("NC pin {}.{} is wired to net '{}'", pr.refdes, pr.pad_id, net.name),
+                        if has_outline { Some(comp.side) } else { None },
                         if has_outline { Some(pos) } else { None },
-                    )
-                    .with_hint("disconnect the NC pin from the net or remove it from `nc([...])`")
-                    .with_target(
-                        Some(pr.refdes.clone()),
-                        Some(pr.pad_id.clone()),
-                        Some(net.name.clone()),
+                        format_args!("NC pin {}.{} is wired to net '{}'", pr.refdes, pr.pad_id, net.name),
+                        Some("disconnect the NC pin from the net or remove it from `nc([...])`"),
+                        Some(&pr.refdes),
+                        Some(&pr.pad_id),
+                        Some(&net.name),
                     );
-                    if has_outline {
-                        v.layer = Some(comp.side);
-                    }
-                    rep.erc_errors.push(v);
                 }
                 match pad.pin_type {
                     PinType::PwrOut => {
                         pwr_out_comps.insert(pr.refdes.clone());
-                        first_pwr_out.get_or_insert_with(|| (pr.refdes.clone(), pr.pad_id.clone()));
+                        first_pwr_out.get_or_insert((pr.refdes.as_str(), pr.pad_id.as_str()));
                     }
                     PinType::Out => {
                         out_pins.insert(format!("{}.{}", pr.refdes, pr.pad_id));
-                        first_out_pin.get_or_insert_with(|| (pr.refdes.clone(), pr.pad_id.clone()));
+                        first_out_pin.get_or_insert((pr.refdes.as_str(), pr.pad_id.as_str()));
                     }
                     PinType::PwrIn => {
-                        first_pwr_in.get_or_insert_with(|| (pr.refdes.clone(), pr.pad_id.clone()));
+                        first_pwr_in.get_or_insert((pr.refdes.as_str(), pr.pad_id.as_str()));
                     }
                     _ => {}
                 }
@@ -471,40 +558,51 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
         }
         if pwr_out_comps.len() > 1 && !is_gnd {
             let (r, p) = first_pwr_out.unzip();
-            rep.erc_errors.push(
-                DrcViolation::erc(
-                    ViolationKind::ErcPowerConflict,
-                    format!(
-                        "net '{}' shorts multiple power outputs: {:?}",
-                        net.name, pwr_out_comps
-                    ),
-                    None,
-                )
-                .with_target(r, p, Some(net.name.clone())),
+            push_viol_target(
+                &mut rep.erc_errors,
+                Severity::Error,
+                ViolationKind::ErcPowerConflict,
+                None,
+                None,
+                format_args!(
+                    "net '{}' shorts multiple power outputs: {:?}",
+                    net.name, pwr_out_comps
+                ),
+                None,
+                r,
+                p,
+                Some(&net.name),
             );
         }
         if out_pins.len() > 1 && !is_gnd {
             let (r, p) = first_out_pin.unzip();
-            rep.erc_errors.push(
-                DrcViolation::erc(
-                    ViolationKind::ErcPowerConflict,
-                    format!("net '{}' shorts multiple output pins: {:?}", net.name, out_pins),
-                    None,
-                )
-                .with_hint("avoid tying two logic Out pins onto the same net")
-                .with_target(r, p, Some(net.name.clone())),
+            push_viol_target(
+                &mut rep.erc_errors,
+                Severity::Error,
+                ViolationKind::ErcPowerConflict,
+                None,
+                None,
+                format_args!("net '{}' shorts multiple output pins: {:?}", net.name, out_pins),
+                Some("avoid tying two logic Out pins onto the same net"),
+                r,
+                p,
+                Some(&net.name),
             );
         }
         if first_pwr_in.is_some() && pwr_out_comps.is_empty() && !net.power_source && !is_gnd {
             let (r, p) = first_pwr_in.unzip();
-            rep.erc_errors.push(
-                DrcViolation::erc(
-                    ViolationKind::ErcMissingPowerSource,
-                    format!("power net '{}' has pwr_in pins but no power_source()", net.name),
-                    None,
-                )
-                .with_hint(format!("add `| power_source()` on net(\"{}\", ...)", net.name))
-                .with_target(r, p, Some(net.name.clone())),
+            let hint = format!("add `| power_source()` on net(\"{}\", ...)", net.name);
+            push_viol_target(
+                &mut rep.erc_errors,
+                Severity::Error,
+                ViolationKind::ErcMissingPowerSource,
+                None,
+                None,
+                format_args!("power net '{}' has pwr_in pins but no power_source()", net.name),
+                Some(&hint),
+                r,
+                p,
+                Some(&net.name),
             );
         }
     }
@@ -515,26 +613,28 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
             if !pad.has_copper() || pad.pin_type == PinType::Nc || comp.nc_pads.contains(&pad.id) {
                 continue;
             }
-            let key = (comp.refdes.clone(), pad.id.clone());
-            if !pad_to_net.contains_key(&key) {
-                let mut v = DrcViolation::erc(
+            let key = (comp.refdes.as_str(), pad.id.as_str());
+            if pad_to_net.binary_search_by_key(&key, |e| e.0).is_err() {
+                let hint = format!(
+                    "connect {}.{} to a net or mark it with `| nc([\"{}\"])`",
+                    comp.refdes, pad.id, pad.id
+                );
+                push_viol_target(
+                    &mut rep.erc_errors,
+                    Severity::Error,
                     ViolationKind::ErcUnconnectedPin,
-                    format!("unconnected pin {}.{}", comp.refdes, pad.id),
+                    if has_outline { Some(comp.side) } else { None },
                     if has_outline {
                         Some(comp.pad_world_pos(pad))
                     } else {
                         None
                     },
-                )
-                .with_hint(format!(
-                    "connect {}.{} to a net or mark it with `| nc([\"{}\"])`",
-                    comp.refdes, pad.id, pad.id
-                ))
-                .with_target(Some(comp.refdes.clone()), Some(pad.id.clone()), None);
-                if has_outline {
-                    v.layer = Some(comp.side);
-                }
-                rep.erc_errors.push(v);
+                    format_args!("unconnected pin {}.{}", comp.refdes, pad.id),
+                    Some(&hint),
+                    Some(&comp.refdes),
+                    Some(&pad.id),
+                    None,
+                );
             }
         }
     }
@@ -570,23 +670,20 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 if let Some((sx, sy)) = pad.slot_nm {
                     let minor = sx.min(sy);
                     if minor < rules.min_slot_width_nm {
-                        rep.drc_errors.push(DrcViolation {
-                            severity: Severity::Error,
-                            kind: ViolationKind::DrcDrillSize,
-                            layer: None,
-                            pos: Some(pos),
-                            message: format!(
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcDrillSize,
+                            None,
+                            Some(pos),
+                            format_args!(
                                 "slot width {}mm on {} < min {}mm",
-                                fmt_nm_mm(minor, 3),
+                                NmMm(minor, 3),
                                 label,
-                                fmt_nm_mm(rules.min_slot_width_nm, 3)
+                                NmMm(rules.min_slot_width_nm, 3)
                             ),
-                            hint: None,
-                            refdes: None,
-                            pad_id: None,
-                            net: None,
-                            plugin_code: None,
-                        });
+                            None,
+                        );
                     }
                     if pad.hole_type == HoleType::Pth {
                         // Longitudinal + transverse slot annular ring
@@ -594,45 +691,39 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         let ann_y = (pad.size.1 - sy) / 2;
                         let annular = ann_x.min(ann_y);
                         if annular < rules.min_tht_annular_nm {
-                            rep.drc_errors.push(DrcViolation {
-                                severity: Severity::Error,
-                                kind: ViolationKind::DrcAnnularRing,
-                                layer: None,
-                                pos: Some(pos),
-                                message: format!(
+                            push_viol(
+                                &mut rep.drc_errors,
+                                Severity::Error,
+                                ViolationKind::DrcAnnularRing,
+                                None,
+                                Some(pos),
+                                format_args!(
                                     "slot annular ring {}mm on {} < min {}mm",
-                                    fmt_nm_mm(annular, 3),
+                                    NmMm(annular, 3),
                                     label,
-                                    fmt_nm_mm(rules.min_tht_annular_nm, 3)
+                                    NmMm(rules.min_tht_annular_nm, 3)
                                 ),
-                                hint: None,
-                                refdes: None,
-                                pad_id: None,
-                                net: None,
-                                plugin_code: None,
-                            });
+                                None,
+                            );
                         }
                     }
                 } else if pad.hole_type == HoleType::Pth {
                     let annular = (pad.size.0.min(pad.size.1) - pad.drill_nm) / 2;
                     if annular < rules.min_tht_annular_nm {
-                        rep.drc_errors.push(DrcViolation {
-                            severity: Severity::Error,
-                            kind: ViolationKind::DrcAnnularRing,
-                            layer: None,
-                            pos: Some(pos),
-                            message: format!(
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcAnnularRing,
+                            None,
+                            Some(pos),
+                            format_args!(
                                 "THT annular ring {}mm on {} < min {}mm",
-                                fmt_nm_mm(annular, 3),
+                                NmMm(annular, 3),
                                 label,
-                                fmt_nm_mm(rules.min_tht_annular_nm, 3)
+                                NmMm(rules.min_tht_annular_nm, 3)
                             ),
-                            hint: None,
-                            refdes: None,
-                            pad_id: None,
-                            net: None,
-                            plugin_code: None,
-                        });
+                            None,
+                        );
                     }
                 }
                 drill_idx = Some(drills.len());
@@ -655,17 +746,18 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 let bbox = rect.bbox();
                 for &layer in state.active_layers() {
                     if pad.occupies_layer(layer, comp.side) {
-                        items.push(CopperItem {
+                        push_copper(
+                            &mut items,
                             layer,
-                            net: net.clone(),
-                            label: label.clone(),
+                            &net,
+                            format_args!("{}", label),
                             bbox,
-                            geom: CopperGeom::Pad(rect),
-                            is_pad: true,
-                            allow_edge_overhang: comp.allow_edge_overhang,
-                            clearance_nm: clr,
-                            owner_drill_idx: drill_idx,
-                        });
+                            CopperGeom::Pad(rect),
+                            true,
+                            comp.allow_edge_overhang,
+                            clr,
+                            drill_idx,
+                        );
                     }
                 }
             }
@@ -675,23 +767,20 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
     // 2. Collect tracks & check min width
     for (ti, trk) in state.tracks.iter().enumerate() {
         if trk.width_nm < rules.min_trace_nm {
-            rep.drc_errors.push(DrcViolation {
-                severity: Severity::Error,
-                kind: ViolationKind::DrcTraceWidth,
-                layer: Some(trk.layer),
-                pos: Some(Pt::new((trk.a.x + trk.b.x) / 2, (trk.a.y + trk.b.y) / 2)),
-                message: format!(
+            push_viol(
+                &mut rep.drc_errors,
+                Severity::Error,
+                ViolationKind::DrcTraceWidth,
+                Some(trk.layer),
+                Some(Pt::new((trk.a.x + trk.b.x) / 2, (trk.a.y + trk.b.y) / 2)),
+                format_args!(
                     "track width {}mm on '{}' < min {}mm",
-                    fmt_nm_mm(trk.width_nm, 3),
+                    NmMm(trk.width_nm, 3),
                     trk.net,
-                    fmt_nm_mm(rules.min_trace_nm, 3)
+                    NmMm(rules.min_trace_nm, 3)
                 ),
-                hint: None,
-                refdes: None,
-                pad_id: None,
-                net: None,
-                plugin_code: None,
-            });
+                None,
+            );
         }
         let hw = trk.width_nm / 2;
         let bbox = RectNm::new(
@@ -700,21 +789,22 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             trk.a.x.max(trk.b.x) + hw,
             trk.a.y.max(trk.b.y) + hw,
         );
-        items.push(CopperItem {
-            layer: trk.layer,
-            net: trk.net.clone(),
-            label: format!("trk#{}({})", ti, trk.net),
+        push_copper(
+            &mut items,
+            trk.layer,
+            &trk.net,
+            format_args!("trk#{}({})", ti, trk.net),
             bbox,
-            geom: CopperGeom::Segment {
+            CopperGeom::Segment {
                 a: trk.a,
                 b: trk.b,
                 half_w: hw,
             },
-            is_pad: false,
-            allow_edge_overhang: false,
-            clearance_nm: state.net_clearance(&trk.net),
-            owner_drill_idx: None,
-        });
+            false,
+            false,
+            state.net_clearance(&trk.net),
+            None,
+        );
     }
 
     // 3. Collect vias & check drill/annular/microvia aspect ratio
@@ -735,33 +825,39 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             )
         };
         if v.drill_nm < min_drill {
-            rep.drc_errors.push(DrcViolation::drc(
+            push_viol(
+                &mut rep.drc_errors,
+                Severity::Error,
                 ViolationKind::DrcDrillSize,
-                format!(
+                None,
+                Some(v.pos),
+                format_args!(
                     "{}via drill {}mm < min {}mm",
                     if is_micro { "micro" } else { "" },
-                    fmt_nm_mm(v.drill_nm, 3),
-                    fmt_nm_mm(min_drill, 3)
+                    NmMm(v.drill_nm, 3),
+                    NmMm(min_drill, 3)
                 ),
-                Some(v.pos),
                 None,
-            ));
+            );
         }
         let annular = (v.outer_dia_nm - v.drill_nm) / 2;
         if annular < min_ann || v.outer_dia_nm < min_od {
-            rep.drc_errors.push(DrcViolation::drc(
+            push_viol(
+                &mut rep.drc_errors,
+                Severity::Error,
                 ViolationKind::DrcAnnularRing,
-                format!(
+                None,
+                Some(v.pos),
+                format_args!(
                     "{}via OD/annular {}mm/{}mm < min {}mm/{}mm",
                     if is_micro { "micro" } else { "" },
-                    fmt_nm_mm(v.outer_dia_nm, 3),
-                    fmt_nm_mm(annular, 3),
-                    fmt_nm_mm(min_od, 3),
-                    fmt_nm_mm(min_ann, 3)
+                    NmMm(v.outer_dia_nm, 3),
+                    NmMm(annular, 3),
+                    NmMm(min_od, 3),
+                    NmMm(min_ann, 3)
                 ),
-                Some(v.pos),
                 None,
-            ));
+            );
         }
         if is_micro {
             let p_start = v.start_layer.phys_pos(lc);
@@ -770,17 +866,20 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 || v.start_layer.idx() >= lc as usize
                 || v.end_layer.idx() >= lc as usize
             {
-                rep.drc_errors.push(DrcViolation::drc(
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
                     ViolationKind::DrcMicroviaAspect,
-                    format!(
+                    None,
+                    Some(v.pos),
+                    format_args!(
                         "microvia#{} span {}->{} must connect adjacent active copper layers (|ΔL| == 1)",
                         vi,
                         v.start_layer.kicad_name(),
                         v.end_layer.kicad_name()
                     ),
-                    Some(v.pos),
                     None,
-                ));
+                );
             } else {
                 let diel_nm = outline
                     .stackup
@@ -793,21 +892,21 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     } else {
                         9999
                     };
-                    rep.drc_errors.push(
-                        DrcViolation::drc(
-                            ViolationKind::DrcMicroviaAspect,
-                            format!(
-                                "microvia#{} dielectric aspect ratio {}% (dielectric {}mm / drill {}mm) > max {}%",
-                                vi,
-                                ratio_pct,
-                                fmt_nm_mm(diel_nm, 3),
-                                fmt_nm_mm(v.drill_nm, 3),
-                                rules.max_microvia_aspect_pct
-                            ),
-                            Some(v.pos),
-                            None,
-                        )
-                        .with_hint(
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcMicroviaAspect,
+                        None,
+                        Some(v.pos),
+                        format_args!(
+                            "microvia#{} dielectric aspect ratio {}% (dielectric {}mm / drill {}mm) > max {}%",
+                            vi,
+                            ratio_pct,
+                            NmMm(diel_nm, 3),
+                            NmMm(v.drill_nm, 3),
+                            rules.max_microvia_aspect_pct
+                        ),
+                        Some(
                             "increase microvia drill diameter or use thinner outer prepreg stackup (e.g. 3313)",
                         ),
                     );
@@ -834,17 +933,18 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             if !v.spans_layer(layer, lc) {
                 continue;
             }
-            items.push(CopperItem {
+            push_copper(
+                &mut items,
                 layer,
-                net: v.net.clone(),
-                label: format!("via#{}({})", vi, v.net),
+                &v.net,
+                format_args!("via#{}({})", vi, v.net),
                 bbox,
-                geom: CopperGeom::Circle { center: v.pos, r },
-                is_pad: false,
-                allow_edge_overhang: false,
-                clearance_nm: clr,
-                owner_drill_idx: Some(drill_idx),
-            });
+                CopperGeom::Circle { center: v.pos, r },
+                false,
+                false,
+                clr,
+                Some(drill_idx),
+            );
         }
     }
 
@@ -858,36 +958,38 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 sp.a.x.max(sp.b.x) + hw,
                 sp.a.y.max(sp.b.y) + hw,
             );
-            items.push(CopperItem {
-                layer: sp.layer,
-                net: sp.net.clone(),
-                label: format!("spoke#{}.{}({})", pi, si, sp.net),
+            push_copper(
+                &mut items,
+                sp.layer,
+                &sp.net,
+                format_args!("spoke#{}.{}({})", pi, si, sp.net),
                 bbox,
-                geom: CopperGeom::Segment {
+                CopperGeom::Segment {
                     a: sp.a,
                     b: sp.b,
                     half_w: hw,
                 },
-                is_pad: false,
-                allow_edge_overhang: false,
-                clearance_nm: state.net_clearance(&sp.net),
-                owner_drill_idx: None,
-            });
+                false,
+                false,
+                state.net_clearance(&sp.net),
+                None,
+            );
         }
     }
     for (ti, td) in state.teardrops.iter().enumerate() {
         let bbox = polygon_bbox(&td.poly);
-        items.push(CopperItem {
-            layer: td.layer,
-            net: td.net.clone(),
-            label: format!("teardrop#{}({})", ti, td.net),
+        push_copper(
+            &mut items,
+            td.layer,
+            &td.net,
+            format_args!("teardrop#{}({})", ti, td.net),
             bbox,
-            geom: CopperGeom::Poly(td.poly),
-            is_pad: false,
-            allow_edge_overhang: false,
-            clearance_nm: state.net_clearance(&td.net),
-            owner_drill_idx: None,
-        });
+            CopperGeom::Poly(td.poly),
+            false,
+            false,
+            state.net_clearance(&td.net),
+            None,
+        );
     }
 
     // 4. Pairwise foreign-net copper clearance via per-layer deterministic SpatialHashes
@@ -958,31 +1060,25 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 let p1 = geom_center(&a.geom);
                 let p2 = geom_center(&b.geom);
                 let mid = Pt::new((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
-                rep.drc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::DrcClearance,
-                    layer: Some(a.layer),
-                    pos: Some(mid),
-                    message: format!(
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcClearance,
+                    Some(a.layer),
+                    Some(mid),
+                    format_args!(
                         "clearance {}mm < {}mm between {} and {}",
-                        fmt_nm_mm(d, 3),
-                        fmt_nm_mm(req, 3),
+                        NmMm(d, 3),
+                        NmMm(req, 3),
                         a.label,
                         b.label
                     ),
-                    hint: if same_fp_hv {
-                        Some(
-                            "HV net class exceeds same-footprint pad spacing; use a wider-pitch package or separate HV pins with NC pins / routed slot"
-                                .into(),
-                        )
+                    if same_fp_hv {
+                        Some("HV net class exceeds same-footprint pad spacing; use a wider-pitch package or separate HV pins with NC pins / routed slot")
                     } else {
                         None
                     },
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                );
                 if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
                     return;
                 }
@@ -1017,72 +1113,37 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             let outside_outer = !point_in_polygon(c, &outline.outer);
             let inside_cutout = outline.cutouts.iter().any(|cut| point_in_polygon(c, cut));
             if outside_outer || inside_cutout {
-                rep.drc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::DrcEdgeClearance,
-                    layer: Some(it.layer),
-                    pos: Some(c),
-                    message: format!(
-                        "{} lies outside board outline or inside a cutout",
-                        it.label
-                    ),
-                    hint: Some("move copper inside board outline and clear of cutouts".into()),
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcEdgeClearance,
+                    Some(it.layer),
+                    Some(c),
+                    format_args!("{} lies outside board outline or inside a cutout", it.label),
+                    Some("move copper inside board outline and clear of cutouts"),
+                );
                 continue;
             }
             let mut min_edge_d = i64::MAX;
-            for ei in 0..n_edge {
-                let ea = outline.outer[ei];
-                let eb = outline.outer[(ei + 1) % n_edge];
-                let seg = CopperGeom::Segment {
-                    a: ea,
-                    b: eb,
-                    half_w: 0,
-                };
-                let d = copper_dist_nm(&it.geom, &seg);
-                if d < min_edge_d {
-                    min_edge_d = d;
-                }
-            }
+            geom_to_ring_dist_nm(&it.geom, &outline.outer, &mut min_edge_d);
             for cut in &outline.cutouts {
-                let cn = cut.len();
-                if cn < 3 {
-                    continue;
-                }
-                for ci in 0..cn {
-                    let seg = CopperGeom::Segment {
-                        a: cut[ci],
-                        b: cut[(ci + 1) % cn],
-                        half_w: 0,
-                    };
-                    let d = copper_dist_nm(&it.geom, &seg);
-                    if d < min_edge_d {
-                        min_edge_d = d;
-                    }
-                }
+                geom_to_ring_dist_nm(&it.geom, cut, &mut min_edge_d);
             }
             if min_edge_d < req {
-                rep.drc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::DrcEdgeClearance,
-                    layer: Some(it.layer),
-                    pos: Some(c),
-                    message: format!(
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcEdgeClearance,
+                    Some(it.layer),
+                    Some(c),
+                    format_args!(
                         "edge clearance {}mm < {}mm on {}",
-                        fmt_nm_mm(min_edge_d, 3),
-                        fmt_nm_mm(req, 3),
+                        NmMm(min_edge_d, 3),
+                        NmMm(req, 3),
                         it.label
                     ),
-                    hint: None,
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                    None,
+                );
             }
         }
     }
@@ -1113,22 +1174,20 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         let c1 = Pt::new((d1.p0.x + d1.p1.x) / 2, (d1.p0.y + d1.p1.y) / 2);
                         let c2 = Pt::new((d2.p0.x + d2.p1.x) / 2, (d2.p0.y + d2.p1.y) / 2);
                         let wall_d = (center_d - d1.dia_nm / 2 - d2.dia_nm / 2).max(0);
-                        rep.drc_errors.push(
-                            DrcViolation::drc(
-                                ViolationKind::DrcDrillToDrill,
-                                format!(
-                                    "stacked microvias {} and {} disallowed (wall {}mm < {}mm stagger clearance)",
-                                    d1.label,
-                                    d2.label,
-                                    fmt_nm_mm(wall_d, 3),
-                                    fmt_nm_mm(rules.min_microvia_drill_to_drill_nm, 3)
-                                ),
-                                Some(Pt::new((c1.x + c2.x) / 2, (c1.y + c2.y) / 2)),
-                                None,
-                            )
-                            .with_hint(
-                                "stagger adjacent-layer microvias or enable allow_stacked_microvias",
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcDrillToDrill,
+                            None,
+                            Some(Pt::new((c1.x + c2.x) / 2, (c1.y + c2.y) / 2)),
+                            format_args!(
+                                "stacked microvias {} and {} disallowed (wall {}mm < {}mm stagger clearance)",
+                                d1.label,
+                                d2.label,
+                                NmMm(wall_d, 3),
+                                NmMm(rules.min_microvia_drill_to_drill_nm, 3)
                             ),
+                            Some("stagger adjacent-layer microvias or enable allow_stacked_microvias"),
                         );
                     }
                 }
@@ -1147,18 +1206,21 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             if wall_d < req_wall {
                 let c1 = Pt::new((d1.p0.x + d1.p1.x) / 2, (d1.p0.y + d1.p1.y) / 2);
                 let c2 = Pt::new((d2.p0.x + d2.p1.x) / 2, (d2.p0.y + d2.p1.y) / 2);
-                rep.drc_errors.push(DrcViolation::drc(
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
                     ViolationKind::DrcDrillToDrill,
-                    format!(
+                    None,
+                    Some(Pt::new((c1.x + c2.x) / 2, (c1.y + c2.y) / 2)),
+                    format_args!(
                         "drill-to-drill wall {}mm < {}mm between {} and {}",
-                        fmt_nm_mm(wall_d, 3),
-                        fmt_nm_mm(req_wall, 3),
+                        NmMm(wall_d, 3),
+                        NmMm(req_wall, 3),
                         d1.label,
                         d2.label
                     ),
-                    Some(Pt::new((c1.x + c2.x) / 2, (c1.y + c2.y) / 2)),
                     None,
-                ));
+                );
             }
         }
     }
@@ -1204,18 +1266,21 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 let d = copper_dist_nm(&drill_geom, &it.geom);
                 if d < req {
                     let c = Pt::new((drill.p0.x + drill.p1.x) / 2, (drill.p0.y + drill.p1.y) / 2);
-                    rep.drc_errors.push(DrcViolation::drc(
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
                         ViolationKind::DrcClearance,
-                        format!(
+                        Some(it.layer),
+                        Some(c),
+                        format_args!(
                             "{} drill wall clearance {}mm < {}mm to {}",
                             drill.label,
-                            fmt_nm_mm(d, 3),
-                            fmt_nm_mm(req, 3),
+                            NmMm(d, 3),
+                            NmMm(req, 3),
                             it.label
                         ),
-                        Some(c),
-                        Some(it.layer),
-                    ));
+                        None,
+                    );
                     if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
                         return;
                     }
@@ -1242,24 +1307,21 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             }
             if hit_d < req {
                 let c = Pt::new((drill.p0.x + drill.p1.x) / 2, (drill.p0.y + drill.p1.y) / 2);
-                rep.drc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::DrcClearance,
-                    layer: Some(pour.layer),
-                    pos: Some(c),
-                    message: format!(
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcClearance,
+                    Some(pour.layer),
+                    Some(c),
+                    format_args!(
                         "{} drill wall clearance {}mm < {}mm to '{}' pour",
                         drill.label,
-                        fmt_nm_mm(hit_d, 3),
-                        fmt_nm_mm(req, 3),
+                        NmMm(hit_d, 3),
+                        NmMm(req, 3),
                         pour.net
                     ),
-                    hint: None,
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                    None,
+                );
             }
         }
     }
@@ -1276,21 +1338,15 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     continue;
                 }
                 if keepout_to_geom_dist_nm(&k.shape, &it.geom) == 0 {
-                    rep.drc_errors.push(DrcViolation {
-                        severity: Severity::Error,
-                        kind: ViolationKind::DrcClearance,
-                        layer: Some(it.layer),
-                        pos: Some(geom_center(&it.geom)),
-                        message: format!(
-                            "{} intrudes into copper keepout '{}'",
-                            it.label, k.label
-                        ),
-                        hint: Some("reroute or move copper clear of keepout".into()),
-                        refdes: None,
-                        pad_id: None,
-                        net: None,
-                        plugin_code: None,
-                    });
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcClearance,
+                        Some(it.layer),
+                        Some(geom_center(&it.geom)),
+                        format_args!("{} intrudes into copper keepout '{}'", it.label, k.label),
+                        Some("reroute or move copper clear of keepout"),
+                    );
                 }
             }
             for pour in state.pours.iter() {
@@ -1315,21 +1371,15 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         continue;
                     }
                     if geom_to_pour_dist_nm(&kgeom, shape) == 0 {
-                        rep.drc_errors.push(DrcViolation {
-                            severity: Severity::Error,
-                            kind: ViolationKind::DrcClearance,
-                            layer: Some(pour.layer),
-                            pos: Some(kbb.center()),
-                            message: format!(
-                                "'{}' pour intrudes into copper keepout '{}'",
-                                pour.net, k.label
-                            ),
-                            hint: Some("rebuild pours so keepout is subtracted".into()),
-                            refdes: None,
-                            pad_id: None,
-                            net: None,
-                            plugin_code: None,
-                        });
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcClearance,
+                            Some(pour.layer),
+                            Some(kbb.center()),
+                            format_args!("'{}' pour intrudes into copper keepout '{}'", pour.net, k.label),
+                            Some("rebuild pours so keepout is subtracted"),
+                        );
                         break;
                     }
                 }
@@ -1348,21 +1398,15 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 }
                 let vgeom = CopperGeom::Circle { center: v.pos, r };
                 if keepout_to_geom_dist_nm(&k.shape, &vgeom) == 0 {
-                    rep.drc_errors.push(DrcViolation {
-                        severity: Severity::Error,
-                        kind: ViolationKind::DrcClearance,
-                        layer: None,
-                        pos: Some(v.pos),
-                        message: format!(
-                            "via#{}({}) intrudes into via keepout '{}'",
-                            vi, v.net, k.label
-                        ),
-                        hint: Some("relocate via outside via keepout".into()),
-                        refdes: None,
-                        pad_id: None,
-                        net: None,
-                        plugin_code: None,
-                    });
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcClearance,
+                        None,
+                        Some(v.pos),
+                        format_args!("via#{}({}) intrudes into via keepout '{}'", vi, v.net, k.label),
+                        Some("relocate via outside via keepout"),
+                    );
                 }
             }
         }
@@ -1370,11 +1414,10 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
 
     // 7a. Exact copper pour clearance & containment check against foreign copper items
     for pour in state.pours.iter() {
-        let shape_bbs: Vec<RectNm> = pour
-            .shapes
-            .iter()
-            .map(|s| polygon_bbox(&s.outer))
-            .collect();
+        let mut shape_bbs: Vec<RectNm> = Vec::with_capacity(pour.shapes.len());
+        for s in &pour.shapes {
+            shape_bbs.push(polygon_bbox(&s.outer));
+        }
         for it in &items {
             if it.layer != pour.layer || (!it.net.is_empty() && it.net == pour.net) {
                 continue;
@@ -1398,24 +1441,21 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 }
             }
             if min_d < req {
-                rep.drc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::DrcClearance,
-                    layer: Some(pour.layer),
-                    pos: Some(geom_center(&it.geom)),
-                    message: format!(
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcClearance,
+                    Some(pour.layer),
+                    Some(geom_center(&it.geom)),
+                    format_args!(
                         "pour clearance {}mm < {}mm between foreign {} and '{}' pour",
-                        fmt_nm_mm(min_d, 3),
-                        fmt_nm_mm(req, 3),
+                        NmMm(min_d, 3),
+                        NmMm(req, 3),
                         it.label,
                         pour.net
                     ),
-                    hint: None,
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                    None,
+                );
                 if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
                     return;
                 }
@@ -1454,30 +1494,30 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 }
             }
             if min_d < req {
-                rep.drc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::DrcClearance,
-                    layer: Some(pa.layer),
-                    pos: Some(board_bb.center()),
-                    message: format!(
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcClearance,
+                    Some(pa.layer),
+                    Some(board_bb.center()),
+                    format_args!(
                         "pour clearance {}mm < {}mm between '{}' and '{}' pours",
-                        fmt_nm_mm(min_d, 3),
-                        fmt_nm_mm(req, 3),
+                        NmMm(min_d, 3),
+                        NmMm(req, 3),
                         pa.net,
                         pb.net
                     ),
-                    hint: Some("do not overlap different-net pours on the same layer".into()),
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                    Some("do not overlap different-net pours on the same layer"),
+                );
             }
         }
     }
 
     // 8. Exact oriented courtyard overlap & component keepout check
-    let comps: Vec<_> = state.components.values().collect();
+    let mut comps: Vec<&tracera_core::Component> = Vec::with_capacity(state.components.len());
+    for c in state.components.values() {
+        comps.push(c);
+    }
     for i in 0..comps.len() {
         for j in (i + 1)..comps.len() {
             let a = comps[i];
@@ -1496,18 +1536,15 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             rb.half_w = (rb.half_w - 1_000).max(0);
             rb.half_h = (rb.half_h - 1_000).max(0);
             if oriented_roundrect_dist(&ra, &rb) == 0 {
-                rep.drc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::DrcCourtyardOverlap,
-                    layer: Some(a.side),
-                    pos: Some(Pt::new((a.pos.x + b.pos.x) / 2, (a.pos.y + b.pos.y) / 2)),
-                    message: format!("courtyard overlap between {} and {}", a.refdes, b.refdes),
-                    hint: Some("run `legalize()` or adjust placement".into()),
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcCourtyardOverlap,
+                    Some(a.side),
+                    Some(Pt::new((a.pos.x + b.pos.x) / 2, (a.pos.y + b.pos.y) / 2)),
+                    format_args!("courtyard overlap between {} and {}", a.refdes, b.refdes),
+                    Some("run `legalize()` or adjust placement"),
+                );
             }
         }
         // Component keepouts
@@ -1533,18 +1570,15 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 }
             };
             if hit {
-                rep.drc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::DrcCourtyardOverlap,
-                    layer: Some(ca.side),
-                    pos: Some(ca.pos),
-                    message: format!("component {} intrudes into keepout '{}'", ca.refdes, k.label),
-                    hint: Some("move component clear of mounting screw head / keepout".into()),
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcCourtyardOverlap,
+                    Some(ca.side),
+                    Some(ca.pos),
+                    format_args!("component {} intrudes into keepout '{}'", ca.refdes, k.label),
+                    Some("move component clear of mounting screw head / keepout"),
+                );
             }
         }
     }
@@ -1568,29 +1602,26 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 let cu_gap = oriented_roundrect_dist(&ra, &rb);
                 let dam = cu_gap - ea - eb;
                 if dam < rules.min_mask_bridge_nm {
-                    rep.drc_errors.push(DrcViolation {
-                        severity: Severity::Error,
-                        kind: ViolationKind::DrcMaskBridge,
-                        layer: Some(comp.side),
-                        pos: Some(Pt::new(
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcMaskBridge,
+                        Some(comp.side),
+                        Some(Pt::new(
                             (ra.center.x + rb.center.x) / 2,
                             (ra.center.y + rb.center.y) / 2,
                         )),
-                        message: format!(
+                        format_args!(
                             "solder mask dam {}mm < {}mm between {}.{} and {}.{}",
-                            fmt_nm_mm(dam, 3),
-                            fmt_nm_mm(rules.min_mask_bridge_nm, 3),
+                            NmMm(dam, 3),
+                            NmMm(rules.min_mask_bridge_nm, 3),
                             comp.refdes,
                             pa.id,
                             comp.refdes,
                             pb.id
                         ),
-                        hint: None,
-                        refdes: None,
-                        pad_id: None,
-                        net: None,
-                        plugin_code: None,
-                    });
+                        None,
+                    );
                 }
             }
         }
@@ -1649,17 +1680,20 @@ fn run_outline_free_lints(state: &BoardState, rep: &mut VerifyReport) {
                 && mpn.len() >= 4
                 && mpn[1..].bytes().all(|b| b.is_ascii_digit())
             {
-                rep.lint_warnings.push(
-                    DrcViolation::lint(
-                        ViolationKind::LintLcscInMpn,
-                        format!(
-                            "{}: mpn(\"{}\") looks like an LCSC code — use lcsc(\"{}\")",
-                            comp.refdes, mpn, mpn
-                        ),
-                        if has_outline { Some(comp.pos) } else { None },
-                        None,
-                    )
-                    .with_target(Some(comp.refdes.clone()), None, None),
+                push_viol_target(
+                    &mut rep.lint_warnings,
+                    Severity::Warning,
+                    ViolationKind::LintLcscInMpn,
+                    None,
+                    if has_outline { Some(comp.pos) } else { None },
+                    format_args!(
+                        "{}: mpn(\"{}\") looks like an LCSC code — use lcsc(\"{}\")",
+                        comp.refdes, mpn, mpn
+                    ),
+                    None,
+                    Some(&comp.refdes),
+                    None,
+                    None,
                 );
             }
         }
@@ -1668,18 +1702,20 @@ fn run_outline_free_lints(state: &BoardState, rep: &mut VerifyReport) {
     // 2. LintHighVoltageCoated
     for net in state.nets.values() {
         if let Some(v) = net.class.voltage_coated_warn_v {
-            rep.lint_warnings.push(
-                DrcViolation::lint(
-                    ViolationKind::LintHighVoltageCoated,
-                    format!(
-                        "net '{}' uses IPC-2221B coated clearance at {}V — standard soldermask is NOT certified conformal coating",
-                        net.name, v
-                    ),
-                    None,
-                    None,
-                )
-                .with_hint("use bare clearance (coated=false) or specify conformal coating in fab notes")
-                .with_target(None, None, Some(net.name.clone())),
+            push_viol_target(
+                &mut rep.lint_warnings,
+                Severity::Warning,
+                ViolationKind::LintHighVoltageCoated,
+                None,
+                None,
+                format_args!(
+                    "net '{}' uses IPC-2221B coated clearance at {}V — standard soldermask is NOT certified conformal coating",
+                    net.name, v
+                ),
+                Some("use bare clearance (coated=false) or specify conformal coating in fab notes"),
+                None,
+                None,
+                Some(&net.name),
             );
         }
     }
@@ -1727,21 +1763,18 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
     // 2. Calibrated 3-Fiducial lint (measured from fiducial CENTER >= 3.85 mm from board edge!)
     if has_fine_pitch {
         if fiducials.len() < 3 {
-            rep.lint_warnings.push(DrcViolation {
-                severity: Severity::Warning,
-                kind: ViolationKind::LintMissingFiducial,
-                layer: Some(Layer::Top),
-                pos: None,
-                message: format!(
+            push_viol(
+                &mut rep.lint_warnings,
+                Severity::Warning,
+                ViolationKind::LintMissingFiducial,
+                Some(Layer::Top),
+                None,
+                format_args!(
                     "fine-pitch (<=0.5mm) IC present with {} optical fiducial(s) (recommend >= 3 asymmetric fiducials)",
                     fiducials.len()
                 ),
-                hint: Some("add 3 asymmetric fiducial(at=(x,y)) markers >= 3.85mm from board edges".into()),
-                refdes: None,
-                pad_id: None,
-                net: None,
-                plugin_code: None,
-            });
+                Some("add 3 asymmetric fiducial(at=(x,y)) markers >= 3.85mm from board edges"),
+            );
         } else {
             // Verify at least one triple is non-collinear (asymmetric)
             let mut non_collinear = false;
@@ -1761,18 +1794,15 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                 }
             }
             if !non_collinear {
-                rep.lint_warnings.push(DrcViolation {
-                    severity: Severity::Warning,
-                    kind: ViolationKind::LintMissingFiducial,
-                    layer: Some(Layer::Top),
-                    pos: Some(fiducials[0].1),
-                    message: "optical fiducials are collinear — place >= 3 asymmetric fiducials".into(),
-                    hint: Some("offset one fiducial so the 3 markers form a non-degenerate triangle".into()),
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                push_viol(
+                    &mut rep.lint_warnings,
+                    Severity::Warning,
+                    ViolationKind::LintMissingFiducial,
+                    Some(Layer::Top),
+                    Some(fiducials[0].1),
+                    format_args!("optical fiducials are collinear — place >= 3 asymmetric fiducials"),
+                    Some("offset one fiducial so the 3 markers form a non-degenerate triangle"),
+                );
             }
         }
         let min_fid_edge = 3_850_000_i64;
@@ -1792,22 +1822,19 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                 }
                 let d = isqrt128(min_d2);
                 if d < min_fid_edge {
-                    rep.lint_warnings.push(DrcViolation {
-                        severity: Severity::Warning,
-                        kind: ViolationKind::LintMissingFiducial,
-                        layer: Some(*side),
-                        pos: Some(*pos),
-                        message: format!(
+                    push_viol(
+                        &mut rep.lint_warnings,
+                        Severity::Warning,
+                        ViolationKind::LintMissingFiducial,
+                        Some(*side),
+                        Some(*pos),
+                        format_args!(
                             "fiducial {} center is {}mm from board edge (< 3.85mm PCBA rail clearance)",
                             refdes,
-                            fmt_nm_mm(d, 2)
+                            NmMm(d, 2)
                         ),
-                        hint: Some("move fiducial center >= 3.85mm inside board edges".into()),
-                        refdes: None,
-                        pad_id: None,
-                        net: None,
-                        plugin_code: None,
-                    });
+                        Some("move fiducial center >= 3.85mm inside board edges"),
+                    );
                 }
             }
         }
@@ -1849,44 +1876,38 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
             let d = copper_dist_nm(geom, &CopperGeom::Pad(*mrect));
             if d < req {
                 if *is_fid {
-                    rep.drc_errors.push(DrcViolation {
-                        severity: Severity::Error,
-                        kind: ViolationKind::DrcSilkscreen,
-                        layer: Some(layer),
-                        pos: Some(geom_center(geom)),
-                        message: format!(
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcSilkscreen,
+                        Some(layer),
+                        Some(geom_center(geom)),
+                        format_args!(
                             "silkscreen {} intrudes into fiducial mask opening {} ({}mm < {}mm)",
                             src_label,
                             plbl,
-                            fmt_nm_mm(d, 3),
-                            fmt_nm_mm(req, 3)
+                            NmMm(d, 3),
+                            NmMm(req, 3)
                         ),
-                        hint: Some("keep silkscreen clear of optical fiducial mask rings".into()),
-                        refdes: None,
-                        pad_id: None,
-                        net: None,
-                        plugin_code: None,
-                    });
+                        Some("keep silkscreen clear of optical fiducial mask rings"),
+                    );
                 } else if !warned_pad {
                     warned_pad = true;
-                    rep.lint_warnings.push(DrcViolation {
-                        severity: Severity::Warning,
-                        kind: ViolationKind::DrcSilkscreen,
-                        layer: Some(layer),
-                        pos: Some(geom_center(geom)),
-                        message: format!(
+                    push_viol(
+                        &mut rep.lint_warnings,
+                        Severity::Warning,
+                        ViolationKind::DrcSilkscreen,
+                        Some(layer),
+                        Some(geom_center(geom)),
+                        format_args!(
                             "silkscreen {} overlaps/crowds solder mask on {} ({}mm < {}mm)",
                             src_label,
                             plbl,
-                            fmt_nm_mm(d, 3),
-                            fmt_nm_mm(req, 3)
+                            NmMm(d, 3),
+                            NmMm(req, 3)
                         ),
-                        hint: Some("move silkscreen >= 0.15mm clear of pad mask openings".into()),
-                        refdes: None,
-                        pad_id: None,
-                        net: None,
-                        plugin_code: None,
-                    });
+                        Some("move silkscreen >= 0.15mm clear of pad mask openings"),
+                    );
                 }
             }
         }
@@ -1900,23 +1921,20 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     let wa = local_to_board(*a, comp.pos, comp.rot_mdeg, comp.is_bottom());
                     let wb = local_to_board(*b, comp.pos, comp.rot_mdeg, comp.is_bottom());
                     if *width_nm < rules.min_silk_width_nm {
-                        rep.drc_errors.push(DrcViolation {
-                            severity: Severity::Error,
-                            kind: ViolationKind::DrcSilkscreen,
-                            layer: Some(comp.side),
-                            pos: Some(Pt::new((wa.x + wb.x) / 2, (wa.y + wb.y) / 2)),
-                            message: format!(
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcSilkscreen,
+                            Some(comp.side),
+                            Some(Pt::new((wa.x + wb.x) / 2, (wa.y + wb.y) / 2)),
+                            format_args!(
                                 "silkscreen width {}mm on {} < min {}mm",
-                                fmt_nm_mm(*width_nm, 3),
+                                NmMm(*width_nm, 3),
                                 slbl,
-                                fmt_nm_mm(rules.min_silk_width_nm, 3)
+                                NmMm(rules.min_silk_width_nm, 3)
                             ),
-                            hint: None,
-                            refdes: None,
-                            pad_id: None,
-                            net: None,
-                            plugin_code: None,
-                        });
+                            None,
+                        );
                     }
                     let hw = width_nm / 2;
                     let gbb = RectNm::new(
@@ -1941,23 +1959,20 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     let wc = local_to_board(*center, comp.pos, comp.rot_mdeg, comp.is_bottom());
                     let eff_w = if *filled { radius_nm * 2 } else { *width_nm };
                     if eff_w < rules.min_silk_width_nm {
-                        rep.drc_errors.push(DrcViolation {
-                            severity: Severity::Error,
-                            kind: ViolationKind::DrcSilkscreen,
-                            layer: Some(comp.side),
-                            pos: Some(wc),
-                            message: format!(
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcSilkscreen,
+                            Some(comp.side),
+                            Some(wc),
+                            format_args!(
                                 "silkscreen stroke/dot {}mm on {} < min {}mm",
-                                fmt_nm_mm(eff_w, 3),
+                                NmMm(eff_w, 3),
                                 slbl,
-                                fmt_nm_mm(rules.min_silk_width_nm, 3)
+                                NmMm(rules.min_silk_width_nm, 3)
                             ),
-                            hint: None,
-                            refdes: None,
-                            pad_id: None,
-                            net: None,
-                            plugin_code: None,
-                        });
+                            None,
+                        );
                     }
                     let r = if *filled {
                         *radius_nm
@@ -1975,42 +1990,36 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
     for lbl in state.labels.iter() {
         let slbl = format!("label('{}')", lbl.text);
         if lbl.stroke_nm < rules.min_silk_width_nm {
-            rep.drc_errors.push(DrcViolation {
-                severity: Severity::Error,
-                kind: ViolationKind::DrcSilkscreen,
-                layer: Some(lbl.layer),
-                pos: Some(lbl.pos),
-                message: format!(
+            push_viol(
+                &mut rep.drc_errors,
+                Severity::Error,
+                ViolationKind::DrcSilkscreen,
+                Some(lbl.layer),
+                Some(lbl.pos),
+                format_args!(
                     "silkscreen stroke {}mm on {} < min {}mm",
-                    fmt_nm_mm(lbl.stroke_nm, 3),
+                    NmMm(lbl.stroke_nm, 3),
                     slbl,
-                    fmt_nm_mm(rules.min_silk_width_nm, 3)
+                    NmMm(rules.min_silk_width_nm, 3)
                 ),
-                hint: None,
-                refdes: None,
-                pad_id: None,
-                net: None,
-                plugin_code: None,
-            });
+                None,
+            );
         }
         if lbl.size_nm < rules.min_silk_height_nm {
-            rep.lint_warnings.push(DrcViolation {
-                severity: Severity::Warning,
-                kind: ViolationKind::DrcSilkscreen,
-                layer: Some(lbl.layer),
-                pos: Some(lbl.pos),
-                message: format!(
+            push_viol(
+                &mut rep.lint_warnings,
+                Severity::Warning,
+                ViolationKind::DrcSilkscreen,
+                Some(lbl.layer),
+                Some(lbl.pos),
+                format_args!(
                     "silkscreen text height {}mm on {} < min {}mm",
-                    fmt_nm_mm(lbl.size_nm, 3),
+                    NmMm(lbl.size_nm, 3),
                     slbl,
-                    fmt_nm_mm(rules.min_silk_height_nm, 3)
+                    NmMm(rules.min_silk_height_nm, 3)
                 ),
-                hint: Some("use silk text height >= 1.0mm for legibility".into()),
-                refdes: None,
-                pad_id: None,
-                net: None,
-                plugin_code: None,
-            });
+                Some("use silk text height >= 1.0mm for legibility"),
+            );
         }
         let ink_bb = label_ink_bbox(&lbl.text, lbl.pos, lbl.size_nm, lbl.stroke_nm, lbl.rot_mdeg);
         let geom = CopperGeom::Pad(OrientedRoundRect::new(
@@ -2049,73 +2058,69 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                 }
                 let rect = comp.pad_world_oriented(pad);
                 if point_to_oriented_roundrect_dist(v.pos, &rect) <= v.drill_nm / 2 {
-                    rep.lint_warnings.push(DrcViolation {
-                        severity: Severity::Warning,
-                        kind: ViolationKind::LintViaInPad,
-                        layer: Some(comp.side),
-                        pos: Some(v.pos),
-                        message: format!(
+                    push_viol(
+                        &mut rep.lint_warnings,
+                        Severity::Warning,
+                        ViolationKind::LintViaInPad,
+                        Some(comp.side),
+                        Some(v.pos),
+                        format_args!(
                             "via-in-pad on {} SMD passive {}.{} (risk of solder wicking on 2L PCB)",
                             comp.footprint_name, comp.refdes, pad.id
                         ),
-                        hint: Some(
-                            "fan out via at least 0.15mm outside 0402/0603 SMD pad copper".into(),
-                        ),
-                        refdes: None,
-                        pad_id: None,
-                        net: None,
-                        plugin_code: None,
-                    });
+                        Some("fan out via at least 0.15mm outside 0402/0603 SMD pad copper"),
+                    );
                 }
             }
         }
     }
 
-    // 6. Diff-pair skew lint (true pad-to-pad electrical path length + via Z-barrels)
-    let diff_nets: BTreeSet<String> = state
-        .diff_pairs
-        .iter()
-        .flat_map(|d| [d.net_p.clone(), d.net_n.clone()])
-        .collect();
+    // 6. Diff-pair skew & coupled-gap lint (true pad-to-pad electrical path length + via Z-barrels)
+    let mut diff_nets: Vec<&str> = Vec::with_capacity(state.diff_pairs.len() * 2);
+    for d in state.diff_pairs.iter() {
+        diff_nets.push(d.net_p.as_str());
+        diff_nets.push(d.net_n.as_str());
+    }
     for dp in state.diff_pairs.iter() {
         let lp = net_electrical_path_length_nm(state, &dp.net_p);
         let ln = net_electrical_path_length_nm(state, &dp.net_n);
         if lp > 0 && ln > 0 {
             let skew = (lp - ln).abs();
             if skew > dp.max_skew_nm {
-                rep.lint_warnings.push(DrcViolation {
-                    severity: Severity::Warning,
-                    kind: ViolationKind::LintDiffPairSkew,
-                    layer: None,
-                    pos: None,
-                    message: format!(
+                push_viol(
+                    &mut rep.lint_warnings,
+                    Severity::Warning,
+                    ViolationKind::LintDiffPairSkew,
+                    None,
+                    None,
+                    format_args!(
                         "diff_pair({}/{}) electrical skew {}mm > max {}mm",
                         dp.net_p,
                         dp.net_n,
-                        fmt_nm_mm(skew, 2),
-                        fmt_nm_mm(dp.max_skew_nm, 2)
+                        NmMm(skew, 2),
+                        NmMm(dp.max_skew_nm, 2)
                     ),
-                    hint: Some("match differential pair trace lengths or add meander".into()),
-                    refdes: None,
-                    pad_id: None,
-                    net: None,
-                    plugin_code: None,
-                });
+                    Some("match differential pair trace lengths or add meander"),
+                );
             }
         }
+        check_diff_pair_gap(state, dp, rep);
     }
 
     // 7. Calibrated LintPlaneSplit (checks dedicated reference planes: B.Cu on 2L; In1/In2/B.Cu on 4L)
     let plane_zones_on = |layer: Layer| -> Vec<(&str, Option<RectNm>)> {
-        let mut zones: Vec<(&str, Option<RectNm>)> = state
-            .plane_intents
-            .iter()
-            .filter(|p| p.layer == layer)
-            .map(|p| (p.net.as_str(), p.bounds))
-            .collect();
-        let intent_nets: BTreeSet<&str> = zones.iter().map(|&(n, _)| n).collect();
-        for p in state.pours.iter().filter(|p| p.layer == layer) {
-            if !intent_nets.contains(p.net.as_str()) && !p.shapes.is_empty() {
+        let mut zones: Vec<(&str, Option<RectNm>)> = Vec::new();
+        for p in state.plane_intents.iter() {
+            if p.layer == layer {
+                zones.push((p.net.as_str(), p.bounds));
+            }
+        }
+        let n_intent = zones.len();
+        for p in state.pours.iter() {
+            if p.layer == layer
+                && !zones[..n_intent].iter().any(|&(n, _)| n == p.net.as_str())
+                && !p.shapes.is_empty()
+            {
                 let mut bb = polygon_bbox(&p.shapes[0].outer);
                 for s in &p.shapes[1..] {
                     bb = bb.union(&polygon_bbox(&s.outer));
@@ -2140,25 +2145,25 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
         if zones.is_empty() {
             continue;
         }
-        let foreign_trks: Vec<&tracera_core::TrackSegment> = state
-            .tracks
-            .iter()
-            .filter(|t| {
-                t.layer == plane_layer
-                    && zones
-                        .iter()
-                        .any(|&(znet, zbounds)| znet != t.net.as_str() && seg_hits_zone(t, zbounds))
-            })
-            .collect();
+        let mut foreign_trks: Vec<&tracera_core::TrackSegment> = Vec::new();
+        for t in state.tracks.iter() {
+            if t.layer == plane_layer
+                && zones
+                    .iter()
+                    .any(|&(znet, zbounds)| znet != t.net.as_str() && seg_hits_zone(t, zbounds))
+            {
+                foreign_trks.push(t);
+            }
+        }
         // (a) & (c): Group contiguous foreign runs on plane_layer per net via connectivity
-        let mut by_net: BTreeMap<&str, Vec<&tracera_core::TrackSegment>> = BTreeMap::new();
+        let mut by_net: Vec<(&str, Vec<&tracera_core::TrackSegment>)> = Vec::new();
         for &t in &foreign_trks {
-            by_net.entry(t.net.as_str()).or_default().push(t);
+            push_track_group(&mut by_net, t);
         }
         for (net_name, segs) in by_net {
             let m = segs.len();
             let mut visited = vec![false; m];
-            let is_diff = diff_nets.contains(net_name);
+            let is_diff = diff_nets.contains(&net_name);
             let limit = if is_diff { 2_500_000_i64 } else { 8_000_000_i64 };
             for start in 0..m {
                 if visited[start] {
@@ -2188,23 +2193,24 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     }
                 }
                 if run_len > limit {
-                    rep.lint_warnings.push(
-                        DrcViolation::lint(
-                            ViolationKind::LintPlaneSplit,
-                            format!(
-                                "{} foreign track run on '{}' is {}mm (> {}mm plane-split limit)",
-                                plane_layer.kicad_name(),
-                                net_name,
-                                fmt_nm_mm(run_len, 2),
-                                fmt_nm_mm(limit, 1)
-                            ),
-                            Some(anchor),
-                            Some(plane_layer),
-                        )
-                        .with_hint(format!(
-                            "keep {} jumpers short to preserve continuous reference plane",
-                            plane_layer.kicad_name()
-                        )),
+                    let hint = format!(
+                        "keep {} jumpers short to preserve continuous reference plane",
+                        plane_layer.kicad_name()
+                    );
+                    push_viol(
+                        &mut rep.lint_warnings,
+                        Severity::Warning,
+                        ViolationKind::LintPlaneSplit,
+                        Some(plane_layer),
+                        Some(anchor),
+                        format_args!(
+                            "{} foreign track run on '{}' is {}mm (> {}mm plane-split limit)",
+                            plane_layer.kicad_name(),
+                            net_name,
+                            NmMm(run_len, 2),
+                            NmMm(limit, 1)
+                        ),
+                        Some(&hint),
                     );
                 }
             }
@@ -2216,41 +2222,44 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
             all_layers.get(pos + 1).copied(),
         ];
         for sig_layer in adj_layers.into_iter().flatten() {
-            let diff_tracks: Vec<&tracera_core::TrackSegment> = state
-                .tracks
-                .iter()
-                .filter(|t| t.layer == sig_layer && diff_nets.contains(&t.net))
-                .collect();
+            let mut diff_tracks: Vec<&tracera_core::TrackSegment> = Vec::new();
+            for t in state.tracks.iter() {
+                if t.layer == sig_layer && diff_nets.contains(&t.net.as_str()) {
+                    diff_tracks.push(t);
+                }
+            }
             if diff_tracks.is_empty() {
                 continue;
             }
-            let mut reported_cross: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut reported_cross: Vec<(&str, &str)> = Vec::new();
             for &tb in &foreign_trks {
                 for &tf in &diff_tracks {
                     if tb.net == tf.net {
                         continue;
                     }
                     if segments_intersect(tb.a, tb.b, tf.a, tf.b) {
-                        let pair = (tb.net.clone(), tf.net.clone());
-                        if reported_cross.insert(pair) {
-                            rep.lint_warnings.push(
-                                DrcViolation::lint(
-                                    ViolationKind::LintPlaneSplit,
-                                    format!(
-                                        "{} track '{}' splits reference plane directly adjacent to {} diff_pair '{}'",
-                                        plane_layer.kicad_name(),
-                                        tb.net,
-                                        sig_layer.kicad_name(),
-                                        tf.net
-                                    ),
-                                    Some(Pt::new((tb.a.x + tb.b.x) / 2, (tb.a.y + tb.b.y) / 2)),
-                                    Some(plane_layer),
-                                )
-                                .with_hint(format!(
-                                    "reroute {} jumper away from {} differential pair traces",
+                        let pair = (tb.net.as_str(), tf.net.as_str());
+                        if !reported_cross.contains(&pair) {
+                            reported_cross.push(pair);
+                            let hint = format!(
+                                "reroute {} jumper away from {} differential pair traces",
+                                plane_layer.kicad_name(),
+                                sig_layer.kicad_name()
+                            );
+                            push_viol(
+                                &mut rep.lint_warnings,
+                                Severity::Warning,
+                                ViolationKind::LintPlaneSplit,
+                                Some(plane_layer),
+                                Some(Pt::new((tb.a.x + tb.b.x) / 2, (tb.a.y + tb.b.y) / 2)),
+                                format_args!(
+                                    "{} track '{}' splits reference plane directly adjacent to {} diff_pair '{}'",
                                     plane_layer.kicad_name(),
-                                    sig_layer.kicad_name()
-                                )),
+                                    tb.net,
+                                    sig_layer.kicad_name(),
+                                    tf.net
+                                ),
+                                Some(&hint),
                             );
                         }
                     }
@@ -2260,7 +2269,7 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
     }
 
     // 8. Calibrated LintDecouplingLoop (>= 4-pad SMD IC power pins -> nearest C* cap <= 9.0 mm)
-    let mut cap_pts_by_net: BTreeMap<String, Vec<Pt>> = BTreeMap::new();
+    let mut cap_pts_by_net: Vec<(&str, Vec<Pt>)> = Vec::new();
     for comp in state.components.values() {
         if !comp.refdes.starts_with('C') {
             continue;
@@ -2269,10 +2278,7 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
             if let Some(net_name) = state.pad_net(&comp.refdes, &pad.id) {
                 if let Some(net) = state.nets.get(net_name) {
                     if is_power_rail_net(net) {
-                        cap_pts_by_net
-                            .entry(net_name.to_string())
-                            .or_default()
-                            .push(comp.pad_world_pos(pad));
+                        push_net_pt(&mut cap_pts_by_net, net_name, comp.pad_world_pos(pad));
                     }
                 }
             }
@@ -2292,21 +2298,21 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
         {
             continue;
         }
-        let mut ic_pwr_nets: BTreeMap<String, Vec<Pt>> = BTreeMap::new();
+        let mut ic_pwr_nets: Vec<(&str, Vec<Pt>)> = Vec::new();
         for pad in &comp.pads {
             if let Some(net_name) = state.pad_net(&comp.refdes, &pad.id) {
                 if let Some(net) = state.nets.get(net_name) {
                     if is_power_rail_net(net) {
-                        ic_pwr_nets
-                            .entry(net_name.to_string())
-                            .or_default()
-                            .push(comp.pad_world_pos(pad));
+                        push_net_pt(&mut ic_pwr_nets, net_name, comp.pad_world_pos(pad));
                     }
                 }
             }
         }
         for (net_name, pin_pts) in ic_pwr_nets {
-            let cap_pts = cap_pts_by_net.get(&net_name);
+            let cap_pts = cap_pts_by_net
+                .iter()
+                .find(|g| g.0 == net_name)
+                .map(|g| &g.1);
             let best_d = cap_pts
                 .map(|cps| {
                     let mut md = i64::MAX;
@@ -2323,20 +2329,22 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                 .unwrap_or(i64::MAX);
             // Deduplicate with pre-layout CircuitIcDecouplingPresence: skip best_d == i64::MAX
             if best_d > decoup_limit_nm && best_d != i64::MAX {
-                rep.lint_warnings.push(
-                    DrcViolation::lint(
-                        ViolationKind::LintDecouplingLoop,
-                        format!(
-                            "IC {} power net '{}' nearest decoupling cap is {}mm away (> 9.0mm)",
-                            comp.refdes,
-                            net_name,
-                            fmt_nm_mm(best_d, 2)
-                        ),
-                        Some(pin_pts[0]),
-                        Some(comp.side),
-                    )
-                    .with_hint("place a 100nF decoupling capacitor within 5mm of IC power pin")
-                    .with_target(Some(comp.refdes.clone()), None, Some(net_name.clone())),
+                push_viol_target(
+                    &mut rep.lint_warnings,
+                    Severity::Warning,
+                    ViolationKind::LintDecouplingLoop,
+                    Some(comp.side),
+                    Some(pin_pts[0]),
+                    format_args!(
+                        "IC {} power net '{}' nearest decoupling cap is {}mm away (> 9.0mm)",
+                        comp.refdes,
+                        net_name,
+                        NmMm(best_d, 2)
+                    ),
+                    Some("place a 100nF decoupling capacitor within 5mm of IC power pin"),
+                    Some(&comp.refdes),
+                    None,
+                    Some(net_name),
                 );
             }
         }
@@ -2348,7 +2356,8 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
     // 10. Acid-trap lint: flag acute (< 60 deg) same-net track junctions in open copper
     //     (vertices buried strictly inside a same-net pad or via have no external acute copper notch).
     let tracks = state.tracks.as_ref();
-    let mut pads_by_net: BTreeMap<&str, Vec<(u8, OrientedRoundRect)>> = BTreeMap::new();
+    let mut pads_by_net: Vec<(&str, Vec<(u8, OrientedRoundRect)>)> =
+        Vec::with_capacity(state.nets.len());
     for (net_name, net) in state.nets.iter() {
         let mut v = Vec::new();
         for pr in &net.pads {
@@ -2364,7 +2373,7 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                 }
             }
         }
-        pads_by_net.insert(net_name.as_str(), v);
+        pads_by_net.push((net_name.as_str(), v));
     }
     for i in 0..tracks.len() {
         let a = &tracks[i];
@@ -2393,11 +2402,14 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                 .clamp(-1.0, 1.0);
             // cos(60 deg) = 0.5 -> cos_theta > 0.505 means angle < ~59.6 deg (acute acid trap!)
             if cos_theta > 0.505 {
-                let buried_in_pad = pads_by_net.get(a.net.as_str()).is_some_and(|ps| {
-                    ps.iter().any(|(mask, rect)| {
-                        (mask & bit) != 0 && point_to_oriented_roundrect_dist(joint, rect) == 0
-                    })
-                });
+                let buried_in_pad = pads_by_net
+                    .binary_search_by_key(&a.net.as_str(), |e| e.0)
+                    .ok()
+                    .is_some_and(|idx| {
+                        pads_by_net[idx].1.iter().any(|(mask, rect)| {
+                            (mask & bit) != 0 && point_to_oriented_roundrect_dist(joint, rect) == 0
+                        })
+                    });
                 let buried_in_via = !buried_in_pad
                     && all_vias.iter().any(|v| {
                         v.net == a.net
@@ -2408,24 +2420,57 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                 if buried_in_pad || buried_in_via {
                     continue;
                 }
-                rep.lint_warnings.push(
-                    DrcViolation::lint(
-                        ViolationKind::LintAcidTrap,
-                        format!("acute (<60 deg) acid-trap junction on net '{}'", a.net),
-                        Some(joint),
-                        Some(a.layer),
-                    )
-                    .with_hint("route junctions at >= 90 deg (45/90 octilinear bends)"),
+                push_viol(
+                    &mut rep.lint_warnings,
+                    Severity::Warning,
+                    ViolationKind::LintAcidTrap,
+                    Some(a.layer),
+                    Some(joint),
+                    format_args!("acute (<60 deg) acid-trap junction on net '{}'", a.net),
+                    Some("route junctions at >= 90 deg (45/90 octilinear bends)"),
                 );
             }
         }
     }
 }
 
+#[inline(never)]
+fn push_track_group<'a>(
+    groups: &mut Vec<(&'a str, Vec<&'a tracera_core::TrackSegment>)>,
+    t: &'a tracera_core::TrackSegment,
+) {
+    let key = t.net.as_str();
+    if let Some(g) = groups.iter_mut().find(|g| g.0 == key) {
+        g.1.push(t);
+    } else {
+        let mut i = groups.len();
+        groups.push((key, vec![t]));
+        while i > 0 && groups[i - 1].0 > key {
+            groups.swap(i - 1, i);
+            i -= 1;
+        }
+    }
+}
+
+#[inline(never)]
+fn push_net_pt<'a>(groups: &mut Vec<(&'a str, Vec<Pt>)>, net_name: &'a str, pt: Pt) {
+    if let Some(g) = groups.iter_mut().find(|g| g.0 == net_name) {
+        g.1.push(pt);
+    } else {
+        let mut i = groups.len();
+        groups.push((net_name, vec![pt]));
+        while i > 0 && groups[i - 1].0 > net_name {
+            groups.swap(i - 1, i);
+            i -= 1;
+        }
+    }
+}
+
+#[inline(never)]
 fn check_stubs(
     state: &BoardState,
     all_vias: &[tracera_core::Via],
-    diff_nets: &BTreeSet<String>,
+    diff_nets: &[&str],
     rep: &mut VerifyReport,
 ) {
     const TOL: i64 = 5_000;
@@ -2434,14 +2479,14 @@ fn check_stubs(
     let active_layers = state.active_layers();
 
     // Group tracks by net
-    let mut tracks_by_net: BTreeMap<&str, Vec<&tracera_core::TrackSegment>> = BTreeMap::new();
+    let mut tracks_by_net: Vec<(&str, Vec<&tracera_core::TrackSegment>)> = Vec::new();
     for t in state.tracks.iter() {
-        tracks_by_net.entry(t.net.as_str()).or_default().push(t);
+        push_track_group(&mut tracks_by_net, t);
     }
 
     for (net_name, segs) in tracks_by_net {
         // Collect same-net pads, vias, pours
-        let mut net_pads: Vec<(String, u8, OrientedRoundRect)> = Vec::new();
+        let mut net_pads: Vec<(u8, OrientedRoundRect)> = Vec::new();
         if let Some(net) = state.nets.get(net_name) {
             for pr in &net.pads {
                 if let Some((comp, pad, _)) = state.resolve_pad(pr) {
@@ -2452,15 +2497,23 @@ fn check_stubs(
                                 mask |= 1u8 << l.idx();
                             }
                         }
-                        net_pads.push((comp.refdes.clone(), mask, comp.pad_world_oriented(pad)));
+                        net_pads.push((mask, comp.pad_world_oriented(pad)));
                     }
                 }
             }
         }
-        let net_vias: Vec<&tracera_core::Via> =
-            all_vias.iter().filter(|v| v.net == net_name).collect();
-        let net_pours: Vec<&tracera_core::CopperPour> =
-            state.pours.iter().filter(|p| p.net == net_name).collect();
+        let mut net_vias: Vec<&tracera_core::Via> = Vec::new();
+        for v in all_vias {
+            if v.net == net_name {
+                net_vias.push(v);
+            }
+        }
+        let mut net_pours: Vec<&tracera_core::CopperPour> = Vec::new();
+        for p in state.pours.iter() {
+            if p.net == net_name {
+                net_pours.push(p);
+            }
+        }
 
         // 1. Dead-end dangling track vertices
         for (si, s) in segs.iter().enumerate() {
@@ -2478,7 +2531,7 @@ fn check_stubs(
                 if touches_other_seg {
                     continue;
                 }
-                let touches_pad = net_pads.iter().any(|(_, mask, rect)| {
+                let touches_pad = net_pads.iter().any(|(mask, rect)| {
                     (mask & bit) != 0 && point_to_oriented_roundrect_dist(pt, rect) <= hw + TOL
                 });
                 if touches_pad {
@@ -2499,20 +2552,20 @@ fn check_stubs(
                 if touches_pour {
                     continue;
                 }
-                rep.lint_warnings.push(
-                    DrcViolation::lint(
-                        ViolationKind::LintStub,
-                        format!("dangling dead-end track stub on net '{}'", net_name),
-                        Some(pt),
-                        Some(s.layer),
-                    )
-                    .with_hint("remove unattached stub segment"),
+                push_viol(
+                    &mut rep.lint_warnings,
+                    Severity::Warning,
+                    ViolationKind::LintStub,
+                    Some(s.layer),
+                    Some(pt),
+                    format_args!("dangling dead-end track stub on net '{}'", net_name),
+                    Some("remove unattached stub segment"),
                 );
             }
         }
 
         // 2. Inter-component diff_pair T-stubs > 2.5 mm (exempt <= 2.5 mm same-comp USB-C bridges!)
-        if diff_nets.contains(net_name) && segs.len() >= 3 {
+        if diff_nets.contains(&net_name) && segs.len() >= 3 {
             // Build layer-aware vertex adjacency graph
             let mut verts: Vec<(Layer, Pt)> = Vec::new();
             let mut get_v = |layer: Layer, p: Pt| -> usize {
@@ -2552,23 +2605,12 @@ fn check_stubs(
                 adj[u].push((v, w));
                 adj[v].push((u, w));
             }
-            // Identify which component (if any) each vertex touches
-            let mut v_comp: Vec<Option<String>> = vec![None; nv];
-            for (vi, &(vl, vp)) in verts.iter().enumerate() {
-                let bit = 1u8 << vl.idx();
-                for (refdes, mask, rect) in &net_pads {
-                    if (mask & bit) != 0 && point_to_oriented_roundrect_dist(vp, rect) <= 50_000 {
-                        v_comp[vi] = Some(refdes.clone());
-                        break;
-                    }
-                }
-            }
             // For each degree >= 3 junction, trace leaf branches ending at a degree-1 vertex
             for u in 0..nv {
                 if adj[u].len() < 3 {
                     continue;
                 }
-                let mut leaf_branches: Vec<(i64, usize, Option<String>)> = Vec::new();
+                let mut leaf_branches: Vec<(i64, usize)> = Vec::new();
                 for &(next, w0) in &adj[u] {
                     let mut prev = u;
                     let mut cur = next;
@@ -2586,7 +2628,12 @@ fn check_stubs(
                         len += nxt.1;
                     }
                     if adj[cur].len() == 1 {
-                        leaf_branches.push((len, cur, v_comp[cur].clone()));
+                        let mut i = leaf_branches.len();
+                        leaf_branches.push((len, cur));
+                        while i > 0 && leaf_branches[i - 1].0 < len {
+                            leaf_branches.swap(i - 1, i);
+                            i -= 1;
+                        }
                     }
                 }
                 // If >= 2 branches from this T-junction end at leaves, the longest 2 are main path ends
@@ -2595,29 +2642,25 @@ fn check_stubs(
                 // (when all branches are leaves) or ANY leaf branch whose length > 2.5 mm when another longer
                 // branch exists is a T-stub!
                 let non_leaf_count = adj[u].len() - leaf_branches.len();
-                tracera_core::compact_sort_by(&mut leaf_branches, |a, b| b.0.cmp(&a.0));
                 let skip_main = 2usize.saturating_sub(non_leaf_count);
-                for (idx, &(blen, leaf_v, _)) in leaf_branches.iter().enumerate() {
+                for (idx, &(blen, leaf_v)) in leaf_branches.iter().enumerate() {
                     if idx < skip_main {
                         continue;
                     }
                     if blen > 2_500_000 {
-                        rep.lint_warnings.push(DrcViolation {
-                            severity: Severity::Warning,
-                            kind: ViolationKind::LintStub,
-                            layer: Some(verts[leaf_v].0),
-                            pos: Some(verts[leaf_v].1),
-                            message: format!(
+                        push_viol(
+                            &mut rep.lint_warnings,
+                            Severity::Warning,
+                            ViolationKind::LintStub,
+                            Some(verts[leaf_v].0),
+                            Some(verts[leaf_v].1),
+                            format_args!(
                                 "diff_pair '{}' has {}mm T-stub (> 2.5mm limit)",
                                 net_name,
-                                fmt_nm_mm(blen, 2)
+                                NmMm(blen, 2)
                             ),
-                            hint: Some("shorten or remove T-stub on high-speed differential pair".into()),
-                            refdes: None,
-                            pad_id: None,
-                            net: None,
-                            plugin_code: None,
-                        });
+                            Some("shorten or remove T-stub on high-speed differential pair"),
+                        );
                     }
                 }
             }
@@ -2625,9 +2668,200 @@ fn check_stubs(
     }
 }
 
+/// Coupled-gap & uncoupled-length lint for `DiffPair`s with an explicit `gap_nm`.
+/// Symmetrically samples both `net_p -> net_n` and `net_n -> net_p` copper segments every 0.25 mm
+/// (skipping 2.5 mm pad breakout stubs and 1.5 mm via transition zones), measures minimum
+/// edge-to-edge gap to same-layer partner segments, and flags trunks longer than 4.0 mm with
+/// < 70% length within `±max(gap_nm / 2, 0.10 mm)` of `gap_nm`.
+#[inline(never)]
+fn check_diff_pair_gap(
+    state: &BoardState,
+    dp: &tracera_core::DiffPair,
+    rep: &mut VerifyReport,
+) {
+    let Some(target_gap_nm) = dp.gap_nm.filter(|&g| g > 0) else {
+        return;
+    };
+    if dp.net_p == dp.net_n
+        || rep
+            .airwires
+            .iter()
+            .any(|a| a.net == dp.net_p || a.net == dp.net_n)
+    {
+        return;
+    }
+    let mut segs_p: Vec<&tracera_core::TrackSegment> = Vec::new();
+    let mut segs_n: Vec<&tracera_core::TrackSegment> = Vec::new();
+    for t in state.tracks.iter() {
+        if t.net == dp.net_p {
+            segs_p.push(t);
+        } else if t.net == dp.net_n {
+            segs_n.push(t);
+        }
+    }
+    if segs_p.is_empty() || segs_n.is_empty() {
+        return;
+    }
+
+    let collect_pad_pts = |net_name: &str| -> Vec<Pt> {
+        let mut pts = Vec::new();
+        if let Some(n) = state.nets.get(net_name) {
+            for pr in &n.pads {
+                if let Some((_, _, p)) = state.resolve_pad(pr) {
+                    pts.push(p);
+                }
+            }
+        }
+        pts
+    };
+    let pad_pts_p = collect_pad_pts(&dp.net_p);
+    let pad_pts_n = collect_pad_pts(&dp.net_n);
+    let mut via_pts: Vec<Pt> = Vec::new();
+    for v in state.vias.iter() {
+        if v.net == dp.net_p || v.net == dp.net_n {
+            via_pts.push(v.pos);
+        }
+    }
+
+    const SAMPLE_STEP_NM: i64 = 250_000;
+    const BREAKOUT_SKIP_NM: i64 = 2_500_000;
+    const VIA_SKIP_NM: i64 = 1_500_000;
+    const MIN_TRUNK_NM: i64 = 4_000_000;
+
+    let skip_r2 = (BREAKOUT_SKIP_NM as i128) * (BREAKOUT_SKIP_NM as i128);
+    let via_skip_r2 = (VIA_SKIP_NM as i128) * (VIA_SKIP_NM as i128);
+    let tol_nm = (target_gap_nm / 2).max(100_000);
+    let min_ok_gap = (target_gap_nm - tol_nm).max(0);
+    let max_ok_gap = target_gap_nm + tol_nm;
+
+    let mut gaps: Vec<i64> = Vec::new();
+    let mut worst_dev: i64 = -1;
+    let mut worst_pt: Option<Pt> = None;
+    let mut worst_layer: Option<Layer> = None;
+
+    let mut sample_dir = |src_segs: &[&tracera_core::TrackSegment],
+                          dst_segs: &[&tracera_core::TrackSegment],
+                          own_pads: &[Pt]|
+     -> (i64, i64) {
+        let mut trunk_nm: i64 = 0;
+        let mut coupled_nm: i64 = 0;
+        for sp in src_segs {
+            let seg_len = isqrt128(dist_sq128(sp.a, sp.b));
+            if seg_len <= 0 {
+                continue;
+            }
+            let n_steps = ((seg_len + SAMPLE_STEP_NM - 1) / SAMPLE_STEP_NM).max(1);
+            let hw_p = sp.width_nm / 2;
+            let dx = (sp.b.x - sp.a.x) as i128;
+            let dy = (sp.b.y - sp.a.y) as i128;
+            let den = (2 * n_steps) as i128;
+
+            for k in 0..n_steps {
+                let num = (2 * k + 1) as i128;
+                let pt = Pt::new(
+                    sp.a.x + ((dx * num) / den) as i64,
+                    sp.a.y + ((dy * num) / den) as i64,
+                );
+                if own_pads.iter().any(|&pp| dist_sq128(pt, pp) <= skip_r2)
+                    || via_pts.iter().any(|&vp| dist_sq128(pt, vp) <= via_skip_r2)
+                {
+                    continue;
+                }
+                let sub_len = (((k + 1) as i128 * seg_len as i128) / n_steps as i128
+                    - (k as i128 * seg_len as i128) / n_steps as i128)
+                    as i64;
+                let mut min_gap = i64::MAX;
+                for sn in dst_segs {
+                    if sn.layer != sp.layer {
+                        continue;
+                    }
+                    let c_dist = isqrt128(point_to_segment_dist_sq(pt, sn.a, sn.b));
+                    let edge_gap = (c_dist - hw_p - sn.width_nm / 2).max(0);
+                    if edge_gap < min_gap {
+                        min_gap = edge_gap;
+                    }
+                }
+                trunk_nm = trunk_nm.saturating_add(sub_len);
+                gaps.push(min_gap);
+                if min_gap >= min_ok_gap && min_gap <= max_ok_gap {
+                    coupled_nm = coupled_nm.saturating_add(sub_len);
+                }
+                let dev = if min_gap == i64::MAX {
+                    i64::MAX
+                } else {
+                    (min_gap - target_gap_nm).abs()
+                };
+                let better_worst = dev > worst_dev
+                    || (dev == worst_dev
+                        && worst_pt.is_none_or(|wp| (pt.x, pt.y) < (wp.x, wp.y)));
+                if better_worst {
+                    worst_dev = dev;
+                    worst_pt = Some(pt);
+                    worst_layer = Some(sp.layer);
+                }
+            }
+        }
+        (trunk_nm, coupled_nm)
+    };
+
+    let (trunk_p, coupled_p) = sample_dir(&segs_p, &segs_n, &pad_pts_p);
+    let (trunk_n, coupled_n) = sample_dir(&segs_n, &segs_p, &pad_pts_n);
+
+    let fail_p = trunk_p > MIN_TRUNK_NM
+        && (coupled_p as i128) * 100 < (trunk_p as i128) * 70;
+    let fail_n = trunk_n > MIN_TRUNK_NM
+        && (coupled_n as i128) * 100 < (trunk_n as i128) * 70;
+
+    if (fail_p || fail_n) && !gaps.is_empty() {
+        tracera_core::compact_sort(&mut gaps);
+        let median_gap = gaps[gaps.len() / 2];
+        let max_gap = *gaps.last().unwrap();
+        let mut coupled_pct = 100i64;
+        if trunk_p > MIN_TRUNK_NM {
+            coupled_pct = coupled_pct.min(((coupled_p as i128 * 100) / trunk_p as i128) as i64);
+        }
+        if trunk_n > MIN_TRUNK_NM {
+            coupled_pct = coupled_pct.min(((coupled_n as i128 * 100) / trunk_n as i128) as i64);
+        }
+        let fmt_gap = |g: i64| -> String {
+            if g == i64::MAX {
+                "unpaired-layer".into()
+            } else {
+                format!("{}mm", NmMm(g, 3))
+            }
+        };
+        let wpt = worst_pt.unwrap_or(Pt::new(0, 0));
+        rep.lint_warnings.push(DrcViolation {
+            severity: Severity::Warning,
+            kind: ViolationKind::LintDiffPairSkew,
+            layer: worst_layer,
+            pos: worst_pt,
+            message: format!(
+                "DIFF_PAIR_GAP: diff_pair({}/{}) {}% coupled (< 70%): median gap {}, max gap {} vs target {}mm @ ({}mm, {}mm)",
+                dp.net_p,
+                dp.net_n,
+                coupled_pct,
+                fmt_gap(median_gap),
+                fmt_gap(max_gap),
+                NmMm(target_gap_nm, 3),
+                NmMm(wpt.x, 2),
+                NmMm(wpt.y, 2)
+            ),
+            hint: Some(
+                "route differential pair tracks side-by-side at target gap on the same layer".into(),
+            ),
+            refdes: None,
+            pad_id: None,
+            net: Some(format!("{}/{}", dp.net_p, dp.net_n)),
+            plugin_code: Some("DIFF_PAIR_GAP".into()),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use tracera_core::{
         BoardOutline, Component, CopperPour, DesignRules, DiffPair, Keepout, NetClass, Pad,
@@ -2673,6 +2907,7 @@ mod tests {
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
             height_nm: None,
+            model3d: None,
             courtyard: RectNm::new(-1_000_000, -1_000_000, 1_000_000, 1_000_000),
             body: RectNm::new(-500_000, -500_000, 500_000, 500_000),
             pads,
@@ -3253,7 +3488,7 @@ mod tests {
         assert_eq!(len, 10 * NM_PER_MM);
 
         // And also verify DiffPair + PlaneIntent types compile cleanly
-        let _ = (DiffPair { net_p: "USB_DP".into(), net_n: "USB_DN".into(), max_skew_nm: 500_000 }, PlaneIntent { net: "GND".into(), layer: Layer::Bottom, clearance_nm: 200_000, thermal: true, spoke_width_nm: 250_000, bounds: None });
+        let _ = (DiffPair { net_p: "USB_DP".into(), net_n: "USB_DN".into(), max_skew_nm: 500_000, gap_nm: None, impedance_ohm: None }, PlaneIntent { net: "GND".into(), layer: Layer::Bottom, clearance_nm: 200_000, thermal: true, spoke_width_nm: 250_000, bounds: None });
     }
 
     #[test]
@@ -3989,6 +4224,8 @@ mod tests {
             net_p: "DP".into(),
             net_n: "DN".into(),
             max_skew_nm: 500_000,
+            gap_nm: None,
+            impedance_ohm: None,
         });
         // Diff-pair track on In4 (directly adjacent to In3 plane!)
         Arc::make_mut(&mut st.tracks).push(TrackSegment {
@@ -4019,6 +4256,409 @@ mod tests {
             }),
             "expected 6L In3 plane split warning adjacent to In4 diff pair, got {:?}",
             rep.lint_warnings
+        );
+    }
+
+    #[test]
+    fn test_diff_pair_gap_drc_coupled_passes_and_split_triggers() {
+        let mut st = base_board(40, 25);
+        let j1 = make_comp(
+            "J1",
+            Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, -500_000), 600_000, 400_000),
+                make_smd_pad("2", Pt::new(0, 500_000), 600_000, 400_000),
+            ],
+        );
+        let u1 = make_comp(
+            "U1",
+            Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, -500_000), 600_000, 400_000),
+                make_smd_pad("2", Pt::new(0, 500_000), 600_000, 400_000),
+            ],
+        );
+        Arc::make_mut(&mut st.components).insert("J1".into(), j1);
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        for (net_name, pin) in [("USB_DP", "1"), ("USB_DN", "2")] {
+            Arc::make_mut(&mut st.nets).insert(
+                net_name.into(),
+                Net {
+                    name: net_name.into(),
+                    pads: vec![PadRef::new("J1", pin), PadRef::new("U1", pin)],
+                    class: NetClass::default(),
+                    power_source: false,
+                },
+            );
+        }
+        Arc::make_mut(&mut st.diff_pairs).push(DiffPair {
+            net_p: "USB_DP".into(),
+            net_n: "USB_DN".into(),
+            max_skew_nm: 500_000,
+            gap_nm: Some(150_000),
+            impedance_ohm: Some(90),
+        });
+
+        // 1. Properly coupled parallel tracks at exact pitch = w(0.20) + gap(0.15) = 0.35 mm
+        let y_p = 12 * NM_PER_MM - 175_000;
+        let y_n = 12 * NM_PER_MM + 175_000;
+        let tracks_coupled = vec![
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM - 500_000),
+                b: Pt::new(5_325_000, y_p),
+                width_nm: 200_000,
+                net: "USB_DP".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(5_325_000, y_p),
+                b: Pt::new(29_675_000, y_p),
+                width_nm: 200_000,
+                net: "USB_DP".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(29_675_000, y_p),
+                b: Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM - 500_000),
+                width_nm: 200_000,
+                net: "USB_DP".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM + 500_000),
+                b: Pt::new(5_325_000, y_n),
+                width_nm: 200_000,
+                net: "USB_DN".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(5_325_000, y_n),
+                b: Pt::new(29_675_000, y_n),
+                width_nm: 200_000,
+                net: "USB_DN".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(29_675_000, y_n),
+                b: Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM + 500_000),
+                width_nm: 200_000,
+                net: "USB_DN".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+        ];
+        *Arc::make_mut(&mut st.tracks) = tracks_coupled.clone();
+        let rep_ok = verify_board(&st);
+        assert_eq!(rep_ok.drc_count(), 0, "coupled drc={:?}", rep_ok.drc_errors);
+        assert!(
+            !rep_ok
+                .lint_warnings
+                .iter()
+                .any(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP")),
+            "coupled diff pair must pass DIFF_PAIR_GAP cleanly: {:?}",
+            rep_ok.lint_warnings
+        );
+
+        // 2. Intentionally split/uncoupled tracks (DN routed 2.5 mm away) -> must trigger DIFF_PAIR_GAP!
+        let y_split = 15 * NM_PER_MM;
+        *Arc::make_mut(&mut st.tracks) = vec![
+            tracks_coupled[0].clone(),
+            tracks_coupled[1].clone(),
+            tracks_coupled[2].clone(),
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM + 500_000),
+                b: Pt::new(7_500_000, y_split),
+                width_nm: 200_000,
+                net: "USB_DN".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(7_500_000, y_split),
+                b: Pt::new(27_500_000, y_split),
+                width_nm: 200_000,
+                net: "USB_DN".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(27_500_000, y_split),
+                b: Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM + 500_000),
+                width_nm: 200_000,
+                net: "USB_DN".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+        ];
+        let rep_split = verify_board(&st);
+        let gap_warns: Vec<_> = rep_split
+            .lint_warnings
+            .iter()
+            .filter(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP"))
+            .collect();
+        assert_eq!(
+            gap_warns.len(),
+            1,
+            "expected 1 DIFF_PAIR_GAP warning for split tracks, got {:?}",
+            rep_split.lint_warnings
+        );
+        assert_eq!(gap_warns[0].severity, Severity::Warning);
+        assert_eq!(gap_warns[0].layer, Some(Layer::Top));
+        assert!(gap_warns[0].pos.is_some());
+        assert!(gap_warns[0].message.contains("0.150mm"));
+
+        // 3. Different-layer split (DN routed on Bottom via pad vias while DP stays on Top) -> must trigger DIFF_PAIR_GAP!
+        for t in Arc::make_mut(&mut st.tracks).iter_mut() {
+            if t.net == "USB_DN" {
+                t.layer = Layer::Bottom;
+            }
+        }
+        *Arc::make_mut(&mut st.vias) = vec![
+            Via {
+                pos: Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM + 500_000),
+                drill_nm: 300_000,
+                outer_dia_nm: 600_000,
+                net: "USB_DN".into(),
+                origin: CopperOrigin::Auto,
+                tented_top: true,
+                tented_bottom: true,
+                locked: false,
+                start_layer: Layer::Top,
+                end_layer: Layer::Bottom,
+                kind: tracera_core::ViaKind::Through,
+                filled_capped: false,
+            },
+            Via {
+                pos: Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM + 500_000),
+                drill_nm: 300_000,
+                outer_dia_nm: 600_000,
+                net: "USB_DN".into(),
+                origin: CopperOrigin::Auto,
+                tented_top: true,
+                tented_bottom: true,
+                locked: false,
+                start_layer: Layer::Top,
+                end_layer: Layer::Bottom,
+                kind: tracera_core::ViaKind::Through,
+                filled_capped: false,
+            },
+        ];
+        let rep_layer = verify_board(&st);
+        assert!(rep_layer.airwires.is_empty(), "different-layer split must be routed with 0 airwires");
+        let layer_warns: Vec<_> = rep_layer
+            .lint_warnings
+            .iter()
+            .filter(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP"))
+            .collect();
+        assert_eq!(
+            layer_warns.len(),
+            1,
+            "expected 1 DIFF_PAIR_GAP warning for different-layer tracks, got {:?}",
+            rep_layer.lint_warnings
+        );
+        assert!(layer_warns[0].message.contains("unpaired-layer"));
+
+        // 4. When gap_nm is None, DIFF_PAIR_GAP is NOT emitted (zero regression on legacy pairs)
+        Arc::make_mut(&mut st.diff_pairs)[0].gap_nm = None;
+        let rep_none = verify_board(&st);
+        assert!(
+            !rep_none
+                .lint_warnings
+                .iter()
+                .any(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP")),
+            "gap_nm=None must not emit DIFF_PAIR_GAP: {:?}",
+            rep_none.lint_warnings
+        );
+    }
+
+    #[test]
+    fn test_p1_4_diff_pair_gap_via_transition_symmetric_detour_and_guards() {
+        let mut st = base_board(40, 25);
+        let j1 = make_comp(
+            "J1",
+            Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, -500_000), 600_000, 400_000),
+                make_smd_pad("2", Pt::new(0, 500_000), 600_000, 400_000),
+            ],
+        );
+        let u1 = make_comp(
+            "U1",
+            Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, -500_000), 600_000, 400_000),
+                make_smd_pad("2", Pt::new(0, 500_000), 600_000, 400_000),
+            ],
+        );
+        Arc::make_mut(&mut st.components).insert("J1".into(), j1);
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        for (net_name, pin) in [("USB_DP", "1"), ("USB_DN", "2")] {
+            Arc::make_mut(&mut st.nets).insert(
+                net_name.into(),
+                Net {
+                    name: net_name.into(),
+                    pads: vec![PadRef::new("J1", pin), PadRef::new("U1", pin)],
+                    class: NetClass::default(),
+                    power_source: false,
+                },
+            );
+        }
+        Arc::make_mut(&mut st.diff_pairs).push(DiffPair {
+            net_p: "USB_DP".into(),
+            net_n: "USB_DN".into(),
+            max_skew_nm: 500_000,
+            gap_nm: Some(150_000),
+            impedance_ohm: Some(90),
+        });
+
+        let seg = |layer: Layer, a: Pt, b: Pt, net: &str| TrackSegment {
+            layer,
+            a,
+            b,
+            width_nm: 200_000,
+            net: net.into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        };
+        let y_p = 12 * NM_PER_MM - 175_000;
+        let y_n = 12 * NM_PER_MM + 175_000;
+
+        // 1. Matched via transition (Top -> Bottom -> Top) with brief fanout around vias -> MUST PASS!
+        let mk_via = |pos: Pt, net: &str| Via {
+            pos,
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: net.into(),
+            origin: CopperOrigin::Auto,
+            tented_top: true,
+            tented_bottom: true,
+            locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: tracera_core::ViaKind::Through,
+            filled_capped: false,
+        };
+        let via_p = Pt::new(17_500_000, 12 * NM_PER_MM - 600_000);
+        let via_n = Pt::new(17_500_000, 12 * NM_PER_MM + 600_000);
+        let via_p2 = Pt::new(28_000_000, 12 * NM_PER_MM - 600_000);
+        let via_n2 = Pt::new(28_000_000, 12 * NM_PER_MM + 600_000);
+        *Arc::make_mut(&mut st.vias) = vec![
+            mk_via(via_p, "USB_DP"),
+            mk_via(via_n, "USB_DN"),
+            mk_via(via_p2, "USB_DP"),
+            mk_via(via_n2, "USB_DN"),
+        ];
+        *Arc::make_mut(&mut st.tracks) = vec![
+            // DP
+            seg(Layer::Top, Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM - 500_000), Pt::new(5_325_000, y_p), "USB_DP"),
+            seg(Layer::Top, Pt::new(5_325_000, y_p), Pt::new(16_800_000, y_p), "USB_DP"),
+            seg(Layer::Top, Pt::new(16_800_000, y_p), via_p, "USB_DP"),
+            seg(Layer::Bottom, via_p, Pt::new(18_200_000, y_p), "USB_DP"),
+            seg(Layer::Bottom, Pt::new(18_200_000, y_p), Pt::new(27_300_000, y_p), "USB_DP"),
+            seg(Layer::Bottom, Pt::new(27_300_000, y_p), via_p2, "USB_DP"),
+            seg(Layer::Top, via_p2, Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM - 500_000), "USB_DP"),
+            // DN
+            seg(Layer::Top, Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM + 500_000), Pt::new(5_325_000, y_n), "USB_DN"),
+            seg(Layer::Top, Pt::new(5_325_000, y_n), Pt::new(16_800_000, y_n), "USB_DN"),
+            seg(Layer::Top, Pt::new(16_800_000, y_n), via_n, "USB_DN"),
+            seg(Layer::Bottom, via_n, Pt::new(18_200_000, y_n), "USB_DN"),
+            seg(Layer::Bottom, Pt::new(18_200_000, y_n), Pt::new(27_300_000, y_n), "USB_DN"),
+            seg(Layer::Bottom, Pt::new(27_300_000, y_n), via_n2, "USB_DN"),
+            seg(Layer::Top, via_n2, Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM + 500_000), "USB_DN"),
+        ];
+        let rep_via = verify_board(&st);
+        assert!(rep_via.airwires.is_empty(), "via test airwires={:?}", rep_via.airwires);
+        assert!(
+            !rep_via
+                .lint_warnings
+                .iter()
+                .any(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP")),
+            "matched via transition must not trigger DIFF_PAIR_GAP: {:?}",
+            rep_via.lint_warnings
+        );
+
+        // 2. net_n-only detour: DP stays straight & 100% coupled to main DN segment, while DN has an
+        // extra 12mm uncoupled detour branch/loop -> MUST catch DIFF_PAIR_GAP in BOTH (P,N) and (N,P) orders!
+        Arc::make_mut(&mut st.vias).clear();
+        *Arc::make_mut(&mut st.tracks) = vec![
+            // DP straight trunk (24mm coupled)
+            seg(Layer::Top, Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM - 500_000), Pt::new(5_325_000, y_p), "USB_DP"),
+            seg(Layer::Top, Pt::new(5_325_000, y_p), Pt::new(29_675_000, y_p), "USB_DP"),
+            seg(Layer::Top, Pt::new(29_675_000, y_p), Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM - 500_000), "USB_DP"),
+            // DN coupled along entire DP trunk PLUS a 14mm uncoupled detour loop down to y=18mm!
+            seg(Layer::Top, Pt::new(5 * NM_PER_MM, 12 * NM_PER_MM + 500_000), Pt::new(5_325_000, y_n), "USB_DN"),
+            seg(Layer::Top, Pt::new(5_325_000, y_n), Pt::new(29_675_000, y_n), "USB_DN"),
+            seg(Layer::Top, Pt::new(29_675_000, y_n), Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM + 500_000), "USB_DN"),
+            seg(Layer::Top, Pt::new(12 * NM_PER_MM, y_n), Pt::new(12 * NM_PER_MM, 18 * NM_PER_MM), "USB_DN"),
+            seg(Layer::Top, Pt::new(12 * NM_PER_MM, 18 * NM_PER_MM), Pt::new(20 * NM_PER_MM, 18 * NM_PER_MM), "USB_DN"),
+            seg(Layer::Top, Pt::new(20 * NM_PER_MM, 18 * NM_PER_MM), Pt::new(20 * NM_PER_MM, y_n), "USB_DN"),
+        ];
+        let rep_detour_pn = verify_board(&st);
+        let w_pn: Vec<_> = rep_detour_pn
+            .lint_warnings
+            .iter()
+            .filter(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP"))
+            .collect();
+        assert_eq!(w_pn.len(), 1, "net_n-only detour must trigger DIFF_PAIR_GAP: {:?}", rep_detour_pn.lint_warnings);
+
+        // Swap (net_p, net_n) -> must produce identical detection (order-independent!)
+        {
+            let dp = &mut Arc::make_mut(&mut st.diff_pairs)[0];
+            std::mem::swap(&mut dp.net_p, &mut dp.net_n);
+        }
+        let rep_detour_np = verify_board(&st);
+        let w_np: Vec<_> = rep_detour_np
+            .lint_warnings
+            .iter()
+            .filter(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP"))
+            .collect();
+        assert_eq!(w_np.len(), 1, "swapped order must also trigger DIFF_PAIR_GAP");
+        assert_eq!(w_pn[0].pos, w_np[0].pos, "worst point must be order-independent");
+
+        // 3. Unrouted net (airwire present on USB_DN) -> NO false positive DIFF_PAIR_GAP!
+        Arc::make_mut(&mut st.tracks).retain(|t| !(t.net == "USB_DN" && t.b.x == 30 * NM_PER_MM));
+        let rep_unrouted = verify_board(&st);
+        assert!(!rep_unrouted.airwires.is_empty(), "expected airwire after dropping DN tail");
+        assert!(
+            !rep_unrouted
+                .lint_warnings
+                .iter()
+                .any(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP")),
+            "unrouted diff pair must not emit false-positive DIFF_PAIR_GAP: {:?}",
+            rep_unrouted.lint_warnings
+        );
+
+        // 4. Self-pair (net_p == net_n) -> NO false positive DIFF_PAIR_GAP!
+        Arc::make_mut(&mut st.tracks).push(seg(
+            Layer::Top,
+            Pt::new(29_675_000, y_n),
+            Pt::new(30 * NM_PER_MM, 12 * NM_PER_MM + 500_000),
+            "USB_DN",
+        ));
+        Arc::make_mut(&mut st.diff_pairs)[0].net_p = "USB_DN".into();
+        Arc::make_mut(&mut st.diff_pairs)[0].net_n = "USB_DN".into();
+        let rep_self = verify_board(&st);
+        assert!(
+            !rep_self
+                .lint_warnings
+                .iter()
+                .any(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP")),
+            "self-pair must not emit DIFF_PAIR_GAP: {:?}",
+            rep_self.lint_warnings
         );
     }
 }

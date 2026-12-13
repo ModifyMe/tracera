@@ -368,6 +368,7 @@ mod tests {
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
             height_nm: None,
+            model3d: None,
             courtyard: RectNm::new(-1_400_000, -700_000, 1_400_000, 700_000),
             body: RectNm::new(-800_000, -400_000, 800_000, 400_000),
             pads: vec![Pad {

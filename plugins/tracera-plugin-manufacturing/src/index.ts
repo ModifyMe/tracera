@@ -3,13 +3,15 @@
  *
  * JSON-RPC 2.0 over stdio (NDJSON) entrypoint implementing:
  *  - `export/generate`: `"ipc356"` (`board.ipc`), `"fab-drawing"` (`fab_drawing.svg`),
- *                       `"assembly-drawing"` (`assembly_drawing.svg`)
+ *                       `"assembly-drawing"` (`assembly_drawing.svg`),
+ *                       `"ibom"` (`board_ibom.html`)
  *  - `drc/check`: Industrial DFM/DFA rule pack (6 checks)
  *  - `plugin/info` / `initialize` / `ping`
  */
 
 import { DfmConfig, runDfmChecks } from "./dfm.ts";
 import { generateAssemblyDrawingSvg, generateFabDrawingSvg } from "./fab_drawing.ts";
+import { generateIbomHtml } from "./ibom.ts";
 import { generateIpc356 } from "./ipc356.ts";
 import { BoardIrV1, ExportFileArtifact } from "./types.ts";
 
@@ -43,7 +45,7 @@ const PLUGIN_INFO = {
   version: "1.0.0",
   protocol: "jsonrpc-2.0-stdio",
   capabilities: ["export", "drc"],
-  export_formats: ["ipc356", "fab-drawing", "assembly-drawing"],
+  export_formats: ["ipc356", "fab-drawing", "assembly-drawing", "ibom"],
   drc_rules: [
     "dfm.mask_sliver",
     "dfm.drill_aspect",
@@ -52,6 +54,7 @@ const PLUGIN_INFO = {
     "dfm.tombstone",
     "dfm.bom_missing",
   ],
+  persistent: true,
 };
 
 function ok(id: string | number | null, result: unknown): JsonRpcSuccess {
@@ -156,11 +159,14 @@ export function handleRpcRequest(req: JsonRpcRequest): JsonRpcResponse {
         } else if (format === "assembly-drawing") {
           const content = generateAssemblyDrawingSvg(board);
           files = [{ rel_path: "assembly_drawing.svg", content_b64: encodeUtf8Base64(content) }];
+        } else if (format === "ibom") {
+          const content = generateIbomHtml(board);
+          files = [{ rel_path: "board_ibom.html", content_b64: encodeUtf8Base64(content) }];
         } else {
           return err(
             id,
             -32602,
-            `Unsupported export format '${formatRaw}' (supported: ipc356, fab-drawing, assembly-drawing)`,
+            `Unsupported export format '${formatRaw}' (supported: ipc356, fab-drawing, assembly-drawing, ibom)`,
           );
         }
         return ok(id, { files });
@@ -204,14 +210,36 @@ export function processNdjsonLine(line: string): string | null {
   return JSON.stringify(resp);
 }
 
+async function writeLine(out: string): Promise<void> {
+  if (!process.stdout.write(out + "\n")) {
+    await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+  }
+}
+
 async function runStdioServer(): Promise<void> {
-  const rawInput = await Bun.stdin.text();
-  const lines = rawInput.split(/\r?\n/);
-  for (const line of lines) {
-    const out = processNdjsonLine(line);
-    if (out !== null) {
-      process.stdout.write(out + "\n");
+  process.stdout.on("error", () => process.exit(0));
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let scanPos = 0;
+
+  for await (const chunk of Bun.stdin.stream()) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let nl = buffer.indexOf("\n", scanPos);
+    while (nl !== -1) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      scanPos = 0;
+      const out = processNdjsonLine(line);
+      if (out !== null) await writeLine(out);
+      nl = buffer.indexOf("\n", scanPos);
     }
+    scanPos = buffer.length;
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim().length > 0) {
+    const out = processNdjsonLine(buffer);
+    if (out !== null) await writeLine(out);
   }
 }
 

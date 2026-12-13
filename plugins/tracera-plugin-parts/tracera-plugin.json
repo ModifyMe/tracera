@@ -8,6 +8,7 @@
   "capabilities": ["part"],
   "part_prefixes": ["lcsc:", "basic:", "kicad_sym:", "pkg:"],
   "timeout_ms": 5000,
+  "persistent": true,
   "permissions": {
     "network": false,
     "offline_cache": true

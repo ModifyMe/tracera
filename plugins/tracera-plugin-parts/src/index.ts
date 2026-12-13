@@ -125,29 +125,36 @@ export function handleJsonRpcLine(line: string): JsonRpcResponse | null {
 }
 
 async function runStdioServer(): Promise<void> {
+  process.stdout.on("error", () => process.exit(0));
   const decoder = new TextDecoder();
   let buffer = "";
+  let scanPos = 0;
 
-  const writeLine = (resp: JsonRpcResponse): void => {
-    process.stdout.write(canonicalJsonStringify(resp) + "\n");
+  const writeLine = async (resp: JsonRpcResponse): Promise<void> => {
+    const out = canonicalJsonStringify(resp) + "\n";
+    if (!process.stdout.write(out)) {
+      await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+    }
   };
 
-  for await (const chunk of process.stdin) {
-    buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-    let nl = buffer.indexOf("\n");
+  for await (const chunk of Bun.stdin.stream()) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let nl = buffer.indexOf("\n", scanPos);
     while (nl !== -1) {
       const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + 1);
+      scanPos = 0;
       const resp = handleJsonRpcLine(line);
-      if (resp !== null) writeLine(resp);
-      nl = buffer.indexOf("\n");
+      if (resp !== null) await writeLine(resp);
+      nl = buffer.indexOf("\n", scanPos);
     }
+    scanPos = buffer.length;
   }
 
   buffer += decoder.decode();
   if (buffer.trim().length > 0) {
     const resp = handleJsonRpcLine(buffer);
-    if (resp !== null) writeLine(resp);
+    if (resp !== null) await writeLine(resp);
   }
 }
 

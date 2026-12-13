@@ -21,6 +21,7 @@ const MANIFEST_INFO = {
     "freerouting_import",
   ],
   export_formats: ["specctra-dsn"],
+  persistent: true,
 };
 
 const FORBIDDEN_DELTA_PREFIXES = [
@@ -206,34 +207,54 @@ export function handleRequest(rawReq: unknown): JsonRpcResponse {
   }
 }
 
-async function runStdioServer(): Promise<void> {
-  const input = await Bun.stdin.text();
-  const lines = input.split(/\r?\n/);
-  const responses: string[] = [];
+async function writeResponseLine(resp: JsonRpcResponse): Promise<void> {
+  const out = JSON.stringify(resp) + "\n";
+  if (!process.stdout.write(out)) {
+    await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+  }
+}
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (line === "") continue;
+async function processNdjsonLine(rawLine: string): Promise<void> {
+  const line = rawLine.trim();
+  if (line === "") return;
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      const errResp: JsonRpcResponse = {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error: invalid JSON" },
-      };
-      responses.push(JSON.stringify(errResp));
-      continue;
-    }
-
-    const resp = handleRequest(parsed);
-    responses.push(JSON.stringify(resp));
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    await writeResponseLine({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "Parse error: invalid JSON" },
+    });
+    return;
   }
 
-  if (responses.length > 0) {
-    process.stdout.write(responses.join("\n") + "\n");
+  await writeResponseLine(handleRequest(parsed));
+}
+
+async function runStdioServer(): Promise<void> {
+  process.stdout.on("error", () => process.exit(0));
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let scanPos = 0;
+
+  for await (const chunk of Bun.stdin.stream()) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let nl = buffer.indexOf("\n", scanPos);
+    while (nl !== -1) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      scanPos = 0;
+      await processNdjsonLine(line);
+      nl = buffer.indexOf("\n", scanPos);
+    }
+    scanPos = buffer.length;
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim().length > 0) {
+    await processNdjsonLine(buffer);
   }
 }
 

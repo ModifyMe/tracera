@@ -77,6 +77,7 @@ mod tests {
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
             height_nm: None,
+            model3d: None,
             courtyard: RectNm::from_center_size(Pt::new(0, 0), 2 * NM_PER_MM, NM_PER_MM),
             body: RectNm::from_center_size(Pt::new(0, 0), 1_200_000, 600_000),
             pads,
@@ -907,6 +908,8 @@ mod tests {
             net_p: "USB_DP".into(),
             net_n: "USB_DN".into(),
             max_skew_nm: 500_000,
+            gap_nm: None,
+            impedance_ohm: None,
         });
         Arc::make_mut(&mut st.labels).push(SilkLabel {
             text: "TEST <BOARD> & \"REV\"".into(),

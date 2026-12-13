@@ -47,6 +47,29 @@ pub fn render_schematic_svg(
     Ok(render_sheet_svg(&sheet, &phase_label))
 }
 
+/// Render all paginated schematic sheets (or the single root sheet when `sub_sheets` is empty)
+/// as `(sheet_name, svg_string)` pairs.
+#[inline(never)]
+pub fn render_schematic_svg_sheets(sheet: &SchematicSheet) -> Vec<(String, String)> {
+    if sheet.sub_sheets.is_empty() {
+        vec![(
+            format!("sheet_{}", sheet.sheet_index.max(1)),
+            render_sheet_svg(sheet, &sheet.title_block.phase_badge),
+        )]
+    } else {
+        sheet
+            .sub_sheets
+            .iter()
+            .map(|sub| {
+                (
+                    format!("sheet_{}", sub.sheet_index.max(1)),
+                    render_sheet_svg(sub, &sub.title_block.phase_badge),
+                )
+            })
+            .collect()
+    }
+}
+
 pub(crate) fn render_sheet_svg(sheet: &SchematicSheet, phase_label: &str) -> String {
     let mut s = String::with_capacity(49_152);
 
@@ -251,12 +274,16 @@ fn draw_title_block(s: &mut String, sheet: &SchematicSheet, phase_label: &str) {
         phase_label,
     );
 
-    // Row 1: Stats + Sign-off Stamp
+    // Row 1: Stats + Sheet k/N + Sign-off Stamp
+    let sheet_idx = sheet.sheet_index.max(1);
+    let sheet_cnt = sheet.sheet_count.max(sheet_idx);
     let stats = format!(
-        "Parts: {}   Nets: {}   Sheet: {}",
+        "Parts: {}  Nets: {}  {}  Sheet {}/{}",
         tb.part_count,
         tb.net_count,
-        sheet.paper.kicad_paper_str()
+        sheet.paper.kicad_paper_str(),
+        sheet_idx,
+        sheet_cnt
     );
     push_text_mm(s, x + 2.2, y1 + 4.0, 1.35, COL_VAL, false, "start", &stats);
 
@@ -876,6 +903,14 @@ fn draw_pwr_flag(s: &mut String, flg: &SchPwrFlag) {
     push_text_mm(s, x + 0.85, y - 0.65, 0.72, COL_FLG, false, "start", "#FLG");
 }
 
+/// True when a label's `cross_ref` contains a cross-sheet port target token (`S1`, `S2`, ...).
+pub(crate) fn is_cross_sheet_ref(cr: &str) -> bool {
+    cr.split(',').any(|tok| {
+        let b = tok.as_bytes();
+        b.len() >= 2 && b[0] == b'S' && b[1].is_ascii_digit()
+    })
+}
+
 fn draw_net_label(s: &mut String, lbl: &SchLabel) {
     let x = step_to_mm(lbl.pos.0);
     let y = step_to_mm(lbl.pos.1);
@@ -884,8 +919,11 @@ fn draw_net_label(s: &mut String, lbl: &SchLabel) {
     let badge_h = 1.72; // strictly <= 1.90 mm (< 2.54 mm pin pitch)
     let net_w = est_text_w_mm(&lbl.text, net_h);
 
-    let cr_str = lbl.cross_ref.as_deref().map(|c| format!("[{}]", c));
+    let cr_raw = lbl.cross_ref.as_deref().filter(|c| !c.is_empty());
+    let cr_is_sheet = cr_raw.is_some_and(is_cross_sheet_ref);
+    let cr_str = cr_raw.map(|c| format!("[{}]", c));
     let cr_w = cr_str.as_deref().map_or(0.0, |c| est_text_w_mm(c, cr_h));
+    let cr_col = if cr_is_sheet { COL_NC } else { COL_MUTED };
     let badge_w = lbl
         .badge
         .as_deref()
@@ -903,7 +941,7 @@ fn draw_net_label(s: &mut String, lbl: &SchLabel) {
             cx += net_w;
             if let Some(ref cr) = cr_str {
                 cx += gap;
-                push_text_mm(s, cx, base_y - 0.52, cr_h, COL_MUTED, false, "start", cr);
+                push_text_mm(s, cx, base_y - 0.52, cr_h, cr_col, cr_is_sheet, "start", cr);
                 cx += cr_w;
             }
             if let Some(ref badge) = lbl.badge {
@@ -918,7 +956,7 @@ fn draw_net_label(s: &mut String, lbl: &SchLabel) {
             cx -= net_w;
             if let Some(ref cr) = cr_str {
                 cx -= gap;
-                push_text_mm(s, cx, base_y - 0.52, cr_h, COL_MUTED, false, "end", cr);
+                push_text_mm(s, cx, base_y - 0.52, cr_h, cr_col, cr_is_sheet, "end", cr);
                 cx -= cr_w;
             }
             if let Some(ref badge) = lbl.badge {
@@ -1255,6 +1293,173 @@ mod tests {
             dx >= ref_x + est_text_w_mm(&sym.refdes, 1.45) + 1.5 * 1.27 - 1e-6,
             "[DNP] must sit >= 1.5 steps right of RefDes"
         );
+    }
+
+    #[test]
+    fn test_svg_local_wires_junctions_cross_refs_and_multi_sheet_title_blocks() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+        use tracera_core::{
+            Component, HoleType, Layer, MountType, Net, NetClass, Pad, PadRef, PadShape, PinType,
+            Pt, RectNm, SchJunction, SchWire,
+        };
+
+        let mk_pad = |id: &str, pt: PinType| Pad {
+            id: id.to_string(),
+            pos: Pt::new(0, 0),
+            size: (600_000, 600_000),
+            rot_mdeg: 0,
+            shape: PadShape::Rect,
+            hole_type: HoleType::None,
+            drill_nm: 0,
+            slot_nm: None,
+            mask_expansion_nm: None,
+            paste_apertures: vec![],
+            pin_type: pt,
+            thermal_relief: true,
+            fine_pitch: false,
+        };
+        let mk_comp = |rd: &str, fp: &str, val: &str, grp: &str, pads: Vec<Pad>| Component {
+            refdes: rd.to_string(),
+            footprint_name: fp.to_string(),
+            value: val.to_string(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: Some(grp.to_string()),
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(0, 0),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::new(0, 0, 0, 0),
+            body: RectNm::new(0, 0, 0, 0),
+            pads,
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: vec![],
+            thermal_vias: vec![],
+        };
+
+        // 1. Single-sheet renders "Sheet 1/1" + wires + junctions + cross-sheet label accent
+        let mut sheet = build_schematic(&BoardState::new(), None);
+        sheet.wires.push(SchWire { a: (20, 20), b: (30, 20), net: "SDA".into() });
+        sheet.wires.push(SchWire { a: (30, 20), b: (30, 28), net: "SDA".into() });
+        sheet.junctions.push(SchJunction { pos: (30, 20), net: "SDA".into() });
+        sheet.labels.push(SchLabel {
+            pos: (30, 28),
+            text: "USB_DP".into(),
+            dir: LabelDir::Right,
+            cross_ref: Some("S2".into()),
+            badge: None,
+        });
+        sheet.labels.push(SchLabel {
+            pos: (20, 28),
+            text: "LOCAL_SIG".into(),
+            dir: LabelDir::Left,
+            cross_ref: Some("C3".into()),
+            badge: None,
+        });
+
+        let single_svgs = render_schematic_svg_sheets(&sheet);
+        assert_eq!(single_svgs.len(), 1);
+        assert_eq!(single_svgs[0].0, "sheet_1");
+        let svg1 = &single_svgs[0].1;
+        assert!(svg1.contains("Sheet 1/1"), "single sheet title block must display Sheet 1/1");
+        assert!(svg1.contains("fill=\"#0F766E\""), "junction dot must render in emerald wire color");
+        assert!(svg1.contains(">[S2]</text>"), "cross-sheet port ref [S2] must render");
+        assert!(svg1.contains(">[C3]</text>"), "same-sheet zone cross-ref [C3] must render");
+        assert!(
+            svg1.contains("fill=\"#2563EB\" font-family=\"monospace\" font-size=\"0.95\" font-weight=\"bold\">[S2]</text>"),
+            "cross-sheet port ref [S2] should render with bold blue off-page accent"
+        );
+
+        // 2. Real >48-part multi-sheet schematic produces 3 paginated SVGs with Sheet 1/3..3/3 & [S2]
+        let mut st = BoardState::new();
+        let mut comps = BTreeMap::new();
+        comps.insert(
+            "J_USB".into(),
+            mk_comp("J_USB", "USB_C_Receptacle_16P", "USB-C", "usb", vec![
+                mk_pad("1", PinType::PwrOut),
+                mk_pad("2", PinType::PwrIn),
+                mk_pad("3", PinType::Bidir),
+            ]),
+        );
+        comps.insert(
+            "U1".into(),
+            mk_comp("U1", "QFN-32", "MCU", "mcu", vec![
+                mk_pad("1", PinType::PwrIn),
+                mk_pad("2", PinType::PwrIn),
+                mk_pad("3", PinType::Bidir),
+                mk_pad("4", PinType::Out),
+            ]),
+        );
+        comps.insert(
+            "J_DBG".into(),
+            mk_comp("J_DBG", "Header_1x4", "DBG", "debug", vec![
+                mk_pad("1", PinType::PwrIn),
+                mk_pad("2", PinType::PwrIn),
+                mk_pad("3", PinType::In),
+            ]),
+        );
+        let mut v33 = vec![PadRef::new("J_USB", "1"), PadRef::new("U1", "1"), PadRef::new("J_DBG", "1")];
+        let mut gnd = vec![PadRef::new("J_USB", "2"), PadRef::new("U1", "2"), PadRef::new("J_DBG", "2")];
+        for i in 1..=50usize {
+            let rd = format!("C{}", i);
+            let grp = match i % 3 {
+                0 => "power",
+                1 => "mcu",
+                _ => "debug",
+            };
+            comps.insert(
+                rd.clone(),
+                mk_comp(&rd, "CAP_0603", "100nF", grp, vec![
+                    mk_pad("1", PinType::Passive),
+                    mk_pad("2", PinType::Passive),
+                ]),
+            );
+            v33.push(PadRef::new(rd.clone(), "1"));
+            gnd.push(PadRef::new(rd, "2"));
+        }
+        st.components = Arc::new(comps);
+        let mut nets = BTreeMap::new();
+        nets.insert("3V3".into(), Net { name: "3V3".into(), pads: v33, class: NetClass::default(), power_source: false });
+        nets.insert("GND".into(), Net { name: "GND".into(), pads: gnd, class: NetClass::default(), power_source: false });
+        nets.insert("USB_DP".into(), Net { name: "USB_DP".into(), pads: vec![PadRef::new("J_USB", "3"), PadRef::new("U1", "3")], class: NetClass::default(), power_source: false });
+        nets.insert("SPI_TX".into(), Net { name: "SPI_TX".into(), pads: vec![PadRef::new("U1", "4"), PadRef::new("J_DBG", "3")], class: NetClass::default(), power_source: false });
+        st.nets = Arc::new(nets);
+
+        let multi = build_schematic(&st, None);
+        assert_eq!(multi.sheet_count, 1);
+        assert_eq!(multi.sub_sheets.len(), 3);
+        let pages = render_schematic_svg_sheets(&multi);
+        assert_eq!(pages.len(), 3);
+        for (i, (name, svg)) in pages.iter().enumerate() {
+            assert_eq!(name, &format!("sheet_{}", i + 1));
+            assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
+            assert!(
+                svg.contains(&format!("Sheet {}/3", i + 1)),
+                "page {} must display Sheet {}/3",
+                i + 1,
+                i + 1
+            );
+        }
+        assert!(pages[0].1.contains("S2]</text>"), "sheet 1 must render cross-sheet ref to S2");
+        assert!(pages[1].1.contains("S1]</text>"), "sheet 2 must render cross-sheet ref to S1");
+        assert!(pages[1].1.contains("S3]</text>"), "sheet 2 must render cross-sheet ref to S3");
+        assert!(pages[2].1.contains("S2]</text>"), "sheet 3 must render cross-sheet ref to S2");
+
+        // Backward-compatible single-call render_schematic_svg still succeeds cleanly
+        let overview = render_schematic_svg(&st, None).unwrap();
+        assert!(overview.contains("Sheet 1/1"));
     }
 }
 

@@ -450,6 +450,49 @@ describe("Tier 2 JSON-RPC 2.0 NDJSON stdio server & byte-for-byte determinism", 
     );
     expect(missingUri?.error?.code).toBe(-32602);
   });
+
+  test("persistent streaming NDJSON mode flushes responses per line before stdin EOF", async () => {
+    const manifest = JSON.parse(readFileSync(join(PLUGIN_ROOT, "tracera-plugin.json"), "utf8"));
+    expect(manifest.persistent).toBe(true);
+
+    const proc = Bun.spawn([BUN_BIN, "run", join(PLUGIN_ROOT, "src", "index.ts")], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const readLine = async (): Promise<string> => {
+      while (true) {
+        const nl = buf.indexOf("\n");
+        if (nl !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          return line;
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error("unexpected EOF");
+        buf += dec.decode(value, { stream: true });
+      }
+    };
+
+    const reqs = [
+      { jsonrpc: "2.0", id: 1, method: "plugin/info", params: {} },
+      { jsonrpc: "2.0", id: 2, method: "part/resolve", params: { uri: "basic:res:0603:10k" } },
+      { jsonrpc: "2.0", id: 3, method: "part/resolve", params: { uri: "basic:cap:0603:100nF" } },
+    ];
+    for (const r of reqs) {
+      proc.stdin.write(JSON.stringify(r) + "\n");
+      proc.stdin.flush();
+      const resp = JSON.parse(await readLine());
+      expect(resp.jsonrpc).toBe("2.0");
+      expect(resp.id).toBe(r.id);
+      expect(resp.result).toBeDefined();
+    }
+    proc.stdin.end();
+    expect(await proc.exited).toBe(0);
+  });
 });
 
 describe("Tier 1 .trc reusable modules", () => {

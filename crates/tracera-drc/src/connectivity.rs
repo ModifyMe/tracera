@@ -1,9 +1,6 @@
 //! Union-Find physical copper connectivity verifier over final pads, tracks,
 //! vias, materialized i_overlay pour polygons, and accepted penetrating thermal spokes (§5.4).
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
-
 use tracera_core::{
     dist_sq128, dot128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
     point_to_segment_dist_sq, segment_to_oriented_roundrect_dist, segment_to_segment_dist_sq,
@@ -171,37 +168,17 @@ fn via_touches_pour(pos: Pt, r: i64, shape: &PourShape) -> bool {
 /// Touch tolerance (5 um) to handle integer grid rounding at pad centers / junctions.
 const TOUCH_TOL_NM: i64 = 5_000;
 
-fn pour_edges(shape: &PourShape) -> impl Iterator<Item = (Pt, Pt)> + '_ {
-    std::iter::once(&shape.outer)
-        .chain(shape.holes.iter())
-        .flat_map(|ring| {
-            let n = ring.len();
-            (0..n)
-                .filter(move |_| n >= 3)
-                .map(move |i| (ring[i], ring[(i + 1) % n]))
-        })
-}
-
-fn pours_touch(s1: &PourShape, s2: &PourShape) -> bool {
-    if s1.outer.iter().any(|&p| point_in_pour(p, s2))
-        || s1
-            .holes
-            .iter()
-            .flat_map(|h| h.iter())
-            .any(|&p| point_in_pour(p, s2))
-        || s2.outer.iter().any(|&p| point_in_pour(p, s1))
-        || s2
-            .holes
-            .iter()
-            .flat_map(|h| h.iter())
-            .any(|&p| point_in_pour(p, s1))
-    {
-        return true;
+fn rings_touch(r1: &[Pt], r2: &[Pt], tol2: i128) -> bool {
+    let n1 = r1.len();
+    let n2 = r2.len();
+    if n1 < 3 || n2 < 3 {
+        return false;
     }
-    let tol2 = (TOUCH_TOL_NM as i128) * (TOUCH_TOL_NM as i128);
-    for (a1, b1) in pour_edges(s1) {
-        for (a2, b2) in pour_edges(s2) {
-            if segment_to_segment_dist_sq(a1, b1, a2, b2) <= tol2 {
+    for i in 0..n1 {
+        let a1 = r1[i];
+        let b1 = r1[(i + 1) % n1];
+        for j in 0..n2 {
+            if segment_to_segment_dist_sq(a1, b1, r2[j], r2[(j + 1) % n2]) <= tol2 {
                 return true;
             }
         }
@@ -209,6 +186,41 @@ fn pours_touch(s1: &PourShape, s2: &PourShape) -> bool {
     false
 }
 
+#[inline(never)]
+fn pours_touch(s1: &PourShape, s2: &PourShape) -> bool {
+    let any_in = |src: &PourShape, dst: &PourShape| -> bool {
+        src.outer.iter().any(|&p| point_in_pour(p, dst))
+            || src
+                .holes
+                .iter()
+                .any(|h| h.iter().any(|&p| point_in_pour(p, dst)))
+    };
+    if any_in(s1, s2) || any_in(s2, s1) {
+        return true;
+    }
+    let tol2 = (TOUCH_TOL_NM as i128) * (TOUCH_TOL_NM as i128);
+    if rings_touch(&s1.outer, &s2.outer, tol2) {
+        return true;
+    }
+    for h2 in &s2.holes {
+        if rings_touch(&s1.outer, h2, tol2) {
+            return true;
+        }
+    }
+    for h1 in &s1.holes {
+        if rings_touch(h1, &s2.outer, tol2) {
+            return true;
+        }
+        for h2 in &s2.holes {
+            if rings_touch(h1, h2, tol2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline(never)]
 fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
     match (a, b) {
         (
@@ -532,13 +544,25 @@ pub fn net_connected_components(state: &BoardState, net_name: &str) -> (usize, V
         }
     }
 
-    // Group pads by connected component
-    let mut comp_groups: std::collections::BTreeMap<usize, Vec<Pt>> = std::collections::BTreeMap::new();
+    // Group pads by connected component (sorted by root for deterministic ordering)
+    let mut comp_groups: Vec<(usize, Vec<Pt>)> = Vec::new();
     for &(ni, pos) in &pad_node_indices {
         let root = uf.find(ni);
-        comp_groups.entry(root).or_default().push(pos);
+        if let Some(g) = comp_groups.iter_mut().find(|g| g.0 == root) {
+            g.1.push(pos);
+        } else {
+            let mut i = comp_groups.len();
+            comp_groups.push((root, vec![pos]));
+            while i > 0 && comp_groups[i - 1].0 > root {
+                comp_groups.swap(i - 1, i);
+                i -= 1;
+            }
+        }
     }
-    let groups: Vec<Vec<Pt>> = comp_groups.into_values().collect();
+    let mut groups: Vec<Vec<Pt>> = Vec::with_capacity(comp_groups.len());
+    for (_, pts) in comp_groups {
+        groups.push(pts);
+    }
     let num_comps = groups.len();
     if num_comps <= 1 {
         return (1, Vec::new());
@@ -596,18 +620,19 @@ pub fn compute_airwires(state: &BoardState) -> Vec<Airwire> {
 /// falling back to raw total segment length if terminals are disconnected or < 2 components.
 /// Avoids double-counting same-component twin-pad bridges (e.g. USB-C A6/B6, A7/B7).
 pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 {
-    let tracks: Vec<&tracera_core::TrackSegment> = state
-        .tracks
-        .iter()
-        .filter(|t| t.net == net_name)
-        .collect();
+    let mut tracks: Vec<&tracera_core::TrackSegment> = Vec::new();
+    for t in state.tracks.iter() {
+        if t.net == net_name {
+            tracks.push(t);
+        }
+    }
     if tracks.is_empty() {
         return 0;
     }
-    let raw_sum: i64 = tracks
-        .iter()
-        .map(|t| isqrt128(dist_sq128(t.a, t.b)))
-        .sum();
+    let mut raw_sum: i64 = 0;
+    for t in &tracks {
+        raw_sum += isqrt128(dist_sq128(t.a, t.b));
+    }
     let Some(net) = state.nets.get(net_name) else {
         return raw_sum;
     };
@@ -620,11 +645,12 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
     let lc = state.layer_count();
     let stackup = state.stackup();
     let active_layers = state.active_layers();
-    let vias: Vec<tracera_core::Via> = state
-        .all_vias()
-        .into_iter()
-        .filter(|v| v.net == net_name)
-        .collect();
+    let mut vias: Vec<tracera_core::Via> = Vec::new();
+    for v in state.all_vias() {
+        if v.net == net_name {
+            vias.push(v);
+        }
+    }
 
     // Vertices: (layer_idx, Pt) merged within TOUCH_TOL_NM on same layer.
     let mut verts: Vec<(usize, Pt)> = Vec::new();
@@ -673,8 +699,8 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
         });
     }
 
-    // Register pads grouped by component refdes
-    let mut comp_pad_nodes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Register pads grouped by component refdes (sorted by refdes for deterministic ordering)
+    let mut comp_pad_nodes: Vec<(&str, Vec<usize>)> = Vec::new();
     let mut pad_meta: Vec<(usize, usize, Pt, OrientedRoundRect)> = Vec::new();
     for pr in &net.pads {
         if let Some((comp, pad, pos)) = state.resolve_pad(pr) {
@@ -686,7 +712,17 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
                 if pad.occupies_layer(layer, comp.side) {
                     let li = layer.idx();
                     let vn = add_vert(li, pos);
-                    comp_pad_nodes.entry(comp.refdes.clone()).or_default().push(vn);
+                    let key = comp.refdes.as_str();
+                    if let Some(g) = comp_pad_nodes.iter_mut().find(|g| g.0 == key) {
+                        g.1.push(vn);
+                    } else {
+                        let mut i = comp_pad_nodes.len();
+                        comp_pad_nodes.push((key, vec![vn]));
+                        while i > 0 && comp_pad_nodes[i - 1].0 > key {
+                            comp_pad_nodes.swap(i - 1, i);
+                            i -= 1;
+                        }
+                    }
                     pad_meta.push((vn, li, pos, rect));
                 }
             }
@@ -726,10 +762,15 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
             }
             if point_to_segment_dist_sq(vp, t.a, t.b) <= touch_r2 {
                 let proj = dot128(vp.x - t.a.x, vp.y - t.a.y, ux, uy).clamp(0, len2);
-                on_seg.push((proj, vi));
+                let item = (proj, vi);
+                let mut i = on_seg.len();
+                on_seg.push(item);
+                while i > 0 && on_seg[i - 1] > item {
+                    on_seg.swap(i - 1, i);
+                    i -= 1;
+                }
             }
         }
-        tracera_core::compact_sort_by(&mut on_seg, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         for win in on_seg.windows(2) {
             let a_idx = win[0].1;
             let b_idx = win[1].1;
@@ -785,32 +826,36 @@ pub fn net_electrical_path_length_nm(state: &BoardState, net_name: &str) -> i64 
     }
 
     // Dijkstra from each component's pads to all other components' pads
-    let comp_list: Vec<(&String, &Vec<usize>)> = comp_pad_nodes.iter().collect();
     let mut max_shortest: i64 = 0;
     let mut found_any = false;
 
-    for i in 0..comp_list.len() {
+    for i in 0..comp_pad_nodes.len() {
         let mut dist = vec![i64::MAX; n];
-        let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
-        for &src in comp_list[i].1 {
-            if dist[src] > 0 {
-                dist[src] = 0;
-                heap.push(Reverse((0, src)));
-            }
+        let mut visited = vec![false; n];
+        for &src in &comp_pad_nodes[i].1 {
+            dist[src] = 0;
         }
-        while let Some(Reverse((d, u))) = heap.pop() {
-            if d > dist[u] {
-                continue;
+        for _ in 0..n {
+            let mut u = usize::MAX;
+            let mut best_d = i64::MAX;
+            for v in 0..n {
+                if !visited[v] && dist[v] < best_d {
+                    best_d = dist[v];
+                    u = v;
+                }
             }
+            if u == usize::MAX {
+                break;
+            }
+            visited[u] = true;
             for &(v, w) in &adj[u] {
-                let nd = d.saturating_add(w);
+                let nd = best_d.saturating_add(w);
                 if nd < dist[v] {
                     dist[v] = nd;
-                    heap.push(Reverse((nd, v)));
                 }
             }
         }
-        for (_, dst_nodes) in comp_list.iter().skip(i + 1) {
+        for (_, dst_nodes) in comp_pad_nodes.iter().skip(i + 1) {
             let best_pair = dst_nodes
                 .iter()
                 .map(|&dst| dist[dst])

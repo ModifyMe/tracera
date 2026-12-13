@@ -312,6 +312,30 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                     let _ = write!(out, " | height({})", fmt_mm(h_nm));
                 }
             }
+            if let Some(m3d) = &comp.model3d {
+                if !m3d.path.is_empty() {
+                    let _ = write!(out, " | model3d(\"{}\"", escape_str(&m3d.path));
+                    if m3d.offset_nm != (0, 0, 0) {
+                        let _ = write!(
+                            out,
+                            ", offset=[{}, {}, {}]",
+                            fmt_mm(m3d.offset_nm.0),
+                            fmt_mm(m3d.offset_nm.1),
+                            fmt_mm(m3d.offset_nm.2),
+                        );
+                    }
+                    if m3d.rot_mdeg != (0, 0, 0) {
+                        let _ = write!(
+                            out,
+                            ", rot=[{}, {}, {}]",
+                            fmt_deg(norm_mdeg(m3d.rot_mdeg.0)),
+                            fmt_deg(norm_mdeg(m3d.rot_mdeg.1)),
+                            fmt_deg(norm_mdeg(m3d.rot_mdeg.2)),
+                        );
+                    }
+                    let _ = write!(out, ")");
+                }
+            }
             let nc_list: Vec<String> = comp
                 .nc_pads
                 .iter()
@@ -390,12 +414,20 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
 
     if !state.diff_pairs.is_empty() {
         for dp in state.diff_pairs.iter() {
+            let mut extra = String::new();
+            if let Some(g) = dp.gap_nm {
+                let _ = write!(extra, ", gap={}", fmt_mm(g));
+            }
+            if let Some(z) = dp.impedance_ohm {
+                let _ = write!(extra, ", impedance={}", z);
+            }
             let _ = writeln!(
                 out,
-                "diff_pair(\"{}\", \"{}\", max_skew={})",
+                "diff_pair(\"{}\", \"{}\", max_skew={}{})",
                 escape_str(&dp.net_p),
                 escape_str(&dp.net_n),
                 fmt_mm(dp.max_skew_nm),
+                extra,
             );
         }
     }
@@ -1062,6 +1094,7 @@ mod tests {
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
             height_nm: None,
+            model3d: None,
             courtyard: RectNm::from_center_size(Pt::new(0, 0), 4 * NM_PER_MM, 2 * NM_PER_MM),
             body: RectNm::from_center_size(Pt::new(0, 0), 3 * NM_PER_MM, 1_500_000),
             pads: vec![
@@ -1205,6 +1238,7 @@ mod tests {
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
             height_nm: None,
+            model3d: None,
             courtyard: RectNm::from_center_size(Pt::new(0, 0), 4 * NM_PER_MM, 4 * NM_PER_MM),
             body: RectNm::from_center_size(Pt::new(0, 0), 3 * NM_PER_MM, 3 * NM_PER_MM),
             pads: vec![
@@ -1330,7 +1364,19 @@ mod tests {
         r1.refdes = "R1".into();
         r1.pos = Pt::new(10 * NM_PER_MM, 15 * NM_PER_MM);
         r1.height_nm = Some(2_500_000);
+        r1.model3d = Some(tracera_core::Model3dRef {
+            path: "models/res_0603.step".into(),
+            offset_nm: (0, 0, 100_000),
+            rot_mdeg: (0, 0, 90_000),
+        });
         Arc::make_mut(&mut st.components).insert("R1".into(), r1);
+        Arc::make_mut(&mut st.diff_pairs).push(tracera_core::DiffPair {
+            net_p: "USB_DP".into(),
+            net_n: "USB_DN".into(),
+            max_skew_nm: 500_000,
+            gap_nm: Some(150_000),
+            impedance_ohm: Some(90),
+        });
 
         let ko_mask = (1u8 << Layer::In1.idx()) | (1u8 << Layer::In4.idx());
         Arc::make_mut(&mut st.keepouts).push(tracera_core::Keepout {
@@ -1379,6 +1425,16 @@ mod tests {
         assert!(trc.contains("rules=\"jlcpcb_6l_2116\", layers=6, stackup=\"6l_2116\""), "{}", trc);
         assert!(trc.contains("layers=[\"in1\", \"in4\"]"), "{}", trc);
         assert!(trc.contains("| height(2.5)"), "{}", trc);
+        assert!(
+            trc.contains("| model3d(\"models/res_0603.step\", offset=[0, 0, 0.1], rot=[0, 0, 90])"),
+            "{}",
+            trc
+        );
+        assert!(
+            trc.contains("diff_pair(\"USB_DP\", \"USB_DN\", max_skew=0.5, gap=0.15, impedance=90)"),
+            "{}",
+            trc
+        );
         assert!(
             trc.contains("route(\"SIG\", layer=\"top\", pts=[via(12, 15, drill=0.1, dia=0.25, span=(\"top\", \"in1\"), kind=\"micro\", filled_capped=true)], lock=true)"),
             "{}",

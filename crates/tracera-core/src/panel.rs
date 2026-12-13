@@ -162,6 +162,8 @@ pub fn expand_panel_with(state: &BoardState, cfg: PanelConfig) -> Result<BoardSt
                     net_p: prefix_net(&dp.net_p),
                     net_n: prefix_net(&dp.net_n),
                     max_skew_nm: dp.max_skew_nm,
+                    gap_nm: dp.gap_nm,
+                    impedance_ohm: dp.impedance_ohm,
                 });
             }
 
@@ -348,28 +350,32 @@ pub fn expand_panel_with(state: &BoardState, cfg: PanelConfig) -> Result<BoardSt
     let mut vscore_lines: Vec<(Pt, Pt)> = Vec::new();
     match cfg.style {
         PanelStyle::VScore => {
-            let mut xs: BTreeSet<i64> = BTreeSet::new();
-            let mut ys: BTreeSet<i64> = BTreeSet::new();
+            let mut xs: Vec<i64> = Vec::new();
+            let mut ys: Vec<i64> = Vec::new();
             for c in 0..cfg.cols {
                 let x0 = tile_ox(c);
                 let x1 = x0 + bw;
                 if x0 > 0 && x0 < panel_w {
-                    xs.insert(x0);
+                    xs.push(x0);
                 }
                 if x1 > 0 && x1 < panel_w {
-                    xs.insert(x1);
+                    xs.push(x1);
                 }
             }
             for r in 0..cfg.rows {
                 let y0 = tile_oy(r);
                 let y1 = y0 + bh;
                 if y0 > 0 && y0 < panel_h {
-                    ys.insert(y0);
+                    ys.push(y0);
                 }
                 if y1 > 0 && y1 < panel_h {
-                    ys.insert(y1);
+                    ys.push(y1);
                 }
             }
+            crate::compact_sort(&mut xs);
+            xs.dedup();
+            crate::compact_sort(&mut ys);
+            ys.dedup();
             for x in xs {
                 vscore_lines.push((Pt::new(x, 0), Pt::new(x, panel_h)));
             }
@@ -680,6 +686,7 @@ fn make_npth_mech(refdes: &str, fp: &str, pos: Pt, holes: Vec<(Pt, i64)>) -> Com
         cpl_rot_offset_mdeg: 0,
         cpl_xy_offset_nm: Pt::new(0, 0),
         height_nm: None,
+        model3d: None,
         courtyard: rect,
         body: rect,
         pads,
@@ -727,6 +734,7 @@ fn make_panel_fiducial(refdes: &str, pos: Pt) -> Component {
         cpl_rot_offset_mdeg: 0,
         cpl_xy_offset_nm: Pt::new(0, 0),
         height_nm: None,
+        model3d: None,
         courtyard: r,
         body: RectNm::from_center_size(Pt::new(0, 0), FIDUCIAL_CU_DIA_NM, FIDUCIAL_CU_DIA_NM),
         pads: vec![pad],
@@ -786,6 +794,7 @@ mod tests {
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
             height_nm: None,
+            model3d: None,
             courtyard: RectNm::from_center_size(Pt::new(0, 0), 3 * NM_PER_MM, 2 * NM_PER_MM),
             body: RectNm::from_center_size(Pt::new(0, 0), 1_600_000, 800_000),
             pads: vec![pad1],
@@ -1010,6 +1019,8 @@ mod tests {
             net_p: "USB_DP".into(),
             net_n: "USB_DM".into(),
             max_skew_nm: 500_000,
+            gap_nm: Some(150_000),
+            impedance_ohm: Some(90),
         });
         // Bounded pour completely outside board outline should be skipped rather than inverted
         Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
@@ -1033,6 +1044,10 @@ mod tests {
         assert!(exp.plane_intents.is_empty(), "out-of-tile bounded pour must be skipped");
         assert_eq!(exp.diff_pairs.len(), 2);
         assert_eq!(exp.diff_pairs[0].net_p, "P1x1_USB_DP");
+        assert_eq!(exp.diff_pairs[0].gap_nm, Some(150_000));
+        assert_eq!(exp.diff_pairs[0].impedance_ohm, Some(90));
         assert_eq!(exp.diff_pairs[1].net_n, "P2x1_USB_DM");
+        assert_eq!(exp.diff_pairs[1].gap_nm, Some(150_000));
+        assert_eq!(exp.diff_pairs[1].impedance_ohm, Some(90));
     }
 }

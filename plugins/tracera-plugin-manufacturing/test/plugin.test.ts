@@ -154,7 +154,7 @@ describe("tracera-plugin.json manifest", () => {
     expect(m.protocol).toBe("jsonrpc-2.0-stdio");
     expect(m.command).toEqual(["bun", "run", "src/index.ts"]);
     expect(m.capabilities).toEqual(["export", "drc"]);
-    expect(m.export_formats).toEqual(["ipc356", "fab-drawing", "assembly-drawing"]);
+    expect(m.export_formats).toEqual(["ipc356", "fab-drawing", "assembly-drawing", "ibom"]);
     expect(m.drc_rules).toEqual([
       "dfm.mask_sliver",
       "dfm.drill_aspect",
@@ -1074,7 +1074,7 @@ describe("Industrial DFM / DFA rule pack (6 checks)", () => {
 // ---------------------------------------------------------------------------
 
 describe("JSON-RPC 2.0 stdio transport", () => {
-  test("real `bun run src/index.ts` subprocess handles plugin/info, all 3 exports, drc/check, and error codes", async () => {
+  test("real `bun run src/index.ts` subprocess handles plugin/info, all 4 exports, drc/check, and error codes", async () => {
     const board = makeBaseBoard({
       components: [
         makeComp({ refdes: "U1", lcsc: null, mpn: null }),
@@ -1086,9 +1086,10 @@ describe("JSON-RPC 2.0 stdio transport", () => {
       { jsonrpc: "2.0", id: 2, method: "export/generate", params: { board, format: "ipc356" } },
       { jsonrpc: "2.0", id: 3, method: "export/generate", params: { board, format: "fab-drawing" } },
       { jsonrpc: "2.0", id: 4, method: "export/generate", params: { board, format: "assembly-drawing" } },
-      { jsonrpc: "2.0", id: 5, method: "drc/check", params: { board, config: { mask_color: "green", fab: "jlcpcb" } } },
-      { jsonrpc: "2.0", id: 6, method: "export/generate", params: { board, format: "unknown-fmt" } },
-      { jsonrpc: "2.0", id: 7, method: "no/such/method" },
+      { jsonrpc: "2.0", id: 5, method: "export/generate", params: { board, format: "ibom" } },
+      { jsonrpc: "2.0", id: 6, method: "drc/check", params: { board, config: { mask_color: "green", fab: "jlcpcb" } } },
+      { jsonrpc: "2.0", id: 7, method: "export/generate", params: { board, format: "unknown-fmt" } },
+      { jsonrpc: "2.0", id: 8, method: "no/such/method" },
     ];
 
     const payload = requests.map((r) => JSON.stringify(r)).join("\n") + "\n";
@@ -1117,12 +1118,13 @@ describe("JSON-RPC 2.0 stdio transport", () => {
       .trimEnd()
       .split("\n")
       .map((l) => JSON.parse(l));
-    expect(resps.length).toBe(7);
+    expect(resps.length).toBe(8);
 
     // id 1: plugin/info
     expect(resps[0].jsonrpc).toBe("2.0");
     expect(resps[0].id).toBe(1);
     expect(resps[0].result.name).toBe("manufacturing");
+    expect(resps[0].result.export_formats).toEqual(["ipc356", "fab-drawing", "assembly-drawing", "ibom"]);
 
     // id 2: ipc356
     expect(resps[1].result.files[0].rel_path).toBe("board.ipc");
@@ -1140,18 +1142,64 @@ describe("JSON-RPC 2.0 stdio transport", () => {
     const asmSvg = Buffer.from(resps[3].result.files[0].content_b64, "base64").toString("utf8");
     expect(asmSvg).toContain("ASSEMBLY DRAWING");
 
-    // id 5: drc/check
-    expect(resps[4].result.violations.some((v: { code: string }) => v.code === "dfm.bom_missing")).toBe(true);
+    // id 5: ibom
+    expect(resps[4].result.files[0].rel_path).toBe("board_ibom.html");
+    const ibomHtml = Buffer.from(resps[4].result.files[0].content_b64, "base64").toString("utf8");
+    expect(ibomHtml.startsWith("<!DOCTYPE html>")).toBe(true);
+    expect(ibomHtml).toContain("Tracera iBOM");
 
-    // id 6: unsupported format -> -32602
-    expect(resps[5].error.code).toBe(-32602);
+    // id 6: drc/check
+    expect(resps[5].result.violations.some((v: { code: string }) => v.code === "dfm.bom_missing")).toBe(true);
 
-    // id 7: unknown method -> -32601
-    expect(resps[6].error.code).toBe(-32601);
+    // id 7: unsupported format -> -32602
+    expect(resps[6].error.code).toBe(-32602);
+
+    // id 8: unknown method -> -32601
+    expect(resps[7].error.code).toBe(-32601);
   });
 
   test("direct handleRpcRequest returns -32600 for invalid JSON-RPC version", () => {
     const resp = handleRpcRequest({ jsonrpc: "1.0", id: 9, method: "ping" });
     expect("error" in resp && resp.error.code).toBe(-32600);
+  });
+
+  test("persistent streaming NDJSON mode flushes responses per line before stdin EOF", async () => {
+    const manifest = JSON.parse(
+      readFileSync(join(PLUGIN_ROOT, "tracera-plugin.json"), "utf8"),
+    );
+    expect(manifest.persistent).toBe(true);
+
+    const proc = Bun.spawn([process.execPath, "run", join(PLUGIN_ROOT, "src", "index.ts")], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const readLine = async (): Promise<string> => {
+      while (true) {
+        const nl = buf.indexOf("\n");
+        if (nl !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          return line;
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error("unexpected EOF");
+        buf += dec.decode(value, { stream: true });
+      }
+    };
+
+    for (const id of [1, 2, 3]) {
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "ping", params: {} }) + "\n");
+      proc.stdin.flush();
+      const resp = JSON.parse(await readLine());
+      expect(resp.jsonrpc).toBe("2.0");
+      expect(resp.id).toBe(id);
+      expect(resp.result.ok).toBe(true);
+    }
+    proc.stdin.end();
+    expect(await proc.exited).toBe(0);
   });
 });

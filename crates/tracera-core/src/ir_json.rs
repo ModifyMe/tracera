@@ -6,8 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::board::{
-    BoardState, Component, CopperOrigin, HoleType, KeepoutLayers, KeepoutShape, Layer,
-    LocalThermalVia, MountType, Pad, PadShape, PanelConfig, PinType, SilkPrimitive, Via,
+    validate_model3d_path, BoardState, Component, CopperOrigin, HoleType, KeepoutLayers,
+    KeepoutShape, Layer, LocalThermalVia, Model3dRef, MountType, Pad, PadShape, PanelConfig,
+    PinType, SilkPrimitive, Via,
 };
 use crate::geom_exact::{norm_mdeg, Pt, RectNm};
 use crate::guardrails::{CoreError, MAX_COORD_NM, MAX_THERMAL_VIAS_PER_PART};
@@ -29,9 +30,16 @@ const MAX_VIOLATION_TEXT_CHARS: usize = 256;
 struct Jw(String);
 
 impl Jw {
-    #[inline]
+    #[inline(never)]
     fn raw(&mut self, s: &str) {
         self.0.push_str(s);
+    }
+
+    #[inline(never)]
+    fn sep(&mut self, i: usize) {
+        if i > 0 {
+            self.0.push(',');
+        }
     }
 
     #[inline(never)]
@@ -201,9 +209,7 @@ fn write_outline(w: &mut Jw, state: &BoardState) {
     w.key(true, "dielectrics");
     w.raw("[");
     for (i, d) in o.stackup.dielectrics().iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_i64(false, "thickness_nm", d.thickness_nm);
         w.kv_i64(true, "er_x100", d.er_x100 as i64);
@@ -216,18 +222,14 @@ fn write_outline(w: &mut Jw, state: &BoardState) {
     w.key(true, "cutouts");
     w.raw("[");
     for (i, c) in o.cutouts.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.pts(c);
     }
     w.raw("]");
     w.key(true, "vscore_lines");
     w.raw("[");
     for (i, &(a, b)) in o.vscore_lines.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("[");
         w.pt(a);
         w.raw(",");
@@ -303,7 +305,7 @@ fn write_panel(w: &mut Jw, panel: Option<PanelConfig>) {
 }
 
 #[inline(never)]
-fn write_component(w: &mut Jw, c: &Component, pad_to_net: &BTreeMap<(&str, &str), &str>) {
+fn write_component(w: &mut Jw, c: &Component, pad_to_net: &[((&str, &str), &str)]) {
     w.raw("{");
     w.kv_str(false, "refdes", &c.refdes);
     w.kv_str(true, "footprint_name", &c.footprint_name);
@@ -324,15 +326,37 @@ fn write_component(w: &mut Jw, c: &Component, pad_to_net: &BTreeMap<(&str, &str)
     w.kv_i64(true, "cpl_rot_offset_mdeg", c.cpl_rot_offset_mdeg as i64);
     w.kv_pt(true, "cpl_xy_offset_nm", c.cpl_xy_offset_nm);
     w.kv_opt_i64(true, "height_nm", c.height_nm);
+    w.key(true, "model3d");
+    match &c.model3d {
+        Some(m) => {
+            w.raw("{");
+            w.kv_str(false, "path", &m.path);
+            w.key(true, "offset_nm");
+            w.raw("[");
+            write_i64(&mut w.0, m.offset_nm.0);
+            w.raw(",");
+            write_i64(&mut w.0, m.offset_nm.1);
+            w.raw(",");
+            write_i64(&mut w.0, m.offset_nm.2);
+            w.raw("]");
+            w.key(true, "rot_mdeg");
+            w.raw("[");
+            write_i64(&mut w.0, m.rot_mdeg.0 as i64);
+            w.raw(",");
+            write_i64(&mut w.0, m.rot_mdeg.1 as i64);
+            w.raw(",");
+            write_i64(&mut w.0, m.rot_mdeg.2 as i64);
+            w.raw("]}");
+        }
+        None => w.raw("null"),
+    }
     w.kv_rect(true, "courtyard", c.courtyard);
     w.kv_rect(true, "body", c.body);
 
     w.key(true, "pads");
     w.raw("[");
     for (i, p) in c.pads.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_str(false, "id", &p.id);
         w.kv_pt(true, "pos", p.pos);
@@ -359,16 +383,17 @@ fn write_component(w: &mut Jw, c: &Component, pad_to_net: &BTreeMap<(&str, &str)
         w.key(true, "paste_apertures");
         w.raw("[");
         for (j, &r) in p.paste_apertures.iter().enumerate() {
-            if j > 0 {
-                w.raw(",");
-            }
+            w.sep(j);
             w.rect(r);
         }
         w.raw("]");
         w.kv_str(true, "pin_type", pin_type_str(p.pin_type));
         w.kv_bool(true, "thermal_relief", p.thermal_relief);
         w.kv_bool(true, "fine_pitch", p.fine_pitch);
-        let net = pad_to_net.get(&(c.refdes.as_str(), p.id.as_str())).copied();
+        let net = pad_to_net
+            .binary_search_by_key(&(c.refdes.as_str(), p.id.as_str()), |e| e.0)
+            .ok()
+            .map(|idx| pad_to_net[idx].1);
         w.kv_opt_str(true, "net", net);
         w.raw("}");
     }
@@ -377,15 +402,11 @@ fn write_component(w: &mut Jw, c: &Component, pad_to_net: &BTreeMap<(&str, &str)
     w.key(true, "pin_aliases");
     w.raw("{");
     for (i, (k, vs)) in c.pin_aliases.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         write_json_str(k, &mut w.0);
         w.raw(":[");
         for (j, s) in vs.iter().enumerate() {
-            if j > 0 {
-                w.raw(",");
-            }
+            w.sep(j);
             write_json_str(s, &mut w.0);
         }
         w.raw("]");
@@ -395,9 +416,7 @@ fn write_component(w: &mut Jw, c: &Component, pad_to_net: &BTreeMap<(&str, &str)
     w.key(true, "nc_pads");
     w.raw("[");
     for (i, s) in c.nc_pads.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         write_json_str(s, &mut w.0);
     }
     w.raw("]");
@@ -405,9 +424,7 @@ fn write_component(w: &mut Jw, c: &Component, pad_to_net: &BTreeMap<(&str, &str)
     w.key(true, "silk");
     w.raw("[");
     for (i, s) in c.silk.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         match *s {
             SilkPrimitive::Line { a, b, width_nm } => {
@@ -436,9 +453,7 @@ fn write_component(w: &mut Jw, c: &Component, pad_to_net: &BTreeMap<(&str, &str)
     w.key(true, "thermal_vias");
     w.raw("[");
     for (i, tv) in c.thermal_vias.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_pt(false, "local_pos", tv.local_pos);
         w.kv_i64(true, "drill_nm", tv.drill_nm);
@@ -493,12 +508,18 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     };
 
     let lc = st.layer_count();
-    let mut pad_to_net: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    let mut pad_to_net: Vec<((&str, &str), &str)> = Vec::new();
     for net in st.nets.values() {
         for pr in &net.pads {
-            pad_to_net
-                .entry((pr.refdes.as_str(), pr.pad_id.as_str()))
-                .or_insert(net.name.as_str());
+            let key = (pr.refdes.as_str(), pr.pad_id.as_str());
+            if let Err(idx) = pad_to_net.binary_search_by_key(&key, |e| e.0) {
+                let mut i = pad_to_net.len();
+                pad_to_net.push((key, net.name.as_str()));
+                while i > idx {
+                    pad_to_net.swap(i - 1, i);
+                    i -= 1;
+                }
+            }
         }
     }
 
@@ -518,9 +539,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "components");
     w.raw("[");
     for (i, c) in st.components.values().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         write_component(&mut w, c, &pad_to_net);
     }
     w.raw("]");
@@ -528,18 +547,14 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "nets");
     w.raw("[");
     for (i, n) in st.nets.values().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_str(false, "name", &n.name);
         w.kv_bool(true, "power_source", n.power_source);
         w.key(true, "pads");
         w.raw("[");
         for (j, pr) in n.pads.iter().enumerate() {
-            if j > 0 {
-                w.raw(",");
-            }
+            w.sep(j);
             w.raw("{");
             w.kv_str(false, "refdes", &pr.refdes);
             w.kv_str(true, "pad_id", &pr.pad_id);
@@ -567,13 +582,13 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "diff_pairs");
     w.raw("[");
     for (i, dp) in st.diff_pairs.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_str(false, "net_p", &dp.net_p);
         w.kv_str(true, "net_n", &dp.net_n);
         w.kv_i64(true, "max_skew_nm", dp.max_skew_nm);
+        w.kv_opt_i64(true, "gap_nm", dp.gap_nm);
+        w.kv_opt_i64(true, "impedance_ohm", dp.impedance_ohm.map(|z| z as i64));
         w.raw("}");
     }
     w.raw("]");
@@ -581,9 +596,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "plane_intents");
     w.raw("[");
     for (i, pi) in st.plane_intents.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_str(false, "net", &pi.net);
         w.kv_str(true, "layer", pi.layer.as_str());
@@ -602,9 +615,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "tracks");
     w.raw("[");
     for (i, t) in st.tracks.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_str(false, "layer", t.layer.as_str());
         w.kv_pt(true, "a", t.a);
@@ -621,9 +632,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "vias");
     w.raw("[");
     for (i, v) in st.vias.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         write_via(&mut w, v);
     }
     w.raw("]");
@@ -652,9 +661,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "pours");
     w.raw("[");
     for (i, p) in st.pours.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_str(false, "net", &p.net);
         w.kv_str(true, "layer", p.layer.as_str());
@@ -662,18 +669,14 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
         w.key(true, "shapes");
         w.raw("[");
         for (j, s) in p.shapes.iter().enumerate() {
-            if j > 0 {
-                w.raw(",");
-            }
+            w.sep(j);
             w.raw("{");
             w.key(false, "outer");
             w.pts(&s.outer);
             w.key(true, "holes");
             w.raw("[");
             for (k, h) in s.holes.iter().enumerate() {
-                if k > 0 {
-                    w.raw(",");
-                }
+                w.sep(k);
                 w.pts(h);
             }
             w.raw("]}");
@@ -682,9 +685,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
         w.key(true, "spokes");
         w.raw("[");
         for (j, sp) in p.spokes.iter().enumerate() {
-            if j > 0 {
-                w.raw(",");
-            }
+            w.sep(j);
             w.raw("{");
             w.kv_str(false, "layer", sp.layer.as_str());
             w.kv_pt(true, "a", sp.a);
@@ -700,9 +701,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "teardrops");
     w.raw("[");
     for (i, td) in st.teardrops.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_str(false, "layer", td.layer.as_str());
         w.kv_str(true, "net", &td.net);
@@ -715,9 +714,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "keepouts");
     w.raw("[");
     for (i, k) in st.keepouts.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_str(false, "label", &k.label);
         w.key(true, "shape");
@@ -746,9 +743,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.key(true, "labels");
     w.raw("[");
     for (i, l) in st.labels.iter().enumerate() {
-        if i > 0 {
-            w.raw(",");
-        }
+        w.sep(i);
         w.raw("{");
         w.kv_str(false, "text", &l.text);
         w.kv_pt(true, "pos", l.pos);
@@ -777,10 +772,40 @@ pub fn board_to_ir_json(state: &BoardState) -> Json {
 // ---------------------------------------------------------------------------
 
 #[inline(never)]
+fn err_str(msg: &str) -> CoreError {
+    CoreError::new(msg)
+}
+
+#[inline(never)]
+fn err_fmt(args: std::fmt::Arguments<'_>) -> CoreError {
+    CoreError::new(std::fmt::format(args))
+}
+
+#[inline(never)]
+fn req_obj<'a>(v: &'a Json, msg: &str) -> Result<&'a BTreeMap<String, Json>, CoreError> {
+    v.as_obj().ok_or_else(|| CoreError::new(msg))
+}
+
+#[inline(never)]
+fn req_arr<'a>(v: &'a Json, msg: &str) -> Result<&'a [Json], CoreError> {
+    v.as_arr().ok_or_else(|| CoreError::new(msg))
+}
+
+#[inline(never)]
+fn req_field<'a>(
+    obj: &'a BTreeMap<String, Json>,
+    key: &str,
+    ctx: &str,
+) -> Result<&'a Json, CoreError> {
+    obj.get(key)
+        .ok_or_else(|| err_fmt(format_args!("{} missing '{}'", ctx, key)))
+}
+
+#[inline(never)]
 fn parse_exact_int(v: &Json, field: &str) -> Result<i64, CoreError> {
     match *v {
         Json::Int(n) => Ok(n),
-        _ => Err(CoreError::new(format!(
+        _ => Err(err_fmt(format_args!(
             "'{}' must be an exact integer",
             field
         ))),
@@ -791,7 +816,7 @@ fn parse_exact_int(v: &Json, field: &str) -> Result<i64, CoreError> {
 fn parse_coord(v: &Json, field: &str) -> Result<i64, CoreError> {
     let n = parse_exact_int(v, field)?;
     if !(-MAX_COORD_NM..=MAX_COORD_NM).contains(&n) {
-        return Err(CoreError::new(format!(
+        return Err(err_fmt(format_args!(
             "'{}' value {} exceeds MAX_COORD_NM ({})",
             field, n, MAX_COORD_NM
         )));
@@ -803,7 +828,7 @@ fn parse_coord(v: &Json, field: &str) -> Result<i64, CoreError> {
 fn parse_nonneg_coord(v: &Json, field: &str) -> Result<i64, CoreError> {
     let n = parse_coord(v, field)?;
     if n < 0 {
-        return Err(CoreError::new(format!("'{}' must be >= 0", field)));
+        return Err(err_fmt(format_args!("'{}' must be >= 0", field)));
     }
     Ok(n)
 }
@@ -813,7 +838,7 @@ fn parse_dim_nm(v: &Json, field: &str, allow_zero: bool) -> Result<i64, CoreErro
     let n = parse_exact_int(v, field)?;
     let min_v = if allow_zero { 0 } else { 1 };
     if !(min_v..=MAX_DIM_NM).contains(&n) {
-        return Err(CoreError::new(format!(
+        return Err(err_fmt(format_args!(
             "'{}' value {} must be in {}..={}",
             field, n, min_v, MAX_DIM_NM
         )));
@@ -825,7 +850,7 @@ fn parse_dim_nm(v: &Json, field: &str, allow_zero: bool) -> Result<i64, CoreErro
 fn parse_pt(v: &Json, field: &str) -> Result<Pt, CoreError> {
     if let Some(arr) = v.as_arr() {
         if arr.len() != 2 {
-            return Err(CoreError::new(format!(
+            return Err(err_fmt(format_args!(
                 "'{}' must be a 2-element [x, y] array",
                 field
             )));
@@ -838,13 +863,13 @@ fn parse_pt(v: &Json, field: &str) -> Result<Pt, CoreError> {
     if let Some(obj) = v.as_obj() {
         let x = obj
             .get("x")
-            .ok_or_else(|| CoreError::new(format!("'{}' missing 'x'", field)))?;
+            .ok_or_else(|| err_fmt(format_args!("'{}' missing 'x'", field)))?;
         let y = obj
             .get("y")
-            .ok_or_else(|| CoreError::new(format!("'{}' missing 'y'", field)))?;
+            .ok_or_else(|| err_fmt(format_args!("'{}' missing 'y'", field)))?;
         return Ok(Pt::new(parse_coord(x, field)?, parse_coord(y, field)?));
     }
-    Err(CoreError::new(format!(
+    Err(err_fmt(format_args!(
         "'{}' must be [x, y] or {{\"x\":..,\"y\":..}}",
         field
     )))
@@ -854,9 +879,9 @@ fn parse_pt(v: &Json, field: &str) -> Result<Pt, CoreError> {
 fn parse_rect(v: &Json, field: &str) -> Result<RectNm, CoreError> {
     let arr = v
         .as_arr()
-        .ok_or_else(|| CoreError::new(format!("'{}' must be [min_x, min_y, max_x, max_y]", field)))?;
+        .ok_or_else(|| err_fmt(format_args!("'{}' must be [min_x, min_y, max_x, max_y]", field)))?;
     if arr.len() != 4 {
-        return Err(CoreError::new(format!(
+        return Err(err_fmt(format_args!(
             "'{}' must have 4 elements [min_x, min_y, max_x, max_y]",
             field
         )));
@@ -866,7 +891,7 @@ fn parse_rect(v: &Json, field: &str) -> Result<RectNm, CoreError> {
     let max_x = parse_coord(&arr[2], field)?;
     let max_y = parse_coord(&arr[3], field)?;
     if min_x > max_x || min_y > max_y {
-        return Err(CoreError::new(format!("'{}' has inverted bounds", field)));
+        return Err(err_fmt(format_args!("'{}' has inverted bounds", field)));
     }
     Ok(RectNm::new(min_x, min_y, max_x, max_y))
 }
@@ -874,7 +899,7 @@ fn parse_rect(v: &Json, field: &str) -> Result<RectNm, CoreError> {
 #[inline(never)]
 fn check_str_len(s: &str, key: &str, max_chars: usize) -> Result<(), CoreError> {
     if s.chars().count() > max_chars {
-        return Err(CoreError::new(format!(
+        return Err(err_fmt(format_args!(
             "'{}' exceeds max length {} chars",
             key, max_chars
         )));
@@ -894,7 +919,7 @@ fn opt_str_field(
             check_str_len(s, key, max_chars)?;
             Ok(Some(s.clone()))
         }
-        Some(_) => Err(CoreError::new(format!("'{}' must be a string or null", key))),
+        Some(_) => Err(err_fmt(format_args!("'{}' must be a string or null", key))),
     }
 }
 
@@ -903,7 +928,7 @@ fn opt_bool_field(obj: &BTreeMap<String, Json>, key: &str, default: bool) -> Res
     match obj.get(key) {
         None | Some(Json::Null) => Ok(default),
         Some(Json::Bool(b)) => Ok(*b),
-        Some(_) => Err(CoreError::new(format!("'{}' must be a boolean", key))),
+        Some(_) => Err(err_fmt(format_args!("'{}' must be a boolean", key))),
     }
 }
 
@@ -914,7 +939,7 @@ fn opt_mdeg_field(obj: &BTreeMap<String, Json>, key: &str) -> Result<i32, CoreEr
         Some(v) => {
             let n = parse_exact_int(v, key)?;
             if !(-360_000_000..=360_000_000).contains(&n) {
-                return Err(CoreError::new(format!("'{}' out of range", key)));
+                return Err(err_fmt(format_args!("'{}' out of range", key)));
             }
             Ok(norm_mdeg((n % 360_000) as i32))
         }
@@ -941,16 +966,14 @@ fn sanitize_plugin_text(s: &str, max_chars: usize) -> String {
 /// Strictly parse and validate a `Component` from a plugin `part/resolve` `ComponentSpec` JSON value.
 #[inline(never)]
 pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
-    let obj = val
-        .as_obj()
-        .ok_or_else(|| CoreError::new("component spec must be a JSON object"))?;
+    let obj = req_obj(val, "component spec must be a JSON object")?;
 
     let refdes = opt_str_field(obj, "refdes", MAX_SPEC_STR_CHARS)?.unwrap_or_default();
     let footprint_name = opt_str_field(obj, "footprint_name", MAX_SPEC_STR_CHARS)?
         .or(opt_str_field(obj, "footprint", MAX_SPEC_STR_CHARS)?)
-        .ok_or_else(|| CoreError::new("component spec missing 'footprint_name'"))?;
+        .ok_or_else(|| err_str("component spec missing 'footprint_name'"))?;
     if footprint_name.trim().is_empty() {
-        return Err(CoreError::new("component 'footprint_name' must be non-empty"));
+        return Err(err_str("component 'footprint_name' must be non-empty"));
     }
     let value = opt_str_field(obj, "value", MAX_SPEC_STR_CHARS)?.unwrap_or_default();
     let lcsc = opt_str_field(obj, "lcsc", MAX_SPEC_STR_CHARS)?;
@@ -962,7 +985,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         Some(v) => {
             let mv = parse_exact_int(v, "voltage_rating_mv")?;
             if mv <= 0 || mv > 10_000_000 {
-                return Err(CoreError::new("'voltage_rating_mv' out of range"));
+                return Err(err_str("'voltage_rating_mv' out of range"));
             }
             Some(mv)
         }
@@ -972,7 +995,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         Some(v) => {
             let mw = parse_exact_int(v, "power_rating_mw")?;
             if mw <= 0 || mw > 10_000_000 {
-                return Err(CoreError::new("'power_rating_mw' out of range"));
+                return Err(err_str("'power_rating_mw' out of range"));
             }
             Some(mw)
         }
@@ -981,12 +1004,58 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         None | Some(Json::Null) => None,
         Some(v) => Some(parse_dim_nm(v, "height_nm", true)?),
     };
+    let model3d = match obj.get("model3d") {
+        None | Some(Json::Null) => None,
+        Some(v) => {
+            let mo = req_obj(v, "'model3d' must be an object or null")?;
+            let path = opt_str_field(mo, "path", 256)?
+                .ok_or_else(|| err_str("model3d missing 'path'"))?;
+            validate_model3d_path(&path)?;
+            let offset_nm = match mo.get("offset_nm") {
+                None | Some(Json::Null) => (0, 0, 0),
+                Some(ov) => {
+                    let arr = req_arr(ov, "model3d.offset_nm must be [x, y, z]")?;
+                    if arr.len() != 3 {
+                        return Err(err_str("model3d.offset_nm must have 3 elements"));
+                    }
+                    (
+                        parse_coord(&arr[0], "model3d.offset_nm[0]")?,
+                        parse_coord(&arr[1], "model3d.offset_nm[1]")?,
+                        parse_coord(&arr[2], "model3d.offset_nm[2]")?,
+                    )
+                }
+            };
+            let rot_mdeg = match mo.get("rot_mdeg") {
+                None | Some(Json::Null) => (0, 0, 0),
+                Some(rv) => {
+                    let arr = req_arr(rv, "model3d.rot_mdeg must be [rx, ry, rz]")?;
+                    if arr.len() != 3 {
+                        return Err(err_str("model3d.rot_mdeg must have 3 elements"));
+                    }
+                    let mut out = [0i32; 3];
+                    for (idx, item) in arr.iter().enumerate() {
+                        let n = parse_exact_int(item, "model3d.rot_mdeg")?;
+                        if !(-360_000_000..=360_000_000).contains(&n) {
+                            return Err(err_str("model3d.rot_mdeg out of range"));
+                        }
+                        out[idx] = norm_mdeg((n % 360_000) as i32);
+                    }
+                    (out[0], out[1], out[2])
+                }
+            };
+            Some(Model3dRef {
+                path,
+                offset_nm,
+                rot_mdeg,
+            })
+        }
+    };
 
     let side = match opt_str_field(obj, "side", 16)?.as_deref() {
         None | Some("top") | Some("F.Cu") => Layer::Top,
         Some("bottom") | Some("B.Cu") => Layer::Bottom,
         Some(other) => {
-            return Err(CoreError::new(format!(
+            return Err(err_fmt(format_args!(
                 "invalid component side '{}' (expected 'top' or 'bottom')",
                 other
             )));
@@ -1010,44 +1079,43 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         Some(v) => parse_pt(v, "cpl_xy_offset_nm")?,
     };
 
-    let pads_arr = obj
-        .get("pads")
-        .and_then(Json::as_arr)
-        .ok_or_else(|| CoreError::new("component spec missing 'pads' array"))?;
+    let pads_arr = req_arr(
+        req_field(obj, "pads", "component spec")?,
+        "component spec missing 'pads' array",
+    )?;
     if pads_arr.is_empty() || pads_arr.len() > MAX_SPEC_PADS {
-        return Err(CoreError::new(format!(
+        return Err(err_fmt(format_args!(
             "component pad count {} must be in 1..={}",
             pads_arr.len(),
             MAX_SPEC_PADS
         )));
     }
 
-    let mut pads = Vec::with_capacity(pads_arr.len());
-    let mut seen_pad_ids = BTreeSet::new();
+    let mut pads: Vec<Pad> = Vec::with_capacity(pads_arr.len());
     let mut pad_bbox: Option<RectNm> = None;
     for (pi, pv) in pads_arr.iter().enumerate() {
         let po = pv
             .as_obj()
-            .ok_or_else(|| CoreError::new(format!("pad[{}] must be an object", pi)))?;
+            .ok_or_else(|| err_fmt(format_args!("pad[{}] must be an object", pi)))?;
         let id = opt_str_field(po, "id", MAX_SPEC_STR_CHARS)?
-            .ok_or_else(|| CoreError::new(format!("pad[{}] missing 'id'", pi)))?;
+            .ok_or_else(|| err_fmt(format_args!("pad[{}] missing 'id'", pi)))?;
         if id.trim().is_empty() {
-            return Err(CoreError::new(format!("pad[{}] 'id' must be non-empty", pi)));
+            return Err(err_fmt(format_args!("pad[{}] 'id' must be non-empty", pi)));
         }
-        if !seen_pad_ids.insert(id.clone()) {
-            return Err(CoreError::new(format!("duplicate pad id '{}'", id)));
+        if pads.iter().any(|p| p.id == id) {
+            return Err(err_fmt(format_args!("duplicate pad id '{}'", id)));
         }
         let p_pos = parse_pt(
             po.get("pos")
-                .ok_or_else(|| CoreError::new(format!("pad '{}' missing 'pos'", id)))?,
+                .ok_or_else(|| err_fmt(format_args!("pad '{}' missing 'pos'", id)))?,
             "pad.pos",
         )?;
         let sz_arr = po
             .get("size")
             .and_then(Json::as_arr)
-            .ok_or_else(|| CoreError::new(format!("pad '{}' missing 'size' [w, h]", id)))?;
+            .ok_or_else(|| err_fmt(format_args!("pad '{}' missing 'size' [w, h]", id)))?;
         if sz_arr.len() != 2 {
-            return Err(CoreError::new(format!("pad '{}' 'size' must be [w, h]", id)));
+            return Err(err_fmt(format_args!("pad '{}' 'size' must be [w, h]", id)));
         }
         let sw = parse_dim_nm(&sz_arr[0], "pad.size[0]", false)?;
         let sh = parse_dim_nm(&sz_arr[1], "pad.size[1]", false)?;
@@ -1062,12 +1130,12 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
                     .get("radius_nm")
                     .or_else(|| po.get("corner_radius_nm"))
                     .ok_or_else(|| {
-                        CoreError::new(format!("pad '{}' rounded_rect missing radius_nm", id))
+                        err_fmt(format_args!("pad '{}' rounded_rect missing radius_nm", id))
                     })?;
                 let r = parse_nonneg_coord(r_val, "pad.radius_nm")?;
                 let max_r = sw.min(sh) / 2;
                 if r > max_r {
-                    return Err(CoreError::new(format!(
+                    return Err(err_fmt(format_args!(
                         "pad '{}' radius_nm {} exceeds half min dim {}",
                         id, r, max_r
                     )));
@@ -1075,7 +1143,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
                 PadShape::RoundedRect { radius_nm: r }
             }
             Some(other) => {
-                return Err(CoreError::new(format!(
+                return Err(err_fmt(format_args!(
                     "pad '{}' unknown shape '{}'",
                     id, other
                 )));
@@ -1089,11 +1157,9 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         let slot_nm = match po.get("slot_nm") {
             None | Some(Json::Null) => None,
             Some(v) => {
-                let sa = v
-                    .as_arr()
-                    .ok_or_else(|| CoreError::new("pad.slot_nm must be [sx, sy]"))?;
+                let sa = req_arr(v, "pad.slot_nm must be [sx, sy]")?;
                 if sa.len() != 2 {
-                    return Err(CoreError::new("pad.slot_nm must be [sx, sy]"));
+                    return Err(err_str("pad.slot_nm must be [sx, sy]"));
                 }
                 let sx = parse_dim_nm(&sa[0], "pad.slot_nm[0]", false)?;
                 let sy = parse_dim_nm(&sa[1], "pad.slot_nm[1]", false)?;
@@ -1112,14 +1178,14 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
             Some("pth") => HoleType::Pth,
             Some("npth") => HoleType::Npth,
             Some(other) => {
-                return Err(CoreError::new(format!(
+                return Err(err_fmt(format_args!(
                     "pad '{}' unknown hole_type '{}'",
                     id, other
                 )));
             }
         };
         if hole_type == HoleType::None && (drill_nm > 0 || slot_nm.is_some()) {
-            return Err(CoreError::new(format!(
+            return Err(err_fmt(format_args!(
                 "pad '{}' has hole_type 'none' but non-zero drill/slot",
                 id
             )));
@@ -1131,11 +1197,9 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         let mut paste_apertures = Vec::new();
         if let Some(pa_val) = po.get("paste_apertures") {
             if !matches!(pa_val, Json::Null) {
-                let pa_arr = pa_val
-                    .as_arr()
-                    .ok_or_else(|| CoreError::new("pad.paste_apertures must be an array"))?;
+                let pa_arr = req_arr(pa_val, "pad.paste_apertures must be an array")?;
                 if pa_arr.len() > 64 {
-                    return Err(CoreError::new("pad.paste_apertures exceeds 64"));
+                    return Err(err_str("pad.paste_apertures exceeds 64"));
                 }
                 for r in pa_arr {
                     paste_apertures.push(parse_rect(r, "pad.paste_apertures[]")?);
@@ -1151,7 +1215,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
             Some("pwr_out") => PinType::PwrOut,
             Some("nc") => PinType::Nc,
             Some(other) => {
-                return Err(CoreError::new(format!(
+                return Err(err_fmt(format_args!(
                     "pad '{}' unknown pin_type '{}'",
                     id, other
                 )));
@@ -1200,7 +1264,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
             }
         }
         Some(other) => {
-            return Err(CoreError::new(format!("unknown mount_type '{}'", other)));
+            return Err(err_fmt(format_args!("unknown mount_type '{}'", other)));
         }
     };
 
@@ -1221,11 +1285,9 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
     let mut pin_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(pa_val) = obj.get("pin_aliases") {
         if !matches!(pa_val, Json::Null) {
-            let pa_obj = pa_val
-                .as_obj()
-                .ok_or_else(|| CoreError::new("'pin_aliases' must be an object"))?;
+            let pa_obj = req_obj(pa_val, "'pin_aliases' must be an object")?;
             if pa_obj.len() > MAX_SPEC_PIN_ALIASES {
-                return Err(CoreError::new(format!(
+                return Err(err_fmt(format_args!(
                     "'pin_aliases' count {} exceeds {}",
                     pa_obj.len(),
                     MAX_SPEC_PIN_ALIASES
@@ -1240,22 +1302,20 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
                     }
                     Json::Arr(xs) => {
                         if xs.len() > MAX_SPEC_PADS {
-                            return Err(CoreError::new("pin_aliases target list exceeds pad limit"));
+                            return Err(err_str("pin_aliases target list exceeds pad limit"));
                         }
                         let mut ids = Vec::with_capacity(xs.len());
                         for x in xs {
-                            let s = x.as_str().ok_or_else(|| {
-                                CoreError::new("pin_aliases entries must be strings")
-                            })?;
+                            let s = x
+                                .as_str()
+                                .ok_or_else(|| err_str("pin_aliases entries must be strings"))?;
                             check_str_len(s, "pin_aliases value", MAX_SPEC_STR_CHARS)?;
                             ids.push(s.to_string());
                         }
                         pin_aliases.insert(alias.clone(), ids);
                     }
                     _ => {
-                        return Err(CoreError::new(
-                            "pin_aliases values must be string or string[]",
-                        ));
+                        return Err(err_str("pin_aliases values must be string or string[]"));
                     }
                 }
             }
@@ -1265,16 +1325,14 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
     let mut nc_pads = BTreeSet::new();
     if let Some(nc_val) = obj.get("nc_pads") {
         if !matches!(nc_val, Json::Null) {
-            let arr = nc_val
-                .as_arr()
-                .ok_or_else(|| CoreError::new("'nc_pads' must be an array"))?;
+            let arr = req_arr(nc_val, "'nc_pads' must be an array")?;
             if arr.len() > MAX_SPEC_PADS {
-                return Err(CoreError::new("'nc_pads' exceeds pad limit"));
+                return Err(err_str("'nc_pads' exceeds pad limit"));
             }
             for item in arr {
                 let s = item
                     .as_str()
-                    .ok_or_else(|| CoreError::new("'nc_pads' entries must be strings"))?;
+                    .ok_or_else(|| err_str("'nc_pads' entries must be strings"))?;
                 check_str_len(s, "nc_pads", MAX_SPEC_STR_CHARS)?;
                 nc_pads.insert(s.to_string());
             }
@@ -1284,55 +1342,36 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
     let mut silk = Vec::new();
     if let Some(silk_val) = obj.get("silk") {
         if !matches!(silk_val, Json::Null) {
-            let arr = silk_val
-                .as_arr()
-                .ok_or_else(|| CoreError::new("'silk' must be an array"))?;
+            let arr = req_arr(silk_val, "'silk' must be an array")?;
             if arr.len() > MAX_SPEC_SILK {
-                return Err(CoreError::new(format!(
+                return Err(err_fmt(format_args!(
                     "'silk' primitive count {} exceeds {}",
                     arr.len(),
                     MAX_SPEC_SILK
                 )));
             }
             for item in arr {
-                let so = item
-                    .as_obj()
-                    .ok_or_else(|| CoreError::new("silk item must be an object"))?;
+                let so = req_obj(item, "silk item must be an object")?;
                 match opt_str_field(so, "kind", 16)?.as_deref() {
                     Some("line") => {
-                        let a = parse_pt(
-                            so.get("a")
-                                .ok_or_else(|| CoreError::new("silk line missing 'a'"))?,
-                            "silk.a",
-                        )?;
-                        let b = parse_pt(
-                            so.get("b")
-                                .ok_or_else(|| CoreError::new("silk line missing 'b'"))?,
-                            "silk.b",
-                        )?;
+                        let a = parse_pt(req_field(so, "a", "silk line")?, "silk.a")?;
+                        let b = parse_pt(req_field(so, "b", "silk line")?, "silk.b")?;
                         let width_nm = parse_dim_nm(
-                            so.get("width_nm")
-                                .ok_or_else(|| CoreError::new("silk line missing 'width_nm'"))?,
+                            req_field(so, "width_nm", "silk line")?,
                             "silk.width_nm",
                             false,
                         )?;
                         silk.push(SilkPrimitive::Line { a, b, width_nm });
                     }
                     Some("circle") => {
-                        let center = parse_pt(
-                            so.get("center")
-                                .ok_or_else(|| CoreError::new("silk circle missing 'center'"))?,
-                            "silk.center",
-                        )?;
+                        let center = parse_pt(req_field(so, "center", "silk circle")?, "silk.center")?;
                         let radius_nm = parse_dim_nm(
-                            so.get("radius_nm")
-                                .ok_or_else(|| CoreError::new("silk circle missing 'radius_nm'"))?,
+                            req_field(so, "radius_nm", "silk circle")?,
                             "silk.radius_nm",
                             false,
                         )?;
                         let width_nm = parse_dim_nm(
-                            so.get("width_nm")
-                                .ok_or_else(|| CoreError::new("silk circle missing 'width_nm'"))?,
+                            req_field(so, "width_nm", "silk circle")?,
                             "silk.width_nm",
                             true,
                         )?;
@@ -1345,7 +1384,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
                         });
                     }
                     other => {
-                        return Err(CoreError::new(format!(
+                        return Err(err_fmt(format_args!(
                             "unknown silk kind '{}'",
                             other.unwrap_or("<missing>")
                         )));
@@ -1358,41 +1397,32 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
     let mut thermal_vias = Vec::new();
     if let Some(tv_val) = obj.get("thermal_vias") {
         if !matches!(tv_val, Json::Null) {
-            let arr = tv_val
-                .as_arr()
-                .ok_or_else(|| CoreError::new("'thermal_vias' must be an array"))?;
+            let arr = req_arr(tv_val, "'thermal_vias' must be an array")?;
             if arr.len() > MAX_THERMAL_VIAS_PER_PART {
-                return Err(CoreError::new(format!(
+                return Err(err_fmt(format_args!(
                     "'thermal_vias' count {} exceeds {}",
                     arr.len(),
                     MAX_THERMAL_VIAS_PER_PART
                 )));
             }
             for item in arr {
-                let to = item
-                    .as_obj()
-                    .ok_or_else(|| CoreError::new("thermal_via item must be an object"))?;
+                let to = req_obj(item, "thermal_via item must be an object")?;
                 let local_pos = parse_pt(
-                    to.get("local_pos")
-                        .ok_or_else(|| CoreError::new("thermal_via missing 'local_pos'"))?,
+                    req_field(to, "local_pos", "thermal_via")?,
                     "thermal_via.local_pos",
                 )?;
                 let drill_nm = parse_dim_nm(
-                    to.get("drill_nm")
-                        .ok_or_else(|| CoreError::new("thermal_via missing 'drill_nm'"))?,
+                    req_field(to, "drill_nm", "thermal_via")?,
                     "thermal_via.drill_nm",
                     false,
                 )?;
                 let outer_dia_nm = parse_dim_nm(
-                    to.get("outer_dia_nm")
-                        .ok_or_else(|| CoreError::new("thermal_via missing 'outer_dia_nm'"))?,
+                    req_field(to, "outer_dia_nm", "thermal_via")?,
                     "thermal_via.outer_dia_nm",
                     false,
                 )?;
                 if outer_dia_nm < drill_nm {
-                    return Err(CoreError::new(
-                        "thermal_via requires 0 < drill_nm <= outer_dia_nm",
-                    ));
+                    return Err(err_str("thermal_via requires 0 < drill_nm <= outer_dia_nm"));
                 }
                 let net =
                     opt_str_field(to, "net", MAX_SPEC_STR_CHARS)?.unwrap_or_else(|| "GND".to_string());
@@ -1430,6 +1460,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         cpl_rot_offset_mdeg,
         cpl_xy_offset_nm,
         height_nm,
+        model3d,
         courtyard,
         body,
         pads,
@@ -1454,7 +1485,7 @@ pub fn violation_from_plugin_json(plugin_name: &str, val: &Json) -> Result<DrcVi
         None | Some("error") | Some("err") => Severity::Error,
         Some("warning") | Some("warn") => Severity::Warning,
         Some(other) => {
-            return Err(CoreError::new(format!(
+            return Err(err_fmt(format_args!(
                 "plugin '{}' invalid violation severity '{}' (expected 'error' or 'warning')",
                 plugin_name, other
             )));
@@ -1463,7 +1494,7 @@ pub fn violation_from_plugin_json(plugin_name: &str, val: &Json) -> Result<DrcVi
     let raw_msg = match obj.get("message") {
         Some(Json::Str(s)) => s.as_str(),
         _ => {
-            return Err(CoreError::new(format!(
+            return Err(err_fmt(format_args!(
                 "plugin '{}' violation missing 'message'",
                 plugin_name
             )));
@@ -1471,7 +1502,7 @@ pub fn violation_from_plugin_json(plugin_name: &str, val: &Json) -> Result<DrcVi
     };
     let message = sanitize_plugin_text(raw_msg, MAX_VIOLATION_TEXT_CHARS);
     if message.trim().is_empty() {
-        return Err(CoreError::new(format!(
+        return Err(err_fmt(format_args!(
             "plugin '{}' violation 'message' must be non-empty",
             plugin_name
         )));
@@ -1480,7 +1511,7 @@ pub fn violation_from_plugin_json(plugin_name: &str, val: &Json) -> Result<DrcVi
         None | Some(Json::Null) => None,
         Some(Json::Str(s)) => Some(sanitize_plugin_text(s, MAX_SPEC_STR_CHARS)),
         Some(_) => {
-            return Err(CoreError::new(format!(
+            return Err(err_fmt(format_args!(
                 "plugin '{}' violation 'code' must be a string or null",
                 plugin_name
             )));
@@ -1499,7 +1530,7 @@ pub fn violation_from_plugin_json(plugin_name: &str, val: &Json) -> Result<DrcVi
     let layer = match opt_str_field(obj, "layer", 16)? {
         None => None,
         Some(s) => Some(Layer::from_str_name(&s).ok_or_else(|| {
-            CoreError::new(format!("plugin '{}' invalid layer '{}'", plugin_name, s))
+            err_fmt(format_args!("plugin '{}' invalid layer '{}'", plugin_name, s))
         })?),
     };
     let pos = match obj.get("pos") {
@@ -1517,7 +1548,7 @@ pub fn violation_from_plugin_json(plugin_name: &str, val: &Json) -> Result<DrcVi
             }
         }
         Some(_) => {
-            return Err(CoreError::new(format!(
+            return Err(err_fmt(format_args!(
                 "plugin '{}' violation 'hint' must be a string or null",
                 plugin_name
             )));
@@ -1586,6 +1617,11 @@ mod tests {
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
             height_nm: Some(900_000),
+            model3d: Some(Model3dRef {
+                path: "${KICAD8_3DMODEL_DIR}/Package_DFN_QFN.3dshapes/QFN-16.step".into(),
+                offset_nm: (100_000, -200_000, 50_000),
+                rot_mdeg: (0, 0, 90_000),
+            }),
             courtyard: RectNm::new(-2_000_000, -2_000_000, 2_000_000, 2_000_000),
             body: RectNm::new(-1_500_000, -1_500_000, 1_500_000, 1_500_000),
             pads: vec![Pad {
@@ -1647,6 +1683,8 @@ mod tests {
             net_p: "DP".into(),
             net_n: "DN".into(),
             max_skew_nm: 250_000,
+            gap_nm: Some(150_000),
+            impedance_ohm: Some(90),
         });
         Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
             net: "GND".into(),
@@ -1691,8 +1729,25 @@ mod tests {
                 .and_then(Json::as_i64),
             Some(200_000)
         );
-        // Pad net and radius_nm
-        let pad0 = &reparsed.get("components").and_then(Json::as_arr).unwrap()[0]
+        // Pad net and radius_nm + component model3d + diff_pair gap_nm/impedance_ohm
+        let comp0 = &reparsed.get("components").and_then(Json::as_arr).unwrap()[0];
+        let m3d = comp0.get("model3d").unwrap();
+        assert_eq!(
+            m3d.get("path").and_then(Json::as_str),
+            Some("${KICAD8_3DMODEL_DIR}/Package_DFN_QFN.3dshapes/QFN-16.step")
+        );
+        assert_eq!(
+            m3d.get("offset_nm").and_then(Json::as_arr).unwrap()[2].as_i64(),
+            Some(50_000)
+        );
+        assert_eq!(
+            m3d.get("rot_mdeg").and_then(Json::as_arr).unwrap()[2].as_i64(),
+            Some(90_000)
+        );
+        let dp0 = &reparsed.get("diff_pairs").and_then(Json::as_arr).unwrap()[0];
+        assert_eq!(dp0.get("gap_nm").and_then(Json::as_i64), Some(150_000));
+        assert_eq!(dp0.get("impedance_ohm").and_then(Json::as_i64), Some(90));
+        let pad0 = &comp0
             .get("pads")
             .and_then(Json::as_arr)
             .unwrap()[0];
@@ -1739,6 +1794,7 @@ mod tests {
                 "lcsc": "C14663",
                 "mpn": "STM32F103",
                 "height_nm": 1200000,
+                "model3d": {"path": "models/bga_2x2.step", "offset_nm": [0, 0, 100000], "rot_mdeg": [0, 0, 180000]},
                 "cpl_rot_offset_mdeg": 90000,
                 "body": [-1000000, -1000000, 1000000, 1000000],
                 "courtyard": [-1250000, -1250000, 1250000, 1250000],
@@ -1755,6 +1811,14 @@ mod tests {
         let c = component_from_spec_json(&spec).expect("valid component spec must parse");
         assert_eq!(c.footprint_name, "BGA_2x2");
         assert_eq!(c.height_nm, Some(1_200_000));
+        assert_eq!(
+            c.model3d,
+            Some(Model3dRef {
+                path: "models/bga_2x2.step".into(),
+                offset_nm: (0, 0, 100_000),
+                rot_mdeg: (0, 0, 180_000),
+            })
+        );
         assert_eq!(c.lcsc.as_deref(), Some("C14663"));
         assert_eq!(c.mpn.as_deref(), Some("STM32F103"));
         assert_eq!(c.cpl_rot_offset_mdeg, 90_000);
@@ -1776,6 +1840,9 @@ mod tests {
             r#"{"footprint_name":"X","pads":[{"id":"1","pos":[0,0],"size":[200000,200000],"shape":"rounded_rect","radius_nm":150000}]}"#,
             r#"{"footprint_name":"X","body":[100,0,-100,100],"pads":[{"id":"1","pos":[0,0],"size":[100000,100000]}]}"#,
             r#"{"footprint_name":"X","height_nm":200000001,"pads":[{"id":"1","pos":[0,0],"size":[100000,100000]}]}"#,
+            r#"{"footprint_name":"X","model3d":{"path":""},"pads":[{"id":"1","pos":[0,0],"size":[100000,100000]}]}"#,
+            r#"{"footprint_name":"X","model3d":{"path":"bad(paren).step"},"pads":[{"id":"1","pos":[0,0],"size":[100000,100000]}]}"#,
+            r#"{"footprint_name":"X","model3d":{"path":"ok.step","offset_nm":[0,0]},"pads":[{"id":"1","pos":[0,0],"size":[100000,100000]}]}"#,
         ] {
             let parsed = parse_json(bad_json).unwrap();
             assert!(

@@ -15,11 +15,11 @@ use std::sync::Arc;
 
 use tracera_core::{
     cross128, deg_to_mdeg, dist_sq128, fmt_nm_mm, isqrt128, mm_to_nm, norm_mdeg, point_in_polygon,
-    polygon_area_2x, polygon_bbox, rect_with_corner_radius_poly, rotate_pt, BoardOutline,
-    BoardState, Component, CopperOrigin, CopperPour, CoreError, DesignRules, HoleType, Keepout,
-    KeepoutLayers, KeepoutShape, Layer, MountType, Net, NetClass, Pad, PadRef, PadShape, PinType,
-    PlacementConstraint, PlaneIntent, PourShape, Pt, RectNm, SilkLabel, SilkPrimitive, StackupKind,
-    TrackSegment, Via, ViaKind, MAX_COORD_NM,
+    polygon_area_2x, polygon_bbox, rect_with_corner_radius_poly, rotate_pt, validate_model3d_path,
+    BoardOutline, BoardState, Component, CopperOrigin, CopperPour, CoreError, DesignRules,
+    HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer, Model3dRef, MountType, Net, NetClass,
+    Pad, PadRef, PadShape, PinType, PlacementConstraint, PlaneIntent, PourShape, Pt, RectNm,
+    SilkLabel, SilkPrimitive, StackupKind, TrackSegment, Via, ViaKind, MAX_COORD_NM,
 };
 
 use crate::kicad_mod::{find_child, parse_f64, parse_mm, parse_sexpr, parse_sexprs, SExpr};
@@ -1065,6 +1065,7 @@ fn parse_pcb_footprint(
     let mut silk: Vec<SilkPrimitive> = Vec::new();
     let mut crtyd_pts: Vec<Pt> = Vec::new();
     let mut body_pts: Vec<Pt> = Vec::new();
+    let mut model3d: Option<Model3dRef> = None;
 
     for item in &sub[2..] {
         let Some(node) = item.as_list() else {
@@ -1364,6 +1365,58 @@ fn parse_pcb_footprint(
                     }
                 }
             }
+            "model" if node.len() >= 2 && model3d.is_none() => {
+                if let Some(path) = node[1].as_atom() {
+                    if validate_model3d_path(path).is_ok() {
+                        let offset_nm = if let Some((ox, oy, oz)) =
+                            find_child(node, "offset").and_then(parse_xyz_child)
+                        {
+                            mm_to_nm(ox)
+                                .ok()
+                                .zip(mm_to_nm(oy).ok())
+                                .zip(mm_to_nm(oz).ok())
+                                .map(|((x, y), z)| (x, y, z))
+                                .unwrap_or((0, 0, 0))
+                        } else if let Some((ox, oy, oz)) =
+                            find_child(node, "at").and_then(parse_xyz_child)
+                        {
+                            // Legacy KiCad 5 `(model ... (at (xyz ...)))` stores offsets in inches.
+                            let in_to_nm = |v: f64| -> Option<i64> {
+                                if !v.is_finite() {
+                                    return None;
+                                }
+                                let nm = v * 25_400_000.0;
+                                if nm.abs() > 1e15 {
+                                    return None;
+                                }
+                                Some(nm.round() as i64)
+                            };
+                            in_to_nm(ox)
+                                .zip(in_to_nm(oy))
+                                .zip(in_to_nm(oz))
+                                .map(|((x, y), z)| (x, y, z))
+                                .unwrap_or((0, 0, 0))
+                        } else {
+                            (0, 0, 0)
+                        };
+                        let rot_mdeg = find_child(node, "rotate")
+                            .and_then(parse_xyz_child)
+                            .and_then(|(rx, ry, rz)| {
+                                Some((
+                                    norm_mdeg(deg_to_mdeg(rx).ok()?),
+                                    norm_mdeg(deg_to_mdeg(ry).ok()?),
+                                    norm_mdeg(deg_to_mdeg(rz).ok()?),
+                                ))
+                            })
+                            .unwrap_or((0, 0, 0));
+                        model3d = Some(Model3dRef {
+                            path: path.to_string(),
+                            offset_nm,
+                            rot_mdeg,
+                        });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1449,6 +1502,7 @@ fn parse_pcb_footprint(
         cpl_rot_offset_mdeg: 0,
         cpl_xy_offset_nm: Pt::new(0, 0),
         height_nm: None,
+        model3d,
         courtyard,
         body,
         pads,
@@ -2148,6 +2202,18 @@ fn parse_xy_child(list: &[SExpr], tag: &str) -> Option<(f64, f64)> {
     Some((parse_f64(&c[1], tag).ok()?, parse_f64(&c[2], tag).ok()?))
 }
 
+fn parse_xyz_child(list: &[SExpr]) -> Option<(f64, f64, f64)> {
+    let c = find_child(list, "xyz")?;
+    if c.len() < 4 {
+        return None;
+    }
+    Some((
+        parse_f64(&c[1], "xyz.x").ok()?,
+        parse_f64(&c[2], "xyz.y").ok()?,
+        parse_f64(&c[3], "xyz.z").ok()?,
+    ))
+}
+
 fn parse_at_xyr(list: &[SExpr], tag: &str) -> Option<(f64, f64, i32)> {
     let c = find_child(list, tag)?;
     if c.len() < 3 {
@@ -2602,5 +2668,67 @@ mod tests {
             | (1u8 << Layer::In3.idx())
             | (1u8 << Layer::In5.idx());
         assert_eq!(st.keepouts[0].layers, KeepoutLayers::Mask(expected_mask));
+    }
+
+    #[test]
+    fn test_kicad_pcb_model3d_parse_and_decompile_roundtrip() {
+        let pcb = r#"(kicad_pcb (version 20240108)
+          (net 0 "")
+          (net 1 "SIG")
+          (gr_rect (start 100 100) (end 130 120) (layer "Edge.Cuts"))
+          (footprint "Resistor_SMD:R_0603_1608Metric"
+            (layer "F.Cu")
+            (at 115 110)
+            (property "Reference" "R1" (at 0 -1.43 0) (layer "F.SilkS"))
+            (property "Value" "10k" (at 0 1.43 0) (layer "F.Fab"))
+            (pad "1" smd roundrect (at -0.825 0) (size 0.8 0.95) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "SIG"))
+            (pad "2" smd roundrect (at 0.825 0) (size 0.8 0.95) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "SIG"))
+            (model "${KICAD8_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603_1608Metric.step"
+              (offset (xyz 0.1 -0.2 0.05))
+              (scale (xyz 1 1 1))
+              (rotate (xyz 0 0 90))
+            )
+          )
+          (footprint "Resistor_SMD:R_0603_1608Metric"
+            (layer "F.Cu")
+            (at 120 110)
+            (property "Reference" "R2" (at 0 -1.43 0) (layer "F.SilkS"))
+            (property "Value" "10k" (at 0 1.43 0) (layer "F.Fab"))
+            (pad "1" smd roundrect (at -0.825 0) (size 0.8 0.95) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "SIG"))
+            (pad "2" smd roundrect (at 0.825 0) (size 0.8 0.95) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "SIG"))
+            (model "legacy/r0603.wrl"
+              (at (xyz 0.1 -0.05 0))
+              (scale (xyz 1 1 1))
+              (rotate (xyz 0 0 180))
+            )
+          )
+        )"#;
+        let rules = DesignRules::jlcpcb_2l();
+        let st = parse_kicad_pcb(pcb, &rules).unwrap();
+        let r1 = st.components.get("R1").unwrap();
+        assert_eq!(
+            r1.model3d,
+            Some(Model3dRef {
+                path: "${KICAD8_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603_1608Metric.step".into(),
+                offset_nm: (100_000, -200_000, 50_000),
+                rot_mdeg: (0, 0, 90_000),
+            })
+        );
+        // Legacy KiCad 5 `(at (xyz ...))` converts inches -> nm (* 25_400_000)
+        let r2 = st.components.get("R2").unwrap();
+        assert_eq!(
+            r2.model3d,
+            Some(Model3dRef {
+                path: "legacy/r0603.wrl".into(),
+                offset_nm: (2_540_000, -1_270_000, 0),
+                rot_mdeg: (0, 0, 180_000),
+            })
+        );
+        let trc = crate::decompile_board_to_trc(&st);
+        assert!(
+            trc.contains("| model3d(\"${KICAD8_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603_1608Metric.step\", offset=[0.1, -0.2, 0.05], rot=[0, 0, 90])"),
+            "decompiled .trc must preserve model3d: {}",
+            trc
+        );
     }
 }

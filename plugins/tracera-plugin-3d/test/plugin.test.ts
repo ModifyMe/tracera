@@ -1216,4 +1216,44 @@ describe("tracera-plugin-3d", () => {
     expect(bPos.min[2]).toBeGreaterThan(sPos.min[2]);
     expect(bPos.max[2]).toBeLessThan(sPos.max[2]);
   });
+
+  test("persistent streaming NDJSON mode flushes responses per line before stdin EOF", async () => {
+    const manifestPath = resolve(import.meta.dir, "..", "tracera-plugin.json");
+    const diskManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    expect(diskManifest.persistent).toBe(true);
+
+    const entryPath = resolve(import.meta.dir, "..", "src", "index.ts");
+    const proc = Bun.spawn([process.execPath, "run", entryPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const readLine = async (): Promise<string> => {
+      while (true) {
+        const nl = buf.indexOf("\n");
+        if (nl !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          return line;
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error("unexpected EOF");
+        buf += dec.decode(value, { stream: true });
+      }
+    };
+
+    for (const id of [1, 2, 3]) {
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "plugin/info", params: {} }) + "\n");
+      proc.stdin.flush();
+      const resp = JSON.parse(await readLine());
+      expect(resp.jsonrpc).toBe("2.0");
+      expect(resp.id).toBe(id);
+      expect(resp.result.name).toBe("3d");
+    }
+    proc.stdin.end();
+    expect(await proc.exited).toBe(0);
+  });
 });

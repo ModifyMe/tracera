@@ -1207,4 +1207,43 @@ describe("determinism and JSON-RPC 2.0 stdio transport", () => {
     expect(parsed[4].id).toBeNull();
     expect(parsed[4].error.code).toBe(-32700);
   });
+
+  test("persistent streaming NDJSON mode flushes responses per line before stdin EOF", async () => {
+    const manifest = JSON.parse(readFileSync(join(PLUGIN_ROOT, "tracera-plugin.json"), "utf8"));
+    expect(manifest.persistent).toBe(true);
+
+    const proc = Bun.spawn([process.execPath, "run", "src/index.ts"], {
+      cwd: PLUGIN_ROOT,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const readLine = async (): Promise<string> => {
+      while (true) {
+        const nl = buf.indexOf("\n");
+        if (nl !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          return line;
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error("unexpected EOF");
+        buf += dec.decode(value, { stream: true });
+      }
+    };
+
+    for (const id of [1, 2, 3]) {
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "ping", params: {} }) + "\n");
+      proc.stdin.flush();
+      const resp = JSON.parse(await readLine());
+      expect(resp.jsonrpc).toBe("2.0");
+      expect(resp.id).toBe(id);
+      expect(resp.result.ok).toBe(true);
+    }
+    proc.stdin.end();
+    expect(await proc.exited).toBe(0);
+  });
 });

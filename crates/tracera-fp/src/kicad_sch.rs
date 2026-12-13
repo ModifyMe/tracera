@@ -909,6 +909,7 @@ fn materialize_components(
                 cpl_rot_offset_mdeg: 0,
                 cpl_xy_offset_nm: Pt::new(0, 0),
                 height_nm: None,
+                model3d: None,
                 courtyard,
                 body,
                 pads,

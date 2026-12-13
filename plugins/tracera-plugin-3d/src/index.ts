@@ -39,6 +39,7 @@ export const PLUGIN_MANIFEST = {
   capabilities: ["export", "model3d"],
   export_formats: ["gltf-detailed", "step-detailed"],
   timeout_ms: 10000,
+  persistent: true,
   permissions: {
     network: false,
     offline_cache: true,
@@ -374,26 +375,53 @@ export function handleRpcRequest(raw: unknown): JsonRpcResponse {
   }
 }
 
+async function writeResponseLine(resp: JsonRpcResponse): Promise<void> {
+  const out = JSON.stringify(resp) + "\n";
+  if (!process.stdout.write(out)) {
+    await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+  }
+}
+
+async function processNdjsonLine(line: string): Promise<void> {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let resp: JsonRpcResponse;
+  try {
+    const parsed = JSON.parse(trimmed);
+    resp = handleRpcRequest(parsed);
+  } catch {
+    resp = makeError(null, -32700, "Parse error: invalid JSON");
+  }
+  await writeResponseLine(resp);
+}
+
 async function runStdioLoop(): Promise<void> {
+  process.stdout.on("error", () => process.exit(0));
   if (process.argv.includes("--manifest")) {
     process.stdout.write(JSON.stringify(PLUGIN_MANIFEST, null, 2) + "\n");
     return;
   }
 
-  const stdinText = await new Response(Bun.stdin.stream()).text();
-  const lines = stdinText.split(/\r?\n/);
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let scanPos = 0;
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let resp: JsonRpcResponse;
-    try {
-      const parsed = JSON.parse(trimmed);
-      resp = handleRpcRequest(parsed);
-    } catch {
-      resp = makeError(null, -32700, "Parse error: invalid JSON");
+  for await (const chunk of Bun.stdin.stream()) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let nl = buffer.indexOf("\n", scanPos);
+    while (nl !== -1) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      scanPos = 0;
+      await processNdjsonLine(line);
+      nl = buffer.indexOf("\n", scanPos);
     }
-    process.stdout.write(JSON.stringify(resp) + "\n");
+    scanPos = buffer.length;
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim().length > 0) {
+    await processNdjsonLine(buffer);
   }
 }
 

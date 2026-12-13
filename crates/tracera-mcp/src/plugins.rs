@@ -1,10 +1,12 @@
 //! Hardened Tier-1 module loader and Tier-2 out-of-process JSON-RPC 2.0 stdio plugin host (`v2.0`).
 
+use std::collections::BTreeMap;
+use std::fmt::Write as FmtWrite;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component as PathComp, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,7 @@ pub const MAX_PLUGIN_EXPORT_FILES: usize = 16;
 pub const MAX_PLUGIN_DECODED_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_VIOLATIONS_PER_PLUGIN: usize = 256;
 pub const MAX_TRC_DELTA_BYTES: usize = 256 * 1024;
+pub const MAX_PART_CACHE_ENTRIES: usize = 512;
 
 const FORBIDDEN_SHELLS: &[&str] = &[
     "sh",
@@ -44,7 +47,7 @@ const FORBIDDEN_SHELLS: &[&str] = &[
 
 /// Configuration for Tier-1 module directories and Tier-2 external stdio plugins.
 /// Default-deny: `allow_plugins` is empty and `trust_workspace_plugins` / `allow_plugin_net` are `false`.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PluginHostConfig {
     pub allow_plugins: Vec<String>,
     pub plugin_dirs: Vec<PathBuf>,
@@ -66,6 +69,7 @@ pub struct PluginManifest {
     pub transform_ops: Vec<String>,
     pub drc_rules: Vec<String>,
     pub timeout_ms: u64,
+    pub persistent: bool,
     pub net_permission: bool,
     pub offline_cache: bool,
     pub manifest_dir: PathBuf,
@@ -92,6 +96,137 @@ fn home_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+#[inline(never)]
+fn default_plugin_cache_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local).join("tracera").join("plugins");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(xdg);
+            if p.is_absolute() {
+                return p.join("tracera").join("plugins");
+            }
+        }
+        if let Some(h) = home_dir() {
+            return h.join(".cache").join("tracera").join("plugins");
+        }
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        let uid = unsafe { geteuid() };
+        std::env::temp_dir().join(format!("tracera_plugin_cache_{}_{}", uid, std::process::id()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(format!("tracera_plugin_cache_{}", std::process::id()))
+    }
+}
+
+#[inline(never)]
+fn set_private_dir_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+#[inline(never)]
+fn prepare_plugin_cache_dir_under(cache_root: &Path, pname: &str) -> Result<PathBuf, CoreError> {
+    if let Ok(meta) = fs::symlink_metadata(cache_root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(err_plug(
+                pname,
+                "plugin cache root is a symlink or not a directory",
+            ));
+        }
+    } else {
+        fs::create_dir_all(cache_root)
+            .map_err(|e| err_plug(pname, &format!("failed to create cache root: {}", e)))?;
+    }
+    set_private_dir_perms(cache_root);
+    let root_meta = fs::symlink_metadata(cache_root)
+        .map_err(|e| err_plug(pname, &format!("cannot stat cache root: {}", e)))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(err_plug(
+            pname,
+            "plugin cache root is a symlink or not a directory",
+        ));
+    }
+
+    let cache_dir = cache_root.join(pname);
+    match fs::symlink_metadata(&cache_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(err_plug(
+                    pname,
+                    "plugin cache_dir is a symlink or not a directory",
+                ));
+            }
+        }
+        Err(_) => {
+            fs::create_dir(&cache_dir)
+                .map_err(|e| err_plug(pname, &format!("failed to create cache_dir: {}", e)))?;
+        }
+    }
+    set_private_dir_perms(&cache_dir);
+    let dir_meta = fs::symlink_metadata(&cache_dir)
+        .map_err(|e| err_plug(pname, &format!("cannot stat cache_dir: {}", e)))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(err_plug(
+            pname,
+            "plugin cache_dir is a symlink or not a directory",
+        ));
+    }
+    Ok(cache_dir)
+}
+
+#[inline(never)]
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        if let Ok(pgid) = i32::try_from(child.id()) {
+            if pgid > 0 {
+                // Child is spawned with `process_group(0)`, so PID == PGID.
+                // Sending SIGKILL to `-pgid` terminates the entire process group (grandchildren too).
+                unsafe {
+                    let _ = kill(-pgid, SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[inline(never)]
+fn write_and_flush_stdin(stdin: &mut ChildStdin, bytes: &[u8]) -> std::io::Result<()> {
+    stdin.write_all(bytes)?;
+    loop {
+        match stdin.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[inline(never)]
@@ -275,6 +410,10 @@ fn load_manifest_bounded(
         .and_then(Json::as_i64)
         .map(|v| v.clamp(500, 30_000) as u64)
         .unwrap_or(5_000);
+    let persistent = doc
+        .get("persistent")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
     let perms = doc.get("permissions");
     let net_permission = perms
         .and_then(|p| p.get("network"))
@@ -296,6 +435,7 @@ fn load_manifest_bounded(
         transform_ops,
         drc_rules,
         timeout_ms,
+        persistent,
         net_permission,
         offline_cache,
         manifest_dir: canon_dir,
@@ -387,23 +527,421 @@ pub fn discover_plugins(
     found
 }
 
-/// Hardened one-shot stdio JSON-RPC 2.0 plugin host.
+enum WorkerCallErr {
+    Stale(String),
+    Fatal(CoreError),
+}
+
+type StdinWriteReq = (Vec<u8>, mpsc::SyncSender<std::io::Result<()>>);
+
+struct PersistentWorker {
+    manifest_path: PathBuf,
+    child: Child,
+    stdin_tx: Option<mpsc::SyncSender<StdinWriteReq>>,
+    stdout_rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    next_id: u64,
+    reaped: bool,
+}
+
+impl PersistentWorker {
+    #[inline(never)]
+    fn spawn(cmd: &mut Command, manifest_path: PathBuf, pname: &str) -> Result<Self, CoreError> {
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| err_plug(pname, &format!("spawn failed: {}", e)))?;
+
+        let stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                kill_process_tree(&mut child);
+                return Err(err_plug(pname, "stdin unavailable"));
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                kill_process_tree(&mut child);
+                return Err(err_plug(pname, "stdout unavailable"));
+            }
+        };
+        let stderr = match child.stderr.take() {
+            Some(s) => s,
+            None => {
+                kill_process_tree(&mut child);
+                return Err(err_plug(pname, "stderr unavailable"));
+            }
+        };
+
+        // Background non-blocking stdin writer thread (bounded sync_channel(1)) so large
+        // payloads (>64 KiB pipe buffer) to a wedged worker respect the request deadline.
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<StdinWriteReq>(1);
+        let _stdin_thr = thread::spawn(move || {
+            let mut stdin = stdin;
+            while let Ok((bytes, done_tx)) = stdin_rx.recv() {
+                let res = write_and_flush_stdin(&mut stdin, &bytes);
+                let ok = res.is_ok();
+                let _ = done_tx.send(res);
+                if !ok {
+                    break;
+                }
+            }
+            drop(stdin);
+        });
+
+        // Background bounded stdout line reader (enforces 4 MiB limit while reading)
+        let (out_tx, out_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+        let _stdout_thr = thread::spawn(move || {
+            let mut reader = BufReader::with_capacity(8192, stdout);
+            loop {
+                let mut line: Vec<u8> = Vec::new();
+                let mut exceeded = false;
+                loop {
+                    let buf = match reader.fill_buf() {
+                        Ok([]) => {
+                            if !line.is_empty() && !line.iter().all(|b| b.is_ascii_whitespace()) {
+                                let _ = out_tx.send(Ok(line));
+                            }
+                            return;
+                        }
+                        Ok(b) => b,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            let _ = out_tx.send(Err(format!("stdout read error: {}", e)));
+                            return;
+                        }
+                    };
+                    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let chunk = &buf[..pos];
+                        if !exceeded {
+                            if line.len() + chunk.len() > MAX_PLUGIN_STDOUT_BYTES {
+                                exceeded = true;
+                            } else {
+                                line.extend_from_slice(chunk);
+                            }
+                        }
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    let len = buf.len();
+                    if !exceeded {
+                        if line.len() + len > MAX_PLUGIN_STDOUT_BYTES {
+                            exceeded = true;
+                        } else {
+                            line.extend_from_slice(buf);
+                        }
+                    }
+                    reader.consume(len);
+                    if exceeded {
+                        let _ = out_tx.send(Err("response exceeds 4 MiB limit".to_string()));
+                        return;
+                    }
+                }
+                if exceeded {
+                    let _ = out_tx.send(Err("response exceeds 4 MiB limit".to_string()));
+                    return;
+                }
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if line.iter().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                if out_tx.send(Ok(line)).is_err() {
+                    return;
+                }
+            }
+        });
+
+        // Background stderr drainer (keeps recent bounded 64 KiB so pipe never blocks)
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let err_buf_clone = Arc::clone(&stderr_buf);
+        let _stderr_thr = thread::spawn(move || {
+            let mut reader = stderr;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut buf = err_buf_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        if n >= MAX_PLUGIN_STDERR_BYTES {
+                            buf.clear();
+                            buf.extend_from_slice(&chunk[n - MAX_PLUGIN_STDERR_BYTES..n]);
+                        } else {
+                            let overflow = (buf.len() + n).saturating_sub(MAX_PLUGIN_STDERR_BYTES);
+                            if overflow > 0 {
+                                buf.drain(..overflow);
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            manifest_path,
+            child,
+            stdin_tx: Some(stdin_tx),
+            stdout_rx: out_rx,
+            stderr_buf,
+            next_id: 1,
+            reaped: false,
+        })
+    }
+
+    #[inline(never)]
+    fn is_exited(&mut self) -> bool {
+        if self.reaped {
+            return true;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.reaped = true;
+                true
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
+    #[inline(never)]
+    fn close_stdin(&mut self) {
+        let _ = self.stdin_tx.take();
+    }
+
+    #[inline(never)]
+    fn stderr_snippet(&self, max_chars: usize) -> String {
+        let buf = self.stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+        sanitize_snippet(&String::from_utf8_lossy(&buf), max_chars)
+    }
+
+    #[inline(never)]
+    fn kill_and_reap(&mut self) {
+        self.close_stdin();
+        if !self.reaped {
+            kill_process_tree(&mut self.child);
+            self.reaped = true;
+        }
+    }
+
+    #[inline(never)]
+    fn send_request(
+        &mut self,
+        pname: &str,
+        method: &str,
+        params_json_str: &str,
+        timeout_ms: u64,
+    ) -> Result<Result<Json, CoreError>, WorkerCallErr> {
+        // Detect unsolicited stdout or closed stdout before dispatching the next request.
+        match self.stdout_rx.try_recv() {
+            Ok(_) => {
+                return Err(WorkerCallErr::Stale(
+                    "worker emitted unsolicited stdout".to_string(),
+                ));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(WorkerCallErr::Stale("worker closed stdout".to_string()));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.stderr_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let req_line =
+            format_rpc_request(id, method, params_json_str).map_err(WorkerCallErr::Fatal)?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
+        {
+            let tx = self
+                .stdin_tx
+                .as_ref()
+                .ok_or_else(|| WorkerCallErr::Stale("worker stdin closed".to_string()))?;
+            if tx.try_send((req_line.into_bytes(), done_tx)).is_err() {
+                return Err(WorkerCallErr::Stale(
+                    "worker stdin writer unavailable".to_string(),
+                ));
+            }
+        }
+
+        let write_rem = deadline.saturating_duration_since(Instant::now());
+        match done_rx.recv_timeout(write_rem) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(WorkerCallErr::Stale(format!("stdin write failed: {}", e)));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Kill entire worker process group immediately so blocked writer receives EPIPE and exits.
+                self.kill_and_reap();
+                return Err(WorkerCallErr::Fatal(err_plug(pname, "timed out")));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(WorkerCallErr::Stale("worker stdin closed".to_string()));
+            }
+        }
+
+        let read_rem = deadline.saturating_duration_since(Instant::now());
+        match self.stdout_rx.recv_timeout(read_rem) {
+            Ok(Ok(out_bytes)) => {
+                if out_bytes.len() > MAX_PLUGIN_STDOUT_BYTES {
+                    return Err(WorkerCallErr::Fatal(err_plug(
+                        pname,
+                        "response exceeds 4 MiB limit",
+                    )));
+                }
+                let out_str = String::from_utf8(out_bytes)
+                    .map_err(|_| WorkerCallErr::Fatal(err_plug(pname, "non-UTF-8 stdout")))?;
+                parse_and_validate_rpc_response(pname, out_str.trim(), id as i64)
+                    .map_err(WorkerCallErr::Fatal)
+            }
+            Ok(Err(msg)) => Err(WorkerCallErr::Fatal(err_plug(pname, &msg))),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.kill_and_reap();
+                Err(WorkerCallErr::Fatal(err_plug(pname, "timed out")))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(WorkerCallErr::Stale(
+                "worker closed stdout unexpectedly".to_string(),
+            )),
+        }
+    }
+}
+
+impl Drop for PersistentWorker {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        // Close stdin first to signal clean EOF exit.
+        self.close_stdin();
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let mut backoff_ms = 1u64;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                    return;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(10);
+                }
+                Err(_) => break,
+            }
+        }
+        kill_process_tree(&mut self.child);
+        self.reaped = true;
+    }
+}
+
+#[inline(never)]
+fn format_rpc_request(
+    id: u64,
+    method: &str,
+    params_json_str: &str,
+) -> Result<String, CoreError> {
+    let trimmed_p = params_json_str.trim();
+    if trimmed_p.bytes().any(|b| b == b'\n' || b == b'\r') {
+        return Err(CoreError::new(
+            "JSON-RPC params cannot contain raw CR/LF newlines",
+        ));
+    }
+    let mut req_line = String::with_capacity(trimmed_p.len() + 64);
+    req_line.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    let _ = write!(&mut req_line, "{}", id);
+    req_line.push_str(",\"method\":");
+    write_json_str(method, &mut req_line);
+    req_line.push_str(",\"params\":");
+    req_line.push_str(if trimmed_p.is_empty() { "{}" } else { trimmed_p });
+    req_line.push_str("}\n");
+    Ok(req_line)
+}
+
+/// Validates a JSON-RPC 2.0 single-line response.
+/// Outer `Err` indicates a protocol violation (stream unsafe to reuse);
+/// inner `Err` indicates a valid JSON-RPC application `error` object (worker stays healthy).
+#[inline(never)]
+fn parse_and_validate_rpc_response(
+    pname: &str,
+    line: &str,
+    expected_id: i64,
+) -> Result<Result<Json, CoreError>, CoreError> {
+    let resp = parse_json_with_limit(line, MAX_PLUGIN_STDOUT_BYTES)?;
+    if resp.get("jsonrpc").and_then(Json::as_str) != Some("2.0") {
+        return Err(err_plug(pname, "invalid jsonrpc version"));
+    }
+    if resp.get("id") != Some(&Json::Int(expected_id)) {
+        return Err(err_plug(pname, "response id mismatch"));
+    }
+    let has_res = resp.get("result").is_some();
+    let has_err = resp.get("error").is_some();
+    if has_res == has_err {
+        return Err(err_plug(pname, "must contain exactly one of result or error"));
+    }
+    if let Some(err_obj) = resp.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(Json::as_str)
+            .unwrap_or("plugin error");
+        return Ok(Err(err_plug(pname, &sanitize_snippet(msg, 256))));
+    }
+    Ok(Ok(resp.get("result").cloned().unwrap_or(Json::Null)))
+}
+
+/// Hardened stdio JSON-RPC 2.0 plugin host (supports one-shot and persistent warm workers + session part cache).
 pub struct StdioPluginHost {
     config: PluginHostConfig,
     plugins: Vec<PluginManifest>,
     cache_root: PathBuf,
+    part_cache: Mutex<Vec<(String, Component)>>,
+    workers: Mutex<Vec<(String, PersistentWorker)>>,
+}
+
+impl Drop for StdioPluginHost {
+    #[inline(never)]
+    fn drop(&mut self) {
+        let mut drained: Vec<PersistentWorker> = match self.workers.get_mut() {
+            Ok(vec) => std::mem::take(vec).into_iter().map(|(_, w)| w).collect(),
+            Err(poisoned) => std::mem::take(poisoned.into_inner())
+                .into_iter()
+                .map(|(_, w)| w)
+                .collect(),
+        };
+        // Drop all stdin senders first so every persistent worker exits concurrently on EOF.
+        for w in &mut drained {
+            w.close_stdin();
+        }
+        drop(drained);
+    }
 }
 
 impl StdioPluginHost {
     #[inline(never)]
     pub fn new(config: PluginHostConfig, workspace_root: Option<&Path>) -> Self {
         let plugins = discover_plugins(&config, workspace_root);
-        let cache_root = std::env::temp_dir().join("tracera_plugin_cache");
+        let cache_root = default_plugin_cache_root();
         Self {
             config,
             plugins,
             cache_root,
+            part_cache: Mutex::new(Vec::new()),
+            workers: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn config(&self) -> &PluginHostConfig {
+        &self.config
     }
 
     pub fn manifests(&self) -> &[PluginManifest] {
@@ -437,34 +975,10 @@ impl StdioPluginHost {
     }
 
     #[inline(never)]
-    pub fn invoke_manifest(
-        &self,
-        plugin: &PluginManifest,
-        method: &str,
-        params_json_str: &str,
-    ) -> Result<Json, CoreError> {
-        let pname = plugin.name.as_str();
-        if plugin.net_permission && !self.config.allow_plugin_net {
-            return Err(err_plug(pname, "requires network permission (--allow-plugin-net)"));
-        }
-        if self.config.offline && plugin.net_permission && !plugin.offline_cache {
-            return Err(err_plug(pname, "requires network without offline cache (--offline)"));
-        }
-
-        let mut req_line = String::with_capacity(params_json_str.len() + 64);
-        req_line.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":");
-        write_json_str(method, &mut req_line);
-        req_line.push_str(",\"params\":");
-        let trimmed_p = params_json_str.trim();
-        req_line.push_str(if trimmed_p.is_empty() { "{}" } else { trimmed_p });
-        req_line.push_str("}\n");
-
-        let cache_dir = self.cache_root.join(pname);
-        let _ = fs::create_dir_all(&cache_dir);
-
+    fn build_plugin_command(&self, plugin: &PluginManifest, cache_dir: &Path) -> Command {
         let mut cmd = Command::new(&plugin.command[0]);
         cmd.args(&plugin.command[1..]);
-        cmd.current_dir(&cache_dir);
+        cmd.current_dir(cache_dir);
         cmd.env_clear();
         for key in ["PATH", "TMPDIR", "TEMP", "TMP"] {
             if let Some(val) = std::env::var_os(key) {
@@ -486,7 +1000,7 @@ impl StdioPluginHost {
         ] {
             cmd.env(k, v);
         }
-        cmd.env("TRACERA_CACHE_DIR", &cache_dir);
+        cmd.env("TRACERA_CACHE_DIR", cache_dir);
         if self.config.offline {
             cmd.env("TRACERA_OFFLINE", "1");
         }
@@ -498,58 +1012,202 @@ impl StdioPluginHost {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        cmd
+    }
 
+    #[inline(never)]
+    pub fn invoke_manifest(
+        &self,
+        plugin: &PluginManifest,
+        method: &str,
+        params_json_str: &str,
+    ) -> Result<Json, CoreError> {
+        let pname = plugin.name.as_str();
+        if plugin.net_permission && !self.config.allow_plugin_net {
+            return Err(err_plug(pname, "requires network permission (--allow-plugin-net)"));
+        }
+        if self.config.offline && plugin.net_permission && !plugin.offline_cache {
+            return Err(err_plug(pname, "requires network without offline cache (--offline)"));
+        }
+
+        if plugin.persistent {
+            self.invoke_persistent(plugin, method, params_json_str)
+        } else {
+            self.invoke_oneshot(plugin, method, params_json_str)
+        }
+    }
+
+    #[inline(never)]
+    fn invoke_persistent(
+        &self,
+        plugin: &PluginManifest,
+        method: &str,
+        params_json_str: &str,
+    ) -> Result<Json, CoreError> {
+        let pname = plugin.name.as_str();
+        let cache_dir = prepare_plugin_cache_dir_under(&self.cache_root, pname)?;
+        let timeout_ms = plugin.timeout_ms.clamp(500, 30_000);
+
+        for attempt in 0..2 {
+            let mut was_reused = false;
+            let mut worker = if attempt == 0 {
+                let pooled = {
+                    let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .iter()
+                        .position(|(k, _)| k == pname)
+                        .map(|idx| guard.swap_remove(idx).1)
+                };
+                match pooled {
+                    Some(mut w) => {
+                        if w.manifest_path == plugin.manifest_path && !w.is_exited() {
+                            was_reused = true;
+                            w
+                        } else {
+                            w.kill_and_reap();
+                            let mut cmd = self.build_plugin_command(plugin, &cache_dir);
+                            PersistentWorker::spawn(&mut cmd, plugin.manifest_path.clone(), pname)?
+                        }
+                    }
+                    None => {
+                        let mut cmd = self.build_plugin_command(plugin, &cache_dir);
+                        PersistentWorker::spawn(&mut cmd, plugin.manifest_path.clone(), pname)?
+                    }
+                }
+            } else {
+                let mut cmd = self.build_plugin_command(plugin, &cache_dir);
+                PersistentWorker::spawn(&mut cmd, plugin.manifest_path.clone(), pname)?
+            };
+
+            match worker.send_request(pname, method, params_json_str, timeout_ms) {
+                Ok(rpc_result) => {
+                    let evicted = {
+                        let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(slot) = guard.iter_mut().find(|(k, _)| k == pname) {
+                            Some(std::mem::replace(&mut slot.1, worker))
+                        } else {
+                            guard.push((pname.to_string(), worker));
+                            None
+                        }
+                    };
+                    drop(evicted);
+                    return rpc_result;
+                }
+                Err(WorkerCallErr::Stale(msg)) => {
+                    worker.kill_and_reap();
+                    if was_reused && attempt == 0 {
+                        continue;
+                    }
+                    let snippet = worker.stderr_snippet(200);
+                    return Err(err_plug(
+                        pname,
+                        if snippet.is_empty() { &msg } else { &snippet },
+                    ));
+                }
+                Err(WorkerCallErr::Fatal(err)) => {
+                    worker.kill_and_reap();
+                    return Err(err);
+                }
+            }
+        }
+        Err(err_plug(pname, "persistent worker failed after respawn"))
+    }
+
+    #[inline(never)]
+    fn invoke_oneshot(
+        &self,
+        plugin: &PluginManifest,
+        method: &str,
+        params_json_str: &str,
+    ) -> Result<Json, CoreError> {
+        let pname = plugin.name.as_str();
+        let req_line = format_rpc_request(1, method, params_json_str)?;
+
+        let cache_dir = prepare_plugin_cache_dir_under(&self.cache_root, pname)?;
+
+        let mut cmd = self.build_plugin_command(plugin, &cache_dir);
         let mut child = cmd
             .spawn()
             .map_err(|e| err_plug(pname, &format!("spawn failed: {}", e)))?;
 
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| err_plug(pname, "stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| err_plug(pname, "stdout unavailable"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| err_plug(pname, "stderr unavailable"))?;
+        let mut stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                kill_process_tree(&mut child);
+                return Err(err_plug(pname, "stdin unavailable"));
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                kill_process_tree(&mut child);
+                return Err(err_plug(pname, "stdout unavailable"));
+            }
+        };
+        let stderr = match child.stderr.take() {
+            Some(s) => s,
+            None => {
+                kill_process_tree(&mut child);
+                return Err(err_plug(pname, "stderr unavailable"));
+            }
+        };
 
         // Thread 1: write single-line NDJSON and drop stdin -> EOF
         let req_bytes = req_line.into_bytes();
         let _stdin_thr = thread::spawn(move || {
-            let _ = stdin.write_all(&req_bytes);
-            let _ = stdin.flush();
+            let _ = write_and_flush_stdin(&mut stdin, &req_bytes);
             drop(stdin);
         });
 
-        // Thread 2: bounded stdout reader (4 MiB + 1) sharing Vec<u8> channel type with stderr
+        // Thread 2: bounded stdout reader (4 MiB + 1) with EINTR retry
         let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let _stdout_thr = thread::spawn(move || {
+            let mut reader = stdout;
             let mut buf = Vec::new();
-            if stdout
-                .take((MAX_PLUGIN_STDOUT_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .is_ok()
-            {
+            let mut chunk = [0u8; 8192];
+            let max_read = MAX_PLUGIN_STDOUT_BYTES + 1;
+            let mut ok = true;
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remain = max_read.saturating_sub(buf.len());
+                        if remain > 0 {
+                            buf.extend_from_slice(&chunk[..n.min(remain)]);
+                        }
+                        if buf.len() >= max_read {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
                 let _ = out_tx.send(buf);
             }
         });
 
-        // Thread 3: draining stderr reader (keeps first 64 KiB, drains excess to prevent pipe deadlock)
+        // Thread 3: draining stderr reader (keeps first 64 KiB, drains excess, retries EINTR)
         let (err_tx, err_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let _stderr_thr = thread::spawn(move || {
             let mut reader = stderr;
             let mut kept = Vec::new();
             let mut chunk = [0u8; 4096];
-            while let Ok(n) = reader.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                if kept.len() < MAX_PLUGIN_STDERR_BYTES {
-                    let take = (MAX_PLUGIN_STDERR_BYTES - kept.len()).min(n);
-                    kept.extend_from_slice(&chunk[..take]);
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if kept.len() < MAX_PLUGIN_STDERR_BYTES {
+                            let take = (MAX_PLUGIN_STDERR_BYTES - kept.len()).min(n);
+                            kept.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             let _ = err_tx.send(kept);
@@ -564,16 +1222,14 @@ impl StdioPluginHost {
                 Ok(Some(st)) => break st,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_process_tree(&mut child);
                         return Err(err_plug(pname, "timed out"));
                     }
                     thread::sleep(Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(10);
                 }
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     return Err(err_plug(pname, "wait error"));
                 }
             }
@@ -609,26 +1265,7 @@ impl StdioPluginHost {
         if lines.next().is_some() {
             return Err(err_plug(pname, "expected single NDJSON line"));
         }
-        let resp = parse_json_with_limit(line, MAX_PLUGIN_STDOUT_BYTES)?;
-        if resp.get("jsonrpc").and_then(Json::as_str) != Some("2.0") {
-            return Err(err_plug(pname, "invalid jsonrpc version"));
-        }
-        if resp.get("id") != Some(&Json::Int(1)) {
-            return Err(err_plug(pname, "response id mismatch"));
-        }
-        let has_res = resp.get("result").is_some();
-        let has_err = resp.get("error").is_some();
-        if has_res == has_err {
-            return Err(err_plug(pname, "must contain exactly one of result or error"));
-        }
-        if let Some(err_obj) = resp.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(Json::as_str)
-                .unwrap_or("plugin error");
-            return Err(err_plug(pname, &sanitize_snippet(msg, 256)));
-        }
-        Ok(resp.get("result").cloned().unwrap_or(Json::Null))
+        parse_and_validate_rpc_response(pname, line, 1)?
     }
 
     #[inline(never)]
@@ -638,8 +1275,16 @@ impl StdioPluginHost {
         method: &str,
         params_json_str: &str,
     ) -> Result<Json, CoreError> {
+        let trimmed = params_json_str.trim();
+        let safe_params = if trimmed.is_empty() {
+            "{}".to_string()
+        } else {
+            // Canonicalize to a single-line JSON value so pretty-printed or crafted --params
+            // cannot corrupt NDJSON framing or smuggle a second JSON-RPC request.
+            parse_json_with_limit(trimmed, MAX_PLUGIN_STDOUT_BYTES)?.to_json_line()
+        };
         let m = self.find_enabled(plugin_name)?;
-        self.invoke_manifest(m, method, params_json_str)
+        self.invoke_manifest(m, method, &safe_params)
     }
 
     #[inline(never)]
@@ -666,14 +1311,54 @@ impl StdioPluginHost {
 
         let mut merged = match params.as_obj() {
             Some(m) => m.clone(),
-            None => std::collections::BTreeMap::new(),
+            None => BTreeMap::new(),
         };
         merged.insert("uri".to_string(), Json::Str(uri.to_string()));
         let params_raw = Json::Obj(merged).to_json_line();
 
+        // Local workspace `.kicad_sym` files may be edited between turns; never serve them stale.
+        let cacheable = !uri
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("kicad_sym:"));
+
+        let cache_key = if cacheable {
+            let mut key =
+                String::with_capacity(plugin.name.len() + uri.len() + params_raw.len() + 2);
+            key.push_str(&plugin.name);
+            key.push('\x1f');
+            key.push_str(uri);
+            key.push('\x1f');
+            key.push_str(&params_raw);
+            if let Some(mut cached) = self
+                .part_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(k, _)| k == &key)
+                .map(|(_, c)| c.clone())
+            {
+                tracera_fp::apply_adaptive_mask_clamping(&mut cached.pads, rules);
+                return Ok(cached);
+            }
+            Some(key)
+        } else {
+            None
+        };
+
         let res = self.invoke_manifest(plugin, "part/resolve", &params_raw)?;
         let spec_val = res.get("component").unwrap_or(&res);
         let mut comp = component_from_spec_json(spec_val)?;
+        if let Some(key) = cache_key {
+            let mut cache = self.part_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = cache.iter_mut().find(|(k, _)| k == &key) {
+                slot.1 = comp.clone();
+            } else {
+                if cache.len() >= MAX_PART_CACHE_ENTRIES {
+                    cache.remove(0);
+                }
+                cache.push((key, comp.clone()));
+            }
+        }
         tracera_fp::apply_adaptive_mask_clamping(&mut comp.pads, rules);
         Ok(comp)
     }
@@ -1334,6 +2019,646 @@ elif m == "plugin/info":
             t0.elapsed()
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_part_resolve_session_cache_and_rule_independent_clamping() {
+        let dir = mk_tmp("part_cache");
+        let counter_file = dir.join("invocations.txt");
+        let py = dir.join("part_plug.py");
+        fs::write(
+            &py,
+            format!(
+                r#"import sys, json
+counter_path = {counter:?}
+req = json.loads(sys.stdin.readline())
+count = 0
+try:
+    with open(counter_path, "r") as f:
+        count = int(f.read().strip() or "0")
+except FileNotFoundError:
+    pass
+with open(counter_path, "w") as f:
+    f.write(str(count + 1))
+uri = req["params"]["uri"]
+spec = {{
+    "footprint_name": "MOCK_FINE_" + uri.split(":")[-1],
+    "value": "10k",
+    "pads": [
+        {{"id": "1", "pos": [-250000, 0], "size": [300000, 500000]}},
+        {{"id": "2", "pos": [250000, 0], "size": [300000, 500000]}}
+    ]
+}}
+print(json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": spec}}))
+"#,
+                counter = counter_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"mock_parts","command":["python3","part_plug.py"],"timeout_ms":5000,"capabilities":["part"],"part_prefixes":["mock:"]}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["mock_parts".to_string()],
+            plugin_dirs: vec![dir.clone()],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, None);
+        assert!(!host.manifests()[0].persistent);
+
+        let rules_default = DesignRules::default();
+        let rules_strict = DesignRules {
+            min_mask_bridge_nm: 140_000,
+            mask_expansion_nm: 50_000,
+            ..Default::default()
+        };
+
+        let empty_params = Json::Obj(BTreeMap::new());
+        // 10 sequential resolves of the same URI must invoke the subprocess ONLY ONCE
+        let first = host
+            .resolve_part("mock:res10k", &empty_params, &rules_default)
+            .unwrap();
+        let t_cache = Instant::now();
+        for _ in 0..9 {
+            let c = host
+                .resolve_part("mock:res10k", &empty_params, &rules_default)
+                .unwrap();
+            assert_eq!(c.footprint_name, first.footprint_name);
+            assert_eq!(c.pads[0].mask_expansion_nm, first.pads[0].mask_expansion_nm);
+        }
+        let cache_9_elapsed = t_cache.elapsed();
+        assert!(
+            cache_9_elapsed < Duration::from_millis(50),
+            "9 cache hits should be sub-millisecond, took {:?}",
+            cache_9_elapsed
+        );
+
+        let count_after_10: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(count_after_10, 1, "subprocess must be invoked only once");
+
+        // Different DesignRules preset on same URI: still hits cache (count == 1)
+        // AND applies adaptive mask clamping cleanly for the stricter bridge rule!
+        let strict_comp = host
+            .resolve_part("mock:res10k", &empty_params, &rules_strict)
+            .unwrap();
+        let count_after_strict: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(count_after_strict, 1);
+        assert_eq!(
+            strict_comp.pads[0].mask_expansion_nm,
+            Some(rules_strict.clamped_mask_expansion(200_000))
+        );
+        assert_ne!(strict_comp.pads[0].mask_expansion_nm, first.pads[0].mask_expansion_nm);
+
+        // Different URI misses cache and invokes subprocess once more (count == 2)
+        let second = host
+            .resolve_part("mock:cap100n", &empty_params, &rules_default)
+            .unwrap();
+        assert_eq!(second.footprint_name, "MOCK_FINE_cap100n");
+        let count_after_diff: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(count_after_diff, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_persistent_worker_same_pid_respawn_timeout_and_clean_drop() {
+        let dir = mk_tmp("persist_worker");
+        let py = dir.join("persist.py");
+        fs::write(
+            &py,
+            r#"import os, sys, json, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req["id"]
+    m = req["method"]
+    if m == "echo":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"pid": os.getpid(), "id": rid}}), flush=True)
+    elif m == "app_err":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "bad param"}}), flush=True)
+    elif m == "noisy":
+        sys.stderr.write("E" * 131072)
+        sys.stderr.flush()
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"pid": os.getpid(), "id": rid}}), flush=True)
+    elif m == "die_after":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"pid": os.getpid(), "id": rid}}), flush=True)
+        sys.exit(0)
+    elif m == "sleep":
+        time.sleep(5)
+    elif m == "plugin/info":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"name": "pworker", "persistent": True}}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"pworker","command":["python3","persist.py"],"timeout_ms":600,"persistent":true,"capabilities":["drc"]}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["pworker".to_string()],
+            plugin_dirs: vec![dir.clone()],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, None);
+        assert!(host.manifests()[0].persistent);
+
+        // 1. Multiple sequential requests share the EXACT same PID and increment JSON-RPC id 1, 2, 3
+        let r1 = host.call_raw("pworker", "echo", "{}").unwrap();
+        let r2 = host.call_raw("pworker", "echo", "{}").unwrap();
+        let r3 = host.call_raw("pworker", "echo", "{}").unwrap();
+        let pid1 = r1.get("pid").and_then(Json::as_i64).unwrap();
+        assert_eq!(r1.get("id"), Some(&Json::Int(1)));
+        assert_eq!(r2.get("id"), Some(&Json::Int(2)));
+        assert_eq!(r3.get("id"), Some(&Json::Int(3)));
+        assert_eq!(r2.get("pid").and_then(Json::as_i64), Some(pid1));
+        assert_eq!(r3.get("pid").and_then(Json::as_i64), Some(pid1));
+
+        // 2. Valid JSON-RPC application error keeps the warm worker alive (same PID!)
+        let app_err = host.call_raw("pworker", "app_err", "{}").unwrap_err();
+        assert!(app_err.msg.contains("bad param"), "err={}", app_err.msg);
+        let r4 = host.call_raw("pworker", "noisy", "{}").unwrap();
+        assert_eq!(r4.get("pid").and_then(Json::as_i64), Some(pid1));
+        assert_eq!(r4.get("id"), Some(&Json::Int(5)));
+
+        // 3. Stale worker death between requests cleanly respawns once with a new PID
+        let r5 = host.call_raw("pworker", "die_after", "{}").unwrap();
+        assert_eq!(r5.get("pid").and_then(Json::as_i64), Some(pid1));
+        thread::sleep(Duration::from_millis(50));
+        let r6 = host.call_raw("pworker", "echo", "{}").unwrap();
+        let pid2 = r6.get("pid").and_then(Json::as_i64).unwrap();
+        assert_ne!(pid2, pid1, "respawned worker must have a new PID");
+        assert_eq!(r6.get("id"), Some(&Json::Int(1)));
+
+        // 4. Timeout kills & reaps worker promptly, and subsequent call cleanly spawns a fresh worker
+        let t0 = Instant::now();
+        let terr = host.call_raw("pworker", "sleep", "{}").unwrap_err();
+        assert!(terr.msg.contains("timed out"), "terr={}", terr.msg);
+        assert!(t0.elapsed() < Duration::from_secs(3));
+
+        let r7 = host.call_raw("pworker", "echo", "{}").unwrap();
+        let pid3 = r7.get("pid").and_then(Json::as_i64).unwrap();
+        assert_ne!(pid3, pid2, "post-timeout worker must have a new PID");
+
+        // 5. Dropping host cleanly closes stdin and leaves zero live/zombie worker process
+        drop(host);
+        let proc_dir = PathBuf::from(format!("/proc/{}", pid3));
+        if Path::new("/proc").is_dir() {
+            // Wait up to 200ms for kernel cleanup after wait()
+            let dead = (0..20).any(|_| {
+                if !proc_dir.exists() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(10));
+                false
+            });
+            assert!(
+                dead,
+                "persistent worker pid {} must not remain alive or zombie after Drop",
+                pid3
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_official_parts_plugin_persistent_and_cache_speedup() {
+        let parts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("tracera-plugin-parts");
+        if !parts_dir.join("tracera-plugin.json").is_file() {
+            return;
+        }
+        if Command::new("bun").arg("--version").output().is_err() {
+            return;
+        }
+
+        let uris = [
+            "basic:res:0603:10k",
+            "basic:cap:0603:100nF",
+            "basic:c:0603:0.1uF",
+            "basic:led:0603:green",
+            "basic:ic:ams1117-3.3",
+            "basic:ic:ch340c",
+            "basic:ic:usblc6",
+            "basic:conn:usbc:16p",
+            "basic:res:0402:10k",
+            "basic:cap:0402:100nF",
+        ];
+        let rules = DesignRules::default();
+        let empty = Json::Obj(BTreeMap::new());
+
+        // 1. Cold one-shot baseline (10x fresh subprocesses via invoke_oneshot)
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["parts".to_string()],
+            plugin_dirs: vec![parts_dir.clone()],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, None);
+        let manifest = host
+            .manifests()
+            .iter()
+            .find(|m| m.name == "parts")
+            .expect("parts manifest discovered")
+            .clone();
+        assert!(manifest.persistent, "official parts plugin must set persistent=true");
+
+        let mut oneshot_manifest = manifest.clone();
+        oneshot_manifest.persistent = false;
+        let t_cold = Instant::now();
+        for uri in &uris {
+            let p = format!("{{\"uri\":\"{}\"}}", uri);
+            let r = host
+                .invoke_manifest(&oneshot_manifest, "part/resolve", &p)
+                .unwrap();
+            assert!(r.get("footprint_name").is_some());
+        }
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. Persistent warm worker (10x distinct URIs: 1 cold spawn + 9 warm RPCs, all cache misses)
+        let t_persist = Instant::now();
+        for uri in &uris {
+            let comp = host.resolve_part(uri, &empty, &rules).unwrap();
+            assert!(!comp.pads.is_empty());
+        }
+        let persist_total_ms = t_persist.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. Pure warm persistent RPCs (10x direct invoke_manifest on already-warm worker, bypassing part cache)
+        let t_warm_rpc = Instant::now();
+        for uri in &uris {
+            let p = format!("{{\"uri\":\"{}\"}}", uri);
+            let r = host.invoke_manifest(&manifest, "part/resolve", &p).unwrap();
+            assert!(r.get("footprint_name").is_some());
+        }
+        let warm_rpc_ms = t_warm_rpc.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. Session part cache hits (10x resolve_part on already-cached URIs, 0 subprocess spawns)
+        let t_cache = Instant::now();
+        for uri in &uris {
+            let comp = host.resolve_part(uri, &empty, &rules).unwrap();
+            assert!(!comp.pads.is_empty());
+        }
+        let cache_ms = t_cache.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "PARTS_SPEEDUP | 10x_cold_oneshot={:.2}ms | 10x_persistent_incl_spawn={:.2}ms | 10x_warm_persistent_rpc={:.2}ms | 10x_cache_hit={:.3}ms",
+            cold_ms, persist_total_ms, warm_rpc_ms, cache_ms
+        );
+        assert!(
+            warm_rpc_ms < cold_ms,
+            "warm persistent RPC ({:.2}ms) must beat cold one-shot ({:.2}ms)",
+            warm_rpc_ms,
+            cold_ms
+        );
+        assert!(
+            cache_ms < 5.0,
+            "10x cache hits should be < 5ms, got {:.3}ms",
+            cache_ms
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_persistent_worker_large_payload_to_wedged_worker_times_out_and_kills_group() {
+        let dir = mk_tmp("wedged_large");
+        let gc_pid_file = dir.join("grandchild.pid");
+        let py = dir.join("wedged.py");
+        fs::write(
+            &py,
+            format!(
+                r#"import subprocess, time
+p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
+with open({gc:?}, "w") as f:
+    f.write(str(p.pid))
+# Intentionally never read stdin so >64 KiB write blocks in OS pipe buffer!
+time.sleep(30)
+"#,
+                gc = gc_pid_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"wedged","command":["python3","wedged.py"],"timeout_ms":500,"persistent":true,"capabilities":["drc"]}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["wedged".to_string()],
+            plugin_dirs: vec![dir.clone()],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, None);
+
+        // >128 KiB payload exceeds standard 64 KiB OS pipe buffer
+        let big_str = "A".repeat(160 * 1024);
+        let big_params = format!("{{\"blob\":\"{}\"}}", big_str);
+        assert!(big_params.len() > 128 * 1024);
+
+        let t0 = Instant::now();
+        let err = host.call_raw("wedged", "heavy", &big_params).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(err.msg.contains("timed out"), "err={}", err.msg);
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "wedged >128 KiB write must time out cleanly without deadlocking, took {:?}",
+            elapsed
+        );
+
+        // Verify grandchild in the process group was also killed via -pgid SIGKILL
+        if let Ok(pid_txt) = fs::read_to_string(&gc_pid_file) {
+            if let Ok(gc_pid) = pid_txt.trim().parse::<u32>() {
+                let proc_dir = PathBuf::from(format!("/proc/{}", gc_pid));
+                if Path::new("/proc").is_dir() {
+                    let dead = (0..30).any(|_| {
+                        if !proc_dir.exists() {
+                            return true;
+                        }
+                        if let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) {
+                            if stat.contains(") Z ") {
+                                return true;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                        false
+                    });
+                    assert!(
+                        dead,
+                        "grandchild pid {} must be killed with process group on timeout",
+                        gc_pid
+                    );
+                }
+            }
+        }
+
+        drop(host);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_persistent_worker_unsolicited_stdout_desync_respawns_cleanly() {
+        let dir = mk_tmp("desync_stdout");
+        let py = dir.join("desync.py");
+        fs::write(
+            &py,
+            r#"import os, sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req["id"]
+    m = req["method"]
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"pid": os.getpid(), "id": rid}}), flush=True)
+    if m == "spit_extra":
+        print(json.dumps({"jsonrpc": "2.0", "id": 999, "result": {"unsolicited": True}}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"desync","command":["python3","desync.py"],"timeout_ms":2000,"persistent":true,"capabilities":["drc"]}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["desync".to_string()],
+            plugin_dirs: vec![dir.clone()],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, None);
+
+        let r1 = host.call_raw("desync", "spit_extra", "{}").unwrap();
+        let pid1 = r1.get("pid").and_then(Json::as_i64).unwrap();
+        // Give the stdout reader thread a moment to enqueue the unsolicited line
+        thread::sleep(Duration::from_millis(40));
+
+        // Next call must detect unsolicited stdout BEFORE writing, kill & respawn cleanly!
+        let r2 = host.call_raw("desync", "echo", "{}").unwrap();
+        let pid2 = r2.get("pid").and_then(Json::as_i64).unwrap();
+        assert_ne!(pid2, pid1, "desynced worker must be killed and respawned");
+        assert_eq!(r2.get("id"), Some(&Json::Int(1)));
+
+        drop(host);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_call_raw_ndjson_framing_protection_and_pretty_params() {
+        let dir = mk_tmp("ndjson_frame");
+        let py = dir.join("echo.py");
+        fs::write(
+            &py,
+            r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": req["params"]}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"echo","command":["python3","echo.py"],"timeout_ms":2000,"persistent":true,"capabilities":["drc"]}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["echo".to_string()],
+            plugin_dirs: vec![dir.clone()],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, None);
+
+        // Pretty-printed JSON is canonicalized cleanly to single-line NDJSON
+        let pretty = "{\n  \"k\": \"v\",\n  \"n\": 7\n}";
+        let r = host.call_raw("echo", "ping", pretty).unwrap();
+        assert_eq!(r.get("k"), Some(&Json::Str("v".to_string())));
+        assert_eq!(r.get("n"), Some(&Json::Int(7)));
+
+        // Crafted second-line smuggling payload is rejected before writing!
+        let smuggle = "{}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}";
+        assert!(host.call_raw("echo", "ping", smuggle).is_err());
+
+        // format_rpc_request defensively rejects raw CR/LF too
+        assert!(format_rpc_request(1, "ping", "{\n}").is_err());
+        assert!(format_rpc_request(1, "ping", "{\r}").is_err());
+
+        drop(host);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cache_dir_symlink_rejection_and_private_perms() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = mk_tmp("cache_root_sec");
+        let outside = mk_tmp("cache_outside");
+        symlink(&outside, root.join("evil_plug")).unwrap();
+
+        // Symlinked cache_dir MUST be rejected!
+        assert!(prepare_plugin_cache_dir_under(&root, "evil_plug").is_err());
+
+        // Symlinked cache_root MUST be rejected!
+        let sym_root = root.join("sym_root");
+        symlink(&outside, &sym_root).unwrap();
+        assert!(prepare_plugin_cache_dir_under(&sym_root, "good_plug").is_err());
+
+        // Normal plugin cache dir succeeds and gets 0700 permissions on Unix
+        let good = prepare_plugin_cache_dir_under(&root, "good_plug").unwrap();
+        assert!(good.is_dir());
+        let mode = fs::symlink_metadata(&good).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "cache_dir must have 0700 permissions");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_part_skips_cache_for_kicad_sym_uris() {
+        let dir = mk_tmp("kicad_sym_nocache");
+        let counter_file = dir.join("cnt.txt");
+        let py = dir.join("sym_plug.py");
+        fs::write(
+            &py,
+            format!(
+                r#"import sys, json
+counter_path = {counter:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    count = 0
+    try:
+        with open(counter_path, "r") as f:
+            count = int(f.read().strip() or "0")
+    except FileNotFoundError:
+        pass
+    count += 1
+    with open(counter_path, "w") as f:
+        f.write(str(count))
+    spec = {{
+        "footprint_name": "SYM_" + str(count),
+        "value": "V" + str(count),
+        "pads": [
+            {{"id": "1", "pos": [-500000, 0], "size": [400000, 400000]}},
+            {{"id": "2", "pos": [500000, 0], "size": [400000, 400000]}}
+        ]
+    }}
+    print(json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": spec}}), flush=True)
+"#,
+                counter = counter_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"sym_parts","command":["python3","sym_plug.py"],"timeout_ms":5000,"persistent":true,"capabilities":["part"],"part_prefixes":["kicad_sym:","mock:"]}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["sym_parts".to_string()],
+            plugin_dirs: vec![dir.clone()],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, None);
+        let rules = DesignRules::default();
+        let empty = Json::Obj(BTreeMap::new());
+
+        // kicad_sym: MUST NOT be cached (2 calls -> 2 invocations, fresh values!)
+        let k1 = host
+            .resolve_part("kicad_sym:./local.kicad_sym:R1", &empty, &rules)
+            .unwrap();
+        let k2 = host
+            .resolve_part("kicad_sym:./local.kicad_sym:R1", &empty, &rules)
+            .unwrap();
+        assert_eq!(k1.value, "V1");
+        assert_eq!(k2.value, "V2");
+
+        // mock: IS cached (2 calls -> 1 invocation)
+        let m1 = host.resolve_part("mock:r1", &empty, &rules).unwrap();
+        let m2 = host.resolve_part("mock:r1", &empty, &rules).unwrap();
+        assert_eq!(m1.value, "V3");
+        assert_eq!(m2.value, "V3");
+
+        drop(host);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_official_manufacturing_ibom_export_end_to_end() {
+        let mfg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("tracera-plugin-manufacturing");
+        if !mfg_dir.join("tracera-plugin.json").is_file() {
+            return;
+        }
+        if Command::new("bun").arg("--version").output().is_err() {
+            return;
+        }
+
+        let dir = mk_tmp("e2e_ibom");
+        let out_dir = dir.join("ibom_out");
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["manufacturing".to_string()],
+            plugin_dirs: vec![mfg_dir],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, Some(&dir));
+
+        let mut state = BoardState::new();
+        state.outline = Some(Arc::new(tracera_core::BoardOutline::rect(
+            30_000_000, 20_000_000, 1_600_000, 1,
+        )));
+        let paths = host
+            .run_export_plugin(&state, "ibom", &out_dir, Some(&dir))
+            .expect("run_export_plugin(ibom) must succeed");
+        assert_eq!(paths.len(), 1);
+        assert_eq!(
+            paths[0].file_name().and_then(|s| s.to_str()),
+            Some("board_ibom.html")
+        );
+        let html = fs::read_to_string(&paths[0]).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("<script id=\"ibom-data\""));
+
+        drop(host);
         let _ = fs::remove_dir_all(&dir);
     }
 }

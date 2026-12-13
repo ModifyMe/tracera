@@ -2,11 +2,11 @@
   "schema_version": 1,
   "name": "manufacturing",
   "version": "1.0.0",
-  "description": "Official Tracera manufacturing suite: IPC-D-356A bare-board test netlist, engineering fabrication & assembly SVG drawings, and industrial DFM/DFA rule pack.",
+  "description": "Official Tracera manufacturing suite: IPC-D-356A bare-board test netlist, engineering fabrication & assembly SVG drawings, interactive HTML BOM & PCB inspector, and industrial DFM/DFA rule pack.",
   "protocol": "jsonrpc-2.0-stdio",
   "command": ["bun", "run", "src/index.ts"],
   "capabilities": ["export", "drc"],
-  "export_formats": ["ipc356", "fab-drawing", "assembly-drawing"],
+  "export_formats": ["ipc356", "fab-drawing", "assembly-drawing", "ibom"],
   "drc_rules": [
     "dfm.mask_sliver",
     "dfm.drill_aspect",
@@ -16,6 +16,7 @@
     "dfm.bom_missing"
   ],
   "timeout_ms": 10000,
+  "persistent": true,
   "permissions": {
     "network": false,
     "offline_cache": true

@@ -14,6 +14,7 @@
   ],
   "export_formats": ["specctra-dsn"],
   "timeout_ms": 10000,
+  "persistent": true,
   "permissions": {
     "network": false,
     "offline_cache": true

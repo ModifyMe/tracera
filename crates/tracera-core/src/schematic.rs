@@ -409,6 +409,13 @@ pub struct SchematicSheet {
     pub power_ports: Vec<SchPowerPort>,
     pub pwr_flags: Vec<SchPwrFlag>,
     pub erc_markers: Vec<SchErcMarker>,
+    /// 1-based sheet index (`1` for single-sheet schematics).
+    pub sheet_index: u16,
+    /// Total sheet count (`1` for single-sheet schematics).
+    pub sheet_count: u16,
+    /// Optional paginated per-zone sub-sheets for large boards (`> 48` non-mechanical parts
+    /// across `>= 2` distinct functional zones); empty when unpaginated.
+    pub sub_sheets: Vec<SchematicSheet>,
 }
 
 impl SchematicSheet {
@@ -621,9 +628,10 @@ impl<'a> SchCtx<'a> {
         // 4. Compute optional net badges (diff pairs, HV/high-current, 50-ohm).
         let mut net_badges: Vec<(String, String)> = Vec::new();
         for dp in state.diff_pairs.iter() {
+            let z_badge = format!("{}Ω DIFF", dp.impedance_ohm.unwrap_or(90));
             for nm in [&dp.net_p, &dp.net_n] {
                 if !net_badges.iter().any(|(k, _)| k == nm) {
-                    net_badges.push((nm.clone(), "90Ω DIFF".into()));
+                    net_badges.push((nm.clone(), z_badge.clone()));
                 }
             }
         }
@@ -6288,6 +6296,12 @@ fn emit_pwr_flags(sheet: &mut SchematicSheet) {
     let mut flg_seq = 0usize;
     let mut extra_split: Vec<(String, (i32, i32))> = Vec::new();
 
+    let hits_other_wire = |wires: &[SchWire], net: &str, pt: (i32, i32)| -> bool {
+        wires
+            .iter()
+            .any(|ow| ow.net != net && orth_seg_contains_pt(ow.a, ow.b, pt))
+    };
+
     for st in stats {
         if (st.pwr_in + st.ports) == 0 || st.pwr_out > 0 {
             continue;
@@ -6298,7 +6312,11 @@ fn emit_pwr_flags(sheet: &mut SchematicSheet) {
                 continue;
             }
             let mid = ((w.a.0 + w.b.0) / 2, (w.a.1 + w.b.1) / 2);
-            if mid != w.a && mid != w.b && !occupied_pins.contains(&mid) {
+            if mid != w.a
+                && mid != w.b
+                && !occupied_pins.contains(&mid)
+                && !hits_other_wire(&sheet.wires, &st.net, mid)
+            {
                 chosen = Some(mid);
                 break;
             }
@@ -6306,13 +6324,23 @@ fn emit_pwr_flags(sheet: &mut SchematicSheet) {
         if chosen.is_none() {
             for w in &sheet.wires {
                 if w.net == st.net {
-                    chosen = Some(w.a);
-                    break;
+                    if !hits_other_wire(&sheet.wires, &st.net, w.a) {
+                        chosen = Some(w.a);
+                        break;
+                    }
+                    if !hits_other_wire(&sheet.wires, &st.net, w.b) {
+                        chosen = Some(w.b);
+                        break;
+                    }
                 }
             }
         }
         if chosen.is_none() {
-            chosen = st.fallback_pin;
+            if let Some(fp) = st.fallback_pin {
+                if !hits_other_wire(&sheet.wires, &st.net, fp) {
+                    chosen = Some(fp);
+                }
+            }
         }
         if let Some(pos) = chosen {
             flg_seq += 1;
@@ -6540,20 +6568,558 @@ fn build_power_summary(ctx: &SchCtx<'_>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Public Entry Point
+// Upgrade #5A: Local Direct Orthogonal Manhattan Wiring (Short Signal Clusters)
 // ---------------------------------------------------------------------------
 
-/// Build the complete deterministic `SchematicSheet` IR on exact `1.27 mm` (`50 mil`) Y-down steps.
-pub fn build_schematic(state: &BoardState, report: Option<&VerifyReport>) -> SchematicSheet {
-    let mut ctx = SchCtx::new(state);
-    let cells = build_macro_cells(&mut ctx);
+#[inline]
+fn orth_seg_hits_rect(a: (i32, i32), b: (i32, i32), r: SchRect) -> bool {
+    if a.1 == b.1 {
+        let y = a.1;
+        let x0 = a.0.min(b.0);
+        let x1 = a.0.max(b.0);
+        y >= r.min_y && y <= r.max_y && x0 <= r.max_x && x1 >= r.min_x
+    } else if a.0 == b.0 {
+        let x = a.0;
+        let y0 = a.1.min(b.1);
+        let y1 = a.1.max(b.1);
+        x >= r.min_x && x <= r.max_x && y0 <= r.max_y && y1 >= r.min_y
+    } else {
+        true
+    }
+}
 
-    // Group cells into functional zones (preserving deterministic ZoneKind order, zero BTreeMap).
-    let mut zone_groups: [Vec<LocalCell>; 5] = std::array::from_fn(|_| Vec::new());
-    for c in cells {
-        zone_groups[c.zone as usize].push(c);
+#[inline]
+fn orth_seg_contains_pt(a: (i32, i32), b: (i32, i32), p: (i32, i32)) -> bool {
+    if a.1 == b.1 {
+        p.1 == a.1 && p.0 >= a.0.min(b.0) && p.0 <= a.0.max(b.0)
+    } else if a.0 == b.0 {
+        p.0 == a.0 && p.1 >= a.1.min(b.1) && p.1 <= a.1.max(b.1)
+    } else {
+        false
+    }
+}
+
+/// Evaluate an orthogonal segment `(a, b)` against an existing different-net wire `(wa, wb)`.
+/// Returns `None` on illegal collision (collinear overlap or endpoint touch), or `Some(crossings)`
+/// where `crossings` is `1` for a legal strictly-interior perpendicular crossing and `0` otherwise.
+#[inline]
+fn orth_seg_vs_other_wire(
+    a: (i32, i32),
+    b: (i32, i32),
+    wa: (i32, i32),
+    wb: (i32, i32),
+) -> Option<i32> {
+    let h1 = a.1 == b.1;
+    let h2 = wa.1 == wb.1;
+    if h1 && h2 {
+        if a.1 == wa.1 && a.0.min(b.0) <= wa.0.max(wb.0) && wa.0.min(wb.0) <= a.0.max(b.0) {
+            return None;
+        }
+        return Some(0);
+    }
+    if !h1 && !h2 {
+        if a.0 == wa.0 && a.1.min(b.1) <= wa.1.max(wb.1) && wa.1.min(wb.1) <= a.1.max(b.1) {
+            return None;
+        }
+        return Some(0);
+    }
+    let ((hx0, hx1, hy), (vx, vy0, vy1)) = if h1 {
+        ((a.0.min(b.0), a.0.max(b.0), a.1), (wa.0, wa.1.min(wb.1), wa.1.max(wb.1)))
+    } else {
+        ((wa.0.min(wb.0), wa.0.max(wb.0), wa.1), (a.0, a.1.min(b.1), a.1.max(b.1)))
+    };
+    if vx >= hx0 && vx <= hx1 && hy >= vy0 && hy <= vy1 {
+        let hit = (vx, hy);
+        // Reject any endpoint collision (only strictly-interior perpendicular crossings are legal).
+        if hit == a || hit == b || hit == wa || hit == wb {
+            return None;
+        }
+        return Some(1);
+    }
+    Some(0)
+}
+
+#[inline(never)]
+fn eval_orth_path_cost(
+    pts: &[(i32, i32)],
+    bounds: SchRect,
+    body_obs: &[SchRect],
+    other_pts: &[(i32, i32)],
+    other_wires: &[GridSeg],
+) -> Option<i32> {
+    let mut len = 0i32;
+    let mut segs = 0i32;
+    let mut crossings = 0i32;
+    let mut prev_dir: Option<(i32, i32)> = None;
+    let mut last_nz_idx: Option<usize> = None;
+    for (i, pair) in pts.windows(2).enumerate() {
+        let a = pair[0];
+        let b = pair[1];
+        if a == b {
+            continue;
+        }
+        if a.0 != b.0 && a.1 != b.1 {
+            return None;
+        }
+        // Reject collinear or 180°-reversing consecutive segments (prevents KiCad wire_dangling stubs).
+        let dir = ((b.0 - a.0).signum(), (b.1 - a.1).signum());
+        if let Some((pdx, pdy)) = prev_dir {
+            if pdx * dir.1 == pdy * dir.0 {
+                return None;
+            }
+        }
+        prev_dir = Some(dir);
+        // Reject any overlap or self-intersection between non-adjacent segments of this candidate path.
+        if let Some(adj_idx) = last_nz_idx {
+            let ax0 = a.0.min(b.0);
+            let ax1 = a.0.max(b.0);
+            let ay0 = a.1.min(b.1);
+            let ay1 = a.1.max(b.1);
+            for j in 0..adj_idx {
+                let c = pts[j];
+                let d = pts[j + 1];
+                if c == d {
+                    continue;
+                }
+                if ax0 <= c.0.max(d.0)
+                    && c.0.min(d.0) <= ax1
+                    && ay0 <= c.1.max(d.1)
+                    && c.1.min(d.1) <= ay1
+                {
+                    return None;
+                }
+            }
+        }
+        last_nz_idx = Some(i);
+        if !bounds.contains_pt(a.0, a.1) || !bounds.contains_pt(b.0, b.1) {
+            return None;
+        }
+        for &r in body_obs {
+            if orth_seg_hits_rect(a, b, r) {
+                return None;
+            }
+        }
+        for &op in other_pts {
+            if orth_seg_contains_pt(a, b, op) {
+                return None;
+            }
+        }
+        for &(wa, wb) in other_wires {
+            crossings += orth_seg_vs_other_wire(a, b, wa, wb)?;
+        }
+        len += (a.0 - b.0).abs() + (a.1 - b.1).abs();
+        segs += 1;
+    }
+    if segs == 0 {
+        return None;
+    }
+    Some(len + (segs - 1) * 4 + crossings * 20)
+}
+
+#[inline(never)]
+fn route_manhattan_pair(
+    p: (i32, i32),
+    q: (i32, i32),
+    bounds: SchRect,
+    body_obs: &[SchRect],
+    other_pts: &[(i32, i32)],
+    other_wires: &[GridSeg],
+) -> Option<Vec<(i32, i32)>> {
+    let mut best_cost = i32::MAX;
+    let mut best_pts: Option<Vec<(i32, i32)>> = None;
+
+    let try_path = |cand: &[(i32, i32)], best_cost: &mut i32, best_pts: &mut Option<Vec<(i32, i32)>>| {
+        if let Some(cost) = eval_orth_path_cost(cand, bounds, body_obs, other_pts, other_wires) {
+            if cost < *best_cost {
+                *best_cost = cost;
+                *best_pts = Some(cand.to_vec());
+            }
+        }
+    };
+
+    // 1. Direct straight segment (0 bends)
+    if p.0 == q.0 || p.1 == q.1 {
+        try_path(&[p, q], &mut best_cost, &mut best_pts);
+    }
+    // 2. Single-bend L-shapes
+    if p.0 != q.0 && p.1 != q.1 {
+        try_path(&[p, (q.0, p.1), q], &mut best_cost, &mut best_pts);
+        try_path(&[p, (p.0, q.1), q], &mut best_cost, &mut best_pts);
+    }
+    // 3. 2-bend Z/U-shapes via clear vertical channel cx
+    let cx_lo = ceil_100mil((p.0.min(q.0) - 24).max(bounds.min_x));
+    let cx_hi = floor_100mil((p.0.max(q.0) + 24).min(bounds.max_x));
+    let mut cx = cx_lo;
+    while cx <= cx_hi {
+        try_path(&[p, (cx, p.1), (cx, q.1), q], &mut best_cost, &mut best_pts);
+        cx += 2;
+    }
+    // 4. 2-bend Z/U-shapes via clear horizontal channel cy
+    let cy_lo = ceil_100mil((p.1.min(q.1) - 24).max(bounds.min_y));
+    let cy_hi = floor_100mil((p.1.max(q.1) + 24).min(bounds.max_y));
+    let mut cy = cy_lo;
+    while cy <= cy_hi {
+        try_path(&[p, (p.0, cy), (q.0, cy), q], &mut best_cost, &mut best_pts);
+        cy += 2;
+    }
+    // 5. 3-bend escape detour around dense symbol clusters (only if 0..=2-bend all blocked)
+    if best_pts.is_none() {
+        let dx_offs = [-4, 4, -8, 8, -2, 2, -12, 12];
+        let mut trunk_ys: Vec<i32> = Vec::new();
+        let mut ty = cy_lo;
+        while ty <= cy_hi {
+            trunk_ys.push(ty);
+            ty += 4;
+        }
+        if !trunk_ys.contains(&bounds.min_y) {
+            trunk_ys.push(bounds.min_y);
+        }
+        if !trunk_ys.contains(&bounds.max_y) {
+            trunk_ys.push(bounds.max_y);
+        }
+        for &d1 in &dx_offs {
+            let x1 = p.0 + d1;
+            if x1 < bounds.min_x || x1 > bounds.max_x {
+                continue;
+            }
+            for &d2 in &dx_offs {
+                let x2 = q.0 + d2;
+                if x2 < bounds.min_x || x2 > bounds.max_x {
+                    continue;
+                }
+                for &y_mid in &trunk_ys {
+                    try_path(
+                        &[p, (x1, p.1), (x1, y_mid), (x2, y_mid), (x2, q.1), q],
+                        &mut best_cost,
+                        &mut best_pts,
+                    );
+                }
+            }
+        }
     }
 
+    best_pts
+}
+
+fn push_path_segs(pts: &[(i32, i32)], net: &str, out: &mut Vec<SchWire>) {
+    for pair in pts.windows(2) {
+        if pair[0] != pair[1] {
+            out.push(SchWire {
+                a: pair[0],
+                b: pair[1],
+                net: net.to_string(),
+            });
+        }
+    }
+}
+
+/// Directly wire short local 2-pin and 3-pin signal clusters whose pins all lie inside the SAME
+/// functional zone using clean obstacle-avoiding orthogonal Manhattan channels on the 100-mil grid.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn wire_local_zone_signals(
+    ctx: &SchCtx<'_>,
+    zones: &[SchZoneFrame],
+    symbols: &[SchSymbol],
+    sym_zone: &[usize],
+    power_ports: &[SchPowerPort],
+    no_connects: &[SchNoConnect],
+    wires: &mut Vec<SchWire>,
+    labels: &mut Vec<SchLabel>,
+    label_zone: &[usize],
+) {
+    if zones.is_empty() || symbols.is_empty() || labels.len() < 2 {
+        return;
+    }
+
+    // Expanded body obstacles (1-step margin around all bodies, plus pin-stem corridors up to
+    // 1 step inside tip_pos for IC/Connector boxes so local wires never cross 4-step pin stems
+    // or pin numbers at x0-2 / x1+2 while keeping active-net tip_pos reachable).
+    let all_body_obs: Vec<SchRect> = symbols
+        .iter()
+        .map(|s| {
+            let mut min_x = s.body_rect.min_x - 1;
+            let mut max_x = s.body_rect.max_x + 1;
+            if matches!(s.style, SymbolStyle::IcBox | SymbolStyle::ConnectorBox) {
+                for p in &s.pins {
+                    if p.tip_pos.0 < s.body_rect.min_x {
+                        min_x = min_x.min(p.tip_pos.0 + 1);
+                    }
+                    if p.tip_pos.0 > s.body_rect.max_x {
+                        max_x = max_x.max(p.tip_pos.0 - 1);
+                    }
+                }
+            }
+            SchRect::new(min_x, s.body_rect.min_y - 1, max_x, s.body_rect.max_y + 1)
+        })
+        .collect();
+
+    let mut drop_labels: Vec<bool> = vec![false; labels.len()];
+
+    for net in ctx.state.nets.keys() {
+        if BoardState::is_ground_net_name(net) || ctx.is_power_rail(net) {
+            continue;
+        }
+        let deg = ctx.net_degree(net);
+        if !(2..=3).contains(&deg) {
+            continue;
+        }
+
+        // Verify ALL board pins of this net exist on this sheet AND belong to the SAME zone.
+        let mut target_zone: Option<usize> = None;
+        let mut same_zone = true;
+        let mut sheet_pins = 0usize;
+        for (si, sym) in symbols.iter().enumerate() {
+            for pin in &sym.pins {
+                if !pin.is_nc && pin.net.as_deref() == Some(net.as_str()) {
+                    sheet_pins += 1;
+                    let z = sym_zone[si];
+                    match target_zone {
+                        None => target_zone = Some(z),
+                        Some(prev) if prev != z => {
+                            same_zone = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !same_zone {
+                break;
+            }
+        }
+        let Some(zi) = target_zone else { continue };
+        if !same_zone || sheet_pins != deg || zi >= zones.len() {
+            continue;
+        }
+
+        // Gather distinct disconnected stub label endpoints on this net inside `zi`.
+        let mut stub_pts: Vec<(usize, (i32, i32))> = Vec::new();
+        let mut all_lbl_idxs: Vec<usize> = Vec::new();
+        for (li, lbl) in labels.iter().enumerate() {
+            if !drop_labels[li] && label_zone[li] == zi && lbl.text == *net {
+                all_lbl_idxs.push(li);
+                if !stub_pts.iter().any(|(_, p)| *p == lbl.pos) {
+                    stub_pts.push((li, lbl.pos));
+                }
+            }
+        }
+        if stub_pts.len() < 2 || stub_pts.len() > 3 {
+            continue;
+        }
+
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for &(_, (x, y)) in &stub_pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        if (max_x - min_x) > 140 || (max_y - min_y) > 90 {
+            continue;
+        }
+
+        let zr = zones[zi].rect;
+        let bounds = SchRect::new(
+            ceil_100mil(zr.min_x + 2).min(min_x),
+            ceil_100mil(zr.min_y + 4).min(min_y),
+            floor_100mil(zr.max_x - 2).max(max_x),
+            floor_100mil(zr.max_y - 2).max(max_y),
+        );
+
+        let mut body_obs: Vec<SchRect> = all_body_obs
+            .iter()
+            .copied()
+            .filter(|r| r.intersects(&bounds))
+            .collect();
+
+        let mut other_pts: Vec<(i32, i32)> = Vec::new();
+        for sym in symbols {
+            for p in &sym.pins {
+                if p.net.as_deref() != Some(net.as_str()) {
+                    if bounds.contains_pt(p.tip_pos.0, p.tip_pos.1) {
+                        other_pts.push(p.tip_pos);
+                    }
+                    if p.body_pos != p.tip_pos {
+                        let stem = SchRect::new(
+                            p.body_pos.0.min(p.tip_pos.0),
+                            p.body_pos.1.min(p.tip_pos.1),
+                            p.body_pos.0.max(p.tip_pos.0),
+                            p.body_pos.1.max(p.tip_pos.1),
+                        );
+                        if stem.intersects(&bounds) {
+                            body_obs.push(stem);
+                        }
+                    }
+                }
+            }
+        }
+        for pp in power_ports {
+            if pp.net != *net && bounds.contains_pt(pp.pos.0, pp.pos.1) {
+                other_pts.push(pp.pos);
+            }
+        }
+        for nc in no_connects {
+            if bounds.contains_pt(nc.pos.0, nc.pos.1) {
+                other_pts.push(nc.pos);
+            }
+        }
+        for (li, lbl) in labels.iter().enumerate() {
+            if !drop_labels[li] && lbl.text != *net && bounds.contains_pt(lbl.pos.0, lbl.pos.1) {
+                other_pts.push(lbl.pos);
+            }
+        }
+
+        let other_wires: Vec<GridSeg> = wires
+            .iter()
+            .filter(|w| w.net != *net && w.a != w.b)
+            .filter(|w| {
+                let wr = SchRect::new(
+                    w.a.0.min(w.b.0),
+                    w.a.1.min(w.b.1),
+                    w.a.0.max(w.b.0),
+                    w.a.1.max(w.b.1),
+                );
+                wr.max_x >= bounds.min_x
+                    && wr.min_x <= bounds.max_x
+                    && wr.max_y >= bounds.min_y
+                    && wr.min_y <= bounds.max_y
+            })
+            .map(|w| (w.a, w.b))
+            .collect();
+
+        let mut routed_paths: Vec<Vec<(i32, i32)>> = Vec::new();
+        let routed_ok = if stub_pts.len() == 2 {
+            if let Some(path) = route_manhattan_pair(
+                stub_pts[0].1,
+                stub_pts[1].1,
+                bounds,
+                &body_obs,
+                &other_pts,
+                &other_wires,
+            ) {
+                routed_paths.push(path);
+                true
+            } else {
+                false
+            }
+        } else {
+            // 3-stub cluster: route closest pair first, then tap 3rd stub onto routed trunk/endpoints.
+            let pts = [stub_pts[0].1, stub_pts[1].1, stub_pts[2].1];
+            let mdist = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() + (a.1 - b.1).abs();
+            let (i0, i1, i2) = {
+                let d01 = mdist(pts[0], pts[1]);
+                let d02 = mdist(pts[0], pts[2]);
+                let d12 = mdist(pts[1], pts[2]);
+                if d01 <= d02 && d01 <= d12 {
+                    (0, 1, 2)
+                } else if d02 <= d12 {
+                    (0, 2, 1)
+                } else {
+                    (1, 2, 0)
+                }
+            };
+            if let Some(p1) = route_manhattan_pair(
+                pts[i0],
+                pts[i1],
+                bounds,
+                &body_obs,
+                &other_pts,
+                &other_wires,
+            ) {
+                // Candidate tap targets along p1 (endpoints, bends, and even-grid midpoints).
+                let mut targets: Vec<(i32, i32)> = Vec::new();
+                for &pt in &p1 {
+                    if !targets.contains(&pt) {
+                        targets.push(pt);
+                    }
+                }
+                for pair in p1.windows(2) {
+                    let mid = (
+                        floor_100mil((pair[0].0 + pair[1].0) / 2),
+                        floor_100mil((pair[0].1 + pair[1].1) / 2),
+                    );
+                    if orth_seg_contains_pt(pair[0], pair[1], mid) && !targets.contains(&mid) {
+                        targets.push(mid);
+                    }
+                }
+                let mut best_p2: Option<(i32, Vec<(i32, i32)>)> = None;
+                for &tgt in &targets {
+                    if let Some(cand) = route_manhattan_pair(
+                        pts[i2],
+                        tgt,
+                        bounds,
+                        &body_obs,
+                        &other_pts,
+                        &other_wires,
+                    ) {
+                        if let Some(c) =
+                            eval_orth_path_cost(&cand, bounds, &body_obs, &other_pts, &other_wires)
+                        {
+                            if best_p2.as_ref().is_none_or(|(bc, _)| c < *bc) {
+                                best_p2 = Some((c, cand));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, p2)) = best_p2 {
+                    routed_paths.push(p1);
+                    routed_paths.push(p2);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        if routed_ok {
+            for path in &routed_paths {
+                push_path_segs(path, net, wires);
+            }
+            // Keep one canonical net label (preferring any badged label, else first) so the net
+            // name stays visible on the wire and KiCad parity remains 100% intact.
+            let keep_li = all_lbl_idxs
+                .iter()
+                .copied()
+                .find(|&li| labels[li].badge.is_some())
+                .unwrap_or(all_lbl_idxs[0]);
+            for &li in &all_lbl_idxs {
+                if li != keep_li {
+                    drop_labels[li] = true;
+                }
+            }
+        }
+    }
+
+    if drop_labels.iter().any(|&d| d) {
+        let mut idx = 0usize;
+        labels.retain(|_| {
+            let keep = !drop_labels[idx];
+            idx += 1;
+            keep
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upgrade #5B: Sheet Assembly & Multi-Sheet Pagination
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn assemble_sheet(
+    ctx: &SchCtx<'_>,
+    state: &BoardState,
+    report: Option<&VerifyReport>,
+    zone_groups: [Vec<LocalCell>; 5],
+    sheet_index: u16,
+    sheet_count: u16,
+    subtitle: Option<&str>,
+) -> SchematicSheet {
     // Auto-select smallest ISO paper (A4 -> A3 -> A2) that cleanly fits all zones without overlap.
     let mut chosen_paper = SheetPaper::A2;
     let mut chosen_layout: Option<(SchRect, SchRect, Vec<PackedZone>)> = None;
@@ -6600,27 +7166,48 @@ pub fn build_schematic(state: &BoardState, report: Option<&VerifyReport>) -> Sch
             (sw, sh, border, tb, packed)
         };
 
-    // Flatten placed zones into final SchematicSheet vectors.
+    // Flatten placed zones into final SchematicSheet vectors while tracking per-symbol/label zone.
     let mut zones = Vec::new();
     let mut symbols = Vec::new();
+    let mut sym_zone = Vec::new();
     let mut wires = Vec::new();
     let mut labels = Vec::new();
+    let mut label_zone = Vec::new();
     let mut no_connects = Vec::new();
     let mut power_ports = Vec::new();
 
-    for pz in packed_zones {
+    for (zi, pz) in packed_zones.into_iter().enumerate() {
         zones.push(SchZoneFrame {
             title: pz.kind.title().to_string(),
             rect: pz.rect,
         });
         for c in pz.cells {
-            symbols.extend(c.symbols);
+            for s in c.symbols {
+                symbols.push(s);
+                sym_zone.push(zi);
+            }
             wires.extend(c.wires);
-            labels.extend(c.labels);
+            for l in c.labels {
+                labels.push(l);
+                label_zone.push(zi);
+            }
             no_connects.extend(c.no_connects);
             power_ports.extend(c.power_ports);
         }
     }
+
+    // Upgrade #5A: route short intra-zone 2/3-pin signal clusters via obstacle-free Manhattan channels.
+    wire_local_zone_signals(
+        ctx,
+        &zones,
+        &symbols,
+        &sym_zone,
+        &power_ports,
+        &no_connects,
+        &mut wires,
+        &mut labels,
+        &label_zone,
+    );
 
     // Collect pin tips, power ports, and labels as wire split points per net.
     let mut extra_pts: Vec<(String, (i32, i32))> = Vec::new();
@@ -6642,12 +7229,16 @@ pub fn build_schematic(state: &BoardState, report: Option<&VerifyReport>) -> Sch
     split_wires_and_emit_junctions(&mut wires, &mut junctions, &extra_pts);
 
     // Title block metadata
-    let title = state
+    let base_title = state
         .labels
         .iter()
         .find(|l| l.auto_refdes.is_none() && !l.text.trim().is_empty())
         .map(|l| l.text.clone())
         .unwrap_or_else(|| "TRACERA SCHEMATIC".to_string());
+    let title = match subtitle {
+        Some(sub) => format!("{} · {} ({}/{})", base_title, sub, sheet_index, sheet_count),
+        None => base_title,
+    };
     let phase_badge = if state.outline.is_some() {
         "PHASE 2 · PCB".to_string()
     } else {
@@ -6672,7 +7263,12 @@ pub fn build_schematic(state: &BoardState, report: Option<&VerifyReport>) -> Sch
             top_diagnostics.push(format!("[{}] {}", tag, v.message));
         }
     }
-    let power_summary = build_power_summary(&ctx);
+    let power_summary = build_power_summary(ctx);
+    let root_uuid = if subtitle.is_some() {
+        det_uuid(&format!("sch:sheet:{}", sheet_index))
+    } else {
+        det_uuid("sch:root")
+    };
 
     let mut sheet = SchematicSheet {
         paper: chosen_paper,
@@ -6680,7 +7276,7 @@ pub fn build_schematic(state: &BoardState, report: Option<&VerifyReport>) -> Sch
         height_steps,
         border_rect,
         title_block_rect,
-        root_uuid: det_uuid("sch:root"),
+        root_uuid,
         title_block: SchTitleBlock {
             title,
             phase_badge,
@@ -6700,12 +7296,155 @@ pub fn build_schematic(state: &BoardState, report: Option<&VerifyReport>) -> Sch
         power_ports,
         pwr_flags: Vec::new(),
         erc_markers: Vec::new(),
+        sheet_index,
+        sheet_count,
+        sub_sheets: Vec::new(),
     };
 
     populate_cross_refs(&mut sheet);
     emit_pwr_flags(&mut sheet);
     if let Some(rep) = report {
         resolve_erc_markers(&mut sheet, rep);
+    }
+
+    sheet
+}
+
+/// Annotate labels on nets shared across multiple paginated sub-sheets with cross-sheet port
+/// markers (`S1`, `S2`, ...) so inter-sheet connectivity is immediately clear in SVG/PNG/KiCad.
+#[inline(never)]
+fn annotate_cross_sheet_ports(ctx: &SchCtx<'_>, sub_sheets: &mut [SchematicSheet]) {
+    let mut net_sheets: Vec<(String, Vec<u16>)> = Vec::new();
+    for sh in sub_sheets.iter() {
+        for sym in &sh.symbols {
+            for pin in &sym.pins {
+                if pin.is_nc {
+                    continue;
+                }
+                let Some(ref n) = pin.net else { continue };
+                if BoardState::is_ground_net_name(n) || ctx.is_power_rail(n) {
+                    continue;
+                }
+                if let Some((_, list)) = net_sheets.iter_mut().find(|(k, _)| k == n) {
+                    if !list.contains(&sh.sheet_index) {
+                        list.push(sh.sheet_index);
+                    }
+                } else {
+                    net_sheets.push((n.clone(), vec![sh.sheet_index]));
+                }
+            }
+        }
+    }
+    for sh in sub_sheets.iter_mut() {
+        for lbl in &mut sh.labels {
+            let Some((_, sheets)) = net_sheets.iter().find(|(k, _)| k == &lbl.text) else {
+                continue;
+            };
+            if sheets.len() < 2 {
+                continue;
+            }
+            let mut sref = String::new();
+            for &si in sheets {
+                if si != sh.sheet_index {
+                    if !sref.is_empty() {
+                        sref.push(',');
+                    }
+                    sref.push('S');
+                    push_u64(&mut sref, si as u64);
+                }
+            }
+            if !sref.is_empty() {
+                lbl.cross_ref = match lbl.cross_ref.take() {
+                    Some(prev) if !prev.is_empty() => Some(format!("{},{}", prev, sref)),
+                    _ => Some(sref),
+                };
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Point
+// ---------------------------------------------------------------------------
+
+/// Build the complete deterministic `SchematicSheet` IR on exact `1.27 mm` (`50 mil`) Y-down steps.
+pub fn build_schematic(state: &BoardState, report: Option<&VerifyReport>) -> SchematicSheet {
+    let mut ctx = SchCtx::new(state);
+    let cells = build_macro_cells(&mut ctx);
+
+    // Group cells into functional zones (preserving deterministic ZoneKind order, zero BTreeMap).
+    let mut zone_groups: [Vec<LocalCell>; 5] = std::array::from_fn(|_| Vec::new());
+    for c in cells {
+        zone_groups[c.zone as usize].push(c);
+    }
+
+    let non_mech_count = ctx
+        .included
+        .iter()
+        .filter(|r| ctx.comp(r).mount_type != MountType::Mech)
+        .count();
+    let non_empty_zones = zone_groups.iter().filter(|g| !g.is_empty()).count();
+    let paginate = non_mech_count > 48 && non_empty_zones >= 2;
+
+    let saved_groups = if paginate {
+        Some(zone_groups.clone())
+    } else {
+        None
+    };
+
+    let mut sheet = assemble_sheet(&ctx, state, report, zone_groups, 1, 1, None);
+
+    if let Some(all_groups) = saved_groups {
+        // Default 3 functional sheet buckets:
+        //   1: Power & USB/Protection, 2: MCU Core & Sensors, 3: Interfaces & Drivers
+        const DEFAULT_BUCKETS: [(&str, &[ZoneKind]); 3] = [
+            ("POWER & USB", &[ZoneKind::PowerSupply, ZoneKind::UsbEsd]),
+            ("MCU CORE & SENSORS", &[ZoneKind::McuCore, ZoneKind::AnalogSensors]),
+            ("INTERFACES & DRIVERS", &[ZoneKind::InterfacesDebug]),
+        ];
+        let mut buckets: Vec<(&str, Vec<ZoneKind>)> = Vec::new();
+        for &(title, kinds) in &DEFAULT_BUCKETS {
+            let active: Vec<ZoneKind> = kinds
+                .iter()
+                .copied()
+                .filter(|k| !all_groups[*k as usize].is_empty())
+                .collect();
+            if !active.is_empty() {
+                buckets.push((title, active));
+            }
+        }
+        // Fallback: if >= 2 non-empty zones fell into a single default bucket, split per zone.
+        if buckets.len() < 2 {
+            buckets.clear();
+            for kind in ALL_ZONE_KINDS {
+                if !all_groups[kind as usize].is_empty() {
+                    buckets.push((kind.title(), vec![kind]));
+                }
+            }
+        }
+        if buckets.len() >= 2 {
+            let total = buckets.len() as u16;
+            let mut sub_sheets = Vec::with_capacity(buckets.len());
+            for (bi, (subtitle, kinds)) in buckets.into_iter().enumerate() {
+                let mut sub_groups: [Vec<LocalCell>; 5] = std::array::from_fn(|_| Vec::new());
+                for k in kinds {
+                    sub_groups[k as usize] = all_groups[k as usize].clone();
+                }
+                sub_sheets.push(assemble_sheet(
+                    &ctx,
+                    state,
+                    report,
+                    sub_groups,
+                    (bi + 1) as u16,
+                    total,
+                    Some(subtitle),
+                ));
+            }
+            annotate_cross_sheet_ports(&ctx, &mut sub_sheets);
+            sheet.sheet_index = 1;
+            sheet.sheet_count = 1;
+            sheet.sub_sheets = sub_sheets;
+        }
     }
 
     sheet
@@ -6774,6 +7513,7 @@ mod tests {
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
             height_nm: None,
+            model3d: None,
             courtyard: RectNm::new(-1_000_000, -1_000_000, 1_000_000, 1_000_000),
             body: RectNm::new(-500_000, -500_000, 500_000, 500_000),
             pads,
@@ -8329,6 +9069,632 @@ mod tests {
             assert!(!sheet.zones[i].rect.intersects(&sheet.title_block_rect));
             for j in (i + 1)..sheet.zones.len() {
                 assert!(!sheet.zones[i].rect.intersects(&sheet.zones[j].rect));
+            }
+        }
+    }
+
+    /// Helper: verify all pins of `net` are in ONE connected component over `sheet.wires`
+    /// (direct Manhattan wiring, not disconnected floating net-label stubs).
+    fn assert_net_directly_wired(sheet: &SchematicSheet, net: &str) {
+        let mut pin_pts: Vec<(i32, i32)> = Vec::new();
+        for s in &sheet.symbols {
+            for p in &s.pins {
+                if !p.is_nc && p.net.as_deref() == Some(net) {
+                    pin_pts.push(p.tip_pos);
+                }
+            }
+        }
+        assert!(pin_pts.len() >= 2, "net {} must have >= 2 pins", net);
+        let net_wires: Vec<&SchWire> = sheet.wires.iter().filter(|w| w.net == net).collect();
+        assert!(!net_wires.is_empty(), "net {} must have wires", net);
+
+        // BFS from pin_pts[0] across net_wires endpoints.
+        let mut visited: Vec<(i32, i32)> = vec![pin_pts[0]];
+        let mut head = 0usize;
+        while head < visited.len() {
+            let cur = visited[head];
+            head += 1;
+            for w in &net_wires {
+                let next = if w.a == cur {
+                    Some(w.b)
+                } else if w.b == cur {
+                    Some(w.a)
+                } else {
+                    None
+                };
+                if let Some(np) = next {
+                    if !visited.contains(&np) {
+                        visited.push(np);
+                    }
+                }
+            }
+        }
+        for &pt in &pin_pts {
+            assert!(
+                visited.contains(&pt),
+                "net '{}' pin at {:?} is NOT directly wired to pin {:?} (still a floating stub!)",
+                net,
+                pt,
+                pin_pts[0]
+            );
+        }
+        // Every directly wired segment must be strictly orthogonal and avoid ALL symbol bodies.
+        for w in &net_wires {
+            assert!(w.a.0 == w.b.0 || w.a.1 == w.b.1, "non-orthogonal wire {:?}", w);
+            for s in &sheet.symbols {
+                assert!(
+                    !orth_seg_hits_rect(w.a, w.b, s.body_rect),
+                    "wire {:?} on net '{}' crossed symbol '{}' body {:?}",
+                    w,
+                    net,
+                    s.refdes,
+                    s.body_rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_upgrade5a_local_direct_manhattan_wiring_crystal_pullup_and_3pin_series() {
+        let mut st = BoardState::new();
+        let comps = Arc::make_mut(&mut st.components);
+
+        comps.insert(
+            "U1".into(),
+            mk_comp(
+                "U1",
+                "LQFP-32",
+                "STM32",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::PwrIn, HoleType::None),
+                    mk_pad("2", PinType::PwrIn, HoleType::None),
+                    mk_pad("3", PinType::Bidir, HoleType::None),
+                    mk_pad("4", PinType::Bidir, HoleType::None),
+                    mk_pad("5", PinType::Bidir, HoleType::None),
+                    mk_pad("6", PinType::Bidir, HoleType::None),
+                    mk_pad("7", PinType::Out, HoleType::None),
+                ],
+                &[
+                    ("VDD", &["1"]),
+                    ("GND", &["2"]),
+                    ("OSC_IN", &["3"]),
+                    ("OSC_OUT", &["4"]),
+                    ("SDA", &["5"]),
+                    ("SCL", &["6"]),
+                    ("LED_DRV", &["7"]),
+                ],
+            ),
+        );
+        comps.insert(
+            "Y1".into(),
+            mk_comp(
+                "Y1",
+                "XTAL_3225",
+                "16MHz",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                    mk_pad("3", PinType::Passive, HoleType::None),
+                    mk_pad("4", PinType::Passive, HoleType::None),
+                ],
+                &[("X1", &["1"]), ("X2", &["3"]), ("GND", &["2", "4"])],
+            ),
+        );
+        for c in ["C_X1", "C_X2"] {
+            comps.insert(
+                c.into(),
+                mk_comp(
+                    c,
+                    "CAP_0603",
+                    "18pF",
+                    MountType::Smd,
+                    vec![
+                        mk_pad("1", PinType::Passive, HoleType::None),
+                        mk_pad("2", PinType::Passive, HoleType::None),
+                    ],
+                    &[],
+                ),
+            );
+        }
+        // Pull-ups on SDA/SCL (grouped with MCU) + NRST pull-up + 3-stub local testpoint on SDA
+        for r in ["R_SDA", "R_SCL", "R_LED"] {
+            let mut rc = mk_comp(
+                r,
+                "RES_0603",
+                "4.7k",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            );
+            rc.sch_group = Some("mcu".into());
+            comps.insert(r.into(), rc);
+        }
+        let mut tp_sda = mk_comp(
+            "TP_SDA",
+            "TestPoint_1mm",
+            "TP",
+            MountType::Mech,
+            vec![mk_pad("1", PinType::Passive, HoleType::None)],
+            &[],
+        );
+        tp_sda.sch_group = Some("mcu".into());
+        comps.insert("TP_SDA".into(), tp_sda);
+        let mut d_led = mk_comp(
+            "D_LED",
+            "LED_0603",
+            "GREEN",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::Passive, HoleType::None),
+                mk_pad("2", PinType::Passive, HoleType::None),
+            ],
+            &[("A", &["1"]), ("K", &["2"])],
+        );
+        d_led.sch_group = Some("mcu".into());
+        comps.insert("D_LED".into(), d_led);
+        comps.get_mut("R_LED").unwrap().sch_group = Some("mcu".into());
+
+        add_net(&mut st, "3V3", &[("U1", "1"), ("R_SDA", "1"), ("R_SCL", "1")], true, Some(3_300));
+        add_net(
+            &mut st,
+            "GND",
+            &[("U1", "2"), ("Y1", "2"), ("Y1", "4"), ("C_X1", "2"), ("C_X2", "2"), ("D_LED", "2")],
+            false,
+            Some(0),
+        );
+        add_net(&mut st, "OSC_IN", &[("U1", "3"), ("Y1", "1"), ("C_X1", "1")], false, None);
+        add_net(&mut st, "OSC_OUT", &[("U1", "4"), ("Y1", "3"), ("C_X2", "1")], false, None);
+        add_net(&mut st, "SDA", &[("U1", "5"), ("R_SDA", "2"), ("TP_SDA", "1")], false, None);
+        add_net(&mut st, "SCL", &[("U1", "6"), ("R_SCL", "2")], false, None);
+        add_net(&mut st, "LED_DRV", &[("U1", "7"), ("R_LED", "1")], false, None);
+        add_net(&mut st, "LED_A", &[("R_LED", "2"), ("D_LED", "1")], false, None);
+
+        let sheet = build_schematic(&st, None);
+        assert_eq!(sheet.sheet_index, 1);
+        assert_eq!(sheet.sheet_count, 1);
+        assert!(sheet.sub_sheets.is_empty());
+
+        // Crystal OSC_IN/OSC_OUT, pull-ups SDA/SCL, and LED_DRV must all be directly wired!
+        for net in ["OSC_IN", "OSC_OUT", "SDA", "SCL", "LED_DRV"] {
+            assert_net_directly_wired(&sheet, net);
+            // Exactly 1 canonical net label remains on each directly-wired local net.
+            let lbl_cnt = sheet.labels.iter().filter(|l| l.text == net).count();
+            assert_eq!(lbl_cnt, 1, "net {} should keep 1 canonical label after direct wiring", net);
+        }
+        // 3-stub local net SDA must produce a SchJunction dot where the 3rd branch meets the trunk!
+        assert!(
+            sheet.junctions.iter().any(|j| j.net == "SDA"),
+            "3-stub local net SDA must emit a SchJunction dot"
+        );
+        // Power rails remain clean power symbols (not floating net labels).
+        assert!(sheet.power_ports.iter().any(|pp| pp.net == "3V3"));
+        assert!(sheet.power_ports.iter().any(|pp| pp.net == "GND" && pp.is_gnd));
+        assert!(!sheet.labels.iter().any(|l| l.text == "3V3" || l.text == "GND"));
+
+        // Zero different-net wire endpoint collisions anywhere on the sheet!
+        let mut pt_net: BTreeMap<(i32, i32), &str> = BTreeMap::new();
+        for w in &sheet.wires {
+            for pt in [w.a, w.b] {
+                if let Some(&prev) = pt_net.get(&pt) {
+                    assert_eq!(prev, w.net.as_str(), "different-net wire short at {:?}", pt);
+                } else {
+                    pt_net.insert(pt, w.net.as_str());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_upgrade5b_multi_sheet_pagination_over_48_parts_and_cross_sheet_ports() {
+        let mut st = BoardState::new();
+        let comps = Arc::make_mut(&mut st.components);
+
+        // PowerSupply (10 parts): U_REG + 9 caps
+        comps.insert(
+            "U_REG".into(),
+            mk_comp(
+                "U_REG",
+                "AMS1117_SOT223",
+                "AMS1117-3.3",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::PwrIn, HoleType::None),
+                    mk_pad("2", PinType::PwrOut, HoleType::None),
+                    mk_pad("3", PinType::PwrIn, HoleType::None),
+                ],
+                &[("GND", &["1"]), ("VOUT", &["2"]), ("VIN", &["3"])],
+            ),
+        );
+        let mut vbus_pads = vec![("U_REG".to_string(), "3".to_string())];
+        let mut v33_pads = vec![("U_REG".to_string(), "2".to_string())];
+        let mut gnd_pads = vec![("U_REG".to_string(), "1".to_string())];
+
+        for i in 1..=9 {
+            let r = format!("C_PWR{}", i);
+            let mut c = mk_comp(
+                &r,
+                "CAP_0603",
+                "10uF",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            );
+            c.sch_group = Some("power".into());
+            comps.insert(r.clone(), c);
+            v33_pads.push((r.clone(), "1".into()));
+            gnd_pads.push((r, "2".into()));
+        }
+
+        // UsbEsd (5 parts): J_USB + U_ESD + R_CC1/R_CC2 + R_USB
+        comps.insert(
+            "J_USB".into(),
+            mk_comp(
+                "J_USB",
+                "USB_C_Receptacle_HRO",
+                "USB-C",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::PwrOut, HoleType::None),
+                    mk_pad("2", PinType::PwrIn, HoleType::None),
+                    mk_pad("3", PinType::Bidir, HoleType::None),
+                    mk_pad("4", PinType::Bidir, HoleType::None),
+                ],
+                &[("VBUS", &["1"]), ("GND", &["2"]), ("DP", &["3"]), ("DN", &["4"])],
+            ),
+        );
+        vbus_pads.push(("J_USB".into(), "1".into()));
+        gnd_pads.push(("J_USB".into(), "2".into()));
+        for i in 1..=4 {
+            let r = format!("R_USB{}", i);
+            let mut c = mk_comp(
+                &r,
+                "RES_0603",
+                "22",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            );
+            c.sch_group = Some("usb".into());
+            comps.insert(r.clone(), c);
+            v33_pads.push((r.clone(), "1".into()));
+            gnd_pads.push((r, "2".into()));
+        }
+
+        // McuCore (20 parts): U1 + 19 passives
+        comps.insert(
+            "U1".into(),
+            mk_comp(
+                "U1",
+                "LQFP-32",
+                "STM32",
+                MountType::Smd,
+                (1..=8).map(|i| mk_pad(&i.to_string(), PinType::Bidir, HoleType::None)).collect(),
+                &[
+                    ("VDD", &["1"]),
+                    ("GND", &["2"]),
+                    ("USB_DP", &["3"]),
+                    ("USB_DN", &["4"]),
+                    ("SPI_CS", &["5"]),
+                    ("SPI_CLK", &["6"]),
+                    ("SDA", &["7"]),
+                    ("SCL", &["8"]),
+                ],
+            ),
+        );
+        v33_pads.push(("U1".into(), "1".into()));
+        gnd_pads.push(("U1".into(), "2".into()));
+        for i in 1..=19 {
+            let r = format!("C_MCU{}", i);
+            let mut c = mk_comp(
+                &r,
+                "CAP_0402",
+                "100nF",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            );
+            c.sch_group = Some("mcu".into());
+            comps.insert(r.clone(), c);
+            v33_pads.push((r.clone(), "1".into()));
+            gnd_pads.push((r, "2".into()));
+        }
+
+        // InterfacesDebug (18 parts): J_IO + 17 passives (total = 10 + 5 + 20 + 18 = 53 > 48!)
+        comps.insert(
+            "J_IO".into(),
+            mk_comp(
+                "J_IO",
+                "Header_1x6",
+                "IO",
+                MountType::Tht,
+                (1..=6).map(|i| mk_pad(&i.to_string(), PinType::Passive, HoleType::Pth)).collect(),
+                &[
+                    ("3V3", &["1"]),
+                    ("GND", &["2"]),
+                    ("SPI_CS", &["3"]),
+                    ("SPI_CLK", &["4"]),
+                    ("SDA", &["5"]),
+                    ("SCL", &["6"]),
+                ],
+            ),
+        );
+        v33_pads.push(("J_IO".into(), "1".into()));
+        gnd_pads.push(("J_IO".into(), "2".into()));
+        for i in 1..=17 {
+            let r = format!("R_IO{}", i);
+            let mut c = mk_comp(
+                &r,
+                "RES_0603",
+                "10k",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            );
+            c.sch_group = Some("interfaces".into());
+            comps.insert(r.clone(), c);
+            v33_pads.push((r.clone(), "1".into()));
+            gnd_pads.push((r, "2".into()));
+        }
+
+        fn to_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
+            v.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
+        }
+        add_net(&mut st, "VBUS", &to_refs(&vbus_pads), true, Some(5_000));
+        add_net(&mut st, "3V3", &to_refs(&v33_pads), true, Some(3_300));
+        add_net(&mut st, "GND", &to_refs(&gnd_pads), false, Some(0));
+        // Cross-sheet nets: USB_DP/USB_DN span Sheet 1 (USB) <-> Sheet 2 (MCU)
+        add_net(&mut st, "USB_DP", &[("J_USB", "3"), ("U1", "3")], false, None);
+        add_net(&mut st, "USB_DN", &[("J_USB", "4"), ("U1", "4")], false, None);
+        // Cross-sheet nets: SPI/I2C span Sheet 2 (MCU) <-> Sheet 3 (Interfaces)
+        add_net(&mut st, "SPI_CS", &[("U1", "5"), ("J_IO", "3")], false, None);
+        add_net(&mut st, "SPI_CLK", &[("U1", "6"), ("J_IO", "4")], false, None);
+        add_net(&mut st, "SDA", &[("U1", "7"), ("J_IO", "5")], false, None);
+        add_net(&mut st, "SCL", &[("U1", "8"), ("J_IO", "6")], false, None);
+
+        let sheet = build_schematic(&st, None);
+        // Primary single-sheet overview remains intact with all 53 parts and sheet_count == 1!
+        assert_eq!(sheet.symbols.len(), 53);
+        assert_eq!(sheet.sheet_index, 1);
+        assert_eq!(sheet.sheet_count, 1);
+        assert_eq!(sheet.sub_sheets.len(), 3);
+
+        // Verify sub-sheet numbering, partition completeness, unique UUIDs, and zero overlaps.
+        let mut total_sub_syms = 0usize;
+        let mut uuids: BTreeSet<String> = BTreeSet::new();
+        for (i, sub) in sheet.sub_sheets.iter().enumerate() {
+            assert_eq!(sub.sheet_index, (i + 1) as u16);
+            assert_eq!(sub.sheet_count, 3);
+            assert!(sub.sub_sheets.is_empty());
+            assert_eq!(sub.title_block.part_count, sub.symbols.len());
+            assert!(uuids.insert(sub.root_uuid.clone()));
+            total_sub_syms += sub.symbols.len();
+            for zi in 0..sub.zones.len() {
+                assert!(!sub.zones[zi].rect.intersects(&sub.title_block_rect));
+                for zj in (zi + 1)..sub.zones.len() {
+                    assert!(!sub.zones[zi].rect.intersects(&sub.zones[zj].rect));
+                }
+            }
+        }
+        assert_eq!(total_sub_syms, sheet.symbols.len());
+
+        // Cross-sheet port markers: USB_DP on Sheet 1 references S2, and on Sheet 2 references S1!
+        let s1_usb = sheet.sub_sheets[0]
+            .labels
+            .iter()
+            .find(|l| l.text == "USB_DP")
+            .expect("USB_DP label on Sheet 1");
+        assert!(
+            s1_usb.cross_ref.as_deref().is_some_and(|cr| cr.contains("S2")),
+            "expected S2 cross-sheet ref on Sheet 1 USB_DP, got {:?}",
+            s1_usb.cross_ref
+        );
+        let s2_usb = sheet.sub_sheets[1]
+            .labels
+            .iter()
+            .find(|l| l.text == "USB_DP")
+            .expect("USB_DP label on Sheet 2");
+        assert!(
+            s2_usb.cross_ref.as_deref().is_some_and(|cr| cr.contains("S1")),
+            "expected S1 cross-sheet ref on Sheet 2 USB_DP, got {:?}",
+            s2_usb.cross_ref
+        );
+        let s2_spi = sheet.sub_sheets[1]
+            .labels
+            .iter()
+            .find(|l| l.text == "SPI_CS")
+            .expect("SPI_CS label on Sheet 2");
+        assert!(
+            s2_spi.cross_ref.as_deref().is_some_and(|cr| cr.contains("S3")),
+            "expected S3 cross-sheet ref on Sheet 2 SPI_CS, got {:?}",
+            s2_spi.cross_ref
+        );
+        let s3_spi = sheet.sub_sheets[2]
+            .labels
+            .iter()
+            .find(|l| l.text == "SPI_CS")
+            .expect("SPI_CS label on Sheet 3");
+        assert!(
+            s3_spi.cross_ref.as_deref().is_some_and(|cr| cr.contains("S2")),
+            "expected S2 cross-sheet ref on Sheet 3 SPI_CS, got {:?}",
+            s3_spi.cross_ref
+        );
+
+        // Byte-for-byte determinism across repeated builds
+        assert_eq!(sheet, build_schematic(&st, None));
+    }
+
+    #[test]
+    fn test_p0_1_emit_pwr_flags_never_lands_on_crossing_signal_wire() {
+        let mut sheet = SchematicSheet {
+            paper: SheetPaper::A4,
+            width_steps: 234,
+            height_steps: 165,
+            border_rect: SchRect::new(4, 4, 230, 160),
+            title_block_rect: SchRect::new(154, 136, 230, 160),
+            root_uuid: det_uuid("test:pwr_flag_crossing"),
+            title_block: SchTitleBlock {
+                title: "TEST".into(),
+                phase_badge: "PHASE 1".into(),
+                part_count: 0,
+                net_count: 2,
+                erc_errors: 0,
+                lint_warnings: 0,
+                power_summary: "3V3".into(),
+                top_diagnostics: Vec::new(),
+            },
+            zones: Vec::new(),
+            symbols: Vec::new(),
+            wires: vec![
+                // Horizontal power wire from (10, 20) to (22, 20); midpoint is (16, 20).
+                SchWire { a: (10, 20), b: (22, 20), net: "3V3".into() },
+                // Crossing vertical local Manhattan signal wire through (16, 20) AND (10, 20)!
+                SchWire { a: (16, 10), b: (16, 30), net: "SIG_A".into() },
+                SchWire { a: (10, 10), b: (10, 30), net: "SIG_B".into() },
+            ],
+            junctions: Vec::new(),
+            labels: Vec::new(),
+            no_connects: Vec::new(),
+            power_ports: vec![SchPowerPort {
+                refdes: "#PWR01".into(),
+                net: "3V3".into(),
+                pos: (22, 20),
+                is_gnd: false,
+                up: true,
+            }],
+            pwr_flags: Vec::new(),
+            erc_markers: Vec::new(),
+            sheet_index: 1,
+            sheet_count: 1,
+            sub_sheets: Vec::new(),
+        };
+
+        emit_pwr_flags(&mut sheet);
+        assert_eq!(sheet.pwr_flags.len(), 1);
+        let flg = &sheet.pwr_flags[0];
+        assert_eq!(flg.net, "3V3");
+        // Must reject midpoint (16, 20) (crossed by SIG_A) AND w.a (10, 20) (crossed by SIG_B),
+        // landing safely on w.b (22, 20) with zero short onto any other net's wire!
+        assert_eq!(flg.pos, (22, 20));
+        assert!(
+            !sheet
+                .wires
+                .iter()
+                .any(|ow| ow.net != flg.net && orth_seg_contains_pt(ow.a, ow.b, flg.pos)),
+            "PWR_FLAG at {:?} must never lie on another net's wire",
+            flg.pos
+        );
+    }
+
+    #[test]
+    fn test_p1_2_eval_orth_path_rejects_collinear_backtrack_and_self_overlap() {
+        let bounds = SchRect::new(0, 0, 100, 100);
+        // 1. Valid clean 0-bend, 1-bend L, and 2-bend Z paths pass
+        assert!(eval_orth_path_cost(&[(10, 10), (30, 10)], bounds, &[], &[], &[]).is_some());
+        assert!(eval_orth_path_cost(&[(10, 10), (30, 10), (30, 20)], bounds, &[], &[], &[]).is_some());
+        assert!(
+            eval_orth_path_cost(&[(10, 10), (20, 10), (20, 20), (30, 20)], bounds, &[], &[], &[])
+                .is_some()
+        );
+        // 2. Collinear consecutive segments (same direction) -> rejected
+        assert!(eval_orth_path_cost(&[(10, 10), (20, 10), (30, 10)], bounds, &[], &[], &[]).is_none());
+        // 3. 180°-reversing backtrack stub (including via a zero-length degenerate segment!) -> rejected
+        assert!(eval_orth_path_cost(&[(10, 10), (30, 10), (20, 10)], bounds, &[], &[], &[]).is_none());
+        assert!(
+            eval_orth_path_cost(&[(10, 10), (4, 10), (4, 10), (20, 10)], bounds, &[], &[], &[])
+                .is_none()
+        );
+        // 4. Non-adjacent self-crossing / self-overlap loop -> rejected
+        assert!(
+            eval_orth_path_cost(
+                &[(10, 20), (30, 20), (30, 10), (20, 10), (20, 30)],
+                bounds,
+                &[],
+                &[],
+                &[],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_p1_3_local_manhattan_wires_never_cross_ic_pin_stems() {
+        let mut st = BoardState::new();
+        let comps = Arc::make_mut(&mut st.components);
+        comps.insert(
+            "U1".into(),
+            mk_comp(
+                "U1",
+                "QFN-16",
+                "MCU",
+                MountType::Smd,
+                (1..=8)
+                    .map(|i| mk_pad(&i.to_string(), PinType::Bidir, HoleType::None))
+                    .collect(),
+                &[
+                    ("VDD", &["1"]),
+                    ("GND", &["2"]),
+                    ("PA0", &["3"]),
+                    ("PA1", &["4"]),
+                    ("PA2", &["5"]),
+                    ("PA3", &["6"]),
+                    ("PA4", &["7"]),
+                    ("PA5", &["8"]),
+                ],
+            ),
+        );
+        for (r, val) in [("R1", "10k"), ("R2", "10k"), ("R3", "10k")] {
+            let mut c = mk_comp(
+                r,
+                "RES_0603",
+                val,
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            );
+            c.sch_group = Some("mcu".into());
+            comps.insert(r.into(), c);
+        }
+        add_net(&mut st, "3V3", &[("U1", "1"), ("R1", "1"), ("R2", "1"), ("R3", "1")], true, Some(3_300));
+        add_net(&mut st, "GND", &[("U1", "2")], false, Some(0));
+        add_net(&mut st, "SIG0", &[("U1", "3"), ("R1", "2")], false, None);
+        add_net(&mut st, "SIG1", &[("U1", "4"), ("R2", "2")], false, None);
+        add_net(&mut st, "SIG2", &[("U1", "5"), ("R3", "2")], false, None);
+
+        let sheet = build_schematic(&st, None);
+        let u1 = sheet.symbols.iter().find(|s| s.refdes == "U1").unwrap();
+        assert_eq!(u1.style, SymbolStyle::IcBox);
+        for p in &u1.pins {
+            // Midpoint of each 4-step IC pin stem (x0 - 2 or x1 + 2) where pin numbers live
+            let stem_mid = ((p.body_pos.0 + p.tip_pos.0) / 2, (p.body_pos.1 + p.tip_pos.1) / 2);
+            for w in &sheet.wires {
+                assert!(
+                    !orth_seg_contains_pt(w.a, w.b, stem_mid),
+                    "wire {:?} ({}) must not cross IC pin {} stem midpoint {:?}",
+                    (w.a, w.b),
+                    w.net,
+                    p.pad_id,
+                    stem_mid
+                );
             }
         }
     }

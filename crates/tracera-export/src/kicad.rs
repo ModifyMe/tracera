@@ -4,16 +4,17 @@
 //! - Layer 31 = "B.Cu", (net 0 "") sentinel, deterministic UUIDv5, (drill oval W H) for slots.
 //! - Zone outlines emitted cleanly for `kicad-cli pcb drc --refill-zones` + synced `.kicad_pro`.
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use tracera_core::{
-    det_uuid, expand_panel, fmt_nm_mm, is_board_only_for_kicad, kicad_ref_map, norm_mdeg,
-    rotate_pt, BoardState, CoreError, HoleType, KeepoutShape, Layer, MountType, PadShape, Pt,
-    RectNm, SilkLabel, SilkPrimitive, StackupKind, TeardropConfig, ViaKind, NM_PER_MM,
+    det_uuid, dist_sq128, expand_panel, fmt_nm_mm, is_board_only_for_kicad, isqrt128,
+    kicad_ref_map, norm_mdeg, rotate_pt, BoardState, Component, CoreError, HoleType, KeepoutShape,
+    Layer, Model3dRef, MountType, PadShape, Pt, RectNm, SilkLabel, SilkPrimitive, StackupKind,
+    TeardropConfig, ViaKind, NM_PER_MM,
 };
 
 const SHEET_OFFSET_NM: i64 = 100 * NM_PER_MM; // 100.0 mm
+const KICAD8_3D_PREFIX: &str = "${KICAD8_3DMODEL_DIR}/";
 
 fn kicad_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -81,13 +82,346 @@ fn fmt_teardrops_kicad8(cfg: TeardropConfig) -> String {
     )
 }
 
-fn fmt_deg_kicad(mdeg: i32) -> String {
-    let m = norm_mdeg(mdeg);
-    if m % 1000 == 0 {
-        format!("{}", m / 1000)
-    } else {
-        format!("{}.{:03}", m / 1000, m % 1000)
+/// Append a scaled signed integer (`val / scale`, where `scale` is a power of 10 like 1_000 or 10_000)
+/// directly into `out` with trailing fractional zeros trimmed and zero temporary `String` allocations.
+#[inline(never)]
+fn push_fixed_trimmed(out: &mut String, val: i64, scale: u64) {
+    if val == 0 {
+        out.push('0');
+        return;
     }
+    if val < 0 {
+        out.push('-');
+    }
+    let abs = val.unsigned_abs();
+    let whole = abs / scale;
+    let frac = abs % scale;
+    let _ = write!(out, "{}", whole);
+    if frac > 0 {
+        out.push('.');
+        let mut div = scale / 10;
+        let mut rem = frac;
+        while rem > 0 && div > 0 {
+            out.push((b'0' + (rem / div) as u8) as char);
+            rem %= div;
+            div /= 10;
+        }
+    }
+}
+
+fn fmt_deg_kicad(mdeg: i32) -> String {
+    let mut s = String::with_capacity(8);
+    push_fixed_trimmed(&mut s, norm_mdeg(mdeg) as i64, 1_000);
+    s
+}
+
+/// Sanitize a 3D model path for KiCad 8 S-expression quoted literals (strips control chars,
+/// quotes, and parentheses; normalizes backslashes to forward slashes).
+#[inline(never)]
+fn sanitize_model_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.trim().chars() {
+        let code = c as u32;
+        if code < 0x20 || code == 0x7f || matches!(c, '"' | '(' | ')') {
+            continue;
+        }
+        if c == '\\' {
+            out.push('/');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_leading_uint(s: &str) -> Option<(usize, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut val = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
+        i += 1;
+    }
+    if i == 0 {
+        None
+    } else {
+        Some((val, &s[i..]))
+    }
+}
+
+/// Compact table-driven default KiCad 8 3D model lookup for Tracera's standard built-in footprints.
+/// Returns a full `${KICAD8_3DMODEL_DIR}/...` path and `(rx, ry, rz)` rotation in millidegrees.
+#[inline(never)]
+pub(crate) fn default_kicad_3d_model(comp: &Component) -> Option<(String, (i32, i32, i32))> {
+    if comp.mount_type == MountType::Mech {
+        return None;
+    }
+    let fp = comp.footprint_name.trim().to_ascii_uppercase();
+    if fp.is_empty()
+        || fp.starts_with("HOLE_")
+        || fp.starts_with("FIDUCIAL")
+        || fp.starts_with("TESTPOINT")
+        || fp.starts_with("MOUNTINGHOLE")
+        || fp.starts_with("TP_")
+    {
+        return None;
+    }
+
+    // 1. Standard 2-pin SMD chip passives / diodes / LEDs (6-entry size table + 5-entry kind table)
+    const CHIP_SIZES: &[(&str, &str)] = &[
+        ("0402", "1005"),
+        ("0603", "1608"),
+        ("0805", "2012"),
+        ("1206", "3216"),
+        ("1210", "3225"),
+        ("2512", "6332"),
+    ];
+    const CHIP_KINDS: &[(u8, &str, &str, i32, u8)] = &[
+        (b'R', "Resistor_SMD", "R", 0, 0x3f),
+        (b'C', "Capacitor_SMD", "C", 0, 0x3f),
+        (b'L', "Inductor_SMD", "L", 0, 0x3f),
+        (b'E', "LED_SMD", "LED", 180_000, 0x0f),
+        (b'D', "Diode_SMD", "D", 180_000, 0x0e),
+    ];
+    let (fp_kind, chip_sz) = if let Some(sz) = fp.strip_prefix("RES_").or_else(|| fp.strip_prefix("R_")) {
+        (Some(b'R'), sz)
+    } else if let Some(sz) = fp.strip_prefix("CAP_").or_else(|| fp.strip_prefix("C_")) {
+        (Some(b'C'), sz)
+    } else if let Some(sz) = fp.strip_prefix("IND_").or_else(|| fp.strip_prefix("L_")) {
+        (Some(b'L'), sz)
+    } else if let Some(sz) = fp.strip_prefix("LED_") {
+        (Some(b'E'), sz)
+    } else if let Some(sz) = fp.strip_prefix("DIODE_").or_else(|| fp.strip_prefix("D_")) {
+        (Some(b'D'), sz)
+    } else {
+        (None, fp.as_str())
+    };
+    if let Some((si, &(imp, met))) = CHIP_SIZES.iter().enumerate().find(|(_, &(i, _))| i == chip_sz) {
+        let kind = fp_kind.unwrap_or_else(|| {
+            let rd = comp.refdes.trim().to_ascii_uppercase();
+            if rd.starts_with("LED") {
+                b'E'
+            } else if rd.starts_with('C') {
+                b'C'
+            } else if rd.starts_with('L') || rd.starts_with("FB") {
+                b'L'
+            } else if rd.starts_with('D') {
+                let val = comp.value.to_ascii_uppercase();
+                if val.contains("LED")
+                    || matches!(
+                        val.as_str(),
+                        "RED" | "GREEN" | "BLUE" | "AMBER" | "YELLOW" | "WHITE"
+                    )
+                {
+                    b'E'
+                } else {
+                    b'D'
+                }
+            } else {
+                b'R'
+            }
+        });
+        if let Some(&(_, dir, pfx, rz, mask)) = CHIP_KINDS.iter().find(|&&(k, ..)| k == kind) {
+            if (mask & (1u8 << si)) != 0 {
+                return Some((
+                    format!(
+                        "{}{}.3dshapes/{}_{}_{}Metric.step",
+                        KICAD8_3D_PREFIX, dir, pfx, imp, met
+                    ),
+                    (0, 0, rz),
+                ));
+            }
+        }
+    }
+
+    // 2. Molded SMD Diodes (SMA / SMB / SOD-123 / SOD-323)
+    const MOLDED_DIODES: &[(&str, &str)] = &[
+        ("SMA", "D_SMA"),
+        ("SMB", "D_SMB"),
+        ("SOD123", "D_SOD-123"),
+        ("SOD323", "D_SOD-323"),
+    ];
+    let chip_nodash: String = chip_sz.chars().filter(|&c| c != '-').collect();
+    if let Some(&(_, stem)) = MOLDED_DIODES.iter().find(|&&(k, _)| k == chip_nodash) {
+        return Some((
+            format!("{}Diode_SMD.3dshapes/{}.step", KICAD8_3D_PREFIX, stem),
+            (0, 0, 180_000),
+        ));
+    }
+
+    // 3. Standard IC / SOT / QFN / LQFP / DPAK packages (compact table-driven slice)
+    const IC_MODELS: &[(&str, &str)] = &[
+        ("SOT233", "Package_TO_SOT_SMD.3dshapes/SOT-23.step"),
+        ("SOT235", "Package_TO_SOT_SMD.3dshapes/SOT-23-5.step"),
+        ("SOT236", "Package_TO_SOT_SMD.3dshapes/SOT-23-6.step"),
+        ("SOT223", "Package_TO_SOT_SMD.3dshapes/SOT-223-3_TabPin2.step"),
+        ("SOT2233", "Package_TO_SOT_SMD.3dshapes/SOT-223-3_TabPin2.step"),
+        ("DPAK", "Package_TO_SOT_SMD.3dshapes/TO-252-2.step"),
+        ("TO252", "Package_TO_SOT_SMD.3dshapes/TO-252-2.step"),
+        ("SOIC8", "Package_SO.3dshapes/SOIC-8_3.9x4.9mm_P1.27mm.step"),
+        ("SOIC14", "Package_SO.3dshapes/SOIC-14_3.9x8.7mm_P1.27mm.step"),
+        ("SOIC16", "Package_SO.3dshapes/SOIC-16_3.9x9.9mm_P1.27mm.step"),
+        ("TSSOP14", "Package_SO.3dshapes/TSSOP-14_4.4x5mm_P0.65mm.step"),
+        ("TSSOP16", "Package_SO.3dshapes/TSSOP-16_4.4x5mm_P0.65mm.step"),
+        ("TSSOP20", "Package_SO.3dshapes/TSSOP-20_4.4x6.5mm_P0.65mm.step"),
+        ("QFN16", "Package_DFN_QFN.3dshapes/QFN-16-1EP_3x3mm_P0.5mm_EP1.7x1.7mm.step"),
+        ("QFN24", "Package_DFN_QFN.3dshapes/QFN-24-1EP_4x4mm_P0.5mm_EP2.6x2.6mm.step"),
+        ("QFN32", "Package_DFN_QFN.3dshapes/QFN-32-1EP_5x5mm_P0.5mm_EP3.45x3.45mm.step"),
+        ("QFN48", "Package_DFN_QFN.3dshapes/QFN-48-1EP_7x7mm_P0.5mm_EP5.6x5.6mm.step"),
+        ("LQFP32", "Package_QFP.3dshapes/LQFP-32_7x7mm_P0.8mm.step"),
+        ("LQFP48", "Package_QFP.3dshapes/LQFP-48_7x7mm_P0.5mm.step"),
+        ("LQFP64", "Package_QFP.3dshapes/LQFP-64_10x10mm_P0.5mm.step"),
+    ];
+    let fp_nodash: String = fp.chars().filter(|&c| c != '-').collect();
+    let static_rel = if fp_nodash == "SOT23" {
+        Some(match comp.pads.len() {
+            5 => "Package_TO_SOT_SMD.3dshapes/SOT-23-5.step",
+            6 => "Package_TO_SOT_SMD.3dshapes/SOT-23-6.step",
+            _ => "Package_TO_SOT_SMD.3dshapes/SOT-23.step",
+        })
+    } else if let Some(&(_, rel)) = IC_MODELS.iter().find(|&&(k, _)| k == fp_nodash) {
+        Some(rel)
+    } else if fp.contains("USB_C") || fp.contains("USB-C") {
+        Some("Connector_USB.3dshapes/USB_C_Receptacle_HRO_TYPE-C-31-M-12.step")
+    } else if fp.contains("3225") && (fp.contains("CRYSTAL") || fp.contains("XTAL")) {
+        Some("Crystal.3dshapes/Crystal_SMD_3225-4Pin_3.2x2.5mm.step")
+    } else if fp.starts_with("SW_PUSH")
+        || fp.starts_with("SW_TACT")
+        || fp.starts_with("TACT_SWITCH")
+    {
+        Some("Button_Switch_SMD.3dshapes/SW_SPST_TL3342.step")
+    } else {
+        None
+    };
+    if let Some(rel) = static_rel {
+        let mut full = String::with_capacity(KICAD8_3D_PREFIX.len() + rel.len());
+        full.push_str(KICAD8_3D_PREFIX);
+        full.push_str(rel);
+        return Some((full, (0, 0, 0)));
+    }
+
+    // 4. Dynamic pin-count KiCad 8 3D models (JST_SH, JST_PH, and 2.54 mm PinHeader families)
+    if let Some(rest) = fp.strip_prefix("JST_SH") {
+        let n = rest
+            .strip_prefix("_SM")
+            .and_then(parse_leading_uint)
+            .or_else(|| rest.strip_prefix('_').and_then(parse_leading_uint))
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| {
+                comp.pads
+                    .iter()
+                    .filter(|p| p.hole_type == HoleType::None && !p.id.starts_with("SH"))
+                    .count()
+            });
+        if (2..=15).contains(&n) {
+            return Some((
+                format!(
+                    "{}Connector_JST.3dshapes/JST_SH_SM{:02}B-SRSS-TB_1x{:02}-1MP_P1.00mm_Horizontal.step",
+                    KICAD8_3D_PREFIX, n, n
+                ),
+                (0, 0, 0),
+            ));
+        }
+    } else if let Some(rest) = fp.strip_prefix("JST_PH") {
+        let n = rest
+            .strip_prefix("_B")
+            .and_then(parse_leading_uint)
+            .or_else(|| rest.strip_prefix('_').and_then(parse_leading_uint))
+            .map(|(v, _)| v)
+            .unwrap_or(comp.pads.len());
+        if (2..=16).contains(&n) {
+            return Some((
+                format!(
+                    "{}Connector_JST.3dshapes/JST_PH_B{}B-PH-K_1x{:02}_P2.00mm_Vertical.step",
+                    KICAD8_3D_PREFIX, n, n
+                ),
+                (0, 0, 0),
+            ));
+        }
+    } else if let Some((is_tracera_hdr, rest)) = fp
+        .strip_prefix("HEADER_")
+        .map(|r| (true, r))
+        .or_else(|| fp.strip_prefix("PINHEADER_").map(|r| (false, r)))
+    {
+        if let Some((a, after_a)) = parse_leading_uint(rest) {
+            if let Some((b, _)) = after_a.strip_prefix('X').and_then(parse_leading_uint) {
+                let (r, c) = if a <= b { (a, b) } else { (b, a) };
+                if (r == 1 || r == 2) && (1..=40).contains(&c) {
+                    // Verify actual pad pitch is ~2.54 mm (2.40..=2.68 mm) before mapping to P2.54mm model
+                    let pitch_ok = if comp.pads.len() < 2 {
+                        true
+                    } else {
+                        let mut min_d2 = i128::MAX;
+                        for i in 0..comp.pads.len() {
+                            for j in (i + 1)..comp.pads.len() {
+                                let d2 = dist_sq128(comp.pads[i].pos, comp.pads[j].pos);
+                                if d2 > 0 && d2 < min_d2 {
+                                    min_d2 = d2;
+                                }
+                            }
+                        }
+                        min_d2 < i128::MAX && (2_400_000..=2_680_000).contains(&isqrt128(min_d2))
+                    };
+                    if pitch_ok {
+                        let rz = if is_tracera_hdr && a <= b && c > 1 { 90_000 } else { 0 };
+                        return Some((
+                            format!(
+                                "{}Connector_PinHeader_2.54mm.3dshapes/PinHeader_{}x{:02}_P2.54mm_Vertical.step",
+                                KICAD8_3D_PREFIX, r, c
+                            ),
+                            (0, 0, rz),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn resolve_kicad_3d_model(comp: &Component) -> Option<Model3dRef> {
+    if let Some(ref m) = comp.model3d {
+        let clean = sanitize_model_path(&m.path);
+        if !clean.is_empty() {
+            return Some(Model3dRef {
+                path: clean,
+                offset_nm: m.offset_nm,
+                rot_mdeg: m.rot_mdeg,
+            });
+        }
+    }
+    default_kicad_3d_model(comp).map(|(path, rot_mdeg)| Model3dRef {
+        path,
+        offset_nm: (0, 0, 0),
+        rot_mdeg,
+    })
+}
+
+#[inline(never)]
+fn push_kicad_model(out: &mut String, m: &Model3dRef) {
+    let nm_to_mm4 = |nm: i64| -> i64 {
+        if nm >= 0 {
+            (nm + 50) / 100
+        } else {
+            (nm - 50) / 100
+        }
+    };
+    out.push_str("    (model \"");
+    out.push_str(&m.path);
+    out.push_str("\" (offset (xyz ");
+    push_fixed_trimmed(out, nm_to_mm4(m.offset_nm.0), 10_000);
+    out.push(' ');
+    push_fixed_trimmed(out, nm_to_mm4(m.offset_nm.1), 10_000);
+    out.push(' ');
+    push_fixed_trimmed(out, nm_to_mm4(m.offset_nm.2), 10_000);
+    out.push_str(")) (scale (xyz 1 1 1)) (rotate (xyz ");
+    push_fixed_trimmed(out, m.rot_mdeg.0 as i64, 1_000);
+    out.push(' ');
+    push_fixed_trimmed(out, m.rot_mdeg.1 as i64, 1_000);
+    out.push(' ');
+    push_fixed_trimmed(out, m.rot_mdeg.2 as i64, 1_000);
+    out.push_str(")))\n");
 }
 
 /// Pure-integer Sutherland-Hodgman polygon clip against an axis-aligned rectangle (for bounded split pours).
@@ -185,17 +519,15 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     } else {
         &state.labels
     };
-    let mut auto_ref_map: BTreeMap<&str, &SilkLabel> = BTreeMap::new();
-    for lbl in labels {
-        if let Some(ref rd) = lbl.auto_refdes {
-            auto_ref_map.insert(rd.as_str(), lbl);
-        }
-    }
+    let auto_ref_list: Vec<(&str, &SilkLabel)> = labels
+        .iter()
+        .filter_map(|lbl| lbl.auto_refdes.as_deref().map(|rd| (rd, lbl)))
+        .collect();
 
-    let mut net_ids: BTreeMap<String, usize> = BTreeMap::new();
-    for (idx, name) in state.nets.keys().enumerate() {
-        net_ids.insert(name.clone(), idx + 1);
-    }
+    let net_names: Vec<&str> = state.nets.keys().map(String::as_str).collect();
+    let net_id_of = |name: &str| -> Option<usize> {
+        net_names.binary_search(&name).ok().map(|idx| idx + 1)
+    };
 
     let td_clause = state.teardrops_cfg.map(fmt_teardrops_kicad8);
 
@@ -327,8 +659,8 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
 
     // Mandatory net-0 empty sentinel
     let _ = writeln!(out, "  (net 0 \"\")");
-    for (name, &nid) in &net_ids {
-        let _ = writeln!(out, "  (net {} \"{}\")", nid, kicad_escape(name));
+    for (idx, &name) in net_names.iter().enumerate() {
+        let _ = writeln!(out, "  (net {} \"{}\")", idx + 1, kicad_escape(name));
     }
 
     // Board outline & cutouts on Edge.Cuts
@@ -386,7 +718,10 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             let _ = writeln!(out, "    (path \"/{}\")", fp_uuid);
         }
         let mirror_j = if comp.is_bottom() { " (justify mirror)" } else { "" };
-        if let Some(lbl) = auto_ref_map.get(comp.refdes.as_str()) {
+        if let Some((_, lbl)) = auto_ref_list
+            .iter()
+            .find(|(rd, _)| *rd == comp.refdes.as_str())
+        {
             let delta_world = lbl.pos.sub(comp.pos);
             let p_unrot = rotate_pt(delta_world, -frot);
             let rx = p_unrot.x;
@@ -598,7 +933,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 let _ = write!(extra, " (zone_connect 2)");
             }
             if let Some(net_name) = state.pad_net(&comp.refdes, &pad.id) {
-                if let Some(&nid) = net_ids.get(net_name) {
+                if let Some(nid) = net_id_of(net_name) {
                     let _ = write!(extra, " (net {} \"{}\")", nid, kicad_escape(net_name));
                 }
             }
@@ -655,6 +990,9 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 }
             }
         }
+        if let Some(model) = resolve_kicad_3d_model(comp) {
+            push_kicad_model(&mut out, &model);
+        }
         let _ = writeln!(out, "  )");
     }
 
@@ -662,7 +1000,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     for (ti, trk) in state.tracks.iter().enumerate() {
         let (x1, y1) = to_k(trk.a);
         let (x2, y2) = to_k(trk.b);
-        let nid = net_ids.get(&trk.net).copied().unwrap_or(0);
+        let nid = net_id_of(&trk.net).unwrap_or(0);
         let _ = writeln!(
             out,
             "  (segment (start {} {}) (end {} {}) (width {}) (layer \"{}\") (net {}) (uuid \"{}\"))",
@@ -682,7 +1020,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     let td_str = td_clause.as_deref().unwrap_or("");
     for (vi, v) in state.all_vias().into_iter().enumerate() {
         let (vx, vy) = to_k(v.pos);
-        let nid = net_ids.get(&v.net).copied().unwrap_or(0);
+        let nid = net_id_of(&v.net).unwrap_or(0);
         let (kind_tok, l_upper, l_lower) = match v.kind {
             ViaKind::Through => ("", Layer::Top, Layer::Bottom),
             ViaKind::Blind | ViaKind::Buried => {
@@ -747,7 +1085,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
 
     // Copper pour zone outlines (refilled cleanly by `kicad-cli pcb drc --refill-zones` or pressing B)
     for (zi, intent) in state.plane_intents.iter().enumerate() {
-        let nid = net_ids.get(&intent.net).copied().unwrap_or(0);
+        let nid = net_id_of(&intent.net).unwrap_or(0);
         let clr_s = fmt_nm_mm(intent.clearance_nm, 4);
         let connect = if intent.thermal {
             format!(" (connect_pads (clearance {}))", clr_s)
@@ -1018,4 +1356,230 @@ pub fn export_kicad_pro(state: &BoardState) -> String {
         classes_json,
         patterns_block,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use tracera_core::{BoardOutline, Pad, PinType};
+
+    fn mk_comp(refdes: &str, fp: &str, val: &str, mount: MountType, pad_count: usize) -> Component {
+        let pads = (1..=pad_count)
+            .map(|i| Pad {
+                id: i.to_string(),
+                pos: Pt::new((i as i64) * 500_000, 0),
+                size: (400_000, 400_000),
+                rot_mdeg: 0,
+                shape: PadShape::Rect,
+                hole_type: if mount == MountType::Tht {
+                    HoleType::Pth
+                } else {
+                    HoleType::None
+                },
+                drill_nm: if mount == MountType::Tht { 800_000 } else { 0 },
+                slot_nm: None,
+                mask_expansion_nm: None,
+                paste_apertures: vec![],
+                pin_type: PinType::Passive,
+                thermal_relief: true,
+                fine_pitch: false,
+            })
+            .collect();
+        Component {
+            refdes: refdes.to_string(),
+            footprint_name: fp.to_string(),
+            value: val.to_string(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: mount,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::from_center_size(Pt::new(0, 0), 2 * NM_PER_MM, 2 * NM_PER_MM),
+            body: RectNm::from_center_size(Pt::new(0, 0), NM_PER_MM, NM_PER_MM),
+            pads,
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: vec![],
+            thermal_vias: vec![],
+        }
+    }
+
+    fn assert_balanced_sexpr(src: &str) {
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        for c in src.chars() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+            } else {
+                match c {
+                    '"' => in_str = true,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        assert!(depth >= 0, "unmatched ')' in .kicad_pcb");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(!in_str, "unterminated string literal in .kicad_pcb");
+        assert_eq!(depth, 0, "unbalanced parentheses in .kicad_pcb");
+    }
+
+    #[test]
+    fn test_kicad_pcb_explicit_model3d_pass_through() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            30 * NM_PER_MM,
+            20 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let mut u1 = mk_comp("U1", "SOIC-8", "CUSTOM_IC", MountType::Smd, 8);
+        u1.model3d = Some(Model3dRef {
+            path: "models\\custom_sensor.step".to_string(),
+            offset_nm: (1_250_000, -500_000, 100_000),
+            rot_mdeg: (0, -45_500, 90_000),
+        });
+        let mut comps = BTreeMap::new();
+        comps.insert("U1".into(), u1);
+        st.components = Arc::new(comps);
+
+        let pcb = export_kicad_pcb(&st).unwrap();
+        assert_balanced_sexpr(&pcb);
+        assert!(
+            pcb.contains(
+                "    (model \"models/custom_sensor.step\" (offset (xyz 1.25 -0.5 0.1)) (scale (xyz 1 1 1)) (rotate (xyz 0 -45.5 90)))\n"
+            ),
+            "explicit comp.model3d must override default and emit exact KiCad 8 (model ...) block:\n{}",
+            pcb
+        );
+        assert!(
+            !pcb.contains("SOIC-8_3.9x4.9mm_P1.27mm.step"),
+            "explicit comp.model3d must take priority over default SOIC-8 model"
+        );
+    }
+
+    #[test]
+    fn test_kicad_pcb_default_3d_models_and_mech_exclusions() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            60 * NM_PER_MM,
+            40 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let mut comps = BTreeMap::new();
+        comps.insert("C1".into(), mk_comp("C1", "0402", "100nF", MountType::Smd, 2));
+        comps.insert("R1".into(), mk_comp("R1", "RES_0603", "10k", MountType::Smd, 2));
+        comps.insert("L1".into(), mk_comp("L1", "IND_0805", "10uH", MountType::Smd, 2));
+        comps.insert("D_LED".into(), mk_comp("D_LED", "LED_0603", "GREEN", MountType::Smd, 2));
+        comps.insert("D1".into(), mk_comp("D1", "0805", "1N4148", MountType::Smd, 2));
+        comps.insert("Q1".into(), mk_comp("Q1", "SOT-23", "2N7002", MountType::Smd, 3));
+        comps.insert("U_LDO".into(), mk_comp("U_LDO", "SOT-23-5", "AP2112K", MountType::Smd, 5));
+        comps.insert("U_ESD".into(), mk_comp("U_ESD", "SOT-23-6", "USBLC6", MountType::Smd, 6));
+        comps.insert("U_REG".into(), mk_comp("U_REG", "SOT-223", "AMS1117", MountType::Smd, 4));
+        comps.insert("U_OP".into(), mk_comp("U_OP", "SOIC-8", "LM358", MountType::Smd, 8));
+        comps.insert("U_MCU".into(), mk_comp("U_MCU", "QFN-32", "RP2040", MountType::Smd, 32));
+        comps.insert("U_QFP".into(), mk_comp("U_QFP", "LQFP-48", "STM32", MountType::Smd, 48));
+        comps.insert(
+            "J_USB".into(),
+            mk_comp("J_USB", "USB_C_Receptacle_HRO_TYPE-C-31-M-12", "USB-C", MountType::Smd, 16),
+        );
+        comps.insert(
+            "Y1".into(),
+            mk_comp("Y1", "Crystal_SMD_3225-4Pin", "16MHz", MountType::Smd, 4),
+        );
+        comps.insert(
+            "SW1".into(),
+            mk_comp("SW1", "SW_Tactile_SMD_3x4mm", "RESET", MountType::Smd, 4),
+        );
+        comps.insert(
+            "J_SH".into(),
+            mk_comp("J_SH", "JST_SH_SM04B-SRSS-TB", "QWIIC", MountType::Smd, 4),
+        );
+        comps.insert(
+            "J_PH".into(),
+            mk_comp("J_PH", "JST_PH_B4B-PH-K", "JST-PH-4", MountType::Tht, 4),
+        );
+        let mut j_hdr = mk_comp("J_HDR", "Header_1x4", "HDR", MountType::Tht, 4);
+        for (i, p) in j_hdr.pads.iter_mut().enumerate() {
+            p.pos = Pt::new((i as i64) * 2_540_000, 0);
+        }
+        comps.insert("J_HDR".into(), j_hdr);
+        // Non-2.54mm pitch header (1.27mm SWD) must NOT get a P2.54mm 3D model!
+        let mut j_hdr_fine = mk_comp("J_SWD", "Header_2x5", "SWD", MountType::Tht, 10);
+        for (i, p) in j_hdr_fine.pads.iter_mut().enumerate() {
+            p.pos = Pt::new(((i / 2) as i64) * 1_270_000, ((i % 2) as i64) * 1_270_000);
+        }
+        comps.insert("J_SWD".into(), j_hdr_fine);
+        // Excluded / unmatched footprints must emit NO (model ...)
+        comps.insert("FID1".into(), mk_comp("FID1", "Fiducial_1mm", "FID", MountType::Mech, 1));
+        comps.insert("H1".into(), mk_comp("H1", "Hole_NPTH", "", MountType::Mech, 1));
+        comps.insert("TP1".into(), mk_comp("TP1", "TestPoint", "TP", MountType::Mech, 1));
+        comps.insert(
+            "X1".into(),
+            mk_comp("X1", "CustomPolygon_Sensor", "CUSTOM", MountType::Smd, 3),
+        );
+        st.components = Arc::new(comps);
+
+        let pcb = export_kicad_pcb(&st).unwrap();
+        assert_balanced_sexpr(&pcb);
+
+        let expected_models = [
+            "${KICAD8_3DMODEL_DIR}/Capacitor_SMD.3dshapes/C_0402_1005Metric.step",
+            "${KICAD8_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603_1608Metric.step",
+            "${KICAD8_3DMODEL_DIR}/Inductor_SMD.3dshapes/L_0805_2012Metric.step",
+            "${KICAD8_3DMODEL_DIR}/LED_SMD.3dshapes/LED_0603_1608Metric.step",
+            "${KICAD8_3DMODEL_DIR}/Diode_SMD.3dshapes/D_0805_2012Metric.step",
+            "${KICAD8_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step",
+            "${KICAD8_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23-5.step",
+            "${KICAD8_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23-6.step",
+            "${KICAD8_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-223-3_TabPin2.step",
+            "${KICAD8_3DMODEL_DIR}/Package_SO.3dshapes/SOIC-8_3.9x4.9mm_P1.27mm.step",
+            "${KICAD8_3DMODEL_DIR}/Package_DFN_QFN.3dshapes/QFN-32-1EP_5x5mm_P0.5mm_EP3.45x3.45mm.step",
+            "${KICAD8_3DMODEL_DIR}/Package_QFP.3dshapes/LQFP-48_7x7mm_P0.5mm.step",
+            "${KICAD8_3DMODEL_DIR}/Connector_USB.3dshapes/USB_C_Receptacle_HRO_TYPE-C-31-M-12.step",
+            "${KICAD8_3DMODEL_DIR}/Crystal.3dshapes/Crystal_SMD_3225-4Pin_3.2x2.5mm.step",
+            "${KICAD8_3DMODEL_DIR}/Button_Switch_SMD.3dshapes/SW_SPST_TL3342.step",
+            "${KICAD8_3DMODEL_DIR}/Connector_JST.3dshapes/JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal.step",
+            "${KICAD8_3DMODEL_DIR}/Connector_JST.3dshapes/JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical.step",
+            "${KICAD8_3DMODEL_DIR}/Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x04_P2.54mm_Vertical.step",
+        ];
+        for m in expected_models {
+            assert!(
+                pcb.contains(&format!("(model \"{}\"", m)),
+                "missing expected KiCad 8 3D model: {}",
+                m
+            );
+        }
+
+        // Exact count: 18 matched footprints emit (model ...), 4 mech/custom emit none
+        assert_eq!(
+            pcb.matches("    (model \"").count(),
+            expected_models.len(),
+            "fiducials, mounting holes, testpoints, and custom footprints must emit zero (model ...) blocks"
+        );
+    }
 }

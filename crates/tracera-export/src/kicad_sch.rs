@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tracera_core::{
     build_schematic, det_uuid, push_step_mm, BoardState, CoreError, LabelDir, PinSide, PinType,
-    SchSymbol, SymbolStyle,
+    SchSymbol, SchematicSheet, SymbolStyle,
 };
 
 // ---------------------------------------------------------------------------
@@ -666,6 +666,31 @@ fn push_pwr_flag_lib_symbol(out: &mut String) {
 /// Works in both Phase-1 circuit-only mode (`outline: None`) and Phase-2 PCB mode.
 pub fn export_kicad_sch(state: &BoardState) -> Result<String, CoreError> {
     let sheet = build_schematic(state, None);
+    export_kicad_sch_sheet(&sheet)
+}
+
+/// Export all paginated schematic sheets (or the single root sheet when `sub_sheets` is empty)
+/// as `(sheet_name, kicad_sch_text)` pairs.
+#[inline(never)]
+pub fn export_kicad_sch_sheets(state: &BoardState) -> Result<Vec<(String, String)>, CoreError> {
+    let sheet = build_schematic(state, None);
+    if sheet.sub_sheets.is_empty() {
+        Ok(vec![("sheet_1".to_string(), export_kicad_sch_sheet(&sheet)?)])
+    } else {
+        let mut out = Vec::with_capacity(sheet.sub_sheets.len());
+        for sub in &sheet.sub_sheets {
+            let name = format!("sheet_{}", sub.sheet_index.max(1));
+            out.push((name, export_kicad_sch_sheet(sub)?));
+        }
+        Ok(out)
+    }
+}
+
+/// Export a single `SchematicSheet` IR to KiCad 8.0.9 (`version 20231120`) `.kicad_sch` S-expr.
+#[inline(never)]
+pub fn export_kicad_sch_sheet(sheet: &SchematicSheet) -> Result<String, CoreError> {
+    let sheet_idx = sheet.sheet_index.max(1);
+    let sheet_cnt = sheet.sheet_count.max(sheet_idx);
 
     // 1. Deduplicate component lib symbols and allocate deterministic prefix-free LibNames.
     let mut used_comp_lib_names: BTreeSet<String> = BTreeSet::new();
@@ -723,7 +748,11 @@ pub fn export_kicad_sch(state: &BoardState) -> Result<String, CoreError> {
 
     out.push_str("  (title_block\n    (title ");
     push_quoted(&mut out, &sheet.title_block.title);
-    out.push_str(")\n  )\n");
+    out.push_str(")\n    (comment 1 \"Sheet ");
+    push_i32(&mut out, sheet_idx as i32);
+    out.push('/');
+    push_i32(&mut out, sheet_cnt as i32);
+    out.push_str("\")\n  )\n");
 
     // 3. Emit (lib_symbols ...)
     out.push_str("  (lib_symbols\n");
@@ -739,11 +768,17 @@ pub fn export_kicad_sch(state: &BoardState) -> Result<String, CoreError> {
     }
     out.push_str("  )\n");
 
-    // 4. Emit split wires
+    // 4. Emit split wires (deduplicated to keep KiCad 8 ERC clean on local Manhattan channels)
+    let mut emitted_wires: Vec<((i32, i32), (i32, i32))> = Vec::with_capacity(sheet.wires.len());
     for (wi, w) in sheet.wires.iter().enumerate() {
         if w.a == w.b {
             continue;
         }
+        let canon = if w.a <= w.b { (w.a, w.b) } else { (w.b, w.a) };
+        if emitted_wires.contains(&canon) {
+            continue;
+        }
+        emitted_wires.push(canon);
         out.push_str("  (wire (pts ");
         push_xy(&mut out, w.a.0, w.a.1);
         out.push(' ');
@@ -754,8 +789,13 @@ pub fn export_kicad_sch(state: &BoardState) -> Result<String, CoreError> {
         out.push_str(")\n");
     }
 
-    // 5. Emit junctions
+    // 5. Emit junctions (deduplicated by exact grid position for clean KiCad 8 ERC)
+    let mut emitted_juncs: Vec<(i32, i32)> = Vec::with_capacity(sheet.junctions.len());
     for (ji, j) in sheet.junctions.iter().enumerate() {
+        if emitted_juncs.contains(&j.pos) {
+            continue;
+        }
+        emitted_juncs.push(j.pos);
         out.push_str("  (junction ");
         push_at2(&mut out, j.pos.0, j.pos.1);
         out.push_str(" (diameter 0) (color 0 0 0 0) ");
@@ -890,7 +930,9 @@ pub fn export_kicad_sch(state: &BoardState) -> Result<String, CoreError> {
     }
 
     // 11. Mandatory root sheet_instances
-    out.push_str("  (sheet_instances\n    (path \"/\" (page \"1\"))\n  )\n");
+    out.push_str("  (sheet_instances\n    (path \"/\" (page \"");
+    push_i32(&mut out, sheet_idx as i32);
+    out.push_str("\"))\n  )\n");
     out.push_str(")\n");
     Ok(out)
 }
@@ -954,6 +996,7 @@ mod tests {
             cpl_rot_offset_mdeg: 0,
             cpl_xy_offset_nm: Pt::new(0, 0),
             height_nm: None,
+            model3d: None,
             courtyard: RectNm::new(0, 0, 0, 0),
             body: RectNm::new(0, 0, 0, 0),
             pads,
@@ -1148,8 +1191,9 @@ mod tests {
         assert_eq!(sch1, sch2, ".kicad_sch export must be deterministic");
         assert_balanced_sexpr(&sch1);
 
-        // 1. Exact KiCad 8.0.9 header, footer & paper
+        // 1. Exact KiCad 8.0.9 header, footer, multi-sheet title_block comment & paper
         assert!(sch1.starts_with("(kicad_sch\n  (version 20231120)\n  (generator \"tracera\")\n  (generator_version \"1.4\")\n"));
+        assert!(sch1.contains("    (comment 1 \"Sheet 1/1\")\n"));
         assert!(sch1.contains("  (sheet_instances\n    (path \"/\" (page \"1\"))\n  )\n)\n"));
 
         // 2. CRITICAL KiCad 8.0.9 bare `hide` rule inside lib_symbols vs `(hide yes)` inside effects
@@ -1227,6 +1271,218 @@ mod tests {
                     pin.pad_id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_kicad_sch_local_manhattan_wires_junctions_and_multi_sheet_export() {
+        // Build a >48 part multi-zone circuit so Wave 1 activates both:
+        //  (a) local intra-zone Manhattan wires + T-junctions, AND
+        //  (b) multi-sheet pagination across 3 functional sheets with cross-sheet ports.
+        let mut st = BoardState::new();
+        let mut comps = BTreeMap::new();
+        let mut nets = BTreeMap::new();
+        let add_net = |nets: &mut BTreeMap<String, Net>, name: &str, pads: &[(&str, &str)]| {
+            nets.insert(
+                name.to_string(),
+                Net {
+                    name: name.to_string(),
+                    pads: pads.iter().map(|&(r, p)| PadRef::new(r, p)).collect(),
+                    class: NetClass::default(),
+                    power_source: false,
+                },
+            );
+        };
+
+        // Zone 1 (Power/USB): USB-C + LDO + 18 passives
+        let mut j_usb = mk_comp(
+            "J_USB",
+            "USB_C_Receptacle_16P",
+            "USB-C",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::PwrOut, HoleType::None),
+                mk_pad("2", PinType::PwrIn, HoleType::None),
+                mk_pad("3", PinType::Bidir, HoleType::None),
+            ],
+            &[("VBUS", &["1"]), ("GND", &["2"]), ("DP", &["3"])],
+        );
+        j_usb.sch_group = Some("usb".into());
+        comps.insert("J_USB".into(), j_usb);
+
+        let mut u_reg = mk_comp(
+            "U_REG",
+            "SOT-223",
+            "AMS1117-3.3",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::PwrIn, HoleType::None),
+                mk_pad("2", PinType::PwrOut, HoleType::None),
+                mk_pad("3", PinType::PwrIn, HoleType::None),
+            ],
+            &[("GND", &["1"]), ("VOUT", &["2"]), ("VIN", &["3"])],
+        );
+        u_reg.sch_group = Some("power".into());
+        comps.insert("U_REG".into(), u_reg);
+
+        // Zone 2 (MCU): MCU + Sensor + I2C pull-up resistor forming a 3-pin intra-zone SDA cluster
+        let mut u_mcu = mk_comp(
+            "U1",
+            "QFN-32",
+            "MCU",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::PwrIn, HoleType::None),
+                mk_pad("2", PinType::PwrIn, HoleType::None),
+                mk_pad("3", PinType::Bidir, HoleType::None),
+                mk_pad("4", PinType::Bidir, HoleType::None),
+                mk_pad("5", PinType::Out, HoleType::None),
+            ],
+            &[("VDD", &["1"]), ("GND", &["2"]), ("USB_DP", &["3"]), ("SDA", &["4"]), ("SPI_TX", &["5"])],
+        );
+        u_mcu.sch_group = Some("mcu".into());
+        comps.insert("U1".into(), u_mcu);
+
+        let mut u_sens = mk_comp(
+            "U2",
+            "SOIC-8",
+            "IMU",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::PwrIn, HoleType::None),
+                mk_pad("2", PinType::PwrIn, HoleType::None),
+                mk_pad("3", PinType::Bidir, HoleType::None),
+            ],
+            &[("VDD", &["1"]), ("GND", &["2"]), ("SDA", &["3"])],
+        );
+        u_sens.sch_group = Some("mcu".into());
+        comps.insert("U2".into(), u_sens);
+
+        let mut r_sda = mk_comp(
+            "R_SDA",
+            "RES_0603",
+            "4.7k",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::Passive, HoleType::None),
+                mk_pad("2", PinType::Passive, HoleType::None),
+            ],
+            &[],
+        );
+        r_sda.sch_group = Some("mcu".into());
+        comps.insert("R_SDA".into(), r_sda);
+
+        // Zone 3 (Interfaces): Debug header + 48 filler passives across groups (> 48 parts total)
+        let mut j_dbg = mk_comp(
+            "J_DBG",
+            "Header_1x4",
+            "DBG",
+            MountType::Tht,
+            vec![
+                mk_pad("1", PinType::PwrIn, HoleType::Pth),
+                mk_pad("2", PinType::PwrIn, HoleType::Pth),
+                mk_pad("3", PinType::In, HoleType::Pth),
+            ],
+            &[("3V3", &["1"]), ("GND", &["2"]), ("SPI_TX", &["3"])],
+        );
+        j_dbg.sch_group = Some("debug".into());
+        comps.insert("J_DBG".into(), j_dbg);
+
+        let mut gnd_pads: Vec<(String, String)> = vec![
+            ("J_USB".into(), "2".into()),
+            ("U_REG".into(), "1".into()),
+            ("U1".into(), "2".into()),
+            ("U2".into(), "2".into()),
+            ("J_DBG".into(), "2".into()),
+        ];
+        let mut v33_pads: Vec<(String, String)> = vec![
+            ("U_REG".into(), "2".into()),
+            ("U1".into(), "1".into()),
+            ("U2".into(), "1".into()),
+            ("R_SDA".into(), "1".into()),
+            ("J_DBG".into(), "1".into()),
+        ];
+        for i in 1..=50usize {
+            let rd = format!("C{}", i);
+            let mut c = mk_comp(
+                &rd,
+                "CAP_0603",
+                "100nF",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            );
+            c.sch_group = Some(match i % 3 {
+                0 => "power".into(),
+                1 => "mcu".into(),
+                _ => "debug".into(),
+            });
+            comps.insert(rd.clone(), c);
+            v33_pads.push((rd.clone(), "1".into()));
+            gnd_pads.push((rd, "2".into()));
+        }
+        st.components = Arc::new(comps);
+
+        add_net(&mut nets, "VBUS", &[("J_USB", "1"), ("U_REG", "3")]);
+        add_net(&mut nets, "USB_DP", &[("J_USB", "3"), ("U1", "3")]);
+        add_net(&mut nets, "SDA", &[("U1", "4"), ("U2", "3"), ("R_SDA", "2")]);
+        add_net(&mut nets, "SPI_TX", &[("U1", "5"), ("J_DBG", "3")]);
+        nets.insert(
+            "3V3".into(),
+            Net {
+                name: "3V3".into(),
+                pads: v33_pads.into_iter().map(|(r, p)| PadRef::new(r, p)).collect(),
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        nets.insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: gnd_pads.into_iter().map(|(r, p)| PadRef::new(r, p)).collect(),
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        st.nets = Arc::new(nets);
+
+        let sheet = build_schematic(&st, None);
+        assert_eq!(sheet.sheet_index, 1);
+        assert_eq!(sheet.sheet_count, 1);
+        assert_eq!(sheet.sub_sheets.len(), 3);
+
+        // Root overview sheet includes Sheet 1/1 comment, wires, and junctions
+        let root_sch = export_kicad_sch(&st).unwrap();
+        assert_balanced_sexpr(&root_sch);
+        assert!(root_sch.contains("    (comment 1 \"Sheet 1/1\")\n"));
+        assert!(root_sch.contains("  (wire (pts "));
+        assert!(root_sch.contains("  (junction (at "));
+
+        // Paginated sheets export cleanly with sequential Sheet k/3 title block comments & page numbers
+        let sheets = export_kicad_sch_sheets(&st).unwrap();
+        assert_eq!(sheets.len(), 3);
+        for (i, (name, sch)) in sheets.iter().enumerate() {
+            let idx = i + 1;
+            assert_eq!(name, &format!("sheet_{}", idx));
+            assert_balanced_sexpr(sch);
+            assert!(
+                sch.contains(&format!("    (comment 1 \"Sheet {}/3\")\n", idx)),
+                "sheet {} missing Sheet {}/3 title_block comment",
+                idx,
+                idx
+            );
+            assert!(
+                sch.contains(&format!("    (path \"/\" (page \"{}\"))\n", idx)),
+                "sheet {} missing page {} in sheet_instances",
+                idx,
+                idx
+            );
+            // Global labels must stay pure net names (never corrupted by [S2] cross-ref text)
+            assert!(!sch.contains("(global_label \"USB_DP ["), "global_label must stay pure net name");
         }
     }
 }

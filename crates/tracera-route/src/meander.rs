@@ -186,6 +186,8 @@ fn bump_is_drc_and_self_clear(
     all_vias: &[Via],
     seg_idx: usize,
     orig: &TrackSegment,
+    partner_net: &str,
+    pair_gap_nm: i64,
     pts: &[Pt],
 ) -> bool {
     let rules = &state.rules;
@@ -319,6 +321,24 @@ fn bump_is_drc_and_self_clear(
                     < (req as i128) * (req as i128)
                 {
                     return false;
+                }
+            } else if other.net == partner_net {
+                let req_drc = hw + ohw + net_clr.max(state.net_clearance(&other.net));
+                let req_gap = if pair_gap_nm > 0 {
+                    hw + ohw + pair_gap_nm
+                } else {
+                    req_drc
+                };
+                let d2_new = segment_to_segment_dist_sq(sa, sb, other.a, other.b);
+                if d2_new < (req_drc as i128) * (req_drc as i128) {
+                    return false;
+                }
+                let d2_orig = segment_to_segment_dist_sq(orig.a, orig.b, other.a, other.b);
+                if d2_new < d2_orig {
+                    let req_toward = req_drc.max(req_gap) + MEANDER_MARGIN_NM;
+                    if d2_new < (req_toward as i128) * (req_toward as i128) {
+                        return false;
+                    }
                 }
             } else {
                 let req = hw + ohw + net_clr.max(state.net_clearance(&other.net)) + MEANDER_MARGIN_NM;
@@ -459,11 +479,12 @@ pub fn match_diff_pair_lengths(state: &mut BoardState) {
             if skew <= dp.max_skew_nm {
                 break;
             }
-            let shorter_net = if lp < ln {
-                dp.net_p.as_str()
+            let (shorter_net, partner_net) = if lp < ln {
+                (dp.net_p.as_str(), dp.net_n.as_str())
             } else {
-                dp.net_n.as_str()
+                (dp.net_n.as_str(), dp.net_p.as_str())
             };
+            let pair_gap_nm = dp.gap_nm.unwrap_or(0);
             let needed = skew;
             let before_comps = tracera_drc::net_connected_components(state, shorter_net).0;
 
@@ -549,7 +570,14 @@ pub fn match_diff_pair_lengths(state: &mut BoardState) {
                                 continue;
                             };
                             if !bump_is_drc_and_self_clear(
-                                state, &outline, &all_vias, seg_idx, &orig, &pts,
+                                state,
+                                &outline,
+                                &all_vias,
+                                seg_idx,
+                                &orig,
+                                partner_net,
+                                pair_gap_nm,
+                                &pts,
                             ) {
                                 continue;
                             }

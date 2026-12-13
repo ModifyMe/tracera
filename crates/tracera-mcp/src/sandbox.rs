@@ -20,9 +20,9 @@ const ALLOWED_EXTS: &[&str] = &[
 ];
 
 const PLUGIN_EXPORT_EXTS: &[&str] = &[
-    "svg", "png", "gltf", "glb", "step", "stp", "d356", "ipc", "dsn", "ses", "csv", "txt", "zip",
-    "gtl", "gbl", "g1l", "g2l", "g3l", "g4l", "g5l", "g6l", "gts", "gbs", "gto", "gbo", "gtp",
-    "gbp", "gko", "drl",
+    "svg", "png", "html", "gltf", "glb", "step", "stp", "d356", "ipc", "dsn", "ses", "csv", "txt",
+    "zip", "gtl", "gbl", "g1l", "g2l", "g3l", "g4l", "g5l", "g6l", "gts", "gbs", "gto", "gbo",
+    "gtp", "gbp", "gko", "drl",
 ];
 
 pub(crate) fn has_git_component(p: &Path) -> bool {
@@ -612,6 +612,7 @@ mod tests {
 
         // Valid paths (including auto-creating out_dir inside sandbox)
         assert!(resolve_plugin_export_path(&out_dir, "board.ipc", Some(&dir)).is_ok());
+        assert!(resolve_plugin_export_path(&out_dir, "board_ibom.html", Some(&dir)).is_ok());
         assert!(resolve_plugin_export_path(&out_dir, "sub/a/b/draw.svg", Some(&dir)).is_ok());
         assert!(resolve_plugin_export_path(&out_dir, "model.glb", None).is_ok());
 

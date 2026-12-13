@@ -282,6 +282,8 @@ pub struct Session {
     pub base_dir: Option<PathBuf>,
     #[cfg(feature = "native")]
     pub plugin_config: PluginHostConfig,
+    #[cfg(feature = "native")]
+    plugin_host: Option<(Option<PathBuf>, Arc<StdioPluginHost>)>,
     undo_stack: VecDeque<(String, BoardState, Option<LastMetrics>)>,
     checkpoints: BTreeMap<String, (BoardState, Option<LastMetrics>)>,
     auto_seq: u64,
@@ -307,6 +309,8 @@ impl Session {
             base_dir,
             #[cfg(feature = "native")]
             plugin_config: PluginHostConfig::default(),
+            #[cfg(feature = "native")]
+            plugin_host: None,
             undo_stack: VecDeque::new(),
             checkpoints: BTreeMap::new(),
             auto_seq: 0,
@@ -330,6 +334,7 @@ impl Session {
             sandbox_root,
             base_dir: eff_base,
             plugin_config,
+            plugin_host: None,
             undo_stack: VecDeque::new(),
             checkpoints: BTreeMap::new(),
             auto_seq: 0,
@@ -342,15 +347,27 @@ impl Session {
     }
 
     #[cfg(feature = "native")]
-    fn make_plugin_host(&self) -> Option<StdioPluginHost> {
+    #[inline(never)]
+    fn ensure_plugin_host(&mut self) -> Option<Arc<StdioPluginHost>> {
         if self.plugin_config.allow_plugins.is_empty() {
+            self.plugin_host = None;
             return None;
         }
         let ws = self
             .sandbox_root
-            .as_deref()
-            .or(self.base_dir.as_deref());
-        Some(StdioPluginHost::new(self.plugin_config.clone(), ws))
+            .clone()
+            .or_else(|| self.base_dir.clone());
+        if let Some((cached_ws, host)) = &self.plugin_host {
+            if cached_ws == &ws && host.config() == &self.plugin_config {
+                return Some(Arc::clone(host));
+            }
+        }
+        let host = Arc::new(StdioPluginHost::new(
+            self.plugin_config.clone(),
+            ws.as_deref(),
+        ));
+        self.plugin_host = Some((ws, Arc::clone(&host)));
+        Some(host)
     }
 
     #[cfg(feature = "native")]
@@ -455,11 +472,11 @@ impl Session {
         let prev = self.state.clone();
         let mut candidate = self.state.clone();
         #[cfg(feature = "native")]
-        let host = self.make_plugin_host();
+        let host = self.ensure_plugin_host();
         #[cfg(feature = "native")]
         let mut hooks = EngineHooks::new(
             Some(self.make_module_loader()),
-            host.as_ref(),
+            host.as_deref(),
             candidate.rules.clone(),
         );
         #[cfg(not(feature = "native"))]
@@ -521,9 +538,9 @@ impl Session {
         let (mut candidate, parse_notes) = tracera_fp::parse_kicad_pcb_with_notes(kicad_src, &rules)?;
         notes.extend(parse_notes);
         #[cfg(feature = "native")]
-        let host = self.make_plugin_host();
+        let host = self.ensure_plugin_host();
         #[cfg(feature = "native")]
-        let mut hooks = EngineHooks::new(None, host.as_ref(), candidate.rules.clone());
+        let mut hooks = EngineHooks::new(None, host.as_deref(), candidate.rules.clone());
         #[cfg(not(feature = "native"))]
         let mut hooks = EngineHooks::new_wasm();
         let report = hooks.verify(&mut candidate)?;
@@ -556,9 +573,9 @@ impl Session {
             candidate.pours_dirty = true;
         }
         #[cfg(feature = "native")]
-        let host = self.make_plugin_host();
+        let host = self.ensure_plugin_host();
         #[cfg(feature = "native")]
-        let mut hooks = EngineHooks::new(None, host.as_ref(), candidate.rules.clone());
+        let mut hooks = EngineHooks::new(None, host.as_deref(), candidate.rules.clone());
         #[cfg(not(feature = "native"))]
         let mut hooks = EngineHooks::new_wasm();
         let report = hooks.verify(&mut candidate)?;
@@ -678,8 +695,8 @@ impl Session {
         let rep = tracera_drc::verify_board(&self.state);
         #[cfg(feature = "native")]
         {
-            let host = self.make_plugin_host();
-            merge_plugin_drc(&self.state, host.as_ref(), &mut rep)?;
+            let host = self.ensure_plugin_host();
+            merge_plugin_drc(&self.state, host.as_deref(), &mut rep)?;
         }
         Ok(rep)
     }
@@ -707,7 +724,7 @@ impl Session {
                 refused: vec![format!("{}:{}", format, out_dir.display())],
             });
         }
-        let host = self.make_plugin_host().ok_or_else(|| {
+        let host = self.ensure_plugin_host().ok_or_else(|| {
             CoreError::new(format!(
                 "no plugins enabled for export format '{}' (pass --plugin-dir & --allow-plugins)",
                 format
@@ -2390,6 +2407,108 @@ autoroute()
             .unwrap();
         assert!(refused.wrote.is_empty());
         assert_eq!(refused.refused.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn test_session_persists_plugin_host_across_turns() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_sess_persist_host_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugs/pid_drc")).unwrap();
+        std::fs::write(
+            dir.join("plugs/pid_drc/run.py"),
+            r#"import os, sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req["id"]
+    m = req["method"]
+    if m == "drc/check":
+        res = {"violations": [{"severity": "warning", "code": "pid_note", "message": f"PID={os.getpid()}"}]}
+    else:
+        res = {"ok": True}
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugs/pid_drc/tracera-plugin.json"),
+            r#"{
+  "schema_version": 1,
+  "name": "pid_drc",
+  "command": ["python3", "run.py"],
+  "persistent": true,
+  "capabilities": ["drc"]
+}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["pid_drc".into()],
+            plugin_dirs: vec![dir.join("plugs")],
+            ..Default::default()
+        };
+        let mut s = Session::with_plugins(Some(dir.clone()), Some(dir.clone()), cfg);
+
+        let r1 = s
+            .eval(r#"board(20, 15); R1 = res("0603", "10k") | at(8, 8)"#, false, &[], RenderView::Both)
+            .unwrap();
+        let pid_msg_1 = r1
+            .report
+            .lint_warnings
+            .iter()
+            .find(|v| v.plugin_code.as_deref() == Some("pid_drc:pid_note"))
+            .expect("turn 1 warning")
+            .message
+            .clone();
+
+        // Turn 2 must reuse the EXACT same warm persistent worker PID (not respawn!)
+        let r2 = s
+            .eval(r#"R2 = res("0603", "10k") | at(14, 8)"#, false, &[], RenderView::Both)
+            .unwrap();
+        let pid_msg_2 = r2
+            .report
+            .lint_warnings
+            .iter()
+            .find(|v| v.plugin_code.as_deref() == Some("pid_drc:pid_note"))
+            .expect("turn 2 warning")
+            .message
+            .clone();
+
+        assert_eq!(
+            pid_msg_1, pid_msg_2,
+            "Session must persist StdioPluginHost across turns"
+        );
+        let worker_pid: u32 = pid_msg_1
+            .strip_prefix("PID=")
+            .expect("PID= prefix")
+            .parse()
+            .expect("numeric pid");
+
+        // Dropping Session must drop the persisted host and cleanly reap the worker!
+        drop(s);
+        let proc_dir = PathBuf::from(format!("/proc/{}", worker_pid));
+        if Path::new("/proc").is_dir() {
+            let dead = (0..30).any(|_| {
+                if !proc_dir.exists() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            });
+            assert!(
+                dead,
+                "worker pid {} must be reaped when Session drops",
+                worker_pid
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

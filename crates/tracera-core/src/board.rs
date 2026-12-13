@@ -7,7 +7,7 @@ use crate::geom_exact::{
     local_to_board, norm_mdeg, polygon_bbox, rect_with_corner_radius_poly, rotate_pt,
     OrientedRoundRect, Pt, RectNm,
 };
-use crate::guardrails::NM_PER_MM;
+use crate::guardrails::{CoreError, NM_PER_MM};
 use crate::rules::DesignRules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -585,6 +585,35 @@ pub enum SilkPrimitive {
     Circle { center: Pt, radius_nm: i64, width_nm: i64, filled: bool },
 }
 
+/// External 3D STEP/WRL model reference attached to a component footprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model3dRef {
+    pub path: String,
+    pub offset_nm: (i64, i64, i64),
+    pub rot_mdeg: (i32, i32, i32),
+}
+
+/// Validate a 3D model path string (non-empty, `<= 256` chars, no NUL/control chars,
+/// no quotes or parentheses that would break KiCad S-expression emission).
+#[inline(never)]
+pub fn validate_model3d_path(path: &str) -> Result<(), CoreError> {
+    if path.trim().is_empty() {
+        return Err(CoreError::new("model3d path must be non-empty"));
+    }
+    if path.chars().count() > 256 {
+        return Err(CoreError::new("model3d path exceeds 256 characters"));
+    }
+    for c in path.chars() {
+        let code = c as u32;
+        if code < 0x20 || code == 0x7f || matches!(c, '"' | '(' | ')') {
+            return Err(CoreError::new(
+                "model3d path contains forbidden control, quote, or parenthesis character",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Component {
     pub refdes: String,
@@ -609,6 +638,8 @@ pub struct Component {
     pub cpl_xy_offset_nm: Pt,
     /// Optional 3D component body height in nm (None = renderer procedural heuristic).
     pub height_nm: Option<i64>,
+    /// Optional external 3D STEP/WRL model reference.
+    pub model3d: Option<Model3dRef>,
     /// Local courtyard rectangle (IPC nominal +0.25 mm).
     pub courtyard: RectNm,
     /// Local body rectangle (for silkscreen/SVG rendering).
@@ -996,6 +1027,10 @@ pub struct DiffPair {
     pub net_p: String,
     pub net_n: String,
     pub max_skew_nm: i64,
+    /// Target edge-to-edge coupling gap in nm (e.g. `150_000` = 0.15 mm).
+    pub gap_nm: Option<i64>,
+    /// Target differential impedance in Ohms (e.g. `90` or `100`).
+    pub impedance_ohm: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

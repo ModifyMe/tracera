@@ -8,14 +8,15 @@ use tracera_core::json::Json;
 use tracera_core::{
     deg_to_mdeg, fmt_nm_mm, imp_width_on_layer_nm, ipc2152_width_nm, ipc2221_clearance_nm,
     mm_to_nm, norm_mdeg, polygon_area_2x, polygon_is_self_intersecting,
-    rect_with_corner_radius_poly, refresh_auto_refdes, BoardOutline, BoardState, CardinalDir,
-    Component, CopperOrigin, CoreError, DesignRules, DiffPair, EvalHooks, HoleType, Keepout,
-    KeepoutLayers, KeepoutShape, Layer, MountType, Net, NetClass, PadRef, PadShape, PanelConfig,
-    PanelStyle, PinType, PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue,
-    SilkLabel, StackupKind, StitchConfig, TeardropConfig, TrackSegment, Via, ViaKind,
-    MAX_BOARD_DIM_NM, MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS,
-    MAX_LABEL_CHARS, MAX_LIST_LEN, MAX_NETS, MAX_OUTLINE_VERTS, MAX_PADS, MAX_PAYLOAD_BYTES,
-    MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM, MIN_RIPUP, MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
+    rect_with_corner_radius_poly, refresh_auto_refdes, validate_model3d_path, BoardOutline,
+    BoardState, CardinalDir, Component, CopperOrigin, CoreError, DesignRules, DiffPair, EvalHooks,
+    HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer, Model3dRef, MountType, Net, NetClass,
+    PadRef, PadShape, PanelConfig, PanelStyle, PinType, PlacementConstraint, PlaneIntent, Pt,
+    RectNm, RouteConfig, ScalarValue, SilkLabel, StackupKind, StitchConfig, TeardropConfig,
+    TrackSegment, Via, ViaKind, MAX_BOARD_DIM_NM, MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION,
+    MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS, MAX_LIST_LEN, MAX_NETS, MAX_OUTLINE_VERTS,
+    MAX_PADS, MAX_PAYLOAD_BYTES, MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM, MIN_RIPUP,
+    MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
 };
 use tracera_fp::{
     ams1117, bga, ch340c, configure_thermal_vias, custom_footprint, dfn, diode_pkg, dpak, fiducial,
@@ -1107,7 +1108,12 @@ impl<'a> Evaluator<'a> {
         match name {
             // Passives
             "res" | "cap" | "ind" | "led" | "diode" => {
-                reject_unknown_kwargs(kw, &["pkg", "val", "value", "lcsc", "mpn", "dnp"], name, line)?;
+                reject_unknown_kwargs(
+                    kw,
+                    &["pkg", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
+                    name,
+                    line,
+                )?;
                 let pkg = pos
                     .first()
                     .or_else(|| kw.get("pkg"))
@@ -1135,7 +1141,7 @@ impl<'a> Evaluator<'a> {
             "sot223" | "dpak" | "usblc6" | "xtal_3225" | "tact_switch" | "ch340c" | "ams1117" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     name,
                     line,
                 )?;
@@ -1154,7 +1160,7 @@ impl<'a> Evaluator<'a> {
             "sot23" | "jst_ph" | "jst_sh" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["pins", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["pins", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     name,
                     line,
                 )?;
@@ -1174,7 +1180,7 @@ impl<'a> Evaluator<'a> {
             "soic" | "ssop" | "tssop" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["pins", "pitch", "body_w", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["pins", "pitch", "body_w", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     name,
                     line,
                 )?;
@@ -1193,7 +1199,7 @@ impl<'a> Evaluator<'a> {
             "qfn" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["pins", "pitch", "body", "epad", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["pins", "pitch", "body", "epad", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     "qfn",
                     line,
                 )?;
@@ -1207,7 +1213,7 @@ impl<'a> Evaluator<'a> {
             "dfn" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["pins", "pitch", "body", "epad", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["pins", "pitch", "body", "epad", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     "dfn",
                     line,
                 )?;
@@ -1227,7 +1233,7 @@ impl<'a> Evaluator<'a> {
             "lqfp" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["pins", "pitch", "body", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["pins", "pitch", "body", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     "lqfp",
                     line,
                 )?;
@@ -1242,7 +1248,7 @@ impl<'a> Evaluator<'a> {
                     kw,
                     &[
                         "rows", "cols", "pitch", "ball", "pad", "body", "depop", "mask",
-                        "unused", "val", "value", "lcsc", "mpn", "dnp",
+                        "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d",
                     ],
                     "bga",
                     line,
@@ -1320,7 +1326,7 @@ impl<'a> Evaluator<'a> {
             "screw_terminal" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["pins", "pitch", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["pins", "pitch", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     "screw_terminal",
                     line,
                 )?;
@@ -1332,7 +1338,7 @@ impl<'a> Evaluator<'a> {
             "kicad_mod" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["src", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["src", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     "kicad_mod",
                     line,
                 )?;
@@ -1352,7 +1358,7 @@ impl<'a> Evaluator<'a> {
             "header" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["rows", "cols", "pitch", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["rows", "cols", "pitch", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     "header",
                     line,
                 )?;
@@ -1401,7 +1407,7 @@ impl<'a> Evaluator<'a> {
             "usb_c" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["variant", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    &["variant", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     "usb_c",
                     line,
                 )?;
@@ -1559,6 +1565,7 @@ impl<'a> Evaluator<'a> {
                 "lcsc",
                 "mpn",
                 "dnp",
+                "model3d",
             ],
             "custom_footprint",
             line,
@@ -2271,7 +2278,7 @@ impl<'a> Evaluator<'a> {
                 Ok(Val::NetRef(net_name))
             }
             "diff_pair" => {
-                reject_unknown_kwargs(kw, &["max_skew"], "diff_pair", line)?;
+                reject_unknown_kwargs(kw, &["max_skew", "gap", "impedance"], "diff_pair", line)?;
                 let np = pos
                     .first()
                     .ok_or_else(|| line_err(line, "diff_pair(p, n) requires 2 net names"))?
@@ -2282,9 +2289,75 @@ impl<'a> Evaluator<'a> {
                     .ok_or_else(|| line_err(line, "diff_pair(p, n) requires 2 net names"))?
                     .as_str(line, "net_n")?
                     .to_string();
+                if np == nn {
+                    return Err(line_err(line, "diff_pair(p, n): net names must be distinct"));
+                }
                 let max_skew = kw_opt_mm(kw, "max_skew", line, 2.0)?;
                 if max_skew < 0 {
                     return Err(line_err(line, "diff_pair max_skew must be >= 0"));
+                }
+                let mut gap_nm = match kw.get("gap") {
+                    Some(v) => {
+                        let g = mm_to_nm(v.as_num(line, "gap")?)?;
+                        if g <= 0 {
+                            return Err(line_err(line, "diff_pair gap must be > 0"));
+                        }
+                        if g < self.state.rules.min_clearance_nm {
+                            return Err(CoreError::new(format!(
+                                "line {}: diff_pair gap ({}mm) must be >= rules min_clearance ({}mm)",
+                                line,
+                                fmt_nm_mm(g, 4),
+                                fmt_nm_mm(self.state.rules.min_clearance_nm, 4),
+                            )));
+                        }
+                        Some(g)
+                    }
+                    None => None,
+                };
+                let impedance_ohm = match kw.get("impedance") {
+                    Some(v) => {
+                        let z = v.as_num(line, "impedance")?;
+                        if !z.is_finite() || !(30.0..=200.0).contains(&z) {
+                            return Err(line_err(
+                                line,
+                                "diff_pair impedance must be in 30..=200 ohm",
+                            ));
+                        }
+                        Some(z.round() as u16)
+                    }
+                    None => None,
+                };
+                if let Some(z) = impedance_ohm {
+                    let eff_gap = gap_nm.unwrap_or_else(|| {
+                        let base = if self.state.layer_count() >= 4 {
+                            150_000
+                        } else {
+                            200_000
+                        };
+                        self.state.rules.min_clearance_nm.max(base)
+                    });
+                    if gap_nm.is_none() {
+                        gap_nm = Some(eff_gap);
+                    }
+                    if self.state.layer_count() >= 4 {
+                        if let Ok(w_nm) = imp_width_on_layer_nm(
+                            self.state.stackup(),
+                            Layer::Top,
+                            z as f64,
+                            true,
+                            eff_gap,
+                        ) {
+                            let eff_w = w_nm.max(self.state.rules.min_trace_nm);
+                            let nets = Arc::make_mut(&mut self.state.nets);
+                            for nm in [&np, &nn] {
+                                if let Some(net) = nets.get_mut(nm) {
+                                    if net.class.width_nm.is_none() {
+                                        net.class.width_nm = Some(eff_w);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 let dp = Arc::make_mut(&mut self.state.diff_pairs);
                 dp.retain(|d| !(d.net_p == np && d.net_n == nn));
@@ -2292,6 +2365,8 @@ impl<'a> Evaluator<'a> {
                     net_p: np,
                     net_n: nn,
                     max_skew_nm: max_skew,
+                    gap_nm,
+                    impedance_ohm,
                 });
                 Ok(Val::Unit)
             }
@@ -3502,7 +3577,7 @@ impl<'a> Evaluator<'a> {
                 if geometry_changed {
                     Arc::make_mut(&mut self.state.placement_dirty).insert(refdes.clone());
                 }
-                if !matches!(op, "rating" | "group" | "height") {
+                if !matches!(op, "rating" | "group" | "height" | "model3d") {
                     self.state.pours_dirty = true;
                 }
                 if let Some(new_ref) = custom_ref {
@@ -3939,6 +4014,42 @@ impl<'a> Evaluator<'a> {
                     return Err(line_err(line, "height must be in (0.0, 200.0] mm"));
                 }
                 comp.height_nm = Some(mm_to_nm(h_mm)?);
+                Ok(())
+            }
+            "model3d" => {
+                reject_unknown_kwargs(kw, &["path", "offset", "rot"], "model3d", line)?;
+                let path = pos_or_kw_req_str(
+                    pos,
+                    0,
+                    kw,
+                    "path",
+                    line,
+                    "model3d(path, offset=[0,0,0], rot=[0,0,0]) requires path string",
+                )?;
+                validate_model3d_path(path).map_err(|e| line_err(line, &e.msg))?;
+                let offset_nm = match kw.get("offset").or_else(|| pos.get(1)) {
+                    Some(v) => {
+                        let (x, y, z) = parse_vec3_num(v, line, "offset")?;
+                        (mm_to_nm(x)?, mm_to_nm(y)?, mm_to_nm(z)?)
+                    }
+                    None => (0, 0, 0),
+                };
+                let rot_mdeg = match kw.get("rot").or_else(|| pos.get(2)) {
+                    Some(v) => {
+                        let (rx, ry, rz) = parse_vec3_num(v, line, "rot")?;
+                        (
+                            norm_mdeg(deg_to_mdeg(rx)?),
+                            norm_mdeg(deg_to_mdeg(ry)?),
+                            norm_mdeg(deg_to_mdeg(rz)?),
+                        )
+                    }
+                    None => (0, 0, 0),
+                };
+                comp.model3d = Some(Model3dRef {
+                    path: path.to_string(),
+                    offset_nm,
+                    rot_mdeg,
+                });
                 Ok(())
             }
             "dnp" => {
@@ -4580,6 +4691,24 @@ fn parse_rect_mm(val: &Val, line: usize, ctx: &str) -> Result<RectNm, CoreError>
 }
 
 #[inline(never)]
+fn parse_vec3_num(v: &Val, line: usize, ctx: &str) -> Result<(f64, f64, f64), CoreError> {
+    let items = match v {
+        Val::List(xs) | Val::Tuple(xs) if xs.len() == 3 => xs,
+        _ => {
+            return Err(CoreError::new(format!(
+                "line {}: expected 3-element [x, y, z] list or tuple for {}",
+                line, ctx
+            )));
+        }
+    };
+    Ok((
+        items[0].as_num(line, ctx)?,
+        items[1].as_num(line, ctx)?,
+        items[2].as_num(line, ctx)?,
+    ))
+}
+
+#[inline(never)]
 fn apply_common_comp_kwargs(
     comp: &mut Component,
     kw: &KwArgs,
@@ -4596,6 +4725,15 @@ fn apply_common_comp_kwargs(
     }
     if let Some(v) = kw.get("dnp") {
         comp.dnp = v.as_bool(line, "dnp")?;
+    }
+    if let Some(v) = kw.get("model3d") {
+        let path = v.as_str(line, "model3d")?;
+        validate_model3d_path(path).map_err(|e| line_err(line, &e.msg))?;
+        comp.model3d = Some(Model3dRef {
+            path: path.to_string(),
+            offset_nm: (0, 0, 0),
+            rot_mdeg: (0, 0, 0),
+        });
     }
     Ok(())
 }
@@ -6283,6 +6421,138 @@ plugin("add_fanout", refdes=P1)
                 eval_script(&mut sb, bad, &mut hooks).is_err(),
                 "must reject: {}",
                 bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_v21_model3d_and_coupled_diff_pair_dsl_and_decompile_roundtrip() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+
+        let script = r#"
+board(40, 30, rules="jlcpcb_4l", layers=4, stackup="7628")
+U1 = qfn(16, pitch=0.5, body=3.0) | at(15, 15) | model3d("${KICAD8_3DMODEL_DIR}/QFN-16.step", offset=[0.1, -0.2, 0.05], rot=[0, 0, 90])
+R1 = res("0603", "22", model3d="models/r0603.step") | at(25, 15)
+R2 = res("0603", "22") | at(25, 19)
+net("USB_DP", [U1.1, R1.1])
+net("USB_DN", [U1.2, R2.1])
+net("PCIE_P", [U1.3, R1.2]) | class(width=0.25)
+net("PCIE_N", [U1.4, R2.2]) | class(width=0.25)
+diff_pair("USB_DP", "USB_DN", max_skew=0.5, impedance=90)
+diff_pair("PCIE_P", "PCIE_N", max_skew=0.2, gap=0.18, impedance=85)
+"#;
+        eval_script(&mut st, script, &mut hooks).unwrap();
+
+        // 1. Model3dRef attached via pipe and kwarg
+        assert_eq!(
+            st.components["U1"].model3d,
+            Some(Model3dRef {
+                path: "${KICAD8_3DMODEL_DIR}/QFN-16.step".into(),
+                offset_nm: (100_000, -200_000, 50_000),
+                rot_mdeg: (0, 0, 90_000),
+            })
+        );
+        assert_eq!(
+            st.components["R1"].model3d,
+            Some(Model3dRef {
+                path: "models/r0603.step".into(),
+                offset_nm: (0, 0, 0),
+                rot_mdeg: (0, 0, 0),
+            })
+        );
+        assert_eq!(st.components["R2"].model3d, None);
+
+        // 2. Turn-2 `R2 | model3d(...)` must NOT mark pours_dirty or placement_dirty
+        st.pours_dirty = false;
+        Arc::make_mut(&mut st.placement_dirty).clear();
+        eval_script(
+            &mut st,
+            "R2 | model3d(\"models/r0603_alt.step\", offset=(0, 0, 0.1), rot=(0, 0, 180))\n",
+            &mut hooks,
+        )
+        .unwrap();
+        assert!(!st.pours_dirty, "Turn-2 model3d must not dirty pours");
+        assert!(st.placement_dirty.is_empty(), "Turn-2 model3d must not dirty placement");
+        assert_eq!(
+            st.components["R2"].model3d,
+            Some(Model3dRef {
+                path: "models/r0603_alt.step".into(),
+                offset_nm: (0, 0, 100_000),
+                rot_mdeg: (0, 0, 180_000),
+            })
+        );
+
+        // 3. Coupled DiffPair schema + stackup-aware default gap & imp_width consistency
+        assert_eq!(st.diff_pairs.len(), 2);
+        let usb = &st.diff_pairs[0];
+        assert_eq!(usb.gap_nm, Some(150_000));
+        assert_eq!(usb.impedance_ohm, Some(90));
+        // On JLC04161H-7628, 90 ohm diff at 0.15 mm gap = 0.23 mm (230_000 nm)
+        assert_eq!(st.nets["USB_DP"].class.width_nm, Some(230_000));
+        assert_eq!(st.nets["USB_DN"].class.width_nm, Some(230_000));
+        // Explicit class(width=0.25) on PCIE_P/N must NOT be overwritten
+        let pcie = &st.diff_pairs[1];
+        assert_eq!(pcie.gap_nm, Some(180_000));
+        assert_eq!(pcie.impedance_ohm, Some(85));
+        assert_eq!(st.nets["PCIE_P"].class.width_nm, Some(250_000));
+
+        // 4. 2L board default coupled gap when impedance is given without gap -> max(min_clr, 0.20 mm)
+        let mut st2l = BoardState::new();
+        eval_script(
+            &mut st2l,
+            "board(30, 20)\ndiff_pair(\"DP\", \"DN\", impedance=100)\n",
+            &mut hooks,
+        )
+        .unwrap();
+        assert_eq!(st2l.diff_pairs[0].gap_nm, Some(200_000));
+        assert_eq!(st2l.diff_pairs[0].impedance_ohm, Some(100));
+
+        // 5. Decompile -> re-eval round-trip preserves model3d & coupled diff_pairs losslessly!
+        let trc = tracera_fp::decompile_board_to_trc(&st);
+        let mut st_rt = BoardState::new();
+        eval_script(&mut st_rt, &trc, &mut hooks).unwrap();
+        assert_eq!(st_rt.components["U1"].model3d, st.components["U1"].model3d);
+        assert_eq!(st_rt.components["R1"].model3d, st.components["R1"].model3d);
+        assert_eq!(st_rt.components["R2"].model3d, st.components["R2"].model3d);
+        assert_eq!(st_rt.diff_pairs.as_ref(), st.diff_pairs.as_ref());
+
+        // 6. Guardrail rejections for invalid model3d paths/vectors and invalid diff_pair args
+        let long_path = format!("R2 | model3d(\"{}\")\n", "a".repeat(257));
+        for bad in [
+            "R2 | model3d(\"\")\n",
+            "R2 | model3d(\"   \")\n",
+            "R2 | model3d(\"bad(paren).step\")\n",
+            "R2 | model3d(\"bad)paren.step\")\n",
+            "R2 | model3d(\"bad\\nline.step\")\n",
+            "R2 | model3d(\"ok.step\", offset=[0, 0])\n",
+            "R2 | model3d(\"ok.step\", rot=[0, 0, 0, 0])\n",
+            "diff_pair(\"A\", \"A\")\n",
+            "diff_pair(\"A\", \"A\", gap=0.2)\n",
+            "diff_pair(\"A\", \"B\", gap=0)\n",
+            "diff_pair(\"A\", \"B\", gap=-0.1)\n",
+            "diff_pair(\"A\", \"B\", gap=0.05)\n",
+            "diff_pair(\"A\", \"B\", impedance=29)\n",
+            "diff_pair(\"A\", \"B\", impedance=201)\n",
+            long_path.as_str(),
+        ] {
+            assert!(
+                eval_script(&mut st, bad, &mut hooks).is_err(),
+                "expected error for: {}",
+                bad
+            );
+        }
+
+        // P1-5: diff_pair gap < min_clearance_nm and identical net names rejected even before board(...)!
+        for bad_pre_board in [
+            "diff_pair(\"A\", \"A\")\n",
+            "diff_pair(\"A\", \"B\", gap=0.05)\n",
+        ] {
+            let mut st_empty = BoardState::new();
+            assert!(
+                eval_script(&mut st_empty, bad_pre_board, &mut hooks).is_err(),
+                "expected pre-board error for: {}",
+                bad_pre_board
             );
         }
     }
