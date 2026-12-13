@@ -1,20 +1,21 @@
-# Tracera (`v1.3.0`)
+# Tracera (`v1.4`)
 
-**Pure-Rust, zero-bloat, AI-native headless 2-layer & 4-layer PCB design engine, 3D CAD exporter, and KiCad DRC/render oracle** — **~1.96 MB** single binary (and `467 KB` gzipped WASM), zero GPU required, routing + exact-nm ERC/DRC + copper pours + fab-ready Gerbers in milliseconds.
+**Pure-Rust, zero-bloat, AI-native headless 2-layer & 4-layer PCB + schematic engine, 3D CAD exporter, SPICE netlister, and bidirectional KiCad 6/7/8/9 oracle** — **~2.47 MB** single binary (zero GPU required, zero external runtime dependencies), auto-schematics + pre-layout circuit lint + 2L/4L PathFinder routing + exact-nm ERC/DRC + copper pours + fab-ready Gerbers in milliseconds.
 
-Built for LLM coding agents, automated hardware pipelines, and engineers who want declarative, version-controllable 2L/4L PCBs (or a headless DRC/render/decompiler oracle for existing KiCad 6/7/8/9 `.kicad_pcb` boards) that compile straight to JLCPCB / PCBWay / OSH Park manufacturing files, KiCad 8 handoff, and 3D glTF/STEP mechanical models.
+Built for LLM coding agents, automated hardware pipelines, and engineers who want declarative, version-controllable 2L/4L PCBs **with optional on-demand schematics** (vector SVG, crisp `8.0 px/mm` zero-GPU PNG, KiCad 8.0 `.kicad_sch`, and SPICE3/ngspice `.cir`) — or a headless ERC/DRC/render/decompiler oracle for existing KiCad 6/7/8/9 `.kicad_pcb` & `.kicad_sch` files — that compile straight to JLCPCB / PCBWay / OSH Park manufacturing files, KiCad 8 handoff, and 3D glTF/STEP mechanical models.
 
 ---
 
 ## Why Tracera?
 
-| Property | Tracera `v1.3.0` |
+| Property | Tracera `v1.4` |
 |---|---|
-| **Binary & WASM size** | **1.96 MB** stripped native binary (`< 1 MB` compressed across 5 OS targets) + **`467 KB`** gzipped `@tracera/wasm` — only 9 tiny pure-Rust crates in `Cargo.lock`, zero proc-macros |
+| **Binary & WASM size** | **~2.47 MB** stripped native binary (`< 2.5 MiB` budget) + compact `@tracera/wasm` — zero GPU required, zero proc-macros, only 9 tiny pure-Rust crates in `Cargo.lock` |
+| **On-Demand Schematics & Circuit Lint** | Direct 1-shot PCB stays default; request schematics anytime (`.sch.png` at `8.0 px/mm`, `.sch.svg`, KiCad 8.0 `.kicad_sch`, SPICE3/ngspice `.cir`), or omit `board(...)` for **Phase-1 circuit-only** design with 10 pre-layout circuit lints (power-domain shorts, USB-C CC, LED polarity/resistor, I²C pull-ups, crystal load caps, voltage derating, IC decoupling, regulator bypass) |
 | **2L & 4L Routing** | 2-layer plane-preserving A\* + **4-layer `jlcpcb_4l` (`JLC04161H-7628` & `3313`)** with `imp_width()` controlled impedance + **3-phase PathFinder** negotiated-congestion router + octilinear smoothing + 45°-chamfered diff-pair meanders + teardrops + **bounded regional split pours** |
-| **Precision & Determinism** | Exact `i64` nanometer storage + `i128` geometric predicates + pure-`i32` Felzenszwalb-Huttenlocher EDF + integer `i_overlay` pours — byte-for-byte identical `.zip`, `.kicad_pcb`, `.kicad_pro`, `bom.csv`, `cpl.csv`, `.gltf`, `.step` across runs |
-| **Fab, Panel & 3D** | 9-file 2L / **11-file 4L** Gerber X2 (`G01*`, `%TA.AperFunction`, literal pre-rotated macros, `Negative` soldermask) + Excellon 2 (`G85` slots) + JLCPCB BOM/CPL + **V-score / mouse-bite `panelize()`** + zero-dep **glTF 2.0 & STEP AP214 3D** + zero-GPU 2L/4L PNG/SVG |
-| **Bidirectional KiCad** | Reads KiCad 6/7/8/9 `.kicad_pcb` + `.kicad_pro` + **`.kicad_dru`** + `.kicad_mod` + **`.net` netlists** (incl. 4L, custom/trapezoid pads, zone holes) + **`tracera decompile`** (`.kicad_pcb` → `.trc`) + exports KiCad 8.0 verified in **real `kicad-cli 8.0.9` CI (`0` errors across all 11 boards)** |
+| **Precision & Determinism** | Exact `i64` nanometer storage + `i128` geometric predicates + pure-`i32` Felzenszwalb-Huttenlocher EDF + integer `i_overlay` pours + exact `1.27 mm` integer schematic grid — byte-for-byte identical `.zip`, `.kicad_pcb`, `.kicad_sch`, `.kicad_pro`, `.cir`, `bom.csv`, `cpl.csv`, `.gltf`, `.step` across runs |
+| **Fab, Panel & 3D** | 9-file 2L / **11-file 4L** Gerber X2 (`G01*`, `%TA.AperFunction`, literal pre-rotated macros, `Negative` soldermask) + Excellon 2 (`G85` slots, `1,2`/`1,4` X2 spans) + JLCPCB BOM/CPL + **V-score / mouse-bite `panelize()`** + zero-dep **glTF 2.0 & STEP AP214 3D** + zero-GPU 2L/4L PCB & Schematic PNG/SVG |
+| **Bidirectional KiCad** | Reads KiCad 6/7/8/9 **`.kicad_sch`** + `.kicad_pcb` + `.kicad_pro` + **`.kicad_dru`** + `.kicad_mod` + `.net` + **`tracera decompile`** (`.kicad_pcb`/`.kicad_sch` → `.trc`) + exports UUID-linked KiCad 8.0 `.kicad_sch` + `.kicad_pcb` verified in **real `kicad-cli 8.0.9` CI (`sch erc` AND `pcb drc` 0 errors across all 11 boards)** |
 | **AI-Native DX** | Compact pipe DSL (`< 750` core spec tokens), unambiguous GBNF grammar, **4-tool MCP server** (`< 950` schema tokens), `Arc`-CoW Turn-2 delta & rollback, precompiled **Bun/npm SDK** & **`@tracera/wasm`** |
 
 ---
@@ -27,21 +28,27 @@ Download standalone binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwi
 ```bash
 cargo build --release
 
-# 4-layer PCB: route, strictly verify (ERC=0 DRC=0 UNROUTED=0), export 11-file 4L Gerbers + KiCad 8 + 3D + PNG
+# 4-layer PCB: route, strictly verify (ERC=0 DRC=0 UNROUTED=0), export 11-file 4L Gerbers + KiCad 8 PCB & Schematic + SPICE + 3D + PNG
 ./target/release/tracera eval --strict --critique \
   --out board_gerbers.zip \
   --kicad board.kicad_pcb \
+  --kicad-sch board.kicad_sch \
+  --spice board.cir \
+  --schematic schematic.png \
   --bom bom.csv --cpl cpl.csv \
   --gltf board.gltf --step board.step \
   --render preview.png --view layers \
   exercises/ex07_4l_industrial_daq_lqfp32.trc
 
-# Machine-readable ERC/DRC/lint JSON report
+# On-demand schematic PNG/SVG directly from any .trc (with or without board(...)) or .kicad_sch
+./target/release/tracera schematic exercises/ex08_2l_motor_driver_24v.trc ex08_sch.png
+
+# Machine-readable ERC/DRC/lint JSON report (.trc, .kicad_pcb, or .kicad_sch)
 ./target/release/tracera lint --json exercises/ex06_4l_mixed_signal.trc
 
-# Inspect core DSL reference (<750 tok), topic docs, or GBNF grammar
+# Inspect core DSL reference (<750 tok), topic docs (incl. schematic), or GBNF grammar
 ./target/release/tracera spec
-./target/release/tracera spec --topic routing
+./target/release/tracera spec --topic schematic
 ./target/release/tracera spec --gbnf
 ```
 
@@ -91,29 +98,32 @@ Add to Claude Desktop, Cursor, Windsurf, or Antigravity MCP config:
   }
 }
 ```
-Exposes exactly **4 tools** (`eval`, `inspect`, `tx`, `export`) with workspace sandboxing, atomic writes, Turn-2 delta summaries, `sync: stale(...)` export tracking, `catch_unwind` panic isolation, and optional `--log session.jsonl`. Supports `.zip`, `.kicad_pcb`, `bom.csv`, `cpl.csv`, `.png` (`both|layers|top|bottom|in1|in2`), `.svg`, `.gltf`, and `.step`.
+Exposes exactly **4 tools** (`eval`, `inspect`, `tx`, `export`) with workspace sandboxing, atomic writes, Turn-2 delta summaries, `sync: stale(...)` export tracking, `catch_unwind` panic isolation, and optional `--log session.jsonl`. Supports `.zip`, `.kicad_pcb`, `.kicad_sch`, `.cir` (SPICE3), `.sch.png`/`.sch.svg`, `bom.csv`, `cpl.csv`, `.png` (`both|layers|top|bottom|in1|in2|schematic`), `.svg`, `.gltf`, and `.step`.
 
-### 4. KiCad 6/7/8/9 `.kicad_pcb` DRC, Render & Decompiler Oracle
-Already have a 2L or 4L KiCad board? Tracera natively parses `.kicad_pcb` files (auto-loading sibling `.kicad_pro` AND `.kicad_dru` custom DRC rules) so you can run exact-nm DRC, connectivity/airwire checks, SI/PI lints, zero-GPU PNG/SVG renders, or decompile directly into editable `.trc` — without installing KiCad:
+### 4. KiCad 6/7/8/9 `.kicad_pcb` & `.kicad_sch` ERC/DRC, Render & Decompiler Oracle
+Already have a 2L/4L KiCad board or schematic? Tracera natively parses `.kicad_pcb` (auto-loading sibling `.kicad_pro` + `.kicad_dru` custom DRC rules) **and** `.kicad_sch` (KiCad 6/7/8/9) so you can run exact-nm ERC/DRC/circuit-lint, zero-GPU PNG/SVG renders, or decompile directly into editable `.trc` — without installing KiCad:
 
 ```bash
-# Machine-readable DRC / airwire / SI-PI lint JSON (auto-loads sibling .kicad_pro + .kicad_dru)
+# Machine-readable ERC / DRC / airwire / circuit-lint JSON (.kicad_pcb or .kicad_sch)
 ./target/release/tracera lint --json path/to/board.kicad_pcb
+./target/release/tracera lint --json path/to/board.kicad_sch
 
-# Inspect components/nets or decompile an existing KiCad board into editable Tracera-Pipe DSL
+# Inspect components/nets or decompile an existing KiCad board or schematic into editable Tracera-Pipe DSL
 ./target/release/tracera inspect path/to/board.kicad_pcb
 ./target/release/tracera decompile path/to/board.kicad_pcb -o board.trc
+./target/release/tracera decompile path/to/board.kicad_sch -o circuit.trc
 
-# Render realistic dual-sided soldermask (--view both), 2L/4L X-ray (--view layers|in1|in2), or SVG
+# Render realistic dual-sided soldermask (--view both), 2L/4L X-ray (--view layers|in1|in2), or crisp 8 px/mm schematic PNG/SVG
 ./target/release/tracera render path/to/board.kicad_pcb preview.png --view layers
+./target/release/tracera schematic path/to/board.kicad_sch schematic.png
 ./target/release/tracera draw path/to/board.kicad_pcb blueprint.svg
 ```
 
 Also available via:
-- **MCP `eval`**: `import_kicad_file("path/to/board.kicad_pcb")` (sandboxed to `--root`) or raw `(kicad_pcb ...)` S-expression input
-- **DSL**: `import_kicad(src, rules="jlcpcb_2l")`, `kicad_mod(src)`, and `import_netlist(src)` (KiCad `.net`)
-- **Bun / TypeScript SDK**: `lintKicadFile(path, rules?)` and `renderKicadFile(path, outPng, view?, rules?)`
-- **Browser / Edge WASM (`@tracera/wasm`)**: `loadTraceraWasm(wasm)` → `evalJson`, `lintKicadJson`, `renderPng`, `renderSvg`, `exportGerberZip`, `exportKicadPcb`
+- **MCP `eval`**: `import_kicad_file("path/to/board.kicad_pcb")`, `import_kicad_sch_file("path/to/board.kicad_sch")` (sandboxed to `--root`), or raw `(kicad_pcb ...)` / `(kicad_sch ...)` S-expression input
+- **DSL**: `import_kicad(src, rules="jlcpcb_2l")`, `import_kicad_sch(src)`, `kicad_mod(src)`, and `import_netlist(src)` (KiCad `.net`)
+- **Bun / TypeScript SDK**: `evalBoard`, `lintKicadFile(path, rules?)`, and `renderKicadFile(path, outPng, view?, rules?)`
+- **Browser / Edge WASM (`@tracera/wasm`)**: `loadTraceraWasm(wasm)` → `evalJson`, `lintKicadJson`, `lintKicadSch`, `renderPng`, `renderSvg`, `renderSchematicPng`, `renderSchematicSvg`, `exportGerberZip`, `exportKicadPcb`, `exportKicadSch`, `exportSpice`
 
 ---
 

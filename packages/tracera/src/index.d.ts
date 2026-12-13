@@ -1,5 +1,5 @@
-export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2";
-export type SpecTopic = "core" | "footprints" | "routing" | "assembly" | "rules";
+export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2" | "schematic";
+export type SpecTopic = "core" | "footprints" | "routing" | "assembly" | "rules" | "schematic";
 export type TxAction = "checkpoint" | "rollback" | "undo" | "reset";
 
 export interface EvalOptions {
@@ -8,6 +8,9 @@ export interface EvalOptions {
   rules?: string;
   out?: string;
   kicad?: string;
+  schematic?: string;
+  kicadSch?: string;
+  spice?: string;
   bom?: string;
   cpl?: string;
   render?: string;
@@ -24,9 +27,13 @@ export interface LintViolation {
   layer?: "top" | "bottom" | "in1" | "in2";
   pos?: { x_mm: string; y_mm: string };
   hint?: string;
+  refdes?: string;
+  pad_id?: string;
+  net?: string;
 }
 
 export interface LintReport {
+  mode?: "circuit" | "pcb";
   clean: boolean;
   width_mm: string;
   height_mm: string;

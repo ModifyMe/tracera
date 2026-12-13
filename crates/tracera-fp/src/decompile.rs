@@ -190,6 +190,8 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
         }
     }
 
+    let circuit_only = state.outline.is_none();
+
     if !ref_to_var.is_empty() {
         let _ = writeln!(out);
         for (refdes, comp) in state.components.iter() {
@@ -197,13 +199,12 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                 continue;
             }
             let var = &ref_to_var[refdes];
-            let (ctor, already_has_val, already_has_at, implicit_nc_1) =
-                emit_component_ctor(comp, &state.rules, ox, oy);
-            let _ = write!(out, "{} = {}", var, ctor);
+            let ctor = emit_component_ctor(comp, &state.rules, ox, oy);
+            let _ = write!(out, "{} = {}", var, ctor.expr);
             if var != refdes {
                 let _ = write!(out, " | ref(\"{}\")", escape_str(refdes));
             }
-            if !already_has_val && !comp.value.is_empty() {
+            if !ctor.already_has_val && !comp.value.is_empty() {
                 let _ = write!(out, " | value(\"{}\")", escape_str(&comp.value));
             }
             if let Some(lcsc) = &comp.lcsc {
@@ -216,13 +217,30 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                     let _ = write!(out, " | mpn(\"{}\")", escape_str(mpn));
                 }
             }
+            if comp.voltage_rating_mv.is_some() || comp.power_rating_mw.is_some() {
+                let mut r_args = Vec::new();
+                if let Some(v_mv) = comp.voltage_rating_mv {
+                    r_args.push(format!("v={}", fmt_milli(v_mv)));
+                }
+                if let Some(p_mw) = comp.power_rating_mw {
+                    r_args.push(format!("mw={}", p_mw));
+                }
+                let _ = write!(out, " | rating({})", r_args.join(", "));
+            }
+            if let Some(grp) = &comp.sch_group {
+                if !grp.is_empty() {
+                    let _ = write!(out, " | group(\"{}\")", escape_str(grp));
+                }
+            }
+            emit_non_default_pin_aliases(&mut out, comp, ctor.is_default_cap);
             if comp.dnp {
                 let _ = write!(out, " | dnp()");
             }
             if comp.side == Layer::Bottom {
                 let _ = write!(out, " | side(\"bottom\")");
             }
-            if !already_has_at {
+            let omit_zero_at = circuit_only && comp.pos == Pt::new(0, 0);
+            if !ctor.already_has_at && !omit_zero_at {
                 let _ = write!(
                     out,
                     " | at({}, {})",
@@ -250,7 +268,7 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                 .iter()
                 .filter(|pid| {
                     !wired_pads.contains(&(refdes.as_str(), pid.as_str()))
-                        && !(implicit_nc_1 && pid.as_str() == "1")
+                        && !(ctor.implicit_nc_1 && pid.as_str() == "1")
                         && comp.pads.iter().any(|p| p.id == **pid)
                 })
                 .map(|pid| format!("\"{}\"", escape_str(pid)))
@@ -301,6 +319,12 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
             }
             if let Some(vo) = net.class.via_od_nm {
                 cls_args.push(format!("via_dia={}", fmt_mm(vo)));
+            }
+            if let Some(v_mv) = net.class.voltage_mv {
+                cls_args.push(format!("voltage={}", fmt_milli(v_mv)));
+            }
+            if let Some(c_ma) = net.class.current_ma {
+                cls_args.push(format!("current={}", fmt_milli(c_ma)));
             }
             if !cls_args.is_empty() {
                 let _ = write!(out, " | class({})", cls_args.join(", "));
@@ -464,15 +488,66 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
     out
 }
 
+struct CtorEmit {
+    expr: String,
+    already_has_val: bool,
+    already_has_at: bool,
+    implicit_nc_1: bool,
+    is_default_cap: bool,
+}
+
+/// Emit `| pins(...)` for non-default `comp.pin_aliases`, strictly filtering pad keys
+/// to valid `Ident` or canonical non-leading-zero `Int` tokens per `tracera-lang`'s parser.
+fn emit_non_default_pin_aliases(out: &mut String, comp: &Component, is_default_cap: bool) {
+    if comp.pin_aliases.is_empty() {
+        return;
+    }
+    let mut aliases_by_pad: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (alias, pad_ids) in &comp.pin_aliases {
+        if alias.is_empty() {
+            continue;
+        }
+        for pid in pad_ids {
+            if pid == alias {
+                continue;
+            }
+            if is_default_cap && ((alias == "P" && pid == "1") || (alias == "N" && pid == "2")) {
+                continue;
+            }
+            if !is_valid_pin_kwarg_key(pid) {
+                continue;
+            }
+            if !comp.pads.iter().any(|p| p.id == *pid) {
+                continue;
+            }
+            let list = aliases_by_pad.entry(pid.as_str()).or_default();
+            if !list.contains(&alias.as_str()) {
+                list.push(alias.as_str());
+            }
+        }
+    }
+    let max_rounds = aliases_by_pad.values().map(|v| v.len()).max().unwrap_or(0);
+    for round in 0..max_rounds {
+        let mut entries = Vec::new();
+        for (pid, aliases) in &aliases_by_pad {
+            if let Some(&alias) = aliases.get(round) {
+                entries.push(format!("{}=\"{}\"", pid, escape_str(alias)));
+            }
+        }
+        if !entries.is_empty() {
+            let _ = write!(out, " | pins({})", entries.join(", "));
+        }
+    }
+}
+
 /// Emit either a trivial builtin (`hole`, `fiducial`, `res`, `cap`) when geometry matches
 /// Tracera's exact generator, or `custom_footprint(...)` preserving exact pads & courtyard.
-/// Returns `(expr, already_has_val, already_has_at, implicit_nc_1)`.
 fn emit_component_ctor(
     comp: &Component,
     rules: &DesignRules,
     ox: i64,
     oy: i64,
-) -> (String, bool, bool, bool) {
+) -> CtorEmit {
     // 1. Trivial single-pad fiducial
     if comp.mount_type == MountType::Mech && comp.pads.len() == 1 {
         let fid_ref = fiducial(rules);
@@ -480,16 +555,17 @@ fn emit_component_ctor(
             && comp.pads[0].mask_expansion_nm == fid_ref.pads[0].mask_expansion_nm
             && !comp.allow_edge_overhang
         {
-            return (
-                format!(
+            return CtorEmit {
+                expr: format!(
                     "fiducial(at=({}, {}))",
                     fmt_mm(comp.pos.x - ox),
                     fmt_mm(comp.pos.y - oy)
                 ),
-                comp.value == "FID",
-                true,
-                true,
-            );
+                already_has_val: comp.value == "FID",
+                already_has_at: true,
+                implicit_nc_1: true,
+                is_default_cap: false,
+            };
         }
     }
 
@@ -507,12 +583,13 @@ fn emit_component_ctor(
             let plated = p.hole_type == HoleType::Pth;
             if let Ok(href) = hole(p.drill_nm, plated, rules) {
                 if !plated || (p.size == href.pads[0].size && p.thermal_relief == href.pads[0].thermal_relief) {
-                    return (
-                        format!("hole({}, plated={})", fmt_mm(p.drill_nm), plated),
-                        comp.value.is_empty(),
-                        false,
-                        !plated,
-                    );
+                    return CtorEmit {
+                        expr: format!("hole({}, plated={})", fmt_mm(p.drill_nm), plated),
+                        already_has_val: comp.value.is_empty(),
+                        already_has_at: false,
+                        implicit_nc_1: !plated,
+                        is_default_cap: false,
+                    };
                 }
             }
         }
@@ -535,17 +612,18 @@ fn emit_component_ctor(
                         if pads_match_close(&comp.pads, &ref_c.pads)
                             && rects_close(comp.courtyard, ref_c.courtyard)
                         {
-                            return (
-                                format!(
+                            return CtorEmit {
+                                expr: format!(
                                     "{}(\"{}\", \"{}\")",
                                     k,
                                     pkg,
                                     escape_str(&comp.value)
                                 ),
-                                true,
-                                false,
-                                false,
-                            );
+                                already_has_val: true,
+                                already_has_at: false,
+                                implicit_nc_1: false,
+                                is_default_cap: k == "cap",
+                            };
                         }
                     }
                 }
@@ -582,12 +660,13 @@ fn emit_component_ctor(
     if comp.allow_edge_overhang {
         args.push("overhang=true".to_string());
     }
-    (
-        format!("custom_footprint({})", args.join(", ")),
-        false,
-        false,
-        false,
-    )
+    CtorEmit {
+        expr: format!("custom_footprint({})", args.join(", ")),
+        already_has_val: false,
+        already_has_at: false,
+        implicit_nc_1: false,
+        is_default_cap: false,
+    }
 }
 
 fn emit_custom_pad(p: &Pad) -> String {
@@ -781,16 +860,34 @@ fn make_dsl_var(refdes: &str, used: &mut BTreeSet<String>) -> String {
     cand
 }
 
-fn format_pad_ref(var: &str, pad_id: &str) -> String {
+fn is_valid_pin_kwarg_key(pad_id: &str) -> bool {
     let is_canonical_int = pad_id == "0"
         || (!pad_id.is_empty()
             && !pad_id.starts_with('0')
             && pad_id.chars().all(|c| c.is_ascii_digit())
             && pad_id.parse::<i64>().is_ok());
-    if is_canonical_int || is_valid_ident(pad_id) {
+    is_canonical_int || is_valid_ident(pad_id)
+}
+
+fn format_pad_ref(var: &str, pad_id: &str) -> String {
+    if is_valid_pin_kwarg_key(pad_id) {
         format!("{}.{}", var, pad_id)
     } else {
         format!("{}[\"{}\"]", var, escape_str(pad_id))
+    }
+}
+
+fn fmt_milli(milli: i64) -> String {
+    let neg = milli < 0;
+    let abs = milli.unsigned_abs();
+    let whole = abs / 1000;
+    let frac = abs % 1000;
+    let sign = if neg { "-" } else { "" };
+    if frac == 0 {
+        format!("{}{}", sign, whole)
+    } else {
+        let f = format!("{:03}", frac);
+        format!("{}{}.{}", sign, whole, f.trim_end_matches('0'))
     }
 }
 
@@ -885,6 +982,9 @@ mod tests {
             value: "HDR".into(),
             lcsc: None,
             mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
             mount_type: MountType::Smd,
             dnp: false,
             side: Layer::Top,
@@ -997,6 +1097,152 @@ mod tests {
         assert!(
             trc.contains("panelize(cols=2, rows=2, rail=5, gap=2, style=\"mousebite\")"),
             "panelize config must be emitted"
+        );
+    }
+
+    #[test]
+    fn test_decompile_circuit_only_pins_rating_group_and_netclass_voltage_current() {
+        let mut st = BoardState::new();
+        assert!(st.outline.is_none());
+
+        // Standard cap with default P/N aliases + rating + group at (0, 0)
+        let mut c1 = smd_chip("cap", "0603", "10uF", &st.rules).unwrap();
+        c1.refdes = "C1".into();
+        c1.voltage_rating_mv = Some(50_000);
+        c1.power_rating_mw = Some(250);
+        c1.sch_group = Some("power".into());
+        Arc::make_mut(&mut st.components).insert("C1".into(), c1);
+
+        // Custom IC with valid & invalid pad keys in pin_aliases + fractional voltage rating
+        let mut u1 = Component {
+            refdes: "U1".into(),
+            footprint_name: "QFN_Test".into(),
+            value: "REG".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: Some(6_300),
+            power_rating_mw: None,
+            sch_group: Some("reg_stage".into()),
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(0, 0),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            courtyard: RectNm::from_center_size(Pt::new(0, 0), 4 * NM_PER_MM, 4 * NM_PER_MM),
+            body: RectNm::from_center_size(Pt::new(0, 0), 3 * NM_PER_MM, 3 * NM_PER_MM),
+            pads: vec![
+                Pad {
+                    id: "1".into(),
+                    pos: Pt::new(-NM_PER_MM, 0),
+                    size: (600_000, 600_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::PwrIn,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+                Pad {
+                    id: "epad".into(),
+                    pos: Pt::new(0, 0),
+                    size: (1_000_000, 1_000_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::PwrIn,
+                    thermal_relief: false,
+                    fine_pitch: false,
+                },
+                Pad {
+                    id: "01".into(), // leading zero: must NOT be emitted in | pins(...)
+                    pos: Pt::new(NM_PER_MM, 0),
+                    size: (600_000, 600_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+                Pad {
+                    id: "A-1".into(), // hyphenated: must NOT be emitted in | pins(...)
+                    pos: Pt::new(2 * NM_PER_MM, 0),
+                    size: (600_000, 600_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+            ],
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: vec![],
+            thermal_vias: vec![],
+        };
+        u1.pin_aliases.insert("VIN".into(), vec!["1".into()]);
+        u1.pin_aliases.insert("GND".into(), vec!["epad".into()]);
+        u1.pin_aliases.insert("BAD_LZ".into(), vec!["01".into()]);
+        u1.pin_aliases.insert("BAD_DASH".into(), vec!["A-1".into()]);
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+
+        Arc::make_mut(&mut st.nets).insert(
+            "VMOT".into(),
+            Net {
+                name: "VMOT".into(),
+                pads: vec![PadRef::new("C1", "1"), PadRef::new("U1", "1")],
+                class: NetClass {
+                    width_nm: Some(500_000),
+                    voltage_mv: Some(24_000),
+                    current_ma: Some(2_500),
+                    ..NetClass::default()
+                },
+                power_source: true,
+            },
+        );
+
+        let trc = decompile_board_to_trc(&st);
+        assert!(!trc.contains("board("), "circuit-only mode must omit board(...): {}", trc);
+        assert!(!trc.contains("| at(0, 0)"), "circuit-only mode must omit | at(0, 0): {}", trc);
+        assert!(
+            trc.contains("C1 = cap(\"0603\", \"10uF\") | rating(v=50, mw=250) | group(\"power\")"),
+            "cap must emit rating & group and skip default P/N aliases: {}",
+            trc
+        );
+        assert!(!trc.contains("1=\"P\""), "default cap P/N aliases must not be emitted: {}", trc);
+        assert!(
+            trc.contains("| rating(v=6.3) | group(\"reg_stage\") | pins(1=\"VIN\", epad=\"GND\")"),
+            "U1 must emit rating, group, and valid-key pins only: {}",
+            trc
+        );
+        assert!(!trc.contains("BAD_LZ"), "leading-zero pad key must be filtered from pins()");
+        assert!(!trc.contains("BAD_DASH"), "hyphenated pad key must be filtered from pins()");
+        assert!(
+            trc.contains("| class(width=0.5, voltage=24, current=2.5)"),
+            "NetClass voltage & current must be emitted: {}",
+            trc
         );
     }
 }

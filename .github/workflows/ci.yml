@@ -129,20 +129,20 @@ jobs:
           retention-days: 7
 
   kicad8-drc:
-    name: KiCad 8.0 Container DRC (--refill-zones)
+    name: KiCad 8.0 Container ERC & DRC (--refill-zones)
     needs: rust-and-bun
     runs-on: ubuntu-latest
     container:
       image: kicad/kicad:8.0
       options: --user root
     steps:
-      - name: Download exported KiCad 8 boards
+      - name: Download exported KiCad 8 boards & schematics
         uses: actions/download-artifact@v4
         with:
           name: kicad8-boards
           path: ci-kicad-artifacts
 
-      - name: Run kicad-cli pcb drc --exit-code-violations
+      - name: Run kicad-cli sch erc & pcb drc --exit-code-violations
         shell: sh
         run: |
           set -eu
@@ -152,38 +152,61 @@ jobs:
             REFILL_FLAG="--refill-zones"
           fi
           mkdir -p drc-reports
-          found=0
+          found_sch=0
+          found_pcb=0
           failed=0
-          for pcb in ci-kicad-artifacts/*.kicad_pcb; do
-            [ -f "$pcb" ] || continue
-            found=$((found + 1))
-            base="$(basename "$pcb" .kicad_pcb)"
-            pro="${pcb%.kicad_pcb}.kicad_pro"
+
+          for f in ci-kicad-artifacts/*.kicad_sch; do
+            [ -f "$f" ] || continue
+            found_sch=$((found_sch + 1))
+            base="$(basename "$f" .kicad_sch)"
+            erc_json="${f%.kicad_sch}.erc.json"
+            echo "=== KiCad 8 Schematic ERC: ${base} ==="
+            if ! kicad-cli sch erc --severity-error --exit-code-violations --format json -o "$erc_json" "$f"; then
+              echo "::error::KiCad 8 Schematic ERC failed for ${base}:"
+              [ -f "$erc_json" ] && cat "$erc_json"
+              failed=1
+            else
+              echo "PASS ERC: ${base}"
+            fi
+            [ -f "$erc_json" ] && cp "$erc_json" "drc-reports/${base}.erc.json"
+          done
+          if [ "$found_sch" -eq 0 ]; then
+            echo "::error::No .kicad_sch files found in ci-kicad-artifacts/"
+            exit 1
+          fi
+
+          for f in ci-kicad-artifacts/*.kicad_pcb; do
+            [ -f "$f" ] || continue
+            found_pcb=$((found_pcb + 1))
+            base="$(basename "$f" .kicad_pcb)"
+            pro="${f%.kicad_pcb}.kicad_pro"
             if [ ! -f "$pro" ]; then
-              echo "::error::Missing companion .kicad_pro for $pcb"
+              echo "::error::Missing companion .kicad_pro for $f"
               failed=1
               continue
             fi
             if [ -z "$REFILL_FLAG" ] && command -v python3 >/dev/null 2>&1; then
-              python3 -c 'import sys, pcbnew; b = pcbnew.LoadBoard(sys.argv[1]); pcbnew.ZONE_FILLER(b).Fill(b.Zones()); b.Save(sys.argv[1])' "$pcb" || true
+              python3 -c 'import sys, pcbnew; b = pcbnew.LoadBoard(sys.argv[1]); pcbnew.ZONE_FILLER(b).Fill(b.Zones()); b.Save(sys.argv[1])' "$f" || true
             fi
-            rpt="drc-reports/${base}.drc.rpt"
-            echo "=== KiCad 8 DRC: ${base} ==="
-            if ! kicad-cli pcb drc $REFILL_FLAG --severity-error --exit-code-violations --output "$rpt" "$pcb"; then
-              echo "::error::KiCad 8 DRC failed for ${base}:"
-              [ -f "$rpt" ] && cat "$rpt"
+            drc_json="${f%.kicad_pcb}.drc.json"
+            echo "=== KiCad 8 PCB DRC: ${base} ==="
+            if ! kicad-cli pcb drc $REFILL_FLAG --severity-error --exit-code-unconnected --exit-code-violations --format json -o "$drc_json" "$f"; then
+              echo "::error::KiCad 8 PCB DRC failed for ${base}:"
+              [ -f "$drc_json" ] && cat "$drc_json"
               failed=1
             else
-              echo "PASS: ${base}"
+              echo "PASS DRC: ${base}"
             fi
+            [ -f "$drc_json" ] && cp "$drc_json" "drc-reports/${base}.drc.json"
           done
-          if [ "$found" -eq 0 ]; then
+          if [ "$found_pcb" -eq 0 ]; then
             echo "::error::No .kicad_pcb files found in ci-kicad-artifacts/"
             exit 1
           fi
           exit "$failed"
 
-      - name: Upload KiCad DRC reports on failure
+      - name: Upload KiCad ERC/DRC reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:

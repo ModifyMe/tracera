@@ -10,7 +10,7 @@ use tracera_core::{
     Pt, RectNm, SilkLabel, SilkPrimitive, VerifyReport, MAX_PNG_BOARD_DIM, MIN_PNG_DIM, NM_PER_MM,
 };
 
-use crate::font::{glyph_strokes, layout_text_segments};
+use crate::font::{for_each_glyph_stroke_raw, layout_text_segments};
 
 fn resolve_labels(state: &BoardState) -> Vec<SilkLabel> {
     let has_non_mech = state
@@ -35,6 +35,7 @@ pub enum RenderView {
     Layers,
     In1,
     In2,
+    Schematic,
 }
 
 impl RenderView {
@@ -46,8 +47,9 @@ impl RenderView {
             "layers" => Ok(Self::Layers),
             "in1" | "In1.Cu" => Ok(Self::In1),
             "in2" | "In2.Cu" => Ok(Self::In2),
+            "schematic" | "sch" => Ok(Self::Schematic),
             other => Err(CoreError::new(format!(
-                "unknown render view '{}' (expected top|bottom|both|layers|in1|in2)",
+                "unknown render view '{}' (expected top|bottom|both|layers|in1|in2|schematic)",
                 other
             ))),
         }
@@ -121,6 +123,9 @@ pub fn render_png(
     report: Option<&VerifyReport>,
     view: RenderView,
 ) -> Result<Vec<u8>, CoreError> {
+    if view == RenderView::Schematic {
+        return crate::schematic_png::render_schematic_png(state, report);
+    }
     let expanded;
     let (state, report) = if state.panel.is_some() {
         expanded = expand_panel(state)?;
@@ -226,6 +231,7 @@ pub fn render_png(
                 render_inner_layer(state, Layer::In2, report, view_bb, board_bb, pw, ph, px_per_nm);
             Ok(encode_png_rgb(pw as u32, ph as u32, &rgb))
         }
+        RenderView::Schematic => crate::schematic_png::render_schematic_png(state, report),
     }
 }
 
@@ -976,7 +982,7 @@ fn render_layers_overlay(
 }
 
 #[inline]
-fn blend_px(rgb: &mut [u8], w: usize, h: usize, x: isize, y: isize, col: [u8; 3], alpha: f32) {
+pub(crate) fn blend_px(rgb: &mut [u8], w: usize, h: usize, x: isize, y: isize, col: [u8; 3], alpha: f32) {
     if x < 0 || y < 0 || x >= w as isize || y >= h as isize || alpha <= 0.0 {
         return;
     }
@@ -988,7 +994,7 @@ fn blend_px(rgb: &mut [u8], w: usize, h: usize, x: isize, y: isize, col: [u8; 3]
     }
 }
 
-fn draw_px_rect(
+pub(crate) fn draw_px_rect(
     rgb: &mut [u8],
     w: usize,
     h: usize,
@@ -1001,14 +1007,28 @@ fn draw_px_rect(
 ) {
     let ye = y1.min(h);
     let xe = x1.min(w);
-    for y in y0.min(h)..ye {
-        for x in x0.min(w)..xe {
+    let xs = x0.min(w);
+    let ys = y0.min(h);
+    if alpha >= 0.999 {
+        for y in ys..ye {
+            let row = y * w;
+            for x in xs..xe {
+                let idx = (row + x) * 3;
+                rgb[idx] = col[0];
+                rgb[idx + 1] = col[1];
+                rgb[idx + 2] = col[2];
+            }
+        }
+        return;
+    }
+    for y in ys..ye {
+        for x in xs..xe {
             blend_px(rgb, w, h, x as isize, y as isize, col, alpha);
         }
     }
 }
 
-fn draw_px_line(
+pub(crate) fn draw_px_line_radius(
     rgb: &mut [u8],
     w: usize,
     h: usize,
@@ -1016,13 +1036,15 @@ fn draw_px_line(
     y0: f64,
     x1: f64,
     y1: f64,
+    radius: f64,
     col: [u8; 3],
     alpha: f32,
 ) {
-    let min_x = (x0.min(x1).floor() as isize - 1).max(0);
-    let max_x = (x0.max(x1).ceil() as isize + 1).min(w as isize - 1);
-    let min_y = (y0.min(y1).floor() as isize - 1).max(0);
-    let max_y = (y0.max(y1).ceil() as isize + 1).min(h as isize - 1);
+    let pad = (radius.ceil() as isize) + 1;
+    let min_x = (x0.min(x1).floor() as isize - pad).max(0);
+    let max_x = (x0.max(x1).ceil() as isize + pad).min(w as isize - 1);
+    let min_y = (y0.min(y1).floor() as isize - pad).max(0);
+    let max_y = (y0.max(y1).ceil() as isize + pad).min(h as isize - 1);
     if max_x < min_x || max_y < min_y {
         return;
     }
@@ -1040,13 +1062,27 @@ fn draw_px_line(
             };
             let dx = vx - t * ux;
             let dy = vy - t * uy;
-            let dist = (dx * dx + dy * dy).sqrt() - 0.55;
+            let dist = (dx * dx + dy * dy).sqrt() - radius;
             let cov = (0.5 - dist).clamp(0.0, 1.0) as f32;
             if cov > 0.0 {
                 blend_px(rgb, w, h, x, y, col, cov * alpha);
             }
         }
     }
+}
+
+fn draw_px_line(
+    rgb: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    col: [u8; 3],
+    alpha: f32,
+) {
+    draw_px_line_radius(rgb, w, h, x0, y0, x1, y1, 0.55, col, alpha);
 }
 
 fn draw_px_text(
@@ -1063,15 +1099,13 @@ fn draw_px_text(
     let step = 5.5 * scale;
     for (ci, ch) in text.chars().enumerate() {
         let gx = x + (ci as f64) * step;
-        for poly in glyph_strokes(ch) {
-            for win in poly.windows(2) {
-                let x0 = gx + (win[0].0 as f64) * scale;
-                let y0 = y_top + (6.0 - win[0].1 as f64) * scale;
-                let x1 = gx + (win[1].0 as f64) * scale;
-                let y1 = y_top + (6.0 - win[1].1 as f64) * scale;
-                draw_px_line(rgb, w, h, x0, y0, x1, y1, col, 1.0);
-            }
-        }
+        for_each_glyph_stroke_raw(ch, |pa, pb| {
+            let x0 = gx + (pa.0 as f64) * scale;
+            let y0 = y_top + (6.0 - pa.1 as f64) * scale;
+            let x1 = gx + (pb.0 as f64) * scale;
+            let y1 = y_top + (6.0 - pb.1 as f64) * scale;
+            draw_px_line(rgb, w, h, x0, y0, x1, y1, col, 1.0);
+        });
     }
 }
 

@@ -11,17 +11,20 @@ use std::sync::Arc;
 #[cfg(feature = "native")]
 use tracera_core::MAX_EXPORT_PATHS_PER_CALL;
 use tracera_core::{
-    fmt_nm_mm, BoardState, CoreError, EvalHooks, RouteConfig, StitchConfig, VerifyReport,
-    MAX_CHECKPOINTS, MAX_DRC_MCP_RETURNED, MAX_UNDO_STACK,
+    fmt_nm_mm, BoardState, CoreError, EvalHooks, RouteConfig, StitchConfig, VerifyMode,
+    VerifyReport, MAX_CHECKPOINTS, MAX_DRC_MCP_RETURNED, MAX_UNDO_STACK,
 };
 #[cfg(feature = "native")]
 use tracera_export::{
     export_bom_csv, export_cpl_csv, export_excellon_npth, export_excellon_pth, export_gerber_set,
-    export_gerber_zip, export_gltf, export_kicad_pcb, export_kicad_pro, export_step,
+    export_gerber_zip, export_gltf, export_kicad_pcb, export_kicad_pro, export_kicad_sch,
+    export_spice, export_step,
 };
 use tracera_lang::{eval_script, EvalOutcome};
 #[cfg(feature = "native")]
-use tracera_render::{render_png, render_svg};
+use tracera_render::{
+    render_png, render_schematic_png, render_schematic_svg, render_svg_view,
+};
 use tracera_render::RenderView;
 
 use crate::json::Json;
@@ -47,7 +50,7 @@ impl EvalHooks for EngineHooks {
     }
 
     fn verify(&mut self, state: &mut BoardState) -> Result<VerifyReport, CoreError> {
-        if state.pours_dirty {
+        if state.outline.is_some() && state.pours_dirty {
             self.materialize_pours(state)?;
         }
         Ok(tracera_drc::verify_board(state))
@@ -62,12 +65,20 @@ pub enum EvalStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportKind {
-    /// Dispatch by file extension (and CSV/DRL filename hints).
+    /// Dispatch by file extension (and CSV/DRL/.sch.* filename hints).
     Auto,
     /// Explicitly write JLCPCB BOM CSV regardless of filename.
     Bom,
     /// Explicitly write JLCPCB CPL CSV regardless of filename.
     Cpl,
+    /// Explicitly write schematic SVG regardless of filename/view.
+    SchematicSvg,
+    /// Explicitly write schematic PNG regardless of filename/view.
+    SchematicPng,
+    /// Explicitly write KiCad 8.0 `.kicad_sch`.
+    KicadSch,
+    /// Explicitly write SPICE3 `.cir` netlist.
+    Spice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +106,34 @@ impl ExportTarget {
         Self {
             path: path.into(),
             kind: ExportKind::Cpl,
+        }
+    }
+
+    pub fn schematic_svg(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            kind: ExportKind::SchematicSvg,
+        }
+    }
+
+    pub fn schematic_png(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            kind: ExportKind::SchematicPng,
+        }
+    }
+
+    pub fn kicad_sch(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            kind: ExportKind::KicadSch,
+        }
+    }
+
+    pub fn spice(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            kind: ExportKind::Spice,
         }
     }
 }
@@ -218,6 +257,20 @@ impl Session {
         if trimmed.starts_with("(kicad_pcb") {
             return self.eval_kicad_with_dru(trimmed, None, None, None, strict, targets, view);
         }
+        if trimmed.starts_with("(kicad_sch") {
+            return self.eval_kicad_sch(trimmed, strict, targets, view);
+        }
+        #[cfg(feature = "native")]
+        if let Some(path_str) = parse_import_kicad_sch_file_call(trimmed) {
+            let safe = resolve_safe_input_file(
+                &path_str,
+                self.sandbox_root.as_deref(),
+                &["kicad_sch"],
+            )?;
+            let ksrc = read_bounded_utf8_file(&safe, MAX_KICAD_INPUT_BYTES)
+                .map_err(|e| CoreError::new(format!("failed to read {}: {}", path_str, e.msg)))?;
+            return self.eval_kicad_sch(&ksrc, strict, targets, view);
+        }
         #[cfg(feature = "native")]
         if let Some(path_str) = parse_import_kicad_file_call(trimmed) {
             let safe = resolve_safe_input_file(
@@ -322,6 +375,36 @@ impl Session {
         self.commit_and_export(prev, candidate, outcome, report, strict, targets, view)
     }
 
+    /// Load a KiCad 6/7/8/9 `.kicad_sch` S-expression into `Session` (Phase-1 Circuit-Only
+    /// when `state.outline` is `None`, or augmenting the existing board without altering `outline`).
+    pub fn eval_kicad_sch(
+        &mut self,
+        sch_src: &str,
+        strict: bool,
+        targets: &[ExportTarget],
+        view: RenderView,
+    ) -> Result<SessionEvalResult, CoreError> {
+        let prev = self.state.clone();
+        let mut candidate = self.state.clone();
+        let summary = tracera_fp::import_kicad_sch(sch_src, &mut candidate)?;
+        let mut notes = vec![format!(
+            "imported KiCad .kicad_sch: {} part(s), {} net(s)",
+            summary.components, summary.nets
+        )];
+        notes.extend(summary.notes);
+        if candidate.outline.is_some() && (summary.components > 0 || summary.nets > 0) {
+            candidate.pours_dirty = true;
+        }
+        let mut hooks = EngineHooks;
+        let report = hooks.verify(&mut candidate)?;
+        let outcome = EvalOutcome {
+            moved: Vec::new(),
+            notes,
+            route_summary: None,
+        };
+        self.commit_and_export(prev, candidate, outcome, report, strict, targets, view)
+    }
+
     /// Decompile the current `BoardState` into clean, executable `Tracera-Pipe` `.trc` DSL.
     pub fn decompile_trc(&self) -> String {
         tracera_fp::decompile_board_to_trc(&self.state)
@@ -416,7 +499,7 @@ impl Session {
 
     /// Ensure cached pours are materialized in place (without pushing an undo snapshot).
     pub fn ensure_materialized(&mut self) -> Result<(), CoreError> {
-        if self.state.pours_dirty {
+        if self.state.outline.is_some() && self.state.pours_dirty {
             tracera_route::materialize_pours(&mut self.state)?;
         }
         Ok(())
@@ -487,8 +570,28 @@ impl Session {
             )));
         }
 
-        // Pre-validate every output path & extension before writing any file.
-        let mut resolved: Vec<(&ExportTarget, PathBuf, String)> = Vec::with_capacity(targets.len());
+        #[derive(Clone, Copy)]
+        enum ResolvedExport {
+            SchematicSvg,
+            SchematicPng,
+            KicadSch,
+            Spice,
+            BomCsv,
+            CplCsv,
+            BoardPng,
+            BoardSvg,
+            Gltf,
+            Step,
+            KicadPcb,
+            KicadPro,
+            GerberZip,
+            Drill,
+            GerberLayer,
+        }
+
+        // Pre-validate every output path, extension, and Phase-1 outline requirement before writing any file.
+        let mut resolved: Vec<(&ExportTarget, PathBuf, String, String, ResolvedExport)> =
+            Vec::with_capacity(targets.len());
         for t in targets {
             let safe = resolve_safe_output_path(&t.path, root_ref)?;
             let ext = safe
@@ -496,59 +599,110 @@ impl Session {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !matches!(
-                ext.as_str(),
-                "png"
-                    | "svg"
-                    | "gltf"
-                    | "step"
-                    | "stp"
-                    | "kicad_pcb"
-                    | "kicad_pro"
-                    | "zip"
-                    | "csv"
-                    | "drl"
-                    | "gtl"
-                    | "gbl"
-                    | "g1l"
-                    | "g2l"
-                    | "gts"
-                    | "gbs"
-                    | "gtp"
-                    | "gbp"
-                    | "gto"
-                    | "gbo"
-                    | "gko"
-            ) {
-                return Err(CoreError::new(format!(
-                    "unsupported export target '{}'",
-                    t.path
-                )));
+            let fname_lower = safe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let action = match t.kind {
+                ExportKind::SchematicSvg => ResolvedExport::SchematicSvg,
+                ExportKind::SchematicPng => ResolvedExport::SchematicPng,
+                ExportKind::KicadSch => ResolvedExport::KicadSch,
+                ExportKind::Spice => ResolvedExport::Spice,
+                ExportKind::Bom => ResolvedExport::BomCsv,
+                ExportKind::Cpl => ResolvedExport::CplCsv,
+                ExportKind::Auto => {
+                    // Check `.sch.svg` and `.sch.png` BEFORE generic `.svg` and `.png`!
+                    if fname_lower.ends_with(".sch.svg") {
+                        ResolvedExport::SchematicSvg
+                    } else if fname_lower.ends_with(".sch.png") {
+                        ResolvedExport::SchematicPng
+                    } else {
+                        match ext.as_str() {
+                            "svg" => {
+                                if view == RenderView::Schematic {
+                                    ResolvedExport::SchematicSvg
+                                } else {
+                                    ResolvedExport::BoardSvg
+                                }
+                            }
+                            "png" => {
+                                if view == RenderView::Schematic {
+                                    ResolvedExport::SchematicPng
+                                } else {
+                                    ResolvedExport::BoardPng
+                                }
+                            }
+                            "kicad_sch" => ResolvedExport::KicadSch,
+                            "cir" => ResolvedExport::Spice,
+                            "gltf" => ResolvedExport::Gltf,
+                            "step" | "stp" => ResolvedExport::Step,
+                            "kicad_pcb" => ResolvedExport::KicadPcb,
+                            "kicad_pro" => ResolvedExport::KicadPro,
+                            "zip" => ResolvedExport::GerberZip,
+                            "csv" => {
+                                if fname_lower.contains("cpl")
+                                    || fname_lower.contains("pos")
+                                    || fname_lower.contains("pnp")
+                                    || fname_lower.contains("pick")
+                                    || fname_lower.contains("place")
+                                {
+                                    ResolvedExport::CplCsv
+                                } else {
+                                    ResolvedExport::BomCsv
+                                }
+                            }
+                            "drl" => ResolvedExport::Drill,
+                            "gtl" | "gbl" | "g1l" | "g2l" | "gts" | "gbs" | "gtp" | "gbp"
+                            | "gto" | "gbo" | "gko" => ResolvedExport::GerberLayer,
+                            _ => {
+                                return Err(CoreError::new(format!(
+                                    "unsupported export target '{}'",
+                                    t.path
+                                )));
+                            }
+                        }
+                    }
+                }
+            };
+            let requires_board = !matches!(
+                action,
+                ResolvedExport::SchematicSvg
+                    | ResolvedExport::SchematicPng
+                    | ResolvedExport::KicadSch
+                    | ResolvedExport::Spice
+                    | ResolvedExport::BomCsv
+            );
+            if state.outline.is_none() && requires_board {
+                return Err(CoreError::new("board(...) required for PCB export"));
             }
-            resolved.push((t, safe, ext));
+            resolved.push((t, safe, ext, fname_lower, action));
         }
 
         let mut res = ExportBatchResult::default();
         let mut norm_keys = Vec::new();
-        for (target, safe, ext) in resolved {
+        for (target, safe, ext, fname_lower, action) in resolved {
             let raw = &target.path;
-            let is_fab = matches!(
-                ext.as_str(),
-                "zip"
-                    | "gtl"
-                    | "gbl"
-                    | "g1l"
-                    | "g2l"
-                    | "gts"
-                    | "gbs"
-                    | "gto"
-                    | "gbo"
-                    | "gtp"
-                    | "gbp"
-                    | "gko"
-                    | "drl"
-                    | "csv"
-            );
+            // Schematic exports (.sch.png, .sch.svg, .kicad_sch, .cir, view="schematic")
+            // are NEVER gated by strict=true. bom.csv works in Phase-1 (outline.is_none()),
+            // and retains existing Phase-2 strict gating when outline.is_some().
+            let is_fab = match action {
+                ResolvedExport::SchematicSvg
+                | ResolvedExport::SchematicPng
+                | ResolvedExport::KicadSch
+                | ResolvedExport::Spice
+                | ResolvedExport::BoardPng
+                | ResolvedExport::BoardSvg
+                | ResolvedExport::Gltf
+                | ResolvedExport::Step
+                | ResolvedExport::KicadPcb
+                | ResolvedExport::KicadPro => false,
+                ResolvedExport::BomCsv => state.outline.is_some(),
+                ResolvedExport::CplCsv
+                | ResolvedExport::GerberZip
+                | ResolvedExport::Drill
+                | ResolvedExport::GerberLayer => true,
+            };
             if strict && is_fab && !report.is_clean() {
                 res.refused.push(raw.clone());
                 continue;
@@ -557,30 +711,41 @@ impl Session {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("board");
-            let fname_lower = safe
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
 
-            match ext.as_str() {
-                "png" => {
+            match action {
+                ResolvedExport::SchematicSvg => {
+                    let svg = render_schematic_svg(state, Some(report))?;
+                    write_atomic(&safe, svg.as_bytes())?;
+                }
+                ResolvedExport::SchematicPng => {
+                    let bytes = render_schematic_png(state, Some(report))?;
+                    write_atomic(&safe, &bytes)?;
+                }
+                ResolvedExport::KicadSch => {
+                    let sch = export_kicad_sch(state)?;
+                    write_atomic(&safe, sch.as_bytes())?;
+                }
+                ResolvedExport::Spice => {
+                    let cir = export_spice(state)?;
+                    write_atomic(&safe, cir.as_bytes())?;
+                }
+                ResolvedExport::BoardPng => {
                     let bytes = render_png(state, Some(report), view)?;
                     write_atomic(&safe, &bytes)?;
                 }
-                "svg" => {
-                    let svg = render_svg(state, Some(report))?;
+                ResolvedExport::BoardSvg => {
+                    let svg = render_svg_view(state, Some(report), view)?;
                     write_atomic(&safe, svg.as_bytes())?;
                 }
-                "gltf" => {
+                ResolvedExport::Gltf => {
                     let gltf = export_gltf(state)?;
                     write_atomic(&safe, gltf.as_bytes())?;
                 }
-                "step" | "stp" => {
+                ResolvedExport::Step => {
                     let step = export_step(state)?;
                     write_atomic(&safe, step.as_bytes())?;
                 }
-                "kicad_pcb" => {
+                ResolvedExport::KicadPcb => {
                     let pcb = export_kicad_pcb(state)?;
                     write_atomic(&safe, pcb.as_bytes())?;
                     // Sandbox-checked matching .kicad_pro beside it
@@ -592,34 +757,23 @@ impl Session {
                         }
                     }
                 }
-                "kicad_pro" => {
+                ResolvedExport::KicadPro => {
                     let pro = export_kicad_pro(state);
                     write_atomic(&safe, pro.as_bytes())?;
                 }
-                "zip" => {
+                ResolvedExport::GerberZip => {
                     let zip_bytes = export_gerber_zip(state, stem)?;
                     write_atomic(&safe, &zip_bytes)?;
                 }
-                "csv" => {
-                    let csv = match target.kind {
-                        ExportKind::Bom => export_bom_csv(state)?,
-                        ExportKind::Cpl => export_cpl_csv(state)?,
-                        ExportKind::Auto => {
-                            if fname_lower.contains("cpl")
-                                || fname_lower.contains("pos")
-                                || fname_lower.contains("pnp")
-                                || fname_lower.contains("pick")
-                                || fname_lower.contains("place")
-                            {
-                                export_cpl_csv(state)?
-                            } else {
-                                export_bom_csv(state)?
-                            }
-                        }
-                    };
+                ResolvedExport::BomCsv => {
+                    let csv = export_bom_csv(state)?;
                     write_atomic(&safe, csv.as_bytes())?;
                 }
-                "drl" => {
+                ResolvedExport::CplCsv => {
+                    let csv = export_cpl_csv(state)?;
+                    write_atomic(&safe, csv.as_bytes())?;
+                }
+                ResolvedExport::Drill => {
                     let drl = if fname_lower.contains("npth") {
                         export_excellon_npth(state)
                     } else {
@@ -627,8 +781,7 @@ impl Session {
                     };
                     write_atomic(&safe, drl.as_bytes())?;
                 }
-                "gtl" | "gbl" | "g1l" | "g2l" | "gts" | "gbs" | "gtp" | "gbp" | "gto" | "gbo"
-                | "gko" => {
+                ResolvedExport::GerberLayer => {
                     let set = export_gerber_set(state, stem)?;
                     let want_suffix = format!(".{}", ext.to_ascii_uppercase());
                     let (_, content) = set
@@ -643,7 +796,6 @@ impl Session {
                         })?;
                     write_atomic(&safe, content.as_bytes())?;
                 }
-                _ => unreachable!(),
             }
             norm_keys.push(normalize_export_key(raw, &safe, root_ref));
             res.wrote.push(raw.clone());
@@ -719,31 +871,46 @@ impl Session {
     }
 
     pub fn format_eval_summary(&self, res: &SessionEvalResult, critique: bool) -> String {
-        let bb = self
-            .state
-            .outline
-            .as_ref()
-            .map(|o| o.bbox())
-            .unwrap_or_default();
-        let status_head = match res.status {
-            EvalStatus::Ok => "OK".to_string(),
-            EvalStatus::FailVerify => format!("FAIL_VERIFY (tx_undo={})", res.undo_tag),
+        let mut s = if res.report.mode == VerifyMode::Circuit {
+            let status_head = match res.status {
+                EvalStatus::Ok => "CIRCUIT_OK".to_string(),
+                EvalStatus::FailVerify => format!("FAIL_VERIFY (tx_undo={})", res.undo_tag),
+            };
+            format!(
+                "{} | parts={} nets={} | ERC={} LINT={}",
+                status_head,
+                self.state.components.len(),
+                self.state.nets.len(),
+                res.report.erc_count(),
+                res.report.lint_warnings.len(),
+            )
+        } else {
+            let bb = self
+                .state
+                .outline
+                .as_ref()
+                .map(|o| o.bbox())
+                .unwrap_or_default();
+            let status_head = match res.status {
+                EvalStatus::Ok => "OK".to_string(),
+                EvalStatus::FailVerify => format!("FAIL_VERIFY (tx_undo={})", res.undo_tag),
+            };
+            format!(
+                "{} | {}x{}mm ({}L {}) | parts={} nets={} | ERC={} DRC={} UNROUTED={} | tracks={}mm vias={}",
+                status_head,
+                fmt_nm_mm(bb.width(), 1),
+                fmt_nm_mm(bb.height(), 1),
+                self.state.layer_count(),
+                self.state.rules.name,
+                self.state.components.len(),
+                self.state.nets.len(),
+                res.report.erc_count(),
+                res.report.drc_count(),
+                res.report.unrouted_count(),
+                fmt_nm_mm(self.state.total_track_length_nm(), 1),
+                self.state.all_vias().len(),
+            )
         };
-        let mut s = format!(
-            "{} | {}x{}mm ({}L {}) | parts={} nets={} | ERC={} DRC={} UNROUTED={} | tracks={}mm vias={}",
-            status_head,
-            fmt_nm_mm(bb.width(), 1),
-            fmt_nm_mm(bb.height(), 1),
-            self.state.layer_count(),
-            self.state.rules.name,
-            self.state.components.len(),
-            self.state.nets.len(),
-            res.report.erc_count(),
-            res.report.drc_count(),
-            res.report.unrouted_count(),
-            fmt_nm_mm(self.state.total_track_length_nm(), 1),
-            self.state.all_vias().len(),
-        );
         if res.delta.is_turn2 {
             let mut ds = Vec::new();
             let d = res.delta;
@@ -875,14 +1042,32 @@ impl Session {
             if let Some(h) = &v.hint {
                 m.insert("hint".into(), Json::Str(h.clone()));
             }
+            if let Some(r) = &v.refdes {
+                m.insert("refdes".into(), Json::Str(r.clone()));
+            }
+            if let Some(pid) = &v.pad_id {
+                m.insert("pad_id".into(), Json::Str(pid.clone()));
+            }
+            if let Some(n) = &v.net {
+                m.insert("net".into(), Json::Str(n.clone()));
+            }
             Json::Obj(m)
         };
+        let (layers, stackup_str) = if self.state.outline.is_some() {
+            (
+                self.state.layer_count() as i64,
+                self.state.stackup().as_str(),
+            )
+        } else {
+            (0, "none")
+        };
         let mut root = BTreeMap::new();
+        root.insert("mode".into(), Json::Str(rep.mode.as_str().into()));
         root.insert("clean".into(), Json::Bool(rep.is_clean()));
         root.insert("width_mm".into(), Json::Str(fmt_nm_mm(bb.width(), 2)));
         root.insert("height_mm".into(), Json::Str(fmt_nm_mm(bb.height(), 2)));
-        root.insert("layers".into(), Json::Int(self.state.layer_count() as i64));
-        root.insert("stackup".into(), Json::Str(self.state.stackup().as_str().into()));
+        root.insert("layers".into(), Json::Int(layers));
+        root.insert("stackup".into(), Json::Str(stackup_str.into()));
         root.insert("rules".into(), Json::Str(self.state.rules.name.clone()));
         root.insert("parts".into(), Json::Int(self.state.components.len() as i64));
         root.insert("nets".into(), Json::Int(self.state.nets.len() as i64));
@@ -1003,7 +1188,12 @@ impl Session {
                 .into_iter()
                 .filter(|v| v.net == n_name)
                 .count();
-            let (comps, aws) = tracera_drc::net_connected_components(&self.state, n_name);
+            let (comps, unrouted) = if self.state.outline.is_some() {
+                let (c, aws) = tracera_drc::net_connected_components(&self.state, n_name);
+                (c, aws.len())
+            } else {
+                (0, 0)
+            };
             return Ok(format!(
                 "net {} | pads={} | length={}mm | vias={} | components={} unrouted={}",
                 n.name,
@@ -1011,7 +1201,7 @@ impl Session {
                 fmt_nm_mm(len, 2),
                 vias,
                 comps,
-                aws.len()
+                unrouted
             ));
         }
 
@@ -1042,13 +1232,19 @@ impl Session {
                             .filter(|t| t.net == n.name)
                             .map(|t| tracera_core::isqrt128(tracera_core::dist_sq128(t.a, t.b)))
                             .sum();
-                        let (_, aws) = tracera_drc::net_connected_components(&self.state, &n.name);
+                        let unrouted = if self.state.outline.is_some() {
+                            let (_, aws) =
+                                tracera_drc::net_connected_components(&self.state, &n.name);
+                            aws.len()
+                        } else {
+                            0
+                        };
                         out.push_str(&format!(
                             "{} {} {} {}\n",
                             n.name,
                             n.pads.len(),
                             fmt_nm_mm(len, 2),
-                            aws.len()
+                            unrouted
                         ));
                     }
                     return Ok(out);
@@ -1103,27 +1299,37 @@ impl Session {
             return Ok(out);
         }
 
-        let bb = self
-            .state
-            .outline
-            .as_ref()
-            .map(|o| o.bbox())
-            .unwrap_or_default();
-        let mut out = format!(
-            "board={}x{}mm layers={} rules={} parts={} nets={} tracks={}mm vias={} pours={} | ERC={} DRC={} UNROUTED={}",
-            fmt_nm_mm(bb.width(), 1),
-            fmt_nm_mm(bb.height(), 1),
-            self.state.layer_count(),
-            self.state.rules.name,
-            self.state.components.len(),
-            self.state.nets.len(),
-            fmt_nm_mm(self.state.total_track_length_nm(), 1),
-            self.state.all_vias().len(),
-            self.state.pours.len(),
-            rep.erc_count(),
-            rep.drc_count(),
-            rep.unrouted_count()
-        );
+        let mut out = if self.state.outline.is_none() {
+            format!(
+                "mode=circuit layers=0 stackup=none parts={} nets={} | ERC={} LINT={}",
+                self.state.components.len(),
+                self.state.nets.len(),
+                rep.erc_count(),
+                rep.lint_warnings.len()
+            )
+        } else {
+            let bb = self
+                .state
+                .outline
+                .as_ref()
+                .map(|o| o.bbox())
+                .unwrap_or_default();
+            format!(
+                "board={}x{}mm layers={} rules={} parts={} nets={} tracks={}mm vias={} pours={} | ERC={} DRC={} UNROUTED={}",
+                fmt_nm_mm(bb.width(), 1),
+                fmt_nm_mm(bb.height(), 1),
+                self.state.layer_count(),
+                self.state.rules.name,
+                self.state.components.len(),
+                self.state.nets.len(),
+                fmt_nm_mm(self.state.total_track_length_nm(), 1),
+                self.state.all_vias().len(),
+                self.state.pours.len(),
+                rep.erc_count(),
+                rep.drc_count(),
+                rep.unrouted_count()
+            )
+        };
         let stale = self.stale_exports();
         if !stale.is_empty() {
             out.push_str(&format!(" | sync: stale({})", stale.join(", ")));
@@ -1163,11 +1369,11 @@ fn board_state_unchanged(a: &BoardState, b: &BoardState) -> bool {
         && arc_eq(&a.def_sources, &b.def_sources)
 }
 
-/// Recognize `import_kicad_file("path/to/board.kicad_pcb")` (with optional trailing `;` and `#` comment)
+/// Recognize `<fn_name>("path")` (with optional trailing `;` and `#` comment)
 /// in MCP `eval` calls, decoding standard `\\` and `\"` escapes and rejecting control characters.
 #[cfg(feature = "native")]
-fn parse_import_kicad_file_call(trimmed: &str) -> Option<String> {
-    let rest = trimmed.strip_prefix("import_kicad_file")?.trim_start();
+fn parse_single_str_file_call(trimmed: &str, fn_name: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix(fn_name)?.trim_start();
     let rest = rest.strip_prefix('(')?.trim_start();
     let mut chars = rest.chars();
     if chars.next()? != '"' {
@@ -1212,6 +1418,18 @@ fn parse_import_kicad_file_call(trimmed: &str) -> Option<String> {
     }
 }
 
+/// Recognize `import_kicad_file("path/to/board.kicad_pcb")` in MCP `eval` calls.
+#[cfg(feature = "native")]
+fn parse_import_kicad_file_call(trimmed: &str) -> Option<String> {
+    parse_single_str_file_call(trimmed, "import_kicad_file")
+}
+
+/// Recognize `import_kicad_sch_file("path/to/sheet.kicad_sch")` in MCP `eval` calls.
+#[cfg(feature = "native")]
+fn parse_import_kicad_sch_file_call(trimmed: &str) -> Option<String> {
+    parse_single_str_file_call(trimmed, "import_kicad_sch_file")
+}
+
 pub fn core_spec_text() -> &'static str {
     r#"# Tracera-Pipe Core (<750 tok, 2L/4L PCB DSL, mm, origin=bottom-left)
 board(w, h, rules="jlcpcb_2l"|"jlcpcb_4l", layers=2|4, stackup="7628"|"3313", thickness=1.6, copper_oz=1)
@@ -1253,8 +1471,16 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
         "rules" => Ok(
             "Fab Presets: jlcpcb_2l (0.15mm trace/space, 0.30/0.60mm via, 0.30mm edge), jlcpcb_2l_tight (0.127mm, 0.30/0.50mm via), pcbway_2l, oshpark_2l (0.152mm, 0.254/0.508mm via, 0.381mm edge). 4L Presets: jlcpcb_4l (JLC04161H-7628: 0.09/0.10mm trace/space, 0.20/0.45mm via, 50ohm=0.31mm, 90ohm diff=0.23/0.15mm) and jlcpcb_4l_3313 / stackup=\"3313\" (JLC04161H-3313: 50ohm=0.16mm, 90ohm diff=0.13/0.15mm). copper_oz=2 bumps min trace/space to 0.20mm.\nIPC & Impedance Helpers: | class(current=2.0, temp_rise=10, voltage=48, coated=false) computes IPC-2152 width (oz^-0.65) and IPC-2221 clearance (Bare B2 default). Standalone: ipc_width(a, temp_rise=10, oz=1), ipc_clearance(v, coated=false), imp_width(z_ohm, diff=false).",
         ),
+        "schematic" | "sch" => Ok(
+            "Schematics & Optional Phase-1 Circuit-Only Mode (on-demand; direct 1-shot PCB stays default):\n\
+            - Phase-1 Circuit-Only: Omit board(...) and placement ops (at/edge/near/beside) to design & verify a circuit before PCB layout. eval runs ERC + pre-layout circuit lints (returns CIRCUIT_OK | parts=N nets=M | ERC=0 LINT=K or FAIL_VERIFY). Add board(...) + placement + pour + autoroute() later when ready for PCB.\n\
+            - DSL Ops: | rating(v=50, mw=250) (voltage/power derating), | group(\"power\") (schematic functional zone), | class(voltage=24, current=2.0) (persists rail voltage/current for derating & IPC-2152/2221).\n\
+            - On-Demand Exports (never blocked by strict=true; work in Phase-1 & Phase-2 even when ERC>0): .sch.png (zero-GPU crisp PNG), .sch.svg (vector SVG), .kicad_sch (self-contained KiCad 8.0 schematic with PCB UUID parity), .cir (runnable SPICE3/ngspice netlist), bom.csv (works in Phase-1), or .png/.svg with view=\"schematic\"|\"sch\".\n\
+            - Import: Pass raw (kicad_sch ...) directly to eval, call import_kicad_sch(src) in DSL, or import_kicad_sch_file(\"path.kicad_sch\") in MCP eval (sandboxed, 4 MiB cap).\n\
+            - Pre-Layout Circuit Lints: power domain shorts, regulator VIN/VOUT bypass, USB-C CC short/5.1k pulldown, LED current-limit/polarity, I2C pull-ups, crystal load caps & shield GND, passive/explicit voltage derating, IC decoupling presence, and switch rail shorts.",
+        ),
         other => Err(CoreError::new(format!(
-            "unknown spec topic '{}' (expected core|footprints|routing|assembly|rules)",
+            "unknown spec topic '{}' (expected core|footprints|routing|assembly|rules|schematic)",
             other
         ))),
     }
@@ -1278,6 +1504,7 @@ pour("GND", layer="bottom")
 autoroute()
 "#;
 
+    #[cfg(feature = "native")]
     const MINI_4L: &str = r#"
 board(20, 15, rules="jlcpcb_4l", layers=4)
 R1 = res("0603", "10k") | lcsc("C25804") | at(6, 7.5)
@@ -1451,6 +1678,301 @@ autoroute()
         let mut s = Session::new(Some(dir.clone()));
         let err = s.eval(r#"import_kicad_file("board.kicad_pcb")"#, false, &[], RenderView::Both);
         assert!(err.is_err(), "sibling .kicad_dru symlink escape must be rejected");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn test_v14_core_spec_budget_and_schematic_topic() {
+        assert!(
+            core_spec_text().len() < 2200,
+            "core_spec_text() exceeded 2200 B budget: {} B",
+            core_spec_text().len()
+        );
+        let sch = try_topic_spec_text("schematic").unwrap();
+        assert_eq!(sch, try_topic_spec_text("sch").unwrap());
+        assert_eq!(sch, topic_spec_text("schematic"));
+        assert!(sch.contains("rating("));
+        assert!(sch.contains("group("));
+        assert!(sch.contains(".sch.png"));
+        assert!(sch.contains(".sch.svg"));
+        assert!(sch.contains(".kicad_sch"));
+        assert!(sch.contains(".cir"));
+        assert!(sch.contains("import_kicad_sch_file"));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_v14_phase1_circuit_eval_inspect_exports_and_strict_semantics() {
+        let dir = std::env::temp_dir().join(format!("tracera_v14_p1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let circuit = r#"
+R1 = res("0603", "10k") | lcsc("C25804") | rating(v=50, mw=100) | group("power")
+C1 = cap("0603", "100nF") | lcsc("C14663") | rating(v=25) | group("power")
+net("3V3", [R1.1, C1.1]) | class(voltage=3.3, current=0.2) | power_source()
+net("GND", [R1.2, C1.2])
+"#;
+        let mut s = Session::new(Some(dir.clone()));
+        let res = s
+            .eval(
+                circuit,
+                true,
+                &[
+                    "sheet.sch.svg".into(),
+                    "sheet.sch.png".into(),
+                    "sheet.kicad_sch".into(),
+                    "sim.cir".into(),
+                    "bom.csv".into(),
+                ],
+                RenderView::Both,
+            )
+            .unwrap();
+        assert_eq!(res.status, EvalStatus::Ok);
+        assert_eq!(res.report.mode, VerifyMode::Circuit);
+        assert!(res.exports.refused.is_empty());
+        assert_eq!(res.exports.wrote.len(), 5);
+
+        let summary = s.format_eval_summary(&res, true);
+        assert!(
+            summary.starts_with("CIRCUIT_OK | parts=2 nets=2 | ERC=0 LINT="),
+            "unexpected summary: {}",
+            summary
+        );
+
+        // Verify exported file contents
+        assert!(std::fs::read_to_string(dir.join("sheet.sch.svg"))
+            .unwrap()
+            .starts_with("<svg"));
+        assert!(std::fs::read(dir.join("sheet.sch.png"))
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(std::fs::read_to_string(dir.join("sheet.kicad_sch"))
+            .unwrap()
+            .starts_with("(kicad_sch"));
+        assert!(std::fs::read_to_string(dir.join("sim.cir"))
+            .unwrap()
+            .contains(".end"));
+        assert!(std::fs::read_to_string(dir.join("bom.csv"))
+            .unwrap()
+            .contains("Designator"));
+
+        // .svg / .png with RenderView::Schematic also dispatch to schematic renderers in Phase-1
+        s.export_paths(
+            &["alt.svg".into(), "alt.png".into()],
+            RenderView::Schematic,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(std::fs::read_to_string(dir.join("alt.svg"))
+            .unwrap()
+            .starts_with("<svg"));
+        assert!(std::fs::read(dir.join("alt.png"))
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // inspect_json & inspect text handle outline.is_none() gracefully
+        let ij = s.inspect_json().unwrap();
+        assert!(ij.contains("\"mode\":\"circuit\""), "ij={}", ij);
+        assert!(ij.contains("\"layers\":0"), "ij={}", ij);
+        assert!(ij.contains("\"stackup\":\"none\""), "ij={}", ij);
+        assert!(ij.contains("\"unrouted_count\":0"), "ij={}", ij);
+        let itext = s.inspect(None, None, None, false, None).unwrap();
+        assert!(itext.contains("mode=circuit") && itext.contains("layers=0"), "itext={}", itext);
+        let inets = s.inspect(Some("nets"), None, None, false, None).unwrap();
+        assert!(inets.contains("3V3 2 0.00 0"), "inets={}", inets);
+        let inet = s.inspect(None, None, Some("3V3"), false, None).unwrap();
+        assert!(inet.contains("unrouted=0"), "inet={}", inet);
+
+        // Physical PCB exports in Phase-1 MUST fail cleanly with "board(...) required for PCB export"
+        for pcb_out in [
+            "out.zip",
+            "board.kicad_pcb",
+            "board.kicad_pro",
+            "cpl.csv",
+            "board.drl",
+            "board.gtl",
+            "board.gltf",
+            "board.step",
+            "board.stp",
+            "board.png",
+            "board.svg",
+        ] {
+            let err = s
+                .export_paths(&[pcb_out.to_string()], RenderView::Both, true, None)
+                .unwrap_err();
+            assert_eq!(
+                err.msg, "board(...) required for PCB export",
+                "expected Phase-1 PCB refusal for {}",
+                pcb_out
+            );
+        }
+
+        // Phase-1 circuit WITH ERC error: FAIL_VERIFY, yet schematic exports & bom.csv STILL succeed with strict=true!
+        let bad_circuit = r#"
+R1 = res("0603", "10k")
+net("SINGLE", [R1.1])
+"#;
+        let mut s_err = Session::new(Some(dir.clone()));
+        let r_err = s_err
+            .eval(
+                bad_circuit,
+                true,
+                &[
+                    "err.sch.png".into(),
+                    "err.sch.svg".into(),
+                    "err.kicad_sch".into(),
+                    "err.cir".into(),
+                    "err_bom.csv".into(),
+                ],
+                RenderView::Both,
+            )
+            .unwrap();
+        assert_eq!(r_err.status, EvalStatus::FailVerify);
+        assert!(r_err.report.erc_count() > 0);
+        assert!(r_err.exports.refused.is_empty());
+        assert_eq!(r_err.exports.wrote.len(), 5);
+        let err_summary = s_err.format_eval_summary(&r_err, true);
+        assert!(
+            err_summary.starts_with("FAIL_VERIFY (tx_undo="),
+            "unexpected err summary: {}",
+            err_summary
+        );
+
+        // Phase-2 unrouted board with strict=true: schematic exports succeed while bom.csv & out.zip are refused!
+        let unrouted_p2 = r#"
+board(20, 15)
+R1 = res("0603", "10k") | at(6, 7.5)
+R2 = res("0603", "10k") | at(14, 7.5)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+"#;
+        let mut s_p2 = Session::new(Some(dir.clone()));
+        let r_p2 = s_p2
+            .eval(
+                unrouted_p2,
+                true,
+                &[
+                    "p2.sch.png".into(),
+                    "p2.sch.svg".into(),
+                    "p2.kicad_sch".into(),
+                    "p2.cir".into(),
+                    "p2_bom.csv".into(),
+                    "p2.zip".into(),
+                ],
+                RenderView::Both,
+            )
+            .unwrap();
+        assert_eq!(r_p2.status, EvalStatus::FailVerify);
+        assert_eq!(
+            r_p2.exports.wrote,
+            vec![
+                "p2.sch.png".to_string(),
+                "p2.sch.svg".to_string(),
+                "p2.kicad_sch".to_string(),
+                "p2.cir".to_string(),
+            ]
+        );
+        assert_eq!(
+            r_p2.exports.refused,
+            vec!["p2_bom.csv".to_string(), "p2.zip".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_v14_raw_kicad_sch_and_sandboxed_import_kicad_sch_file() {
+        assert_eq!(
+            parse_import_kicad_sch_file_call(r#"import_kicad_sch_file("a.kicad_sch"); # note"#),
+            Some("a.kicad_sch".to_string())
+        );
+        assert_eq!(
+            parse_import_kicad_sch_file_call(r#"import_kicad_sch_file("dir\\a.kicad_sch")"#),
+            Some(r"dir\a.kicad_sch".to_string())
+        );
+        assert_eq!(
+            parse_import_kicad_sch_file_call("import_kicad_sch_file(\"bad\n.kicad_sch\")"),
+            None
+        );
+        assert_eq!(
+            parse_import_kicad_sch_file_call(r#"import_kicad_sch_file("a.kicad_sch"); board(10,10)"#),
+            None
+        );
+
+        // Export a real .kicad_sch from MINI_2L and round-trip via raw eval AND import_kicad_sch_file!
+        let mut s_src = Session::new(None);
+        s_src.eval(MINI_2L, true, &[], RenderView::Both).unwrap();
+        let sch_txt = tracera_export::export_kicad_sch(&s_src.state).unwrap();
+        assert!(sch_txt.starts_with("(kicad_sch"));
+
+        // 1. Raw (kicad_sch ...) auto-detection in Session::eval
+        let mut s_raw = Session::new(None);
+        let r_raw = s_raw.eval(&sch_txt, true, &[], RenderView::Both).unwrap();
+        assert!(s_raw.state.outline.is_none());
+        assert_eq!(r_raw.report.mode, VerifyMode::Circuit);
+        assert!(s_raw.state.components.len() >= 2);
+        assert!(s_raw.state.nets.len() >= 2);
+
+        // 2. Sandboxed import_kicad_sch_file("sheet.kicad_sch")
+        let dir = std::env::temp_dir().join(format!("tracera_v14_sch_{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("tracera_v14_sch_out_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dir.join("sheet.kicad_sch"), &sch_txt).unwrap();
+        std::fs::write(outside.join("secret.kicad_sch"), &sch_txt).unwrap();
+
+        let mut s_file = Session::new(Some(dir.clone()));
+        let r_file = s_file
+            .eval(
+                r#"import_kicad_sch_file("sheet.kicad_sch"); # load"#,
+                true,
+                &[],
+                RenderView::Both,
+            )
+            .unwrap();
+        assert!(s_file.state.outline.is_none());
+        assert_eq!(r_file.report.mode, VerifyMode::Circuit);
+        assert!(s_file.state.components.len() >= 2);
+
+        // Reject traversal & .git
+        assert!(s_file
+            .eval(
+                r#"import_kicad_sch_file("../secret.kicad_sch")"#,
+                false,
+                &[],
+                RenderView::Both
+            )
+            .is_err());
+        assert!(s_file
+            .eval(
+                r#"import_kicad_sch_file(".git/sheet.kicad_sch")"#,
+                false,
+                &[],
+                RenderView::Both
+            )
+            .is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.join("secret.kicad_sch"), dir.join("escape.kicad_sch")).unwrap();
+            assert!(s_file
+                .eval(
+                    r#"import_kicad_sch_file("escape.kicad_sch")"#,
+                    false,
+                    &[],
+                    RenderView::Both
+                )
+                .is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);

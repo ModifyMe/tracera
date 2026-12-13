@@ -51,6 +51,14 @@ pub const ROUTER_WATCHDOG_MS: u64 = 2_000;
 /// Renderer / DRC / MCP guardrails.
 pub const MIN_PNG_DIM: u32 = 256;
 pub const MAX_PNG_BOARD_DIM: u32 = 2_048;
+pub const MAX_PNG_SCHEMATIC_DIM: u32 = 3_360;
+pub const MAX_SEXPR_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SEXPR_TOKENS: usize = 250_000;
+pub const MAX_SCH_LIB_SYMBOLS: usize = 2_048;
+pub const MAX_SCH_WIRES: usize = 65_536;
+pub const MAX_SCH_LABELS: usize = 16_384;
+pub const MAX_SCH_JUNCTIONS: usize = 32_768;
+pub const MAX_EXTENDS_DEPTH: usize = 16;
 pub const MAX_DRC_COLLECTED: usize = 1_000;
 pub const MAX_DRC_MCP_RETURNED: usize = 50;
 pub const MAX_EXPORT_PATHS_PER_CALL: usize = 16;

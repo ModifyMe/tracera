@@ -5,6 +5,22 @@ use crate::board::{BoardState, Layer};
 use crate::geom_exact::Pt;
 use crate::guardrails::CoreError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerifyMode {
+    Circuit,
+    #[default]
+    Board,
+}
+
+impl VerifyMode {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Circuit => "circuit",
+            Self::Board => "pcb",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     Error,
@@ -38,6 +54,17 @@ pub enum ViolationKind {
     LintPlaneSplit,
     LintHighVoltageCoated,
     LintViaInPad,
+    CircuitPowerDomainShort,
+    CircuitUsbCcShort,
+    CircuitUsbCcPulldown,
+    CircuitLedCurrentLimit,
+    CircuitLedPolarity,
+    CircuitI2cPullup,
+    CircuitXtalLoadCaps,
+    CircuitVoltageDerating,
+    CircuitIcDecouplingPresence,
+    CircuitSwitchRailShort,
+    CircuitRegulatorBypass,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +75,80 @@ pub struct DrcViolation {
     pub pos: Option<Pt>,
     pub message: String,
     pub hint: Option<String>,
+    pub refdes: Option<String>,
+    pub pad_id: Option<String>,
+    pub net: Option<String>,
+}
+
+impl DrcViolation {
+    pub fn erc(kind: ViolationKind, message: impl Into<String>, pos: Option<Pt>) -> Self {
+        Self {
+            severity: Severity::Error,
+            kind,
+            layer: None,
+            pos,
+            message: message.into(),
+            hint: None,
+            refdes: None,
+            pad_id: None,
+            net: None,
+        }
+    }
+
+    pub fn drc(
+        kind: ViolationKind,
+        message: impl Into<String>,
+        pos: Option<Pt>,
+        layer: Option<Layer>,
+    ) -> Self {
+        Self {
+            severity: Severity::Error,
+            kind,
+            layer,
+            pos,
+            message: message.into(),
+            hint: None,
+            refdes: None,
+            pad_id: None,
+            net: None,
+        }
+    }
+
+    pub fn lint(
+        kind: ViolationKind,
+        message: impl Into<String>,
+        pos: Option<Pt>,
+        layer: Option<Layer>,
+    ) -> Self {
+        Self {
+            severity: Severity::Warning,
+            kind,
+            layer,
+            pos,
+            message: message.into(),
+            hint: None,
+            refdes: None,
+            pad_id: None,
+            net: None,
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_target(
+        mut self,
+        refdes: Option<String>,
+        pad_id: Option<String>,
+        net: Option<String>,
+    ) -> Self {
+        self.refdes = refdes;
+        self.pad_id = pad_id;
+        self.net = net;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +160,7 @@ pub struct Airwire {
 
 #[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
+    pub mode: VerifyMode,
     pub erc_errors: Vec<DrcViolation>,
     pub drc_errors: Vec<DrcViolation>,
     pub lint_warnings: Vec<DrcViolation>,

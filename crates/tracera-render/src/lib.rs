@@ -1,9 +1,13 @@
 pub mod font;
 pub mod png;
+pub mod schematic_png;
+pub mod schematic_svg;
 pub mod svg;
 
 pub use png::{render_png, RenderView};
-pub use svg::render_svg;
+pub use schematic_png::render_schematic_png;
+pub use schematic_svg::render_schematic_svg;
+pub use svg::{render_svg, render_svg_view};
 
 #[cfg(test)]
 mod tests {
@@ -59,6 +63,9 @@ mod tests {
             value: "10k".to_string(),
             lcsc: Some("C11702".to_string()),
             mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
             mount_type,
             dnp: false,
             side,
@@ -195,14 +202,16 @@ mod tests {
                 pos: Some(Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM)),
                 message: "test clearance".into(),
                 hint: None,
+                refdes: None,
+                pad_id: None,
+                net: None,
             }],
-            erc_errors: vec![],
-            lint_warnings: vec![],
             airwires: vec![Airwire {
                 net: "SIG".into(),
                 a: Pt::new(5 * NM_PER_MM, 5 * NM_PER_MM),
                 b: Pt::new(25 * NM_PER_MM, 15 * NM_PER_MM),
             }],
+            ..Default::default()
         };
 
         let top_png = render_png(&st, Some(&rep), RenderView::Top).unwrap();
@@ -437,5 +446,456 @@ mod tests {
         assert!(svg_4l.contains("(4L "), "SVG title must show 4L:\n{}", &svg_4l[..400]);
         assert!(svg_4l.contains("Stack: 4L "), "SVG summary must show Stack: 4L");
         assert!(!svg_4l.contains("(2L ") && !svg_4l.contains("Stack: 2L "));
+    }
+
+    fn make_sch_comp(
+        refdes: &str,
+        fp: &str,
+        val: &str,
+        lcsc: Option<&str>,
+        pads: Vec<(&str, PinType)>,
+        aliases: &[(&str, &str)],
+    ) -> Component {
+        let mut pad_vec = Vec::new();
+        for (i, (pid, pt)) in pads.into_iter().enumerate() {
+            let mut p = make_pad(pid, Pt::new((i as i64) * NM_PER_MM, 0), 500_000, 500_000, PadShape::Rect);
+            p.pin_type = pt;
+            pad_vec.push(p);
+        }
+        let mut comp = make_comp(refdes, MountType::Smd, Layer::Top, Pt::new(0, 0), pad_vec);
+        comp.footprint_name = fp.to_string();
+        comp.value = val.to_string();
+        comp.lcsc = lcsc.map(|s| s.to_string());
+        for &(alias, pid) in aliases {
+            comp.pin_aliases.insert(alias.to_string(), vec![pid.to_string()]);
+        }
+        comp
+    }
+
+    fn add_test_net(
+        st: &mut BoardState,
+        name: &str,
+        pads: &[(&str, &str)],
+        pwr: bool,
+        v_mv: Option<i64>,
+        i_ma: Option<i64>,
+    ) {
+        let nets = Arc::make_mut(&mut st.nets);
+        let entry = nets.entry(name.to_string()).or_insert_with(|| tracera_core::Net {
+            name: name.to_string(),
+            pads: vec![],
+            class: tracera_core::NetClass::default(),
+            power_source: pwr,
+        });
+        entry.power_source |= pwr;
+        if v_mv.is_some() {
+            entry.class.voltage_mv = v_mv;
+        }
+        if i_ma.is_some() {
+            entry.class.current_ma = i_ma;
+        }
+        for &(r, p) in pads {
+            entry.pads.push(tracera_core::PadRef {
+                refdes: r.to_string(),
+                pad_id: p.to_string(),
+            });
+        }
+    }
+
+    fn build_rich_phase1_circuit() -> BoardState {
+        let mut st = BoardState::new();
+        // Phase-1 circuit-only: outline is intentionally None!
+        assert!(st.outline.is_none());
+
+        let mut comps = BTreeMap::new();
+        // Regulator U_REG (AMS1117-3.3)
+        comps.insert(
+            "U_REG".into(),
+            make_sch_comp(
+                "U_REG",
+                "SOT-223_AMS1117",
+                "AMS1117-3.3",
+                Some("C6186"),
+                vec![
+                    ("1", PinType::PwrIn),
+                    ("2", PinType::PwrOut),
+                    ("3", PinType::PwrIn),
+                    ("4", PinType::PwrOut),
+                ],
+                &[("GND", "1"), ("VOUT", "2"), ("VIN", "3"), ("TAB", "4")],
+            ),
+        );
+        // MCU with differential pair, I2C, crystal, LED, switch, NC pin
+        let mut u1 = make_sch_comp(
+            "U1",
+            "QFN-32",
+            "STM32G0B1",
+            Some("C529332"),
+            vec![
+                ("1", PinType::PwrIn),
+                ("2", PinType::PwrIn),
+                ("3", PinType::Bidir),
+                ("4", PinType::Bidir),
+                ("5", PinType::In),
+                ("6", PinType::Out),
+                ("7", PinType::Out),
+                ("8", PinType::In),
+                ("9", PinType::Nc),
+            ],
+            &[
+                ("VDD", "1"),
+                ("GND", "2"),
+                ("USB_DP", "3"),
+                ("USB_DN", "4"),
+                ("OSC_IN", "5"),
+                ("OSC_OUT", "6"),
+                ("LED_DRV", "7"),
+                ("NRST", "8"),
+                ("NC_PIN", "9"),
+            ],
+        );
+        u1.nc_pads.insert("9".into());
+        comps.insert("U1".into(), u1);
+
+        // Input connector J_PWR (24V + GND)
+        comps.insert(
+            "J_PWR".into(),
+            make_sch_comp(
+                "J_PWR",
+                "HEADER_2P",
+                "PWR_IN <24V&3A>",
+                None,
+                vec![("1", PinType::PwrOut), ("2", PinType::Passive)],
+                &[("VIN", "1"), ("GND", "2")],
+            ),
+        );
+        // Series protection diode D1
+        comps.insert(
+            "D1".into(),
+            make_sch_comp(
+                "D1",
+                "DIODE_SOD123",
+                "SS34",
+                Some("C8678"),
+                vec![("1", PinType::Passive), ("2", PinType::Passive)],
+                &[("A", "1"), ("K", "2")],
+            ),
+        );
+        // Output filter inductor L1
+        comps.insert(
+            "L1".into(),
+            make_sch_comp(
+                "L1",
+                "IND_0805",
+                "10uH",
+                Some("C1046"),
+                vec![("1", PinType::Passive), ("2", PinType::Passive)],
+                &[],
+            ),
+        );
+        // Decoupling cap C1 (with voltage rating)
+        let mut c1 = make_sch_comp(
+            "C1",
+            "CAP_0603",
+            "10uF",
+            Some("C15850"),
+            vec![("1", PinType::Passive), ("2", PinType::Passive)],
+            &[],
+        );
+        c1.voltage_rating_mv = Some(50_000);
+        comps.insert("C1".into(), c1);
+        // DNP resistor R_DNP
+        let mut r_dnp = make_sch_comp(
+            "R_DNP",
+            "RES_0402",
+            "0R",
+            None,
+            vec![("1", PinType::Passive), ("2", PinType::Passive)],
+            &[],
+        );
+        r_dnp.dnp = true;
+        comps.insert("R_DNP".into(), r_dnp);
+        // LED + current-limit resistor
+        comps.insert(
+            "R_LED".into(),
+            make_sch_comp(
+                "R_LED",
+                "RES_0402",
+                "1k",
+                Some("C11702"),
+                vec![("1", PinType::Passive), ("2", PinType::Passive)],
+                &[],
+            ),
+        );
+        comps.insert(
+            "D_LED".into(),
+            make_sch_comp(
+                "D_LED",
+                "LED_0603",
+                "GREEN",
+                Some("C72043"),
+                vec![("1", PinType::Passive), ("2", PinType::Passive)],
+                &[("A", "1"), ("K", "2")],
+            ),
+        );
+        // Crystal Y1 + load caps
+        comps.insert(
+            "Y1".into(),
+            make_sch_comp(
+                "Y1",
+                "Crystal_SMD_3225",
+                "16MHz",
+                Some("C13738"),
+                vec![
+                    ("1", PinType::Passive),
+                    ("2", PinType::Passive),
+                    ("3", PinType::Passive),
+                    ("4", PinType::Passive),
+                ],
+                &[("X1", "1"), ("GND1", "2"), ("X2", "3"), ("GND2", "4")],
+            ),
+        );
+        comps.insert(
+            "C_X1".into(),
+            make_sch_comp(
+                "C_X1",
+                "CAP_0402",
+                "18pF",
+                None,
+                vec![("1", PinType::Passive), ("2", PinType::Passive)],
+                &[],
+            ),
+        );
+        comps.insert(
+            "C_X2".into(),
+            make_sch_comp(
+                "C_X2",
+                "CAP_0402",
+                "18pF",
+                None,
+                vec![("1", PinType::Passive), ("2", PinType::Passive)],
+                &[],
+            ),
+        );
+        // Tact switch + pull-up
+        comps.insert(
+            "SW_RST".into(),
+            make_sch_comp(
+                "SW_RST",
+                "SW_TACT_4P",
+                "RESET",
+                None,
+                vec![("1", PinType::Passive), ("2", PinType::Passive)],
+                &[],
+            ),
+        );
+        comps.insert(
+            "R_RST".into(),
+            make_sch_comp(
+                "R_RST",
+                "RES_0402",
+                "10k",
+                Some("C25744"),
+                vec![("1", PinType::Passive), ("2", PinType::Passive)],
+                &[],
+            ),
+        );
+        // TestPoint
+        comps.insert(
+            "TP1".into(),
+            make_sch_comp(
+                "TP1",
+                "TESTPOINT_1MM",
+                "TP_3V3",
+                None,
+                vec![("1", PinType::Passive)],
+                &[],
+            ),
+        );
+        // USB connector with diff pair pins
+        comps.insert(
+            "J_DATA".into(),
+            make_sch_comp(
+                "J_DATA",
+                "HEADER_3P",
+                "USB_HDR",
+                None,
+                vec![
+                    ("1", PinType::Bidir),
+                    ("2", PinType::Bidir),
+                    ("3", PinType::Passive),
+                ],
+                &[("DP", "1"), ("DN", "2"), ("GND", "3")],
+            ),
+        );
+        st.components = Arc::new(comps);
+
+        add_test_net(&mut st, "VMOT_24V", &[("J_PWR", "1"), ("D1", "1")], true, Some(24_000), Some(3_000));
+        add_test_net(&mut st, "5V", &[("D1", "2"), ("U_REG", "3")], true, Some(5_000), None);
+        add_test_net(
+            &mut st,
+            "3V3",
+            &[
+                ("U_REG", "2"),
+                ("U_REG", "4"),
+                ("U1", "1"),
+                ("C1", "1"),
+                ("R_RST", "1"),
+                ("L1", "1"),
+                ("TP1", "1"),
+            ],
+            true,
+            Some(3_300),
+            None,
+        );
+        add_test_net(&mut st, "3V3_FILT", &[("L1", "2"), ("R_DNP", "1")], false, None, None);
+        add_test_net(&mut st, "LED_MID", &[("R_LED", "2"), ("D_LED", "1")], false, None, None);
+        add_test_net(&mut st, "LED_DRV", &[("U1", "7"), ("R_LED", "1")], false, None, None);
+        add_test_net(&mut st, "NRST", &[("U1", "8"), ("R_RST", "2"), ("SW_RST", "1")], false, None, None);
+        add_test_net(&mut st, "OSC_IN", &[("U1", "5"), ("Y1", "1"), ("C_X1", "1")], false, None, None);
+        add_test_net(&mut st, "OSC_OUT", &[("U1", "6"), ("Y1", "3"), ("C_X2", "1")], false, None, None);
+        add_test_net(&mut st, "USB_DP", &[("U1", "3"), ("J_DATA", "1")], false, None, None);
+        add_test_net(&mut st, "USB_DN", &[("U1", "4"), ("J_DATA", "2")], false, None, None);
+        add_test_net(
+            &mut st,
+            "GND",
+            &[
+                ("J_PWR", "2"),
+                ("U_REG", "1"),
+                ("U1", "2"),
+                ("C1", "2"),
+                ("R_DNP", "2"),
+                ("D_LED", "2"),
+                ("Y1", "2"),
+                ("Y1", "4"),
+                ("C_X1", "2"),
+                ("C_X2", "2"),
+                ("SW_RST", "2"),
+                ("J_DATA", "3"),
+            ],
+            false,
+            None,
+            None,
+        );
+        Arc::make_mut(&mut st.diff_pairs).push(tracera_core::DiffPair {
+            net_p: "USB_DP".into(),
+            net_n: "USB_DN".into(),
+            max_skew_nm: 500_000,
+        });
+        Arc::make_mut(&mut st.labels).push(SilkLabel {
+            text: "TEST <BOARD> & \"REV\"".into(),
+            pos: Pt::new(0, 0),
+            layer: Layer::Top,
+            size_nm: NM_PER_MM,
+            stroke_nm: 150_000,
+            rot_mdeg: 0,
+            auto_refdes: None,
+        });
+        st
+    }
+
+    #[test]
+    fn test_schematic_phase1_shortcircuit_svg_png_and_xml_escape() {
+        assert_eq!(RenderView::parse("schematic").unwrap(), RenderView::Schematic);
+        assert_eq!(RenderView::parse("sch").unwrap(), RenderView::Schematic);
+
+        let st = build_rich_phase1_circuit();
+        // Board views still require outline
+        assert!(render_png(&st, None, RenderView::Top).is_err());
+        assert!(render_svg(&st, None).is_err());
+
+        // Schematic views short-circuit BEFORE outline check!
+        let svg = render_svg_view(&st, None, RenderView::Schematic).unwrap();
+        let svg_direct = render_schematic_svg(&st, None).unwrap();
+        assert_eq!(svg, svg_direct, "render_svg_view(Schematic) must match render_schematic_svg");
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("#FDFDFB"), "must use engineering drafting paper background");
+        assert!(svg.contains("#0F766E"), "must render emerald green wires");
+        assert!(svg.contains("#2563EB"), "must render blue NC marker");
+        assert!(svg.contains("PHASE 1 · CIRCUIT"), "Phase-1 badge must appear");
+        assert!(svg.contains("ERC=0 LINT=0"), "clean circuit must show green ERC=0 LINT=0 stamp");
+        assert!(svg.contains("[DNP]"), "DNP part must show [DNP] tag");
+        assert!(svg.contains("90Ω DIFF"), "diff pair micro-badge must appear");
+        assert!(svg.contains("C15850"), "LCSC code must appear");
+        assert!(svg.contains("10uF 50V"), "voltage rating must appear with value");
+        // Verify XML escaping (no raw injection in title or value)
+        assert!(!svg.contains("<BOARD>"), "raw <BOARD> must be XML-escaped");
+        assert!(svg.contains("&lt;BOARD&gt;"), "XML-escaped title must appear");
+        assert!(svg.contains("&lt;24V&amp;3A&gt;"), "XML-escaped value must appear");
+        // Verify inductor arc path & zone border ticks
+        assert!(svg.contains("<path d=\"M"), "inductor semicircular arcs must render");
+        assert!(svg.contains(">A</text>") && svg.contains(">H</text>"), "A..H zone ticks must render");
+        assert!(svg.contains(">1</text>") && svg.contains(">6</text>"), "1..6 zone ticks must render");
+
+        // Schematic PNG at 8.0 px/mm (capped <= MAX_PNG_SCHEMATIC_DIM)
+        let png = render_png(&st, None, RenderView::Schematic).unwrap();
+        let png2 = render_schematic_png(&st, None).unwrap();
+        assert_eq!(png, png2, "schematic PNG must be deterministic and identical via render_png");
+        let (pw, ph) = png_dims(&png);
+        assert!(
+            (2000..=tracera_core::MAX_PNG_SCHEMATIC_DIM).contains(&pw),
+            "unexpected PNG width {}",
+            pw
+        );
+        assert!(
+            (1400..=tracera_core::MAX_PNG_SCHEMATIC_DIM).contains(&ph),
+            "unexpected PNG height {}",
+            ph
+        );
+    }
+
+    #[test]
+    fn test_schematic_erc_lint_callout_rings_and_phase2_4l_badge() {
+        let mut st = build_rich_phase1_circuit();
+        let mut outline = BoardOutline::rect(50 * NM_PER_MM, 40 * NM_PER_MM, 1_600_000, 1);
+        outline.layer_count = 4;
+        st.outline = Some(Arc::new(outline));
+
+        let rep = VerifyReport {
+            erc_errors: vec![DrcViolation::erc(
+                ViolationKind::CircuitPowerDomainShort,
+                "Short on 3V3 pin",
+                None,
+            )
+            .with_target(Some("U1".into()), Some("1".into()), Some("3V3".into()))],
+            lint_warnings: vec![DrcViolation::lint(
+                ViolationKind::CircuitLedCurrentLimit,
+                "Check LED resistor on D_LED",
+                None,
+                None,
+            )
+            .with_target(Some("D_LED".into()), Some("1".into()), Some("LED_MID".into()))],
+            ..Default::default()
+        };
+
+        let svg_pass = render_schematic_svg(&st, None).unwrap();
+        let svg_fail = render_schematic_svg(&st, Some(&rep)).unwrap();
+        assert!(svg_pass.contains("PHASE 2 · 4L PCB"), "Phase-2 4L badge must appear");
+        assert!(svg_fail.contains("FAIL ERC=1"), "FAIL stamp must appear when ERC > 0");
+        assert!(svg_fail.contains(">ERC</text>"), "red ERC callout badge must render");
+        assert!(svg_fail.contains(">LINT</text>"), "amber LINT callout badge must render");
+        assert!(svg_fail.contains("[ERR] Short on 3V3 pin"), "top diagnostics must render");
+
+        let png_pass = render_schematic_png(&st, None).unwrap();
+        let png_fail = render_schematic_png(&st, Some(&rep)).unwrap();
+        assert_ne!(png_pass, png_fail, "ERC/Lint callout rings & FAIL stamp must visibly change PNG");
+    }
+
+    #[test]
+    fn test_schematic_png_a2_dimension_cap() {
+        let st = BoardState::new();
+        let mut sheet = tracera_core::build_schematic(&st, None);
+        sheet.paper = tracera_core::SheetPaper::A2;
+        let (w_steps, h_steps) = tracera_core::SheetPaper::A2.dims_steps();
+        sheet.width_steps = w_steps;
+        sheet.height_steps = h_steps;
+        let png = crate::schematic_png::render_sheet_png(&sheet, "PHASE 1 · CIRCUIT");
+        let (w, h) = png_dims(&png);
+        assert_eq!(w, tracera_core::MAX_PNG_SCHEMATIC_DIM, "A2 schematic PNG must cap at 3360 px");
+        assert!(
+            (2300..=2400).contains(&h),
+            "A2 aspect ratio height expected ~2369 px, got {}",
+            h
+        );
     }
 }

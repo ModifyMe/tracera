@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use tracera_core::{
-    expand_panel, fmt_nm_mm, norm_mdeg, rotate_pt, BoardState, CoreError, HoleType, KeepoutLayers,
-    KeepoutShape, Layer, MountType, PadShape, Pt, RectNm, SilkLabel, SilkPrimitive, StackupKind,
-    TeardropConfig, NM_PER_MM,
+    det_uuid, expand_panel, fmt_nm_mm, norm_mdeg, rotate_pt, BoardState, CoreError, HoleType,
+    KeepoutLayers, KeepoutShape, Layer, MountType, PadShape, Pt, RectNm, SilkLabel, SilkPrimitive,
+    StackupKind, TeardropConfig, NM_PER_MM,
 };
 
 const SHEET_OFFSET_NM: i64 = 100 * NM_PER_MM; // 100.0 mm
@@ -78,32 +78,6 @@ fn fmt_teardrops_kicad8(cfg: TeardropConfig) -> String {
         fmt_ratio_pct(cfg.length_ratio_pct),
         fmt_nm_mm_trimmed(cfg.max_len_nm, 3),
         fmt_ratio_pct(cfg.width_ratio_pct),
-    )
-}
-
-/// Deterministic pseudo-UUIDv5 (FNV-1a 128-bit over fixed Tracera namespace + canonical element key).
-fn det_uuid(key: &str) -> String {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0xaf63_bd4c_8601_b7df;
-    for &b in b"tracera-kicad-v1:".iter().chain(key.as_bytes()) {
-        h1 ^= b as u64;
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 ^= (b as u64).rotate_left(3);
-        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-    let bytes: [u8; 16] = {
-        let mut arr = [0u8; 16];
-        arr[0..8].copy_from_slice(&h1.to_be_bytes());
-        arr[8..16].copy_from_slice(&h2.to_be_bytes());
-        arr[6] = (arr[6] & 0x0f) | 0x50; // version 5
-        arr[8] = (arr[8] & 0x3f) | 0x80; // RFC 4122 variant
-        arr
-    };
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
     )
 }
 
@@ -357,16 +331,18 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         let silk_s = if comp.is_bottom() { "B.SilkS" } else { "F.SilkS" };
         let crtyd_s = if comp.is_bottom() { "B.CrtYd" } else { "F.CrtYd" };
         let paste_s = if comp.is_bottom() { "B.Paste" } else { "F.Paste" };
+        let fp_uuid = det_uuid(&format!("fp:{}", comp.refdes));
         let _ = writeln!(
             out,
             "  (footprint \"tracera:{}\" (layer \"{}\") (uuid \"{}\") (at {} {} {})",
             kicad_escape(&comp.footprint_name),
             layer_s,
-            det_uuid(&format!("fp:{}", comp.refdes)),
+            fp_uuid,
             fx,
             fy,
             fmt_deg_kicad(frot)
         );
+        let _ = writeln!(out, "    (path \"/{}\")", fp_uuid);
         let mirror_j = if comp.is_bottom() { " (justify mirror)" } else { "" };
         if let Some(lbl) = auto_ref_map.get(comp.refdes.as_str()) {
             let delta_world = lbl.pos.sub(comp.pos);

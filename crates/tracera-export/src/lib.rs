@@ -1,18 +1,23 @@
 //! Direct-to-fab Gerber X2/RS-274X, Excellon 2 (G85), JLCPCB BOM/CPL CSV,
-//! KiCad 8 (.kicad_pcb + .kicad_pro), and byte-for-byte deterministic ZIP bundle (§6).
+//! KiCad 8 (.kicad_pcb + .kicad_pro + .kicad_sch), SPICE3 (.cir), and byte-for-byte
+//! deterministic ZIP bundle (§6).
 
 pub mod assembly;
 pub mod excellon;
 pub mod gerber;
 pub mod kicad;
+pub mod kicad_sch;
 pub mod model3d;
+pub mod spice;
 pub mod zip;
 
 pub use assembly::{export_bom_csv, export_cpl_csv};
 pub use excellon::{export_excellon_npth, export_excellon_pth, has_npth_drills};
 pub use gerber::export_gerber_set;
 pub use kicad::{export_kicad_pcb, export_kicad_pro};
+pub use kicad_sch::export_kicad_sch;
 pub use model3d::{export_gltf, export_step};
+pub use spice::export_spice;
 pub use tracera_core::expand_panel;
 pub use zip::export_gerber_zip;
 
@@ -61,6 +66,9 @@ mod tests {
             value: "10k".to_string(),
             lcsc: Some("C12345".to_string()),
             mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
             mount_type,
             dnp: false,
             side,
@@ -636,6 +644,8 @@ mod tests {
                     via_od_nm: Some(800_000),
                     priority: 5,
                     voltage_coated_warn_v: None,
+                    voltage_mv: None,
+                    current_ma: None,
                 },
                 power_source: true,
             },
@@ -1090,5 +1100,97 @@ mod tests {
         assert!(cpl.contains("P1x1_R10,10.000mm,10.000mm,Top,0\n"), "cpl:\n{}", cpl);
         assert!(cpl.contains("P10x1_R1,10.000mm,10.000mm,Top,359.9\n"), "cpl:\n{}", cpl);
         assert!(cpl.contains("P2x1_R1,10.000mm,10.000mm,Top,45.5\n"), "cpl:\n{}", cpl);
+    }
+
+    #[test]
+    fn test_kicad_sch_pcb_uuid_parity_and_phase1_cpl_guard() {
+        // 1. Phase-1 circuit (outline: None): CPL returns Err; BOM, kicad_sch, SPICE all succeed!
+        let mut st = BoardState::new();
+        let mut comps = BTreeMap::new();
+        comps.insert(
+            "R1".into(),
+            make_comp(
+                "R1",
+                "RES_0603",
+                MountType::Smd,
+                Layer::Top,
+                Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                0,
+                vec![
+                    make_pad("1", Pt::new(-750_000, 0), 800_000, 900_000, PadShape::Rect),
+                    make_pad("2", Pt::new(750_000, 0), 800_000, 900_000, PadShape::Rect),
+                ],
+            ),
+        );
+        comps.insert(
+            "J_USB".into(),
+            make_comp(
+                "J_USB",
+                "USB_C_Receptacle_16P",
+                MountType::Smd,
+                Layer::Top,
+                Pt::new(5 * NM_PER_MM, 10 * NM_PER_MM),
+                0,
+                vec![
+                    make_pad("A4", Pt::new(0, 500_000), 600_000, 900_000, PadShape::Rect),
+                    make_pad("A1", Pt::new(0, -500_000), 600_000, 900_000, PadShape::Rect),
+                ],
+            ),
+        );
+        st.components = Arc::new(comps);
+
+        let mut nets = BTreeMap::new();
+        nets.insert(
+            "VBUS".into(),
+            Net {
+                name: "VBUS".into(),
+                pads: vec![PadRef::new("J_USB", "A4"), PadRef::new("R1", "1")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        nets.insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("J_USB", "A1"), PadRef::new("R1", "2")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        st.nets = Arc::new(nets);
+
+        let cpl_err = export_cpl_csv(&st).expect_err("CPL must fail without board(...)");
+        assert!(cpl_err.to_string().contains("board(...) required"));
+        assert!(export_bom_csv(&st).is_ok());
+        assert!(export_kicad_sch(&st).is_ok());
+        assert!(export_spice(&st).is_ok());
+
+        // 2. Phase-2 PCB: exact (path "/<sym_uuid>") <-> (uuid "<sym_uuid>") parity across .kicad_pcb and .kicad_sch!
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            30 * NM_PER_MM,
+            20 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let pcb = export_kicad_pcb(&st).unwrap();
+        let sch = export_kicad_sch(&st).unwrap();
+        for refdes in ["R1", "J_USB"] {
+            let sym_uuid = tracera_core::det_uuid(&format!("fp:{}", refdes));
+            assert!(
+                pcb.contains(&format!("    (path \"/{}\")\n", sym_uuid)),
+                "missing (path \"/{}\") for {} in .kicad_pcb",
+                sym_uuid,
+                refdes
+            );
+            assert!(
+                sch.contains(&format!("(uuid \"{}\")", sym_uuid)),
+                "missing (uuid \"{}\") for {} in .kicad_sch",
+                sym_uuid,
+                refdes
+            );
+        }
+        assert!(pcb.contains("(footprint \"tracera:USB_C_Receptacle_16P\""));
+        assert!(sch.contains("(property \"Footprint\" \"tracera:USB_C_Receptacle_16P\""));
     }
 }

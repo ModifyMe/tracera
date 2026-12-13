@@ -139,7 +139,7 @@ fn run_mcp_loop<R: BufRead, W: Write>(
                 res.insert(
                     "instructions".into(),
                     Json::Str(
-                        "Tracera 2L/4L PCB engine (4 tools: eval, inspect, tx, export). Call inspect(topic=\"core\") once for DSL syntax. Declare pour(\"GND\", layer=\"bottom\") BEFORE autoroute(). Check ERC=0 DRC=0 UNROUTED=0 and inspect rendered PNGs before fab export."
+                        "Tracera 2L/4L PCB engine with on-demand schematics (4 tools: eval, inspect, tx, export). Call inspect(topic=\"core\") once for DSL syntax (or topic=\"schematic\" for circuit-only/schematic docs). Declare pour(\"GND\", layer=\"bottom\") BEFORE autoroute(). Check ERC=0 DRC=0 UNROUTED=0 and inspect rendered PNGs before fab export."
                             .into(),
                     ),
                 );
@@ -429,24 +429,24 @@ fn tool_schemas() -> Json {
     Json::Arr(vec![
         make_tool(
             "eval",
-            "Evaluate Tracera-Pipe PCB code transactionally, verify ERC/DRC/connectivity, and optionally write outputs.",
+            "Evaluate Tracera-Pipe PCB/circuit code transactionally, verify ERC/DRC/connectivity, and optionally write outputs.",
             vec![
                 ("code", prop("string", "Tracera-Pipe script")),
                 ("strict", prop("boolean", "Gate fab exports (.zip/.drl/.csv) on clean ERC/DRC (default true)")),
-                ("out", str_arr("Output paths (.zip, .kicad_pcb, bom.csv, cpl.csv, .png, .svg, .gltf, .step)")),
-                ("view", prop("string", "PNG view: both|layers|top|bottom|in1|in2")),
+                ("out", str_arr("Output paths (.zip, .kicad_pcb, .kicad_sch, .cir, bom.csv, cpl.csv, .png, .sch.png, .svg, .sch.svg, .gltf, .step)")),
+                ("view", prop("string", "View: both|layers|top|bottom|in1|in2|schematic")),
             ],
             &["code"],
         ),
         make_tool(
             "inspect",
-            "Read-only PCB inspection: bulk parts/nets tables, part/net drill-down, ERC/DRC lint, or DSL docs.",
+            "Read-only PCB/circuit inspection: bulk parts/nets tables, part/net drill-down, ERC/DRC lint, or DSL docs.",
             vec![
                 ("view", prop("string", "Bulk table: parts|nets")),
                 ("part", prop("string", "Component refdes (e.g. U1)")),
                 ("net", prop("string", "Net name (e.g. 3V3)")),
                 ("lint", prop("boolean", "Return ERC/DRC/lint diagnostics with coordinates")),
-                ("topic", prop("string", "Docs topic: core|footprints|routing|assembly|rules")),
+                ("topic", prop("string", "Docs topic: core|footprints|routing|assembly|rules|schematic")),
             ],
             &[],
         ),
@@ -461,10 +461,10 @@ fn tool_schemas() -> Json {
         ),
         make_tool(
             "export",
-            "Batch export Gerbers (.zip), KiCad 8 (.kicad_pcb), BOM/CPL (.csv), PNG, SVG, glTF, or STEP.",
+            "Batch export Gerbers (.zip), KiCad 8 (.kicad_pcb/.kicad_sch), SPICE (.cir), BOM/CPL (.csv), PNG/SVG (board or schematic), glTF, or STEP.",
             vec![
                 ("paths", str_arr("Output file paths")),
-                ("view", prop("string", "PNG view: both|layers|top|bottom|in1|in2")),
+                ("view", prop("string", "View: both|layers|top|bottom|in1|in2|schematic")),
                 ("strict", prop("boolean", "Refuse fab exports if ERC/DRC/unrouted > 0 (default true)")),
             ],
             &["paths"],
@@ -540,6 +540,75 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(instr.contains("Tracera 2L/4L PCB engine"), "instr={}", instr);
+        assert!(instr.contains("schematic"), "instr={}", instr);
+    }
+
+    #[test]
+    fn test_v14_mcp_four_tools_schematic_topic_and_view() {
+        let wire = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"topic\":\"schematic\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"topic\":\"sch\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"R1 = res(\\\"0603\\\", \\\"10k\\\") | rating(v=50) | group(\\\"bias\\\")\\nC1 = cap(\\\"0603\\\", \\\"100nF\\\")\\nnet(\\\"3V3\\\", [R1.1, C1.1]) | power_source()\\nnet(\\\"GND\\\", [R1.2, C1.2])\",\"view\":\"sch\"}}}\n",
+        );
+        let resps = run_wire(wire.as_bytes());
+        assert_eq!(resps.len(), 4);
+
+        // Strictly 4 MCP tools
+        let tools = resps[0]
+            .get("result")
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_arr()
+            .unwrap();
+        assert_eq!(tools.len(), 4);
+        let tools_json = resps[0].to_json_line();
+        assert!(tools_json.contains("schematic"));
+
+        // Both topic="schematic" and topic="sch" succeed with identical text
+        let t_sch = resps[1]
+            .get("result")
+            .unwrap()
+            .get("content")
+            .unwrap()
+            .as_arr()
+            .unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let t_alias = resps[2]
+            .get("result")
+            .unwrap()
+            .get("content")
+            .unwrap()
+            .as_arr()
+            .unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(t_sch, t_alias);
+        assert!(t_sch.contains("import_kicad_sch_file"));
+
+        // Phase-1 circuit eval with view="sch" returns CIRCUIT_OK
+        let eval_res = resps[3].get("result").unwrap();
+        assert_eq!(eval_res.get("isError"), Some(&Json::Bool(false)));
+        let eval_text = eval_res
+            .get("content")
+            .unwrap()
+            .as_arr()
+            .unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(
+            eval_text.starts_with("CIRCUIT_OK | parts=2 nets=2 | ERC=0 LINT="),
+            "unexpected eval summary: {}",
+            eval_text
+        );
     }
 
     #[test]

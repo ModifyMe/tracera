@@ -1,7 +1,10 @@
-//! Read-only ERC, Union-Find physical copper connectivity, exact-nm DRC, and craftsmanship lint (§5.4).
+//! Read-only ERC, pre-layout circuit lint, Union-Find physical copper connectivity,
+//! exact-nm DRC, and craftsmanship lint (§5.4).
 
+pub mod circuit_lint;
 pub mod connectivity;
 pub mod drc;
 
+pub use circuit_lint::run_circuit_lint;
 pub use connectivity::{compute_airwires, net_connected_components, net_electrical_path_length_nm};
 pub use drc::verify_board;

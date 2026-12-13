@@ -102,6 +102,9 @@ pub fn export_bom_csv(state: &BoardState) -> Result<String, CoreError> {
 
 /// Export JLCPCB-compatible Pick-and-Place CPL CSV (populated SMD parts only, Edge.Cuts (0,0) origin).
 pub fn export_cpl_csv(state: &BoardState) -> Result<String, CoreError> {
+    if state.outline.is_none() {
+        return Err(CoreError::new("board(...) required for CPL export"));
+    }
     let expanded;
     let st = if state.panel.is_some() {
         expanded = expand_panel(state)?;

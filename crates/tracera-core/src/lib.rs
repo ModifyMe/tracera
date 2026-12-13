@@ -4,6 +4,7 @@ pub mod guardrails;
 pub mod panel;
 pub mod refdes;
 pub mod rules;
+pub mod schematic;
 pub mod spatial;
 pub mod verify;
 
@@ -13,5 +14,6 @@ pub use guardrails::*;
 pub use panel::*;
 pub use refdes::*;
 pub use rules::*;
+pub use schematic::*;
 pub use spatial::*;
 pub use verify::*;

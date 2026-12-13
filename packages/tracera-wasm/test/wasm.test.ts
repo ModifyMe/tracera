@@ -200,6 +200,20 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
       expect(Array.from(fromBytes.exportGerberZip("board(20, 20)"))).toEqual([0x50, 0x4b, 0x03, 0x04]);
       expect(fromBytes.exportKicadPcb("board(20, 20)")).toContain("(kicad_pcb");
       expect(() => fromBytes.renderPng("")).toThrow("synthetic error");
+      // Older v1.3 WASM binary lacking v1.4 schematic exports throws clear error
+      expect(() => fromBytes.renderSchematicSvg("R1=res(\"0603\",\"10k\")")).toThrow(
+        "tracera_render_schematic_svg"
+      );
+      expect(() => fromBytes.renderSchematicPng("R1=res(\"0603\",\"10k\")")).toThrow(
+        "tracera_render_schematic_png"
+      );
+      expect(() => fromBytes.exportKicadSch("R1=res(\"0603\",\"10k\")")).toThrow(
+        "tracera_export_kicad_sch"
+      );
+      expect(() => fromBytes.exportSpice("R1=res(\"0603\",\"10k\")")).toThrow(
+        "tracera_export_spice"
+      );
+      expect(() => fromBytes.lintKicadSch("(kicad_sch)")).toThrow("tracera_lint_kicad_sch_json");
     }
 
     const fromArrayBuf = await loadTraceraWasm(wasmBytes.buffer.slice(0));
@@ -303,6 +317,36 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
         tracera_render_svg: () => pack(enc.encode("<svg/>")),
         tracera_export_gerber_zip: () => pack(new Uint8Array([0x50, 0x4b, 0x03, 0x04])),
         tracera_export_kicad_pcb: () => pack(enc.encode("(kicad_pcb)")),
+        tracera_render_schematic_svg: () => pack(enc.encode("<svg data-sch=\"1\"/>")),
+        tracera_render_schematic_png: () => pack(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 6])),
+        tracera_export_kicad_sch: () => pack(enc.encode("(kicad_sch (version 20231120))")),
+        tracera_export_spice: () => pack(enc.encode("* Tracera SPICE3 Netlist: test\n.end\n")),
+        tracera_lint_kicad_sch_json: () =>
+          pack(
+            enc.encode(
+              JSON.stringify({
+                status: "ok",
+                mode: "circuit",
+                clean: true,
+                summary: "CIRCUIT_OK",
+                layers: 0,
+                stackup: "none",
+                part_count: 1,
+                net_count: 1,
+                vias: 0,
+                erc_count: 0,
+                drc_count: 0,
+                unrouted_count: 0,
+                lint_count: 0,
+                erc: [],
+                drc: [],
+                lint: [],
+                airwires: [],
+                parts: [],
+                nets: [],
+              })
+            )
+          ),
       },
     } as unknown as WebAssembly.Instance;
 
@@ -319,6 +363,7 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
     expect(api.renderPng("board(10,10)", "bottom")[4]).toBe(3);
     expect(api.renderPng("board(10,10)", "in1")[4]).toBe(4);
     expect(api.renderPng("board(10,10)", "in2")[4]).toBe(5);
+    expect(api.renderPng("board(10,10)", "schematic")[4]).toBe(6);
     expect(live.size).toBe(0);
 
     expect(() => api.renderPng("board(10,10)", "top")).toThrow("boom on top");
@@ -333,6 +378,13 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
     expect(api.renderSvg("board(10,10)")).toBe("<svg/>");
     expect(api.exportGerberZip("board(10,10)")[0]).toBe(0x50);
     expect(api.exportKicadPcb("board(10,10)")).toBe("(kicad_pcb)");
+    expect(api.renderSchematicSvg("R1=res(\"0603\",\"10k\")")).toContain("data-sch");
+    expect(api.renderSchematicPng("R1=res(\"0603\",\"10k\")")[4]).toBe(6);
+    expect(api.exportKicadSch("R1=res(\"0603\",\"10k\")")).toContain("(kicad_sch");
+    expect(api.exportSpice("R1=res(\"0603\",\"10k\")")).toContain(".end");
+    const schLint = api.lintKicadSch("(kicad_sch)");
+    expect(schLint.mode).toBe("circuit");
+    expect(schLint.clean).toBe(true);
     expect(live.size).toBe(0);
   });
 
@@ -440,6 +492,43 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
       const errRes = tracera.evalJson("board(20, 20) | bad_fn()");
       expect(errRes.status).toBe("error");
       expect(errRes.clean).toBe(false);
+
+      // v1.4 schematic & Phase-1 circuit-only exports
+      const phase1Trc = `
+J1 = header(1, 3) | pins(1="3V3", 2="GND", 3="SIG")
+R1 = res("0603", "10k") | lcsc("C25804")
+C1 = cap("0603", "100nF") | lcsc("C14663")
+net("3V3", [J1["3V3"], C1.1]) | power_source()
+net("SIG", [J1.SIG, R1.1])
+net("GND", [J1.GND, C1.2, R1.2])
+`;
+      const p1Eval = tracera.evalJson(phase1Trc);
+      expect(p1Eval.status).toBe("ok");
+      expect(p1Eval.mode).toBe("circuit");
+      expect(p1Eval.layers).toBe(0);
+      expect(p1Eval.stackup).toBe("none");
+
+      const schSvg = tracera.renderSchematicSvg(phase1Trc);
+      expect(schSvg.startsWith("<svg ")).toBe(true);
+      expect(schSvg.includes("</svg>")).toBe(true);
+
+      const schPng = tracera.renderSchematicPng(phase1Trc);
+      const schPngV6 = tracera.renderPng(phase1Trc, "schematic");
+      expect(Array.from(schPng.slice(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      expect(Buffer.compare(schPng, schPngV6)).toBe(0);
+
+      const ksch = tracera.exportKicadSch(phase1Trc);
+      expect(ksch.startsWith("(kicad_sch")).toBe(true);
+      expect(ksch.includes("(version 20231120)")).toBe(true);
+
+      const spice = tracera.exportSpice(phase1Trc);
+      expect(spice.startsWith("* Tracera SPICE3 Netlist:")).toBe(true);
+      expect(spice.trimEnd().endsWith(".end")).toBe(true);
+
+      const schLint = tracera.lintKicadSch(ksch);
+      expect(schLint.status).toBe("ok");
+      expect(schLint.mode).toBe("circuit");
+      expect(schLint.clean).toBe(true);
     });
   }
 });

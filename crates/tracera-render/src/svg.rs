@@ -22,6 +22,19 @@ fn resolve_labels(state: &BoardState) -> Vec<SilkLabel> {
     }
 }
 
+use crate::png::RenderView;
+
+pub fn render_svg_view(
+    state: &BoardState,
+    report: Option<&VerifyReport>,
+    view: RenderView,
+) -> Result<String, CoreError> {
+    if view == RenderView::Schematic {
+        return crate::schematic_svg::render_schematic_svg(state, report);
+    }
+    render_svg(state, report)
+}
+
 pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<String, CoreError> {
     let expanded;
     let (state, report) = if state.panel.is_some() {

@@ -23,10 +23,10 @@ use std::slice;
 use std::str;
 
 use tracera_core::{dist_sq128, fmt_nm_mm, isqrt128, CoreError, DrcViolation};
-use tracera_export::{export_gerber_zip, export_kicad_pcb};
+use tracera_export::{export_gerber_zip, export_kicad_pcb, export_kicad_sch, export_spice};
 use tracera_mcp::json::Json;
 use tracera_mcp::{EvalStatus, RenderView, Session, SessionEvalResult};
-use tracera_render::{render_png, render_svg};
+use tracera_render::{render_png, render_svg_view};
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
@@ -135,7 +135,7 @@ unsafe fn read_opt_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<Option<&'a
 }
 
 /// Convert integer ABI view code into [`RenderView`]:
-/// `0 = both`, `1 = layers`, `2 = top`, `3 = bottom`, `4 = in1`, `5 = in2`.
+/// `0 = both`, `1 = layers`, `2 = top`, `3 = bottom`, `4 = in1`, `5 = in2`, `6 = schematic`.
 pub fn view_from_code(view_code: u32) -> Result<RenderView, CoreError> {
     match view_code {
         0 => Ok(RenderView::Both),
@@ -144,8 +144,9 @@ pub fn view_from_code(view_code: u32) -> Result<RenderView, CoreError> {
         3 => Ok(RenderView::Bottom),
         4 => Ok(RenderView::In1),
         5 => Ok(RenderView::In2),
+        6 => Ok(RenderView::Schematic),
         other => Err(CoreError::new(format!(
-            "invalid view_code {} (expected 0=both, 1=layers, 2=top, 3=bottom, 4=in1, 5=in2)",
+            "invalid view_code {} (expected 0=both, 1=layers, 2=top, 3=bottom, 4=in1, 5=in2, 6=schematic)",
             other
         ))),
     }
@@ -174,16 +175,35 @@ fn viol_to_json(v: &DrcViolation) -> Json {
     if let Some(h) = &v.hint {
         m.insert("hint".into(), Json::Str(h.clone()));
     }
+    if let Some(r) = &v.refdes {
+        m.insert("refdes".into(), Json::Str(r.clone()));
+    }
+    if let Some(pid) = &v.pad_id {
+        m.insert("pad_id".into(), Json::Str(pid.clone()));
+    }
+    if let Some(n) = &v.net {
+        m.insert("net".into(), Json::Str(n.clone()));
+    }
     Json::Obj(m)
 }
 
 fn build_eval_json(session: &Session, res: &SessionEvalResult) -> String {
+    let has_outline = session.state.outline.is_some();
     let bb = session
         .state
         .outline
         .as_ref()
         .map(|o| o.bbox())
         .unwrap_or_default();
+
+    let (layers, stackup_str) = if has_outline {
+        (
+            session.state.layer_count() as i64,
+            session.state.stackup().as_str(),
+        )
+    } else {
+        (0, "none")
+    };
 
     let status_str = match res.status {
         EvalStatus::Ok => "ok",
@@ -226,13 +246,18 @@ fn build_eval_json(session: &Session, res: &SessionEvalResult) -> String {
                 .map(|t| isqrt128(dist_sq128(t.a, t.b)))
                 .sum();
             let via_count = all_vias.iter().filter(|v| v.net == n.name).count();
-            let (_, aws) = tracera_drc::net_connected_components(&session.state, &n.name);
+            let unrouted = if has_outline {
+                let (_, aws) = tracera_drc::net_connected_components(&session.state, &n.name);
+                aws.len() as i64
+            } else {
+                0
+            };
             let mut m = BTreeMap::new();
             m.insert("name".into(), Json::Str(n.name.clone()));
             m.insert("pad_count".into(), Json::Int(n.pads.len() as i64));
             m.insert("length_mm".into(), Json::Str(fmt_nm_mm(len_nm, 2)));
             m.insert("vias".into(), Json::Int(via_count as i64));
-            m.insert("unrouted".into(), Json::Int(aws.len() as i64));
+            m.insert("unrouted".into(), Json::Int(unrouted));
             Json::Obj(m)
         })
         .collect();
@@ -254,6 +279,7 @@ fn build_eval_json(session: &Session, res: &SessionEvalResult) -> String {
 
     let mut root = BTreeMap::new();
     root.insert("status".into(), Json::Str(status_str.into()));
+    root.insert("mode".into(), Json::Str(res.report.mode.as_str().into()));
     root.insert("clean".into(), Json::Bool(res.report.is_clean()));
     root.insert(
         "summary".into(),
@@ -261,8 +287,8 @@ fn build_eval_json(session: &Session, res: &SessionEvalResult) -> String {
     );
     root.insert("width_mm".into(), Json::Str(fmt_nm_mm(bb.width(), 2)));
     root.insert("height_mm".into(), Json::Str(fmt_nm_mm(bb.height(), 2)));
-    root.insert("layers".into(), Json::Int(session.state.layer_count() as i64));
-    root.insert("stackup".into(), Json::Str(session.state.stackup().as_str().into()));
+    root.insert("layers".into(), Json::Int(layers));
+    root.insert("stackup".into(), Json::Str(stackup_str.into()));
     root.insert("rules".into(), Json::Str(session.state.rules.name.clone()));
     root.insert("part_count".into(), Json::Int(parts_arr.len() as i64));
     root.insert("net_count".into(), Json::Int(nets_arr.len() as i64));
@@ -327,7 +353,7 @@ fn build_error_json(msg: &str) -> String {
     Json::Obj(root).to_json_line()
 }
 
-/// Evaluate a `.trc` or `.kicad_pcb` source and return a deterministic UTF-8 JSON report.
+/// Evaluate a `.trc`, `.kicad_pcb`, or `.kicad_sch` source and return a deterministic UTF-8 JSON report.
 pub fn eval_json(src: &str) -> String {
     match eval_any_source(src) {
         Ok((session, res)) => build_eval_json(&session, &res),
@@ -344,16 +370,40 @@ pub fn lint_kicad_json(pcb_src: &str, pro_src: Option<&str>) -> String {
     }
 }
 
-/// Render a `.trc` or `.kicad_pcb` source to PNG bytes.
+/// Lint a KiCad 6/7/8/9 `.kicad_sch` schematic source and return a deterministic UTF-8 JSON report.
+pub fn lint_kicad_sch_json(sch_src: &str) -> String {
+    let mut session = Session::new(None);
+    match session.eval_kicad_sch(sch_src, false, &[], RenderView::Schematic) {
+        Ok(res) => build_eval_json(&session, &res),
+        Err(e) => build_error_json(&e.msg),
+    }
+}
+
+/// Render a `.trc`, `.kicad_pcb`, or `.kicad_sch` source to PNG bytes.
 pub fn render_png_bytes(src: &str, view: RenderView) -> Result<Vec<u8>, CoreError> {
     let (session, res) = eval_any_source(src)?;
     render_png(&session.state, Some(&res.report), view)
 }
 
+/// Render a `.trc`, `.kicad_pcb`, or `.kicad_sch` source to an SVG string for the given view.
+pub fn render_svg_view_string(src: &str, view: RenderView) -> Result<String, CoreError> {
+    let (session, res) = eval_any_source(src)?;
+    render_svg_view(&session.state, Some(&res.report), view)
+}
+
 /// Render a `.trc` or `.kicad_pcb` source to an SVG blueprint string.
 pub fn render_svg_string(src: &str) -> Result<String, CoreError> {
-    let (session, res) = eval_any_source(src)?;
-    render_svg(&session.state, Some(&res.report))
+    render_svg_view_string(src, RenderView::Both)
+}
+
+/// Render a `.trc`, `.kicad_pcb`, or `.kicad_sch` source to a schematic SVG string.
+pub fn render_schematic_svg_string(src: &str) -> Result<String, CoreError> {
+    render_svg_view_string(src, RenderView::Schematic)
+}
+
+/// Render a `.trc`, `.kicad_pcb`, or `.kicad_sch` source to a schematic PNG byte buffer.
+pub fn render_schematic_png_bytes(src: &str) -> Result<Vec<u8>, CoreError> {
+    render_png_bytes(src, RenderView::Schematic)
 }
 
 /// Export a `.trc` or `.kicad_pcb` source to a deterministic Gerber X2 + Excellon ZIP bundle.
@@ -366,6 +416,18 @@ pub fn export_gerber_zip_bytes(src: &str) -> Result<Vec<u8>, CoreError> {
 pub fn export_kicad_pcb_string(src: &str) -> Result<String, CoreError> {
     let (session, _res) = eval_any_source(src)?;
     export_kicad_pcb(&session.state)
+}
+
+/// Export a `.trc`, `.kicad_pcb`, or `.kicad_sch` source to a KiCad 8.0.9 `.kicad_sch` S-expression.
+pub fn export_kicad_sch_string(src: &str) -> Result<String, CoreError> {
+    let (session, _res) = eval_any_source(src)?;
+    export_kicad_sch(&session.state)
+}
+
+/// Export a `.trc`, `.kicad_pcb`, or `.kicad_sch` source to a SPICE3 / ngspice `.cir` netlist.
+pub fn export_spice_string(src: &str) -> Result<String, CoreError> {
+    let (session, _res) = eval_any_source(src)?;
+    export_spice(&session.state)
 }
 
 // ============================================================================
@@ -597,6 +659,140 @@ pub unsafe extern "C" fn tracera_export_kicad_pcb(src_ptr: *const u8, src_len: u
                 0
             }
         }
+    }))
+    .unwrap_or(0)
+}
+
+/// Render `.trc`, `.kicad_pcb`, or `.kicad_sch` UTF-8 input to a schematic SVG string.
+/// Works in both Phase-1 circuit-only mode (no `board(...)`) and Phase-2 PCB mode.
+/// Returns packed `(ptr << 32) | len`, or `0` on error (see [`tracera_last_error`]).
+///
+/// # Safety
+/// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn tracera_render_schematic_svg(src_ptr: *const u8, src_len: usize) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let src = read_utf8_arg(src_ptr, src_len)?;
+            render_schematic_svg_string(src)
+        }));
+        match res {
+            Ok(Ok(svg)) => pack_bytes(svg.into_bytes()),
+            Ok(Err(e)) => {
+                set_last_error(e.msg);
+                0
+            }
+            Err(_) => {
+                set_last_error("internal panic during tracera_render_schematic_svg");
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Render `.trc`, `.kicad_pcb`, or `.kicad_sch` UTF-8 input to a schematic PNG byte buffer.
+/// Works in both Phase-1 circuit-only mode (no `board(...)`) and Phase-2 PCB mode.
+/// Returns packed `(ptr << 32) | len`, or `0` on error (see [`tracera_last_error`]).
+///
+/// # Safety
+/// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn tracera_render_schematic_png(src_ptr: *const u8, src_len: usize) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let src = read_utf8_arg(src_ptr, src_len)?;
+            render_schematic_png_bytes(src)
+        }));
+        match res {
+            Ok(Ok(bytes)) => pack_bytes(bytes),
+            Ok(Err(e)) => {
+                set_last_error(e.msg);
+                0
+            }
+            Err(_) => {
+                set_last_error("internal panic during tracera_render_schematic_png");
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Export `.trc`, `.kicad_pcb`, or `.kicad_sch` UTF-8 input to a KiCad 8.0.9 `.kicad_sch` S-expression.
+/// Returns packed `(ptr << 32) | len`, or `0` on error (see [`tracera_last_error`]).
+///
+/// # Safety
+/// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn tracera_export_kicad_sch(src_ptr: *const u8, src_len: usize) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let src = read_utf8_arg(src_ptr, src_len)?;
+            export_kicad_sch_string(src)
+        }));
+        match res {
+            Ok(Ok(sch)) => pack_bytes(sch.into_bytes()),
+            Ok(Err(e)) => {
+                set_last_error(e.msg);
+                0
+            }
+            Err(_) => {
+                set_last_error("internal panic during tracera_export_kicad_sch");
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Export `.trc`, `.kicad_pcb`, or `.kicad_sch` UTF-8 input to a SPICE3 / ngspice `.cir` netlist.
+/// Returns packed `(ptr << 32) | len`, or `0` on error (see [`tracera_last_error`]).
+///
+/// # Safety
+/// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn tracera_export_spice(src_ptr: *const u8, src_len: usize) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let src = read_utf8_arg(src_ptr, src_len)?;
+            export_spice_string(src)
+        }));
+        match res {
+            Ok(Ok(cir)) => pack_bytes(cir.into_bytes()),
+            Ok(Err(e)) => {
+                set_last_error(e.msg);
+                0
+            }
+            Err(_) => {
+                set_last_error("internal panic during tracera_export_spice");
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Lint a KiCad 6/7/8/9 `.kicad_sch` UTF-8 input and return packed `(ptr << 32) | len` UTF-8 JSON.
+///
+/// # Safety
+/// `[sch_ptr .. sch_ptr + sch_len]` must be valid readable memory (or `sch_len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn tracera_lint_kicad_sch_json(sch_ptr: *const u8, sch_len: usize) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let json = match catch_unwind(AssertUnwindSafe(|| match read_utf8_arg(sch_ptr, sch_len) {
+            Ok(sch) => lint_kicad_sch_json(sch),
+            Err(e) => build_error_json(&e.msg),
+        })) {
+            Ok(s) => s,
+            Err(_) => build_error_json("internal panic during tracera_lint_kicad_sch_json"),
+        };
+        pack_bytes(json.into_bytes())
     }))
     .unwrap_or(0)
 }
@@ -956,12 +1152,129 @@ autoroute()
         assert_eq!(val.get("layers"), Some(&Json::Int(4)));
         assert!(val.get("stackup").and_then(Json::as_str).is_some());
 
-        for view_code in [4u32, 5u32] {
+        for view_code in [4u32, 5u32, 6u32] {
             let p_png = unsafe { tracera_render_png(ptr, len, view_code) };
             assert_ne!(p_png, 0, "4L view_code={} failed", view_code);
             let png = take_packed(p_png);
             assert_eq!(&png[..8], PNG_MAGIC);
         }
         unsafe { tracera_free(ptr, len) };
+    }
+
+    #[test]
+    fn test_ffi_phase1_circuit_mode_and_five_schematic_exports() {
+        let phase1_trc = r#"
+J1 = header(1, 3) | pins(1="3V3", 2="GND", 3="SIG")
+R1 = res("0603", "10k") | lcsc("C25804")
+C1 = cap("0603", "100nF") | lcsc("C14663")
+net("3V3", [J1["3V3"], C1.1]) | power_source()
+net("SIG", [J1.SIG, R1.1])
+net("GND", [J1.GND, C1.2, R1.2])
+"#;
+        let (ptr, len) = alloc_copy(phase1_trc.as_bytes());
+
+        // 1. eval_json in Phase-1 circuit mode (outline is None)
+        let eval_packed = unsafe { tracera_eval_json(ptr, len) };
+        let eval_txt = String::from_utf8(take_packed(eval_packed)).unwrap();
+        let eval_val = parse_json(&eval_txt).expect("valid Phase-1 JSON");
+        assert_eq!(eval_val.get("status").and_then(Json::as_str), Some("ok"));
+        assert_eq!(eval_val.get("mode").and_then(Json::as_str), Some("circuit"));
+        assert_eq!(eval_val.get("clean").and_then(Json::as_bool), Some(true));
+        assert_eq!(eval_val.get("layers"), Some(&Json::Int(0)));
+        assert_eq!(eval_val.get("stackup").and_then(Json::as_str), Some("none"));
+        assert_eq!(eval_val.get("part_count"), Some(&Json::Int(3)));
+        assert_eq!(eval_val.get("net_count"), Some(&Json::Int(3)));
+        for net_obj in eval_val.get("nets").and_then(Json::as_arr).unwrap() {
+            assert_eq!(net_obj.get("unrouted"), Some(&Json::Int(0)));
+        }
+
+        // 2. view_code = 6 on tracera_render_png works in Phase-1 (without board(...))
+        let png_v6_packed = unsafe { tracera_render_png(ptr, len, 6) };
+        assert_ne!(png_v6_packed, 0, "view_code=6 failed on Phase-1");
+        let png_v6 = take_packed(png_v6_packed);
+        assert_eq!(&png_v6[..8], PNG_MAGIC);
+
+        // 3. tracera_render_schematic_svg
+        let sch_svg_packed = unsafe { tracera_render_schematic_svg(ptr, len) };
+        assert_ne!(sch_svg_packed, 0, "tracera_render_schematic_svg failed");
+        let sch_svg = String::from_utf8(take_packed(sch_svg_packed)).unwrap();
+        assert!(sch_svg.starts_with("<svg "));
+        assert!(sch_svg.contains("</svg>"));
+
+        // 4. tracera_render_schematic_png matches view_code=6 PNG bytes
+        let sch_png_packed = unsafe { tracera_render_schematic_png(ptr, len) };
+        assert_ne!(sch_png_packed, 0, "tracera_render_schematic_png failed");
+        let sch_png = take_packed(sch_png_packed);
+        assert_eq!(&sch_png[..8], PNG_MAGIC);
+        assert_eq!(sch_png, png_v6);
+
+        // 5. tracera_export_kicad_sch
+        let ksch_packed = unsafe { tracera_export_kicad_sch(ptr, len) };
+        assert_ne!(ksch_packed, 0, "tracera_export_kicad_sch failed");
+        let ksch_bytes = take_packed(ksch_packed);
+        let ksch_str = String::from_utf8(ksch_bytes.clone()).unwrap();
+        assert!(ksch_str.starts_with("(kicad_sch"));
+        assert!(ksch_str.contains("(version 20231120)"));
+
+        // 6. tracera_export_spice
+        let spice_packed = unsafe { tracera_export_spice(ptr, len) };
+        assert_ne!(spice_packed, 0, "tracera_export_spice failed");
+        let spice_str = String::from_utf8(take_packed(spice_packed)).unwrap();
+        assert!(spice_str.starts_with("* Tracera SPICE3 Netlist:"));
+        assert!(spice_str.trim_end().ends_with(".end"));
+
+        unsafe { tracera_free(ptr, len) };
+
+        // 7. tracera_lint_kicad_sch_json on exported .kicad_sch
+        let (sptr, slen) = alloc_copy(&ksch_bytes);
+        let lint_packed = unsafe { tracera_lint_kicad_sch_json(sptr, slen) };
+        let lint_txt = String::from_utf8(take_packed(lint_packed)).unwrap();
+        let lint_val = parse_json(&lint_txt).expect("valid kicad_sch lint JSON");
+        assert_eq!(lint_val.get("status").and_then(Json::as_str), Some("ok"));
+        assert_eq!(lint_val.get("mode").and_then(Json::as_str), Some("circuit"));
+        assert_eq!(lint_val.get("layers"), Some(&Json::Int(0)));
+        assert_eq!(lint_val.get("part_count"), Some(&Json::Int(3)));
+
+        // Also render_svg_view_string works directly on .kicad_sch with RenderView::Schematic
+        let from_ksch_svg = render_svg_view_string(&ksch_str, RenderView::Schematic).unwrap();
+        assert!(from_ksch_svg.starts_with("<svg "));
+
+        unsafe { tracera_free(sptr, slen) };
+
+        // 8. Error handling on new FFI entry points (malformed .kicad_sch & null ptr)
+        let bad_sch = b"(kicad_sch (broken";
+        let (bptr, blen) = alloc_copy(bad_sch);
+        let bad_lint_packed = unsafe { tracera_lint_kicad_sch_json(bptr, blen) };
+        unsafe { tracera_free(bptr, blen) };
+        let bad_lint_txt = String::from_utf8(take_packed(bad_lint_packed)).unwrap();
+        let bad_lint_val = parse_json(&bad_lint_txt).unwrap();
+        assert_eq!(bad_lint_val.get("status").and_then(Json::as_str), Some("error"));
+
+        assert_eq!(unsafe { tracera_render_schematic_svg(ptr::null(), 8) }, 0);
+        assert!(!take_packed(tracera_last_error()).is_empty());
+        assert_eq!(unsafe { tracera_render_schematic_png(ptr::null(), 8) }, 0);
+        assert!(!take_packed(tracera_last_error()).is_empty());
+        assert_eq!(unsafe { tracera_export_kicad_sch(ptr::null(), 8) }, 0);
+        assert!(!take_packed(tracera_last_error()).is_empty());
+        assert_eq!(unsafe { tracera_export_spice(ptr::null(), 8) }, 0);
+        assert!(!take_packed(tracera_last_error()).is_empty());
+
+        // 9. Phase-1 violation target metadata (refdes/pad_id/net) emitted in JSON
+        let bad_circuit = r#"
+R1 = res("0603", "10k")
+D1 = led("0603", "red")
+net("5V", [D1.A]) | power_source()
+net("GND", [D1.K, R1.1, R1.2])
+"#;
+        let bad_eval = eval_json(bad_circuit);
+        let bad_val = parse_json(&bad_eval).unwrap();
+        let lint_arr = bad_val.get("lint").and_then(Json::as_arr).unwrap();
+        assert!(
+            lint_arr
+                .iter()
+                .any(|v| v.get("refdes").and_then(Json::as_str) == Some("D1")),
+            "expected LED lint violation with refdes='D1', got: {}",
+            bad_eval
+        );
     }
 }

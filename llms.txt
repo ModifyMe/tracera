@@ -1,8 +1,9 @@
-# Tracera v1.3 — LLM Entry Point (llms.txt)
+# Tracera v1.4 — LLM Entry Point (llms.txt)
 
-> Tracera is a ~1.96 MB pure-Rust, zero-GPU, AI-native headless 2-layer & 4-layer PCB design engine (+ 467 KB gzipped WASM).
-> Evaluates Tracera-Pipe DSL into exact nanometer geometry, runs 2L/4L plane-preserving A* + 3-phase PathFinder routing + diff-pair meandering + teardrops + integer full & split regional copper pours + exact ERC/DRC, renders 2L/4L PNG/SVG previews, and exports fab-ready 2L/4L Gerber X2 ZIP, Excellon 2 (`G85` slots), JLCPCB BOM/CPL CSV, KiCad 8.0 (`.kicad_pcb` + `.kicad_pro`), V-score/mouse-bite panels, and zero-dep glTF 2.0 + STEP AP214 3D models.
-> Also acts as a bidirectional KiCad 6/7/8/9 oracle (`.kicad_pcb` + `.kicad_pro` + `.kicad_dru` + `.kicad_mod` + `.net` reader, plus `tracera decompile` `.kicad_pcb` -> `.trc`).
+> Tracera is a ~2.47 MB pure-Rust, zero-GPU, AI-native headless 2-layer & 4-layer PCB + on-demand schematic engine (+ compact `@tracera/wasm`).
+> Direct 1-shot PCB design is default; request schematics anytime (`.sch.png` at `8.0 px/mm`, `.sch.svg`, KiCad 8.0 `.kicad_sch`, SPICE3/ngspice `.cir`) or omit `board(...)` for Phase-1 circuit-only mode with 10 pre-layout circuit lints.
+> Evaluates Tracera-Pipe DSL into exact nanometer geometry, runs 2L/4L plane-preserving A* + 3-phase PathFinder routing + diff-pair meandering + teardrops + integer full & split regional copper pours + exact ERC/DRC, renders zero-GPU PCB & schematic PNG/SVG previews, and exports fab-ready 2L/4L Gerber X2 ZIP, Excellon 2 (`G85` slots), JLCPCB BOM/CPL CSV, UUID-linked KiCad 8.0 (`.kicad_sch` + `.kicad_pcb` + `.kicad_pro`), SPICE3 `.cir`, V-score/mouse-bite panels, and zero-dep glTF 2.0 + STEP AP214 3D models.
+> Also acts as a bidirectional KiCad 6/7/8/9 oracle (`.kicad_sch` + `.kicad_pcb` + `.kicad_pro` + `.kicad_dru` + `.kicad_mod` + `.net` reader, plus `tracera decompile` `.kicad_pcb`/`.kicad_sch` -> `.trc`).
 
 ## Key Files
 - [README.md](README.md): Overview, benchmarks, quick start (Rust CLI, Bun/TS SDK, MCP)

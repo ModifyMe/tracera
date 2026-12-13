@@ -24,19 +24,45 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Trc,
+    KicadPcb,
+    KicadSch,
+}
+
 struct InputSource {
     src: String,
-    is_kicad: bool,
+    kind: InputKind,
     pro_src: Option<String>,
     dru_src: Option<String>,
+}
+
+fn detect_input_kind(path: Option<&str>, src: &str) -> InputKind {
+    if let Some(p) = path {
+        let lower = p.to_ascii_lowercase();
+        if lower.ends_with(".kicad_sch") {
+            return InputKind::KicadSch;
+        }
+        if lower.ends_with(".kicad_pcb") {
+            return InputKind::KicadPcb;
+        }
+    }
+    let trimmed = src.trim_start();
+    if trimmed.starts_with("(kicad_sch") {
+        InputKind::KicadSch
+    } else if trimmed.starts_with("(kicad_pcb") {
+        InputKind::KicadPcb
+    } else {
+        InputKind::Trc
+    }
 }
 
 fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
     if let Some(p) = path.filter(|s| s != "-") {
         let src = fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {}", p, e))?;
-        let is_kicad = p.to_ascii_lowercase().ends_with(".kicad_pcb")
-            || src.trim_start().starts_with("(kicad_pcb");
-        let (pro_src, dru_src) = if is_kicad {
+        let kind = detect_input_kind(Some(&p), &src);
+        let (pro_src, dru_src) = if kind == InputKind::KicadPcb {
             let pb = PathBuf::from(&p);
             (
                 fs::read_to_string(pb.with_extension("kicad_pro")).ok(),
@@ -47,7 +73,7 @@ fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
         };
         Ok(InputSource {
             src,
-            is_kicad,
+            kind,
             pro_src,
             dru_src,
         })
@@ -56,10 +82,10 @@ fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
         io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| format!("stdin read failed: {}", e))?;
-        let is_kicad = buf.trim_start().starts_with("(kicad_pcb");
+        let kind = detect_input_kind(None, &buf);
         Ok(InputSource {
             src: buf,
-            is_kicad,
+            kind,
             pro_src: None,
             dru_src: None,
         })
@@ -78,28 +104,82 @@ fn reject_remaining_args(pargs: pico_args::Arguments) -> Result<(), String> {
     Ok(())
 }
 
-fn reject_trc_rules_flag(rules_preset: Option<&str>) -> Result<(), String> {
+fn reject_non_pcb_rules_flag(rules_preset: Option<&str>, kind: InputKind) -> Result<(), String> {
     if let Some(preset) = rules_preset {
-        return Err(format!(
-            "--rules '{}' is only supported for .kicad_pcb inputs; set board(..., rules=\"{}\") inside .trc scripts",
-            preset, preset
-        ));
+        return match kind {
+            InputKind::KicadSch => Err(format!(
+                "--rules '{}' is only supported for .kicad_pcb inputs, not .kicad_sch schematics",
+                preset
+            )),
+            _ => Err(format!(
+                "--rules '{}' is only supported for .kicad_pcb inputs; set board(..., rules=\"{}\") inside .trc scripts",
+                preset, preset
+            )),
+        };
     }
     Ok(())
 }
 
+fn schematic_target(path: String, context: &str) -> Result<ExportTarget, String> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".svg") {
+        Ok(ExportTarget::schematic_svg(path))
+    } else if lower.ends_with(".png") {
+        Ok(ExportTarget::schematic_png(path))
+    } else {
+        Err(format!("{} '{}' must end with .svg or .png", context, path))
+    }
+}
+
+fn eval_input(
+    session: &mut Session,
+    input: &InputSource,
+    rules_preset: Option<&str>,
+    strict: bool,
+    targets: &[ExportTarget],
+    view: RenderView,
+) -> Result<tracera_mcp::SessionEvalResult, String> {
+    match input.kind {
+        InputKind::KicadPcb => session
+            .eval_kicad_with_dru(
+                &input.src,
+                input.pro_src.as_deref(),
+                input.dru_src.as_deref(),
+                rules_preset,
+                strict,
+                targets,
+                view,
+            )
+            .map_err(|e| e.msg),
+        InputKind::KicadSch => {
+            reject_non_pcb_rules_flag(rules_preset, InputKind::KicadSch)?;
+            session
+                .eval_kicad_sch(&input.src, strict, targets, view)
+                .map_err(|e| e.msg)
+        }
+        InputKind::Trc => {
+            reject_non_pcb_rules_flag(rules_preset, InputKind::Trc)?;
+            session
+                .eval_targets(&input.src, strict, targets, view)
+                .map_err(|e| e.msg)
+        }
+    }
+}
+
 fn print_usage() {
-    println!("tracera v1.3 — pure-Rust AI-native 2L/4L PCB engine & KiCad DRC/render oracle");
+    println!("tracera v1.4 — pure-Rust AI-native 2L/4L PCB & schematic engine, KiCad DRC/ERC & render oracle");
     println!("Usage:");
-    println!("  tracera spec [--topic core|footprints|routing|assembly|rules] [--gbnf]");
+    println!("  tracera spec [--topic core|footprints|routing|assembly|rules|schematic] [--gbnf]");
     println!("  tracera eval [--strict] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
-    println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom|in1|in2]");
-    println!("               [--draw blueprint.svg] [--gltf board.gltf] [--step board.step] [board.trc|board.kicad_pcb|-]");
-    println!("  tracera render [--rules <preset>] <board.trc|board.kicad_pcb|-> <out.png> [--view both|layers|top|bottom|in1|in2]");
-    println!("  tracera draw [--rules <preset>] <board.trc|board.kicad_pcb|-> <out.svg>");
-    println!("  tracera decompile [--rules <preset>] [-o out.trc] [board.kicad_pcb|-]");
-    println!("  tracera inspect [--json] [--rules <preset>] [--view parts|nets] [--part U1] [--net 3V3] [--topic <t>] [board.trc|board.kicad_pcb|-]");
-    println!("  tracera lint [--json] [--rules <preset>] [board.trc|board.kicad_pcb|-]");
+    println!("               [--kicad-sch circuit.kicad_sch] [--spice circuit.cir] [--schematic out.svg|out.png]");
+    println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom|in1|in2|schematic]");
+    println!("               [--draw blueprint.svg] [--gltf board.gltf] [--step board.step] [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
+    println!("  tracera schematic [--rules <preset>] [in.trc|in.kicad_sch|-] <out.svg|out.png>");
+    println!("  tracera render [--rules <preset>] <in.trc|board.kicad_pcb|circuit.kicad_sch|-> <out.png> [--view both|layers|top|bottom|in1|in2|schematic]");
+    println!("  tracera draw [--rules <preset>] <in.trc|board.kicad_pcb|circuit.kicad_sch|-> <out.svg> [--view ...|schematic]");
+    println!("  tracera decompile [--rules <preset>] [-o out.trc] [board.kicad_pcb|circuit.kicad_sch|-]");
+    println!("  tracera inspect [--json] [--rules <preset>] [--view parts|nets] [--part U1] [--net 3V3] [--topic <t>] [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
+    println!("  tracera lint [--json] [--rules <preset>] [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
     println!("  tracera mcp [--root <workspace_dir>] [--log <session.jsonl>]");
 }
 
@@ -164,24 +244,14 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
 
             let input = read_input_source(script_path)?;
             let mut session = Session::new(None);
-            let res = if input.is_kicad {
-                session
-                    .eval_kicad_with_dru(
-                        &input.src,
-                        input.pro_src.as_deref(),
-                        input.dru_src.as_deref(),
-                        rules_preset.as_deref(),
-                        false,
-                        &[],
-                        RenderView::Both,
-                    )
-                    .map_err(|e| e.msg)?
-            } else {
-                reject_trc_rules_flag(rules_preset.as_deref())?;
-                session
-                    .eval(&input.src, false, &[], RenderView::Both)
-                    .map_err(|e| e.msg)?
-            };
+            let res = eval_input(
+                &mut session,
+                &input,
+                rules_preset.as_deref(),
+                false,
+                &[],
+                RenderView::Both,
+            )?;
             let txt = if as_json {
                 session.inspect_json().map_err(|e| e.msg)?
             } else {
@@ -233,24 +303,14 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
 
             let input = read_input_source(script_path)?;
             let mut session = Session::new(None);
-            if input.is_kicad {
-                session
-                    .eval_kicad_with_dru(
-                        &input.src,
-                        input.pro_src.as_deref(),
-                        input.dru_src.as_deref(),
-                        rules_preset.as_deref(),
-                        false,
-                        &[],
-                        RenderView::Both,
-                    )
-                    .map_err(|e| e.msg)?;
-            } else {
-                reject_trc_rules_flag(rules_preset.as_deref())?;
-                session
-                    .eval(&input.src, false, &[], RenderView::Both)
-                    .map_err(|e| e.msg)?;
-            }
+            eval_input(
+                &mut session,
+                &input,
+                rules_preset.as_deref(),
+                false,
+                &[],
+                RenderView::Both,
+            )?;
             let txt = if as_json {
                 session.inspect_json().map_err(|e| e.msg)?
             } else {
@@ -270,6 +330,48 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "schematic" => {
+            let rules_preset: Option<String> = pargs
+                .opt_value_from_str("--rules")
+                .map_err(|e| e.to_string())?;
+            let arg1: Option<String> = pargs.opt_free_from_str().map_err(|e| e.to_string())?;
+            let arg2: Option<String> = pargs.opt_free_from_str().map_err(|e| e.to_string())?;
+            reject_remaining_args(pargs)?;
+
+            let (script_path, out_path) = match (arg1, arg2) {
+                (Some(in_p), Some(out_p)) => (Some(in_p), out_p),
+                (Some(only), None) => {
+                    let lower = only.to_ascii_lowercase();
+                    if lower.ends_with(".svg") || lower.ends_with(".png") {
+                        (None, only)
+                    } else {
+                        return Err(
+                            "`tracera schematic` requires an output path (.svg or .png), e.g. `tracera schematic circuit.trc out.svg`"
+                                .to_string(),
+                        );
+                    }
+                }
+                (None, _) => {
+                    return Err(
+                        "`tracera schematic` requires an output path (.svg or .png), e.g. `tracera schematic circuit.trc out.svg`"
+                            .to_string(),
+                    );
+                }
+            };
+            let target = schematic_target(out_path, "`tracera schematic` output")?;
+            let input = read_input_source(script_path)?;
+            let mut session = Session::new(None);
+            let res = eval_input(
+                &mut session,
+                &input,
+                rules_preset.as_deref(),
+                false,
+                &[target],
+                RenderView::Schematic,
+            )?;
+            println!("{}", session.format_eval_summary(&res, false));
+            Ok(ExitCode::SUCCESS)
+        }
         "eval" | "render" | "draw" => {
             let strict = pargs.contains("--strict");
             let critique = pargs.contains("--critique");
@@ -284,6 +386,24 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                 {
                     targets.push(ExportTarget::auto(p));
                 }
+            }
+            while let Some(p) = pargs
+                .opt_value_from_str::<_, String>("--schematic")
+                .map_err(|e| e.to_string())?
+            {
+                targets.push(schematic_target(p, "--schematic")?);
+            }
+            while let Some(p) = pargs
+                .opt_value_from_str::<_, String>("--kicad-sch")
+                .map_err(|e| e.to_string())?
+            {
+                targets.push(ExportTarget::kicad_sch(p));
+            }
+            while let Some(p) = pargs
+                .opt_value_from_str::<_, String>("--spice")
+                .map_err(|e| e.to_string())?
+            {
+                targets.push(ExportTarget::spice(p));
             }
             while let Some(p) = pargs
                 .opt_value_from_str::<_, String>("--bom")
@@ -324,24 +444,14 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let input = read_input_source(script_path)?;
 
             let mut session = Session::new(None);
-            let res = if input.is_kicad {
-                session
-                    .eval_kicad_with_dru(
-                        &input.src,
-                        input.pro_src.as_deref(),
-                        input.dru_src.as_deref(),
-                        rules_preset.as_deref(),
-                        strict,
-                        &targets,
-                        view,
-                    )
-                    .map_err(|e| e.msg)?
-            } else {
-                reject_trc_rules_flag(rules_preset.as_deref())?;
-                session
-                    .eval_targets(&input.src, strict, &targets, view)
-                    .map_err(|e| e.msg)?
-            };
+            let res = eval_input(
+                &mut session,
+                &input,
+                rules_preset.as_deref(),
+                strict,
+                &targets,
+                view,
+            )?;
             println!("{}", session.format_eval_summary(&res, critique));
             if strict && res.status != EvalStatus::Ok {
                 Ok(ExitCode::from(2))
@@ -362,24 +472,14 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
 
             let input = read_input_source(script_path)?;
             let mut session = Session::new(None);
-            if input.is_kicad {
-                session
-                    .eval_kicad_with_dru(
-                        &input.src,
-                        input.pro_src.as_deref(),
-                        input.dru_src.as_deref(),
-                        rules_preset.as_deref(),
-                        false,
-                        &[],
-                        RenderView::Both,
-                    )
-                    .map_err(|e| e.msg)?;
-            } else {
-                reject_trc_rules_flag(rules_preset.as_deref())?;
-                session
-                    .eval(&input.src, false, &[], RenderView::Both)
-                    .map_err(|e| e.msg)?;
-            }
+            eval_input(
+                &mut session,
+                &input,
+                rules_preset.as_deref(),
+                false,
+                &[],
+                RenderView::Both,
+            )?;
             let trc = session.decompile_trc();
             if let Some(p) = out_path {
                 fs::write(&p, trc.as_bytes())
@@ -447,6 +547,10 @@ mod tests {
             run_with_args(os_args(&["spec", "--topic", "rules"])).unwrap(),
             ExitCode::SUCCESS
         );
+        assert_eq!(
+            run_with_args(os_args(&["spec", "--topic", "schematic"])).unwrap(),
+            ExitCode::SUCCESS
+        );
         assert!(run_with_args(os_args(&["lint", "--part", "U1"])).is_err());
         assert!(run_with_args(os_args(&["inspect", "--json", "--part", "U1"])).is_err());
         assert!(run_with_args(os_args(&["inspect", "--topic", "bogus"])).is_err());
@@ -460,9 +564,163 @@ mod tests {
 
         assert!(run_with_args(os_args(&["render", p])).is_err());
         assert!(run_with_args(os_args(&["draw", p])).is_err());
+        assert!(run_with_args(os_args(&["schematic", p])).is_err());
+        assert!(run_with_args(os_args(&["schematic"])).is_err());
+        assert!(run_with_args(os_args(&["schematic", p, "out.txt"])).is_err());
+        assert!(run_with_args(os_args(&["eval", "--schematic", "out.txt", p])).is_err());
         assert!(run_with_args(os_args(&["eval", "--rules", "nonexistent", p])).is_err());
         assert!(run_with_args(os_args(&["lint", "--rules", "jlcpcb_2l", p])).is_err());
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_input_kind_detection_three_way() {
+        assert_eq!(detect_input_kind(Some("board.trc"), "board(20, 20)"), InputKind::Trc);
+        assert_eq!(
+            detect_input_kind(Some("board.kicad_pcb"), "(kicad_pcb (version 20240108))"),
+            InputKind::KicadPcb
+        );
+        assert_eq!(
+            detect_input_kind(Some("circuit.kicad_sch"), "(kicad_sch (version 20231120))"),
+            InputKind::KicadSch
+        );
+        assert_eq!(
+            detect_input_kind(Some("CIRCUIT.KICAD_SCH"), "invalid"),
+            InputKind::KicadSch
+        );
+        assert_eq!(
+            detect_input_kind(None, "  \n(kicad_sch (version 20231120))"),
+            InputKind::KicadSch
+        );
+        assert_eq!(
+            detect_input_kind(None, "\t(kicad_pcb (version 20240108))"),
+            InputKind::KicadPcb
+        );
+        assert_eq!(detect_input_kind(None, "R1 = res(\"0603\", \"10k\")"), InputKind::Trc);
+    }
+
+    #[test]
+    fn test_schematic_subcommand_eval_flags_and_kicad_sch_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tracera_cli_sch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Phase-1 circuit-only .trc (no board(...))
+        let trc_path = dir.join("circuit.trc");
+        let phase1_trc = r#"
+J1 = header(1, 3) | pins(1="3V3", 2="GND", 3="SIG")
+R1 = res("0603", "10k") | lcsc("C25804")
+C1 = cap("0603", "100nF") | lcsc("C14663")
+net("3V3", [J1["3V3"], C1.1]) | power_source()
+net("SIG", [J1.SIG, R1.1])
+net("GND", [J1.GND, C1.2, R1.2])
+"#;
+        fs::write(&trc_path, phase1_trc).unwrap();
+
+        let svg1 = dir.join("sub.svg");
+        let png1 = dir.join("sub.png");
+        let svg2 = dir.join("eval_sch.svg");
+        let png2 = dir.join("eval_view.png");
+        let ksch = dir.join("circuit.kicad_sch");
+        let spice = dir.join("circuit.cir");
+        let decomp = dir.join("decompiled.trc");
+        let ksch_svg = dir.join("from_ksch.svg");
+
+        // 1. `tracera schematic` subcommand (SVG & PNG) on Phase-1 .trc
+        assert_eq!(
+            run_with_args(os_args(&[
+                "schematic",
+                trc_path.to_str().unwrap(),
+                svg1.to_str().unwrap()
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_with_args(os_args(&[
+                "schematic",
+                trc_path.to_str().unwrap(),
+                png1.to_str().unwrap()
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let svg1_txt = fs::read_to_string(&svg1).unwrap();
+        assert!(svg1_txt.starts_with("<svg ") && svg1_txt.contains("</svg>"));
+        let png1_bytes = fs::read(&png1).unwrap();
+        assert_eq!(&png1_bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        // 2. `tracera eval` with --schematic, --kicad-sch, --spice, and --view schematic
+        assert_eq!(
+            run_with_args(os_args(&[
+                "eval",
+                "--strict",
+                "--schematic",
+                svg2.to_str().unwrap(),
+                "--kicad-sch",
+                ksch.to_str().unwrap(),
+                "--spice",
+                spice.to_str().unwrap(),
+                "--render",
+                png2.to_str().unwrap(),
+                "--view",
+                "schematic",
+                trc_path.to_str().unwrap(),
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let ksch_txt = fs::read_to_string(&ksch).unwrap();
+        assert!(ksch_txt.starts_with("(kicad_sch"));
+        assert!(ksch_txt.contains("(version 20231120)"));
+        let spice_txt = fs::read_to_string(&spice).unwrap();
+        assert!(spice_txt.starts_with("* Tracera SPICE3 Netlist:"));
+        assert!(spice_txt.trim_end().ends_with(".end"));
+        assert!(fs::read_to_string(&svg2).unwrap().starts_with("<svg "));
+        assert_eq!(&fs::read(&png2).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+
+        // 3. InputKind::KicadSch across lint, inspect, decompile, schematic, and --rules rejection
+        let ksch_s = ksch.to_str().unwrap();
+        assert_eq!(
+            run_with_args(os_args(&["lint", "--json", ksch_s])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_with_args(os_args(&["inspect", "--view", "parts", ksch_s])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_with_args(os_args(&[
+                "decompile",
+                "-o",
+                decomp.to_str().unwrap(),
+                ksch_s
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(fs::read_to_string(&decomp).unwrap().contains("R1"));
+        assert_eq!(
+            run_with_args(os_args(&["schematic", ksch_s, ksch_svg.to_str().unwrap()])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(fs::read_to_string(&ksch_svg).unwrap().starts_with("<svg "));
+
+        // Reject --rules on .kicad_sch across lint, inspect, decompile, eval, schematic
+        assert!(run_with_args(os_args(&["lint", "--rules", "jlcpcb_2l", ksch_s])).is_err());
+        assert!(run_with_args(os_args(&["inspect", "--rules", "jlcpcb_2l", ksch_s])).is_err());
+        assert!(run_with_args(os_args(&["decompile", "--rules", "jlcpcb_2l", ksch_s])).is_err());
+        assert!(run_with_args(os_args(&["eval", "--rules", "jlcpcb_2l", ksch_s])).is_err());
+        assert!(run_with_args(os_args(&[
+            "schematic",
+            "--rules",
+            "jlcpcb_2l",
+            ksch_s,
+            ksch_svg.to_str().unwrap()
+        ]))
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

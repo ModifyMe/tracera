@@ -107,11 +107,14 @@ for trc in "${BOARDS[@]}"; do
   run2="$WORK_DIR/${slug}_run2"
   mkdir -p "$run1" "$run2"
 
-  # Run 1: strict eval + full fab/KiCad/assembly exports
+  # Run 1: strict eval + full fab/KiCad/schematic/SPICE/assembly exports
   set +e
   out1="$("$TRACERA_BIN" eval --strict \
     --out "$run1/${name}.zip" \
     --kicad "$run1/${name}.kicad_pcb" \
+    --kicad-sch "$run1/${name}.kicad_sch" \
+    --spice "$run1/${name}.cir" \
+    --schematic "$run1/${name}.sch.svg" \
     --bom "$run1/bom.csv" \
     --cpl "$run1/cpl.csv" \
     "$trc" 2>&1)"
@@ -129,6 +132,9 @@ for trc in "${BOARDS[@]}"; do
   out2="$("$TRACERA_BIN" eval --strict \
     --out "$run2/${name}.zip" \
     --kicad "$run2/${name}.kicad_pcb" \
+    --kicad-sch "$run2/${name}.kicad_sch" \
+    --spice "$run2/${name}.cir" \
+    --schematic "$run2/${name}.sch.svg" \
     --bom "$run2/bom.csv" \
     --cpl "$run2/cpl.csv" \
     "$trc" 2>&1)"
@@ -141,7 +147,7 @@ for trc in "${BOARDS[@]}"; do
     exit 1
   fi
 
-  # Embedded Python auditor: determinism, Gerber X2, Excellon, KiCad 8.0 (.kicad_pcb + .kicad_pro)
+  # Embedded Python auditor: determinism, Gerber X2, Excellon, KiCad 8.0 (.kicad_pcb + .kicad_pro + .kicad_sch), SPICE, schematic SVG
   python3 - "$name" "$rel" "$run1" "$run2" <<'PY'
 import hashlib
 import json
@@ -160,11 +166,41 @@ def sha256_file(path: str) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-# 1. Byte-for-byte determinism across all 5 exported artifacts
+def check_balanced_sexpr(txt: str, label: str) -> None:
+    depth = 0
+    in_str = False
+    esc = False
+    for pos, ch in enumerate(txt):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    errors.append(f"{label} unbalanced ')' at byte offset {pos}")
+                    break
+    if in_str:
+        errors.append(f"{label} has unclosed string literal")
+    if depth != 0:
+        errors.append(f"{label} unbalanced parentheses (final depth={depth})")
+
+# 1. Byte-for-byte determinism across all 8 exported artifacts
 det_files = [
     f"{name}.zip",
     f"{name}.kicad_pcb",
     f"{name}.kicad_pro",
+    f"{name}.kicad_sch",
+    f"{name}.cir",
+    f"{name}.sch.svg",
     "bom.csv",
     "cpl.csv",
 ]
@@ -292,41 +328,19 @@ if os.path.isfile(zip_path):
                 if not (has_tool and has_hit):
                     errors.append(f"{dname}: empty -NPTH.drl must be omitted when no NPTH drills exist")
 
-# 3. KiCad 8.0 (.kicad_pcb + .kicad_pro) audit
+# 3. KiCad 8.0 (.kicad_pcb + .kicad_pro + .kicad_sch), SPICE (.cir), and schematic SVG audit
 pcb_path = os.path.join(run1, f"{name}.kicad_pcb")
 pro_path = os.path.join(run1, f"{name}.kicad_pro")
+sch_path = os.path.join(run1, f"{name}.kicad_sch")
+cir_path = os.path.join(run1, f"{name}.cir")
+svg_path = os.path.join(run1, f"{name}.sch.svg")
 
 if os.path.isfile(pcb_path):
     pcb = open(pcb_path, "r", encoding="utf-8").read()
     if "(version 20240108)" not in pcb:
         errors.append(".kicad_pcb missing KiCad 8.0 (version 20240108)")
 
-    # String-aware balanced S-expression parentheses check
-    depth = 0
-    in_str = False
-    esc = False
-    for pos, ch in enumerate(pcb):
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth < 0:
-                    errors.append(f".kicad_pcb unbalanced ')' at byte offset {pos}")
-                    break
-    if in_str:
-        errors.append(".kicad_pcb has unclosed string literal")
-    if depth != 0:
-        errors.append(f".kicad_pcb unbalanced parentheses (final depth={depth})")
+    check_balanced_sexpr(pcb, ".kicad_pcb")
 
     if "(island_removal_mode 1)" in pcb:
         errors.append(".kicad_pcb contains forbidden (island_removal_mode 1)")
@@ -348,23 +362,53 @@ if os.path.isfile(pro_path):
     except Exception as exc:
         errors.append(f".kicad_pro invalid JSON: {exc}")
 
+if os.path.isfile(sch_path):
+    sch = open(sch_path, "r", encoding="utf-8").read()
+    if not sch.lstrip().startswith("(kicad_sch"):
+        errors.append(".kicad_sch missing (kicad_sch header")
+    if "(version 20231120)" not in sch:
+        errors.append(".kicad_sch missing KiCad 8.0 (version 20231120)")
+    check_balanced_sexpr(sch, ".kicad_sch")
+
+if os.path.isfile(cir_path):
+    cir = open(cir_path, "r", encoding="utf-8").read()
+    cir_lines = [ln.strip() for ln in cir.splitlines() if ln.strip()]
+    if not cir_lines or not cir_lines[0].startswith("* Tracera SPICE3 Netlist:"):
+        errors.append(".cir missing '* Tracera SPICE3 Netlist:' title line")
+    if not cir_lines or cir_lines[-1] != ".end":
+        errors.append(".cir missing final '.end' card")
+
+if os.path.isfile(svg_path):
+    svg = open(svg_path, "r", encoding="utf-8").read()
+    if not svg.lstrip().startswith("<svg ") or "</svg>" not in svg:
+        errors.append(".sch.svg is not a valid SVG document")
+
 if errors:
     print(f"FAIL [{rel}]:", file=sys.stderr)
     for e in errors:
         print(f"  - {e}", file=sys.stderr)
     sys.exit(1)
 
-print(f"  PASS [{rel}] sha256(zip)={zip_hash} | det=OK gerberX2=OK excellon=OK kicad8=OK")
+print(f"  PASS [{rel}] sha256(zip)={zip_hash} | det=OK gerberX2=OK excellon=OK kicad8=OK sch=OK spice=OK")
 PY
 
   # Optional: export verified KiCad files for downstream CI jobs (e.g. kicad/kicad:8.0 container)
   if [[ -n "$EXPORT_KICAD_DIR" ]]; then
     cp "$run1/${name}.kicad_pcb" "$EXPORT_KICAD_DIR/${slug}.kicad_pcb"
     cp "$run1/${name}.kicad_pro" "$EXPORT_KICAD_DIR/${slug}.kicad_pro"
+    cp "$run1/${name}.kicad_sch" "$EXPORT_KICAD_DIR/${slug}.kicad_sch"
   fi
 
-  # Optional external tool 1: kicad-cli DRC with zone refill (KiCad 8.0 / 8.0.x / 9.0)
+  # Optional external tool 1: kicad-cli ERC & DRC with zone refill (KiCad 8.0 / 8.0.x / 9.0)
   if [[ $HAS_KICAD_CLI -eq 1 ]]; then
+    erc_rpt="$WORK_DIR/${slug}.erc.json"
+    if ! kicad-cli sch erc --severity-error --exit-code-violations --format json -o "$erc_rpt" "$run1/${name}.kicad_sch"; then
+      echo "FAIL [$rel]: kicad-cli sch erc reported errors:" >&2
+      [[ -f "$erc_rpt" ]] && cat "$erc_rpt" >&2
+      exit 1
+    fi
+    echo "    kicad-cli ERC: PASS"
+
     drc_rpt="$WORK_DIR/${slug}.drc.rpt"
     refill_args=()
     if kicad-cli pcb drc --help 2>&1 | grep -q -- "--refill-zones"; then

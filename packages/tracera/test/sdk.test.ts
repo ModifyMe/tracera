@@ -166,4 +166,52 @@ describe("tracera precompiled Bun/npm package", () => {
       else process.env.TRACERA_BINARY = prev;
     }
   });
+
+  test("v1.4 schematic exports (--schematic, --kicad-sch, --spice, --view schematic) and Phase-1 circuit mode", () => {
+    const schSpec = getSpec("schematic");
+    expect(schSpec).toContain("Phase-1 Circuit-Only");
+
+    const phase1 = `
+J1 = header(1, 3) | pins(1="3V3", 2="GND", 3="SIG")
+R1 = res("0603", "10k") | lcsc("C25804")
+C1 = cap("0603", "100nF") | lcsc("C14663")
+net("3V3", [J1["3V3"], C1.1]) | power_source()
+net("SIG", [J1.SIG, R1.1])
+net("GND", [J1.GND, C1.2, R1.2])
+`;
+    const rep = lintBoard(phase1);
+    expect(rep.mode).toBe("circuit");
+    expect(rep.clean).toBe(true);
+    expect(rep.layers).toBe(0);
+    expect(rep.stackup).toBe("none");
+
+    const dir = mkdtempSync(join(tmpdir(), "tracera-sdk-sch-"));
+    try {
+      const schSvg = join(dir, "circuit.sch.svg");
+      const schPng = join(dir, "circuit.png");
+      const ksch = join(dir, "circuit.kicad_sch");
+      const spice = join(dir, "circuit.cir");
+
+      const r = evalBoard(phase1, {
+        strict: true,
+        schematic: schSvg,
+        kicadSch: ksch,
+        spice,
+        render: schPng,
+        view: "schematic",
+      });
+      expect(r.exitCode).toBe(0);
+      expect(r.stdout).toContain("CIRCUIT_OK");
+      expect(readFileSync(schSvg, "utf8")).toContain("<svg ");
+      expect(readFileSync(schPng)[0]).toBe(0x89);
+      expect(readFileSync(ksch, "utf8")).toContain("(kicad_sch");
+      expect(readFileSync(spice, "utf8")).toContain("* Tracera SPICE3 Netlist:");
+
+      const kschRep = lintKicadFile(ksch);
+      expect(kschRep.mode).toBe("circuit");
+      expect(kschRep.clean).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -14,8 +14,8 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub const MAX_KICAD_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
 const ALLOWED_EXTS: &[&str] = &[
-    "png", "svg", "gltf", "step", "stp", "kicad_pcb", "kicad_pro", "zip", "gtl", "gbl", "g1l",
-    "g2l", "gts", "gbs", "gto", "gbo", "gtp", "gbp", "gko", "drl", "csv",
+    "png", "svg", "gltf", "step", "stp", "kicad_pcb", "kicad_pro", "kicad_sch", "cir", "zip",
+    "gtl", "gbl", "g1l", "g2l", "gts", "gbs", "gto", "gbo", "gtp", "gbp", "gko", "drl", "csv",
 ];
 
 fn has_git_component(p: &Path) -> bool {
@@ -367,6 +367,10 @@ mod tests {
         let dir = mk_tmp("4l_ext");
         assert!(resolve_safe_output_path("board.g1l", Some(&dir)).is_ok());
         assert!(resolve_safe_output_path("board.G2L", Some(&dir)).is_ok());
+        assert!(resolve_safe_output_path("sheet.kicad_sch", Some(&dir)).is_ok());
+        assert!(resolve_safe_output_path("sim.cir", Some(&dir)).is_ok());
+        assert!(resolve_safe_output_path("sheet.sch.svg", Some(&dir)).is_ok());
+        assert!(resolve_safe_output_path("sheet.sch.png", Some(&dir)).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

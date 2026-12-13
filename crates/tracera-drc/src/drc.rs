@@ -8,10 +8,11 @@ use tracera_core::{
     point_to_segment_dist_sq, polygon_bbox, segment_to_oriented_roundrect_dist,
     segment_to_segment_dist_sq, segments_intersect, BoardState, CopperOrigin, DrcViolation,
     HoleType, KeepoutLayers, KeepoutShape, Layer, MountType, Net, OrientedRoundRect, PadShape,
-    PinType, PourShape, Pt, RectNm, Severity, SilkPrimitive, SpatialHash, VerifyReport,
-    ViolationKind, DEFAULT_CELL_NM, MAX_DRC_COLLECTED,
+    PinType, PourShape, Pt, RectNm, Severity, SilkPrimitive, SpatialHash, VerifyMode,
+    VerifyReport, ViolationKind, DEFAULT_CELL_NM, MAX_DRC_COLLECTED,
 };
 
+use crate::circuit_lint::run_circuit_lint;
 use crate::connectivity::{compute_airwires, net_electrical_path_length_nm};
 
 #[derive(Clone)]
@@ -335,15 +336,24 @@ fn keepout_applies_to_layer(layers: KeepoutLayers, layer: Layer) -> bool {
 }
 
 pub fn verify_board(state: &BoardState) -> VerifyReport {
-    let mut rep = VerifyReport::default();
-    if state.outline.is_none() {
-        return rep;
-    }
+    let mut rep = VerifyReport {
+        mode: if state.outline.is_some() {
+            VerifyMode::Board
+        } else {
+            VerifyMode::Circuit
+        },
+        ..Default::default()
+    };
 
     run_erc(state, &mut rep);
-    rep.airwires = compute_airwires(state);
-    run_drc(state, &mut rep);
-    run_lint(state, &mut rep);
+    run_circuit_lint(state, &mut rep);
+    run_outline_free_lints(state, &mut rep);
+
+    if state.outline.is_some() {
+        rep.airwires = compute_airwires(state);
+        run_drc(state, &mut rep);
+        run_lint(state, &mut rep);
+    }
 
     // Deterministic sort & cap at MAX_DRC_COLLECTED
     let sort_key = |v: &DrcViolation| {
@@ -363,111 +373,137 @@ pub fn verify_board(state: &BoardState) -> VerifyReport {
 }
 
 fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
+    let has_outline = state.outline.is_some();
     // 1. Check pad belonging to multiple distinct nets (hard short!), power conflicts, Out-vs-Out, NC wired
     let mut pad_to_net: BTreeMap<(String, String), String> = BTreeMap::new();
     for net in state.nets.values() {
         let is_gnd = BoardState::is_ground_net_name(&net.name);
         if net.pads.len() == 1 {
             let pr = &net.pads[0];
-            let pos = state.resolve_pad(pr).map(|(_, _, p)| p);
-            rep.erc_errors.push(DrcViolation {
-                severity: Severity::Error,
-                kind: ViolationKind::ErcSinglePinNet,
-                layer: None,
-                pos,
-                message: format!("net '{}' has only 1 pad ({}.{})", net.name, pr.refdes, pr.pad_id),
-                hint: Some("connect a second pad or remove the dangling net".into()),
-            });
+            let pos = if has_outline {
+                state.resolve_pad(pr).map(|(_, _, p)| p)
+            } else {
+                None
+            };
+            rep.erc_errors.push(
+                DrcViolation::erc(
+                    ViolationKind::ErcSinglePinNet,
+                    format!("net '{}' has only 1 pad ({}.{})", net.name, pr.refdes, pr.pad_id),
+                    pos,
+                )
+                .with_hint("connect a second pad or remove the dangling net")
+                .with_target(
+                    Some(pr.refdes.clone()),
+                    Some(pr.pad_id.clone()),
+                    Some(net.name.clone()),
+                ),
+            );
         }
         let mut pwr_out_comps: BTreeSet<String> = BTreeSet::new();
+        let mut first_pwr_out: Option<(String, String)> = None;
         let mut out_pins: BTreeSet<String> = BTreeSet::new();
-        let mut has_pwr_in = false;
+        let mut first_out_pin: Option<(String, String)> = None;
+        let mut first_pwr_in: Option<(String, String)> = None;
         for pr in &net.pads {
             let key = (pr.refdes.clone(), pr.pad_id.clone());
             if let Some(prev_net) = pad_to_net.get(&key) {
                 if prev_net != &net.name {
-                    let pos = state.resolve_pad(pr).map(|(_, _, p)| p);
-                    rep.erc_errors.push(DrcViolation {
-                        severity: Severity::Error,
-                        kind: ViolationKind::ErcShort,
-                        layer: None,
-                        pos,
-                        message: format!(
-                            "pad {}.{} assigned to both '{}' and '{}'",
-                            pr.refdes, pr.pad_id, prev_net, net.name
+                    let pos = if has_outline {
+                        state.resolve_pad(pr).map(|(_, _, p)| p)
+                    } else {
+                        None
+                    };
+                    rep.erc_errors.push(
+                        DrcViolation::erc(
+                            ViolationKind::ErcShort,
+                            format!(
+                                "pad {}.{} assigned to both '{}' and '{}'",
+                                pr.refdes, pr.pad_id, prev_net, net.name
+                            ),
+                            pos,
+                        )
+                        .with_hint("remove the duplicate pad from one net")
+                        .with_target(
+                            Some(pr.refdes.clone()),
+                            Some(pr.pad_id.clone()),
+                            Some(net.name.clone()),
                         ),
-                        hint: Some("remove the duplicate pad from one net".into()),
-                    });
+                    );
                 }
             } else {
                 pad_to_net.insert(key, net.name.clone());
             }
             if let Some((comp, pad, pos)) = state.resolve_pad(pr) {
                 if pad.pin_type == PinType::Nc || comp.nc_pads.contains(&pad.id) {
-                    rep.erc_errors.push(DrcViolation {
-                        severity: Severity::Error,
-                        kind: ViolationKind::ErcShort,
-                        layer: Some(comp.side),
-                        pos: Some(pos),
-                        message: format!(
-                            "NC pin {}.{} is wired to net '{}'",
-                            pr.refdes, pr.pad_id, net.name
-                        ),
-                        hint: Some(
-                            "disconnect the NC pin from the net or remove it from `nc([...])`"
-                                .into(),
-                        ),
-                    });
+                    let mut v = DrcViolation::erc(
+                        ViolationKind::ErcShort,
+                        format!("NC pin {}.{} is wired to net '{}'", pr.refdes, pr.pad_id, net.name),
+                        if has_outline { Some(pos) } else { None },
+                    )
+                    .with_hint("disconnect the NC pin from the net or remove it from `nc([...])`")
+                    .with_target(
+                        Some(pr.refdes.clone()),
+                        Some(pr.pad_id.clone()),
+                        Some(net.name.clone()),
+                    );
+                    if has_outline {
+                        v.layer = Some(comp.side);
+                    }
+                    rep.erc_errors.push(v);
                 }
                 match pad.pin_type {
                     PinType::PwrOut => {
                         pwr_out_comps.insert(pr.refdes.clone());
+                        first_pwr_out.get_or_insert_with(|| (pr.refdes.clone(), pr.pad_id.clone()));
                     }
                     PinType::Out => {
                         out_pins.insert(format!("{}.{}", pr.refdes, pr.pad_id));
+                        first_out_pin.get_or_insert_with(|| (pr.refdes.clone(), pr.pad_id.clone()));
                     }
                     PinType::PwrIn => {
-                        has_pwr_in = true;
+                        first_pwr_in.get_or_insert_with(|| (pr.refdes.clone(), pr.pad_id.clone()));
                     }
                     _ => {}
                 }
             }
         }
         if pwr_out_comps.len() > 1 && !is_gnd {
-            rep.erc_errors.push(DrcViolation {
-                severity: Severity::Error,
-                kind: ViolationKind::ErcPowerConflict,
-                layer: None,
-                pos: None,
-                message: format!(
-                    "net '{}' shorts multiple power outputs: {:?}",
-                    net.name, pwr_out_comps
-                ),
-                hint: None,
-            });
+            let (r, p) = first_pwr_out.unzip();
+            rep.erc_errors.push(
+                DrcViolation::erc(
+                    ViolationKind::ErcPowerConflict,
+                    format!(
+                        "net '{}' shorts multiple power outputs: {:?}",
+                        net.name, pwr_out_comps
+                    ),
+                    None,
+                )
+                .with_target(r, p, Some(net.name.clone())),
+            );
         }
         if out_pins.len() > 1 && !is_gnd {
-            rep.erc_errors.push(DrcViolation {
-                severity: Severity::Error,
-                kind: ViolationKind::ErcPowerConflict,
-                layer: None,
-                pos: None,
-                message: format!(
-                    "net '{}' shorts multiple output pins: {:?}",
-                    net.name, out_pins
-                ),
-                hint: Some("avoid tying two logic Out pins onto the same net".into()),
-            });
+            let (r, p) = first_out_pin.unzip();
+            rep.erc_errors.push(
+                DrcViolation::erc(
+                    ViolationKind::ErcPowerConflict,
+                    format!("net '{}' shorts multiple output pins: {:?}", net.name, out_pins),
+                    None,
+                )
+                .with_hint("avoid tying two logic Out pins onto the same net")
+                .with_target(r, p, Some(net.name.clone())),
+            );
         }
-        if has_pwr_in && pwr_out_comps.is_empty() && !net.power_source && !is_gnd {
-            rep.erc_errors.push(DrcViolation {
-                severity: Severity::Error,
-                kind: ViolationKind::ErcMissingPowerSource,
-                layer: None,
-                pos: None,
-                message: format!("power net '{}' has pwr_in pins but no power_source()", net.name),
-                hint: Some(format!("add `| power_source()` on net(\"{}\", ...)", net.name)),
-            });
+        if first_pwr_in.is_some() && pwr_out_comps.is_empty() && !net.power_source && !is_gnd {
+            let (r, p) = first_pwr_in.unzip();
+            rep.erc_errors.push(
+                DrcViolation::erc(
+                    ViolationKind::ErcMissingPowerSource,
+                    format!("power net '{}' has pwr_in pins but no power_source()", net.name),
+                    None,
+                )
+                .with_hint(format!("add `| power_source()` on net(\"{}\", ...)", net.name))
+                .with_target(r, p, Some(net.name.clone())),
+            );
         }
     }
 
@@ -479,17 +515,24 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
             }
             let key = (comp.refdes.clone(), pad.id.clone());
             if !pad_to_net.contains_key(&key) {
-                rep.erc_errors.push(DrcViolation {
-                    severity: Severity::Error,
-                    kind: ViolationKind::ErcUnconnectedPin,
-                    layer: Some(comp.side),
-                    pos: Some(comp.pad_world_pos(pad)),
-                    message: format!("unconnected pin {}.{}", comp.refdes, pad.id),
-                    hint: Some(format!(
-                        "connect {}.{} to a net or mark it with `| nc([\"{}\"])`",
-                        comp.refdes, pad.id, pad.id
-                    )),
-                });
+                let mut v = DrcViolation::erc(
+                    ViolationKind::ErcUnconnectedPin,
+                    format!("unconnected pin {}.{}", comp.refdes, pad.id),
+                    if has_outline {
+                        Some(comp.pad_world_pos(pad))
+                    } else {
+                        None
+                    },
+                )
+                .with_hint(format!(
+                    "connect {}.{} to a net or mark it with `| nc([\"{}\"])`",
+                    comp.refdes, pad.id, pad.id
+                ))
+                .with_target(Some(comp.refdes.clone()), Some(pad.id.clone()), None);
+                if has_outline {
+                    v.layer = Some(comp.side);
+                }
+                rep.erc_errors.push(v);
             }
         }
     }
@@ -535,6 +578,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                                 fmt_nm_mm(rules.min_slot_width_nm, 3)
                             ),
                             hint: None,
+                            refdes: None,
+                            pad_id: None,
+                            net: None,
                         });
                     }
                     if pad.hole_type == HoleType::Pth {
@@ -555,6 +601,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                                     fmt_nm_mm(rules.min_tht_annular_nm, 3)
                                 ),
                                 hint: None,
+                                refdes: None,
+                                pad_id: None,
+                                net: None,
                             });
                         }
                     }
@@ -573,6 +622,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                                 fmt_nm_mm(rules.min_tht_annular_nm, 3)
                             ),
                             hint: None,
+                            refdes: None,
+                            pad_id: None,
+                            net: None,
                         });
                     }
                 }
@@ -625,6 +677,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     fmt_nm_mm(rules.min_trace_nm, 3)
                 ),
                 hint: None,
+                refdes: None,
+                pad_id: None,
+                net: None,
             });
         }
         let hw = trk.width_nm / 2;
@@ -666,6 +721,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     fmt_nm_mm(rules.min_via_drill_nm, 3)
                 ),
                 hint: None,
+                refdes: None,
+                pad_id: None,
+                net: None,
             });
         }
         let annular = (v.outer_dia_nm - v.drill_nm) / 2;
@@ -683,6 +741,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     fmt_nm_mm(rules.min_via_annular_nm, 3)
                 ),
                 hint: None,
+                refdes: None,
+                pad_id: None,
+                net: None,
             });
         }
         let drill_idx = drills.len();
@@ -843,6 +904,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     } else {
                         None
                     },
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
                 if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
                     return;
@@ -888,6 +952,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         it.label
                     ),
                     hint: Some("move copper inside board outline and clear of cutouts".into()),
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
                 continue;
             }
@@ -935,6 +1002,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         it.label
                     ),
                     hint: None,
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -973,6 +1043,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         d2.label
                     ),
                     hint: None,
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -1029,6 +1102,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                             it.label
                         ),
                         hint: None,
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
                     });
                     if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
                         return;
@@ -1066,6 +1142,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         pour.net
                     ),
                     hint: None,
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -1093,6 +1172,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                             it.label, k.label
                         ),
                         hint: Some("reroute or move copper clear of keepout".into()),
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
                     });
                 }
             }
@@ -1128,6 +1210,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                                 pour.net, k.label
                             ),
                             hint: Some("rebuild pours so keepout is subtracted".into()),
+                            refdes: None,
+                            pad_id: None,
+                            net: None,
                         });
                         break;
                     }
@@ -1153,6 +1238,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                             vi, v.net, k.label
                         ),
                         hint: Some("relocate via outside via keepout".into()),
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
                     });
                 }
             }
@@ -1202,6 +1290,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         pour.net
                     ),
                     hint: None,
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
                 if rep.drc_errors.len() >= MAX_DRC_COLLECTED {
                     return;
@@ -1254,6 +1345,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         pb.net
                     ),
                     hint: Some("do not overlap different-net pours on the same layer".into()),
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -1286,6 +1380,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     pos: Some(Pt::new((a.pos.x + b.pos.x) / 2, (a.pos.y + b.pos.y) / 2)),
                     message: format!("courtyard overlap between {} and {}", a.refdes, b.refdes),
                     hint: Some("run `legalize()` or adjust placement".into()),
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -1322,6 +1419,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     pos: Some(ca.pos),
                     message: format!("component {} intrudes into keepout '{}'", ca.refdes, k.label),
                     hint: Some("move component clear of mounting screw head / keepout".into()),
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -1364,6 +1464,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                             pb.id
                         ),
                         hint: None,
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
                     });
                 }
             }
@@ -1371,14 +1474,14 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
     }
 }
 
-fn is_power_rail_net(net: &Net) -> bool {
+pub(crate) fn is_power_rail_net(net: &Net) -> bool {
     if BoardState::is_ground_net_name(&net.name) {
         return false;
     }
     if net.power_source {
         return true;
     }
-    let up = net.name.to_ascii_uppercase();
+    let up = net.name.trim_start_matches('+').to_ascii_uppercase();
     matches!(
         up.as_str(),
         "VCC"
@@ -1390,6 +1493,7 @@ fn is_power_rail_net(net: &Net) -> bool {
             | "VIN"
             | "VBAT"
             | "VSYS"
+            | "VMOT"
             | "VOUT"
             | "VREG"
             | "3V3"
@@ -1408,7 +1512,54 @@ fn is_power_rail_net(net: &Net) -> bool {
         || up.starts_with("5V_")
         || up.starts_with("VBUS_")
         || up.starts_with("VIN_")
+        || up.starts_with("VMOT_")
         || up.starts_with("V3_")
+}
+
+fn run_outline_free_lints(state: &BoardState, rep: &mut VerifyReport) {
+    let has_outline = state.outline.is_some();
+
+    // 1. LintLcscInMpn
+    for comp in state.components.values() {
+        if let Some(ref mpn) = comp.mpn {
+            if mpn.starts_with('C')
+                && mpn.len() >= 4
+                && mpn[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                rep.lint_warnings.push(
+                    DrcViolation::lint(
+                        ViolationKind::LintLcscInMpn,
+                        format!(
+                            "{}: mpn(\"{}\") looks like an LCSC code — use lcsc(\"{}\")",
+                            comp.refdes, mpn, mpn
+                        ),
+                        if has_outline { Some(comp.pos) } else { None },
+                        None,
+                    )
+                    .with_target(Some(comp.refdes.clone()), None, None),
+                );
+            }
+        }
+    }
+
+    // 2. LintHighVoltageCoated
+    for net in state.nets.values() {
+        if let Some(v) = net.class.voltage_coated_warn_v {
+            rep.lint_warnings.push(
+                DrcViolation::lint(
+                    ViolationKind::LintHighVoltageCoated,
+                    format!(
+                        "net '{}' uses IPC-2221B coated clearance at {}V — standard soldermask is NOT certified conformal coating",
+                        net.name, v
+                    ),
+                    None,
+                    None,
+                )
+                .with_hint("use bare clearance (coated=false) or specify conformal coating in fab notes")
+                .with_target(None, None, Some(net.name.clone())),
+            );
+        }
+    }
 }
 
 fn pad_mask_rect(
@@ -1437,7 +1588,7 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
     let outline = state.outline.as_ref().unwrap();
     let rules = &state.rules;
 
-    // 1. Component-level checks: fine-pitch, fiducials, LCSC-in-MPN
+    // 1. Component-level placement checks: fine-pitch, fiducials
     let mut has_fine_pitch = false;
     let mut fiducials: Vec<(String, Pt, Layer)> = Vec::new();
 
@@ -1447,24 +1598,6 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
         }
         if comp.pads.iter().any(|p| p.fine_pitch) {
             has_fine_pitch = true;
-        }
-        if let Some(ref mpn) = comp.mpn {
-            if mpn.starts_with('C')
-                && mpn.len() >= 4
-                && mpn[1..].bytes().all(|b| b.is_ascii_digit())
-            {
-                rep.lint_warnings.push(DrcViolation {
-                    severity: Severity::Warning,
-                    kind: ViolationKind::LintLcscInMpn,
-                    layer: None,
-                    pos: Some(comp.pos),
-                    message: format!(
-                        "{}: mpn(\"{}\") looks like an LCSC code — use lcsc(\"{}\")",
-                        comp.refdes, mpn, mpn
-                    ),
-                    hint: None,
-                });
-            }
         }
     }
 
@@ -1481,6 +1614,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     fiducials.len()
                 ),
                 hint: Some("add 3 asymmetric fiducial(at=(x,y)) markers >= 3.85mm from board edges".into()),
+                refdes: None,
+                pad_id: None,
+                net: None,
             });
         } else {
             // Verify at least one triple is non-collinear (asymmetric)
@@ -1508,6 +1644,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     pos: Some(fiducials[0].1),
                     message: "optical fiducials are collinear — place >= 3 asymmetric fiducials".into(),
                     hint: Some("offset one fiducial so the 3 markers form a non-degenerate triangle".into()),
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -1539,30 +1678,16 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                             fmt_nm_mm(d, 2)
                         ),
                         hint: Some("move fiducial center >= 3.85mm inside board edges".into()),
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
                     });
                 }
             }
         }
     }
 
-    // 3. LintHighVoltageCoated
-    for net in state.nets.values() {
-        if let Some(v) = net.class.voltage_coated_warn_v {
-            rep.lint_warnings.push(DrcViolation {
-                severity: Severity::Warning,
-                kind: ViolationKind::LintHighVoltageCoated,
-                layer: None,
-                pos: None,
-                message: format!(
-                    "net '{}' uses IPC-2221B coated clearance at {}V — standard soldermask is NOT certified conformal coating",
-                    net.name, v
-                ),
-                hint: Some("use bare clearance (coated=false) or specify conformal coating in fab notes".into()),
-            });
-        }
-    }
-
-    // 4. DrcSilkscreen (hard Error for fiducial mask intrusion or < min_silk_width; Warning for pad mask overlap or < min_silk_height)
+    // 3. DrcSilkscreen (hard Error for fiducial mask intrusion or < min_silk_width; Warning for pad mask overlap or < min_silk_height)
     let mut pad_masks: [Vec<(OrientedRoundRect, RectNm, String, bool)>; 2] = [Vec::new(), Vec::new()];
     for comp in state.components.values() {
         let is_fid = comp.footprint_name.starts_with("Fiducial");
@@ -1611,6 +1736,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                             fmt_nm_mm(req, 3)
                         ),
                         hint: Some("keep silkscreen clear of optical fiducial mask rings".into()),
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
                     });
                 } else if !warned_pad {
                     warned_pad = true;
@@ -1627,6 +1755,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                             fmt_nm_mm(req, 3)
                         ),
                         hint: Some("move silkscreen >= 0.15mm clear of pad mask openings".into()),
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
                     });
                 }
             }
@@ -1653,6 +1784,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                                 fmt_nm_mm(rules.min_silk_width_nm, 3)
                             ),
                             hint: None,
+                            refdes: None,
+                            pad_id: None,
+                            net: None,
                         });
                     }
                     let hw = width_nm / 2;
@@ -1690,6 +1824,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                                 fmt_nm_mm(rules.min_silk_width_nm, 3)
                             ),
                             hint: None,
+                            refdes: None,
+                            pad_id: None,
+                            net: None,
                         });
                     }
                     let r = if *filled {
@@ -1720,6 +1857,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     fmt_nm_mm(rules.min_silk_width_nm, 3)
                 ),
                 hint: None,
+                refdes: None,
+                pad_id: None,
+                net: None,
             });
         }
         if lbl.size_nm < rules.min_silk_height_nm {
@@ -1735,6 +1875,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     fmt_nm_mm(rules.min_silk_height_nm, 3)
                 ),
                 hint: Some("use silk text height >= 1.0mm for legibility".into()),
+                refdes: None,
+                pad_id: None,
+                net: None,
             });
         }
         let ink_bb = label_ink_bbox(&lbl.text, lbl.pos, lbl.size_nm, lbl.stroke_nm, lbl.rot_mdeg);
@@ -1778,6 +1921,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                         hint: Some(
                             "fan out via at least 0.15mm outside 0402/0603 SMD pad copper".into(),
                         ),
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
                     });
                 }
             }
@@ -1809,6 +1955,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                         fmt_nm_mm(dp.max_skew_nm, 2)
                     ),
                     hint: Some("match differential pair trace lengths or add meander".into()),
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -1918,6 +2067,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                             "keep {} jumpers short to preserve continuous reference plane",
                             plane_layer.kicad_name()
                         )),
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
                     });
                 }
             }
@@ -1963,6 +2115,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                                     plane_layer.kicad_name(),
                                     sig_layer.kicad_name()
                                 )),
+                                refdes: None,
+                                pad_id: None,
+                                net: None,
                             });
                         }
                     }
@@ -2033,28 +2188,23 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     md
                 })
                 .unwrap_or(i64::MAX);
-            if best_d > decoup_limit_nm {
-                let msg = if best_d == i64::MAX {
-                    format!(
-                        "IC {} power net '{}' has no decoupling capacitor (C*)",
-                        comp.refdes, net_name
+            // Deduplicate with pre-layout CircuitIcDecouplingPresence: skip best_d == i64::MAX
+            if best_d > decoup_limit_nm && best_d != i64::MAX {
+                rep.lint_warnings.push(
+                    DrcViolation::lint(
+                        ViolationKind::LintDecouplingLoop,
+                        format!(
+                            "IC {} power net '{}' nearest decoupling cap is {}mm away (> 9.0mm)",
+                            comp.refdes,
+                            net_name,
+                            fmt_nm_mm(best_d, 2)
+                        ),
+                        Some(pin_pts[0]),
+                        Some(comp.side),
                     )
-                } else {
-                    format!(
-                        "IC {} power net '{}' nearest decoupling cap is {}mm away (> 9.0mm)",
-                        comp.refdes,
-                        net_name,
-                        fmt_nm_mm(best_d, 2)
-                    )
-                };
-                rep.lint_warnings.push(DrcViolation {
-                    severity: Severity::Warning,
-                    kind: ViolationKind::LintDecouplingLoop,
-                    layer: Some(comp.side),
-                    pos: Some(pin_pts[0]),
-                    message: msg,
-                    hint: Some("place a 100nF decoupling capacitor within 5mm of IC power pin".into()),
-                });
+                    .with_hint("place a 100nF decoupling capacitor within 5mm of IC power pin")
+                    .with_target(Some(comp.refdes.clone()), None, Some(net_name.clone())),
+                );
             }
         }
     }
@@ -2132,6 +2282,9 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                     pos: Some(joint),
                     message: format!("acute (<60 deg) acid-trap junction on net '{}'", a.net),
                     hint: Some("route junctions at >= 90 deg (45/90 octilinear bends)".into()),
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -2221,6 +2374,9 @@ fn check_stubs(
                     pos: Some(pt),
                     message: format!("dangling dead-end track stub on net '{}'", net_name),
                     hint: Some("remove unattached stub segment".into()),
+                    refdes: None,
+                    pad_id: None,
+                    net: None,
                 });
             }
         }
@@ -2323,6 +2479,9 @@ fn check_stubs(
                                 fmt_nm_mm(blen, 2)
                             ),
                             hint: Some("shorten or remove T-stub on high-speed differential pair".into()),
+                            refdes: None,
+                            pad_id: None,
+                            net: None,
                         });
                     }
                 }
@@ -2365,6 +2524,9 @@ mod tests {
             value: "1k".into(),
             lcsc: None,
             mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
             mount_type: MountType::Smd,
             dnp: false,
             side: Layer::Top,

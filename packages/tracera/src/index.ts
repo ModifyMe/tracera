@@ -6,8 +6,8 @@ import { resolveTraceraBinary } from "../bin/tracera.mjs";
 
 export { resolveTraceraBinary };
 
-export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2";
-export type SpecTopic = "core" | "footprints" | "routing" | "assembly" | "rules";
+export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2" | "schematic";
+export type SpecTopic = "core" | "footprints" | "routing" | "assembly" | "rules" | "schematic";
 export type TxAction = "checkpoint" | "rollback" | "undo" | "reset";
 
 export interface EvalOptions {
@@ -16,6 +16,9 @@ export interface EvalOptions {
   rules?: string;
   out?: string;
   kicad?: string;
+  schematic?: string;
+  kicadSch?: string;
+  spice?: string;
   bom?: string;
   cpl?: string;
   render?: string;
@@ -32,9 +35,13 @@ export interface LintViolation {
   layer?: "top" | "bottom" | "in1" | "in2";
   pos?: { x_mm: string; y_mm: string };
   hint?: string;
+  refdes?: string;
+  pad_id?: string;
+  net?: string;
 }
 
 export interface LintReport {
+  mode?: "circuit" | "pcb";
   clean: boolean;
   width_mm: string;
   height_mm: string;
@@ -98,6 +105,9 @@ export function evalBoard(code: string, opts: EvalOptions = {}): CliResult {
   if (opts.rules) args.push("--rules", opts.rules);
   if (opts.out) args.push("--out", opts.out);
   if (opts.kicad) args.push("--kicad", opts.kicad);
+  if (opts.schematic) args.push("--schematic", opts.schematic);
+  if (opts.kicadSch) args.push("--kicad-sch", opts.kicadSch);
+  if (opts.spice) args.push("--spice", opts.spice);
   if (opts.bom) args.push("--bom", opts.bom);
   if (opts.cpl) args.push("--cpl", opts.cpl);
   if (opts.render) args.push("--render", opts.render);

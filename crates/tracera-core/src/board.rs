@@ -300,6 +300,9 @@ pub struct Component {
     pub value: String,
     pub lcsc: Option<String>,
     pub mpn: Option<String>,
+    pub voltage_rating_mv: Option<i64>,
+    pub power_rating_mw: Option<i64>,
+    pub sch_group: Option<String>,
     pub mount_type: MountType,
     pub dnp: bool,
     pub side: Layer,
@@ -636,8 +639,7 @@ impl PadRef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NetClass {
     pub width_nm: Option<i64>,
     pub clearance_nm: Option<i64>,
@@ -646,6 +648,10 @@ pub struct NetClass {
     pub priority: i32,
     /// Set when `voltage > 30 V` and `coated = true` was explicitly requested (emits `LintHighVoltageCoated`).
     pub voltage_coated_warn_v: Option<i32>,
+    /// Optional nominal rail voltage in millivolts (e.g. `24_000` for 24 V).
+    pub voltage_mv: Option<i64>,
+    /// Optional nominal net current in milliamps (e.g. `2_000` for 2 A).
+    pub current_ma: Option<i64>,
 }
 
 
@@ -1061,4 +1067,42 @@ impl BoardState {
     pub const DEFAULT_SPOKE_WIDTH_NM: i64 = 250_000;
     pub const DEFAULT_POUR_CLEARANCE_NM: i64 = 250_000;
     pub const DEFAULT_LABEL_SIZE_NM: i64 = NM_PER_MM;
+}
+
+/// Deterministic RFC-4122 UUID generator (FNV-1a 128-bit over fixed Tracera namespace + seed).
+/// Shared between `.kicad_sch` and `.kicad_pcb` so `det_uuid(&format!("fp:{}", comp.refdes))`
+/// stays byte-for-byte identical for KiCad 8 schematic-to-PCB cross-probing & update sync.
+pub fn det_uuid(seed: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0xaf63_bd4c_8601_b7df;
+    for &b in b"tracera-kicad-v1:".iter().chain(seed.as_bytes()) {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= (b as u64).rotate_left(3);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&h1.to_be_bytes());
+    bytes[8..16].copy_from_slice(&h2.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x50; // version 5
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant (8/9/a/b)
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
 }

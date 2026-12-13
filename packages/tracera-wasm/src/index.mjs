@@ -8,6 +8,7 @@ const VIEW_CODES = Object.assign(Object.create(null), {
   bottom: 3,
   in1: 4,
   in2: 5,
+  schematic: 6,
 });
 
 const encoder = new TextEncoder();
@@ -16,7 +17,7 @@ const decoder = new TextDecoder("utf-8");
 function viewToCode(view) {
   if (!Object.prototype.hasOwnProperty.call(VIEW_CODES, view)) {
     throw new Error(
-      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1|in2)`
+      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1|in2|schematic)`
     );
   }
   return VIEW_CODES[view];
@@ -109,6 +110,15 @@ export function createTraceraWasm(instance) {
     return readAndFreePacked(packed);
   };
 
+  const requireExport = (fn, name) => {
+    if (typeof fn !== "function") {
+      throw new Error(
+        `Tracera WASM binary does not export '${name}' (requires tracera-wasm v1.4+)`
+      );
+    }
+    return fn;
+  };
+
   return {
     evalJson(src) {
       const inBuf = allocUtf8(src);
@@ -145,6 +155,22 @@ export function createTraceraWasm(instance) {
       return JSON.parse(decoder.decode(out));
     },
 
+    lintKicadSch(schSrc) {
+      const fn = requireExport(exports.tracera_lint_kicad_sch_json, "tracera_lint_kicad_sch_json");
+      const inBuf = allocUtf8(schSrc);
+      let packed;
+      try {
+        packed = fn(inBuf.ptr, inBuf.len);
+      } finally {
+        freeBuf(inBuf);
+      }
+      if (BigInt.asUintN(64, packed) === 0n) {
+        throw new Error(readLastError("Tracera WASM lintKicadSch failed"));
+      }
+      const out = readAndFreePacked(packed);
+      return JSON.parse(decoder.decode(out));
+    },
+
     renderPng(src, view = "both") {
       const viewCode = viewToCode(view);
       return callArtifact(src, "renderPng", (ptr, len) =>
@@ -159,6 +185,23 @@ export function createTraceraWasm(instance) {
       return decoder.decode(bytes);
     },
 
+    renderSchematicSvg(src) {
+      const fn = requireExport(
+        exports.tracera_render_schematic_svg,
+        "tracera_render_schematic_svg"
+      );
+      const bytes = callArtifact(src, "renderSchematicSvg", (ptr, len) => fn(ptr, len));
+      return decoder.decode(bytes);
+    },
+
+    renderSchematicPng(src) {
+      const fn = requireExport(
+        exports.tracera_render_schematic_png,
+        "tracera_render_schematic_png"
+      );
+      return callArtifact(src, "renderSchematicPng", (ptr, len) => fn(ptr, len));
+    },
+
     exportGerberZip(src) {
       return callArtifact(src, "exportGerberZip", (ptr, len) =>
         exports.tracera_export_gerber_zip(ptr, len)
@@ -169,6 +212,18 @@ export function createTraceraWasm(instance) {
       const bytes = callArtifact(src, "exportKicadPcb", (ptr, len) =>
         exports.tracera_export_kicad_pcb(ptr, len)
       );
+      return decoder.decode(bytes);
+    },
+
+    exportKicadSch(src) {
+      const fn = requireExport(exports.tracera_export_kicad_sch, "tracera_export_kicad_sch");
+      const bytes = callArtifact(src, "exportKicadSch", (ptr, len) => fn(ptr, len));
+      return decoder.decode(bytes);
+    },
+
+    exportSpice(src) {
+      const fn = requireExport(exports.tracera_export_spice, "tracera_export_spice");
+      const bytes = callArtifact(src, "exportSpice", (ptr, len) => fn(ptr, len));
       return decoder.decode(bytes);
     },
   };

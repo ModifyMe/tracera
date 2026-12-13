@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tracera_core::{
     deg_to_mdeg, mm_to_nm, Component, CoreError, DesignRules, HoleType, Layer, MountType, Pad,
-    PadShape, PinType, Pt, RectNm, SilkPrimitive,
+    PadShape, PinType, Pt, RectNm, SilkPrimitive, MAX_SEXPR_BYTES, MAX_SEXPR_TOKENS,
 };
 
 use crate::parametric::{
@@ -53,7 +53,26 @@ impl SExpr {
     }
 }
 
+#[inline]
+fn push_token(tokens: &mut Vec<Token>, tok: Token) -> Result<(), CoreError> {
+    if tokens.len() >= MAX_SEXPR_TOKENS {
+        return Err(CoreError::new(format!(
+            "kicad_mod: S-expression token count exceeds {} limit",
+            MAX_SEXPR_TOKENS
+        )));
+    }
+    tokens.push(tok);
+    Ok(())
+}
+
 fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
+    if src.len() > MAX_SEXPR_BYTES {
+        return Err(CoreError::new(format!(
+            "kicad_mod: S-expression input size {} bytes exceeds {} byte limit",
+            src.len(),
+            MAX_SEXPR_BYTES
+        )));
+    }
     let mut tokens = Vec::new();
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -72,11 +91,11 @@ fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                 }
             }
             b'(' => {
-                tokens.push(Token::LParen);
+                push_token(&mut tokens, Token::LParen)?;
                 i += 1;
             }
             b')' => {
-                tokens.push(Token::RParen);
+                push_token(&mut tokens, Token::RParen)?;
                 i += 1;
             }
             b'"' => {
@@ -112,7 +131,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                 if !closed {
                     return Err(CoreError::new("kicad_mod: unterminated quoted string"));
                 }
-                tokens.push(Token::Atom(s));
+                push_token(&mut tokens, Token::Atom(s))?;
             }
             _ => {
                 let start = i;
@@ -123,40 +142,41 @@ fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                     }
                     i += 1;
                 }
-                tokens.push(Token::Atom(src[start..i].to_string()));
+                push_token(&mut tokens, Token::Atom(src[start..i].to_string()))?;
             }
         }
     }
     Ok(tokens)
 }
 
-fn parse_expr(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<SExpr, CoreError> {
+fn parse_expr(
+    tokens: &mut std::iter::Peekable<std::vec::IntoIter<Token>>,
+    depth: usize,
+) -> Result<SExpr, CoreError> {
     if depth > MAX_SEXPR_DEPTH {
         return Err(CoreError::new("kicad_mod: S-expression nesting too deep"));
     }
     let tok = tokens
-        .get(*pos)
+        .next()
         .ok_or_else(|| CoreError::new("kicad_mod: unexpected end of input"))?;
     match tok {
         Token::LParen => {
-            *pos += 1;
             let mut items = Vec::new();
             loop {
-                let next = tokens
-                    .get(*pos)
-                    .ok_or_else(|| CoreError::new("kicad_mod: unclosed '('"))?;
-                if matches!(next, Token::RParen) {
-                    *pos += 1;
-                    return Ok(SExpr::List(items));
+                match tokens.peek() {
+                    None => return Err(CoreError::new("kicad_mod: unclosed '('")),
+                    Some(Token::RParen) => {
+                        tokens.next();
+                        return Ok(SExpr::List(items));
+                    }
+                    Some(_) => {
+                        items.push(parse_expr(tokens, depth + 1)?);
+                    }
                 }
-                items.push(parse_expr(tokens, pos, depth + 1)?);
             }
         }
         Token::RParen => Err(CoreError::new("kicad_mod: unexpected ')'")),
-        Token::Atom(s) => {
-            *pos += 1;
-            Ok(SExpr::Atom(s.clone()))
-        }
+        Token::Atom(s) => Ok(SExpr::Atom(s)),
     }
 }
 
@@ -165,9 +185,9 @@ pub(crate) fn parse_sexpr(src: &str) -> Result<SExpr, CoreError> {
     if tokens.is_empty() {
         return Err(CoreError::new("kicad_mod: empty input"));
     }
-    let mut pos = 0usize;
-    let expr = parse_expr(&tokens, &mut pos, 0)?;
-    if pos != tokens.len() {
+    let mut iter = tokens.into_iter().peekable();
+    let expr = parse_expr(&mut iter, 0)?;
+    if iter.peek().is_some() {
         return Err(CoreError::new(
             "kicad_mod: unexpected trailing tokens after root expression",
         ));
@@ -178,10 +198,10 @@ pub(crate) fn parse_sexpr(src: &str) -> Result<SExpr, CoreError> {
 /// Parse zero or more top-level S-expressions (used by `.kicad_dru` custom rule files).
 pub(crate) fn parse_sexprs(src: &str) -> Result<Vec<SExpr>, CoreError> {
     let tokens = tokenize(src)?;
-    let mut pos = 0usize;
+    let mut iter = tokens.into_iter().peekable();
     let mut out = Vec::new();
-    while pos < tokens.len() {
-        out.push(parse_expr(&tokens, &mut pos, 0)?);
+    while iter.peek().is_some() {
+        out.push(parse_expr(&mut iter, 0)?);
     }
     Ok(out)
 }
@@ -760,6 +780,9 @@ pub fn parse_kicad_mod(src: &str, rules: &DesignRules) -> Result<Component, Core
         value,
         lcsc: None,
         mpn: None,
+        voltage_rating_mv: None,
+        power_rating_mw: None,
+        sch_group: None,
         mount_type,
         dnp: false,
         side: Layer::Top,
@@ -953,5 +976,29 @@ mod tests {
         assert_eq!(c.pads[2].mask_expansion_nm, Some(500_000));
         assert!(c.pads[2].paste_apertures.is_empty());
         assert!(min_mask_dam_nm(&c, &rules) >= 120_000);
+    }
+
+    #[test]
+    fn test_parse_sexpr_enforces_byte_and_token_caps() {
+        let oversized = " ".repeat(MAX_SEXPR_BYTES + 1);
+        let err = parse_sexpr(&oversized).unwrap_err();
+        assert!(
+            err.msg.contains("byte limit"),
+            "expected byte limit error, got: {}",
+            err.msg
+        );
+
+        let mut many_tokens = String::with_capacity(MAX_SEXPR_TOKENS * 2 + 8);
+        many_tokens.push('(');
+        for _ in 0..MAX_SEXPR_TOKENS {
+            many_tokens.push_str("a ");
+        }
+        many_tokens.push(')');
+        let err = parse_sexpr(&many_tokens).unwrap_err();
+        assert!(
+            err.msg.contains("token count"),
+            "expected token count error, got: {}",
+            err.msg
+        );
     }
 }

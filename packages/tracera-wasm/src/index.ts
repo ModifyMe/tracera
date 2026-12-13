@@ -1,7 +1,7 @@
 // Zero-dependency Browser / Edge / Bun / Node TypeScript wrapper for `tracera-wasm`.
 // Uses only standard WebAssembly + TextEncoder/TextDecoder APIs (zero wasm-bindgen glue).
 
-export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2";
+export type RenderView = "both" | "layers" | "top" | "bottom" | "in1" | "in2" | "schematic";
 export type WasmSource = BufferSource | WebAssembly.Module | Response | URL | string;
 
 export interface WasmViolation {
@@ -11,6 +11,9 @@ export interface WasmViolation {
   layer?: "top" | "bottom" | "in1" | "in2";
   pos?: { x_mm: string; y_mm: string };
   hint?: string;
+  refdes?: string;
+  pad_id?: string;
+  net?: string;
 }
 
 export interface WasmAirwire {
@@ -44,6 +47,7 @@ export interface WasmNet {
 
 export interface WasmEvalResult {
   status: "ok" | "fail_verify" | "error";
+  mode?: "circuit" | "pcb";
   clean: boolean;
   summary: string;
   error?: string;
@@ -84,15 +88,25 @@ export interface TraceraWasmExports extends WebAssembly.Exports {
   tracera_render_svg: (srcPtr: number, srcLen: number) => bigint;
   tracera_export_gerber_zip: (srcPtr: number, srcLen: number) => bigint;
   tracera_export_kicad_pcb: (srcPtr: number, srcLen: number) => bigint;
+  tracera_render_schematic_svg?: (srcPtr: number, srcLen: number) => bigint;
+  tracera_render_schematic_png?: (srcPtr: number, srcLen: number) => bigint;
+  tracera_export_kicad_sch?: (srcPtr: number, srcLen: number) => bigint;
+  tracera_export_spice?: (srcPtr: number, srcLen: number) => bigint;
+  tracera_lint_kicad_sch_json?: (schPtr: number, schLen: number) => bigint;
 }
 
 export interface TraceraWasm {
   evalJson(src: string): WasmEvalResult;
   lintKicadJson(kicadPcb: string, kicadPro?: string): WasmEvalResult;
+  lintKicadSch(schSrc: string): WasmEvalResult;
   renderPng(src: string, view?: RenderView): Uint8Array;
   renderSvg(src: string): string;
+  renderSchematicSvg(src: string): string;
+  renderSchematicPng(src: string): Uint8Array;
   exportGerberZip(src: string): Uint8Array;
   exportKicadPcb(src: string): string;
+  exportKicadSch(src: string): string;
+  exportSpice(src: string): string;
 }
 
 const VIEW_CODES: Record<RenderView, number> = Object.assign(Object.create(null), {
@@ -102,6 +116,7 @@ const VIEW_CODES: Record<RenderView, number> = Object.assign(Object.create(null)
   bottom: 3,
   in1: 4,
   in2: 5,
+  schematic: 6,
 });
 
 const encoder = new TextEncoder();
@@ -110,7 +125,7 @@ const decoder = new TextDecoder("utf-8");
 function viewToCode(view: RenderView): number {
   if (!Object.prototype.hasOwnProperty.call(VIEW_CODES, view)) {
     throw new Error(
-      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1|in2)`
+      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1|in2|schematic)`
     );
   }
   return VIEW_CODES[view];
@@ -212,6 +227,18 @@ export function createTraceraWasm(instance: WebAssembly.Instance): TraceraWasm {
     return readAndFreePacked(packed);
   };
 
+  const requireExport = <T extends (...args: never[]) => unknown>(
+    fn: T | undefined,
+    name: string
+  ): T => {
+    if (typeof fn !== "function") {
+      throw new Error(
+        `Tracera WASM binary does not export '${name}' (requires tracera-wasm v1.4+)`
+      );
+    }
+    return fn;
+  };
+
   return {
     evalJson(src: string): WasmEvalResult {
       const inBuf = allocUtf8(src);
@@ -248,6 +275,22 @@ export function createTraceraWasm(instance: WebAssembly.Instance): TraceraWasm {
       return JSON.parse(decoder.decode(out)) as WasmEvalResult;
     },
 
+    lintKicadSch(schSrc: string): WasmEvalResult {
+      const fn = requireExport(exports.tracera_lint_kicad_sch_json, "tracera_lint_kicad_sch_json");
+      const inBuf = allocUtf8(schSrc);
+      let packed: bigint;
+      try {
+        packed = fn(inBuf.ptr, inBuf.len);
+      } finally {
+        freeBuf(inBuf);
+      }
+      if (BigInt.asUintN(64, packed) === 0n) {
+        throw new Error(readLastError("Tracera WASM lintKicadSch failed"));
+      }
+      const out = readAndFreePacked(packed);
+      return JSON.parse(decoder.decode(out)) as WasmEvalResult;
+    },
+
     renderPng(src: string, view: RenderView = "both"): Uint8Array {
       const viewCode = viewToCode(view);
       return callArtifact(src, "renderPng", (ptr, len) =>
@@ -262,6 +305,23 @@ export function createTraceraWasm(instance: WebAssembly.Instance): TraceraWasm {
       return decoder.decode(bytes);
     },
 
+    renderSchematicSvg(src: string): string {
+      const fn = requireExport(
+        exports.tracera_render_schematic_svg,
+        "tracera_render_schematic_svg"
+      );
+      const bytes = callArtifact(src, "renderSchematicSvg", (ptr, len) => fn(ptr, len));
+      return decoder.decode(bytes);
+    },
+
+    renderSchematicPng(src: string): Uint8Array {
+      const fn = requireExport(
+        exports.tracera_render_schematic_png,
+        "tracera_render_schematic_png"
+      );
+      return callArtifact(src, "renderSchematicPng", (ptr, len) => fn(ptr, len));
+    },
+
     exportGerberZip(src: string): Uint8Array {
       return callArtifact(src, "exportGerberZip", (ptr, len) =>
         exports.tracera_export_gerber_zip(ptr, len)
@@ -272,6 +332,18 @@ export function createTraceraWasm(instance: WebAssembly.Instance): TraceraWasm {
       const bytes = callArtifact(src, "exportKicadPcb", (ptr, len) =>
         exports.tracera_export_kicad_pcb(ptr, len)
       );
+      return decoder.decode(bytes);
+    },
+
+    exportKicadSch(src: string): string {
+      const fn = requireExport(exports.tracera_export_kicad_sch, "tracera_export_kicad_sch");
+      const bytes = callArtifact(src, "exportKicadSch", (ptr, len) => fn(ptr, len));
+      return decoder.decode(bytes);
+    },
+
+    exportSpice(src: string): string {
+      const fn = requireExport(exports.tracera_export_spice, "tracera_export_spice");
+      const bytes = callArtifact(src, "exportSpice", (ptr, len) => fn(ptr, len));
       return decoder.decode(bytes);
     },
   };

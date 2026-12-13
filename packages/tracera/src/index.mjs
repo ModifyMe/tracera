@@ -34,6 +34,9 @@ export function evalBoard(code, opts = {}) {
   if (opts.rules) args.push("--rules", opts.rules);
   if (opts.out) args.push("--out", opts.out);
   if (opts.kicad) args.push("--kicad", opts.kicad);
+  if (opts.schematic) args.push("--schematic", opts.schematic);
+  if (opts.kicadSch) args.push("--kicad-sch", opts.kicadSch);
+  if (opts.spice) args.push("--spice", opts.spice);
   if (opts.bom) args.push("--bom", opts.bom);
   if (opts.cpl) args.push("--cpl", opts.cpl);
   if (opts.render) args.push("--render", opts.render);

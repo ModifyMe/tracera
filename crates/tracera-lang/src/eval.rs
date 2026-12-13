@@ -1,7 +1,6 @@
 //! Evaluator for Tracera-Pipe (v3.1) with hard recursion/step/entity guardrails,
 //! ComponentDraft vs CompRef semantics, Turn-2 mutations, and EvalHooks dispatch.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tracera_core::{
@@ -18,9 +17,9 @@ use tracera_core::{
 };
 use tracera_fp::{
     ams1117, ch340c, configure_thermal_vias, custom_footprint, dfn, diode_pkg, dpak, fiducial,
-    gullwing_ic, header, hole, jst_ph, jst_sh, lqfp, parse_kicad_mod, parse_kicad_netlist,
-    parse_kicad_pcb_with_notes, qfn, screw_terminal, smd_chip, sot223, sot23, tact_switch,
-    testpoint, usb_c, usblc6, xtal_3225, CustomPadSpec,
+    gullwing_ic, header, hole, import_kicad_sch, jst_ph, jst_sh, lqfp, parse_kicad_mod,
+    parse_kicad_netlist, parse_kicad_pcb_with_notes, qfn, screw_terminal, smd_chip, sot223, sot23,
+    tact_switch, testpoint, usb_c, usblc6, xtal_3225, CustomPadSpec,
 };
 
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt, UnaryOp};
@@ -32,6 +31,49 @@ pub struct EvalOutcome {
     pub moved: Vec<(String, i64)>,
     pub notes: Vec<String>,
     pub route_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KwArgs(Vec<(String, Val)>);
+
+impl KwArgs {
+    #[inline(never)]
+    fn get(&self, key: &str) -> Option<&Val> {
+        for (k, v) in &self.0 {
+            if k == key {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline(never)]
+    fn insert(&mut self, key: String, val: Val) {
+        let mut ins = self.0.len();
+        for (i, (k, _)) in self.0.iter().enumerate() {
+            match k.as_str().cmp(key.as_str()) {
+                std::cmp::Ordering::Equal => {
+                    self.0[i].1 = val;
+                    return;
+                }
+                std::cmp::Ordering::Greater => {
+                    ins = i;
+                    break;
+                }
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        self.0.insert(ins, (key, val));
+    }
+
+    fn from_single(key: String, val: Val) -> Self {
+        Self(vec![(key, val)])
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +120,7 @@ enum Val {
 }
 
 impl Val {
+    #[inline(never)]
     fn as_num(&self, line: usize, ctx: &str) -> Result<f64, CoreError> {
         match *self {
             Val::Num(v) if v.is_finite() => Ok(v),
@@ -85,6 +128,7 @@ impl Val {
         }
     }
 
+    #[inline(never)]
     fn as_int(&self, line: usize, ctx: &str) -> Result<i64, CoreError> {
         let v = self.as_num(line, ctx)?;
         if (v - v.round()).abs() > 1e-6 || v.abs() > 1e12 {
@@ -93,6 +137,7 @@ impl Val {
         Ok(v.round() as i64)
     }
 
+    #[inline(never)]
     fn as_pos_usize(&self, line: usize, ctx: &str) -> Result<usize, CoreError> {
         let n = self.as_int(line, ctx)?;
         if n < 1 {
@@ -106,6 +151,7 @@ impl Val {
         })
     }
 
+    #[inline(never)]
     fn as_bool(&self, line: usize, ctx: &str) -> Result<bool, CoreError> {
         match *self {
             Val::Bool(b) => Ok(b),
@@ -113,6 +159,7 @@ impl Val {
         }
     }
 
+    #[inline(never)]
     fn as_str(&self, line: usize, ctx: &str) -> Result<&str, CoreError> {
         match self {
             Val::Str(s) => Ok(s.as_str()),
@@ -120,6 +167,7 @@ impl Val {
         }
     }
 
+    #[inline(never)]
     fn as_pt_mm(&self, line: usize, ctx: &str) -> Result<Pt, CoreError> {
         match self {
             Val::Tuple(v) if v.len() == 2 => {
@@ -131,6 +179,7 @@ impl Val {
         }
     }
 
+    #[inline(never)]
     fn to_scalar(&self) -> Option<ScalarValue> {
         match self {
             Val::Num(v) => Some(ScalarValue::Num(*v)),
@@ -156,6 +205,7 @@ impl Val {
         }
     }
 
+    #[inline(never)]
     fn from_scalar(s: &ScalarValue) -> Self {
         match s {
             ScalarValue::Num(v) => Val::Num(*v),
@@ -169,6 +219,117 @@ impl Val {
     }
 }
 
+#[inline(never)]
+fn line_err(line: usize, msg: &str) -> CoreError {
+    CoreError::new(format!("line {}: {}", line, msg))
+}
+
+#[inline(never)]
+fn bad_args(line: usize, name: &str, msg: &str) -> CoreError {
+    CoreError::new(format!("line {}: {}{}", line, name, msg))
+}
+
+#[inline(never)]
+fn make_comp_draft(comp: Component, unused_nc: bool) -> Val {
+    Val::CompDraft {
+        comp: Box::new(comp),
+        constraint: None,
+        custom_ref: None,
+        unused_nc,
+    }
+}
+
+#[inline(never)]
+fn unused_is_nc(kw: &KwArgs, line: usize) -> bool {
+    kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc")
+}
+
+#[inline(never)]
+fn finish_fp_draft(
+    mut comp: Component,
+    kw: &KwArgs,
+    line: usize,
+    allow_unused: bool,
+) -> Result<Val, CoreError> {
+    apply_common_comp_kwargs(&mut comp, kw, line)?;
+    let unused_nc = allow_unused && unused_is_nc(kw, line);
+    Ok(make_comp_draft(comp, unused_nc))
+}
+
+#[inline(never)]
+fn kw_opt_num(kw: &KwArgs, key: &str, line: usize, default: f64) -> Result<f64, CoreError> {
+    match kw.get(key) {
+        Some(v) => v.as_num(line, key),
+        None => Ok(default),
+    }
+}
+
+#[inline(never)]
+fn kw_opt_mm(kw: &KwArgs, key: &str, line: usize, default_mm: f64) -> Result<i64, CoreError> {
+    mm_to_nm(kw_opt_num(kw, key, line, default_mm)?)
+}
+
+#[inline(never)]
+fn kw_opt_bool(kw: &KwArgs, key: &str, line: usize, default: bool) -> Result<bool, CoreError> {
+    match kw.get(key) {
+        Some(v) => v.as_bool(line, key),
+        None => Ok(default),
+    }
+}
+
+#[inline(never)]
+fn kw_opt_str<'k>(kw: &'k KwArgs, key: &str, line: usize) -> Result<Option<&'k str>, CoreError> {
+    match kw.get(key) {
+        Some(v) => Ok(Some(v.as_str(line, key)?)),
+        None => Ok(None),
+    }
+}
+
+#[inline(never)]
+fn pos_or_kw_opt_usize(
+    pos: &[Val],
+    idx: usize,
+    kw: &KwArgs,
+    key: &str,
+    line: usize,
+    default: usize,
+) -> Result<usize, CoreError> {
+    match pos.get(idx).or_else(|| kw.get(key)) {
+        Some(v) => v.as_pos_usize(line, key),
+        None => Ok(default),
+    }
+}
+
+#[inline(never)]
+fn pos_or_kw_req_usize(
+    pos: &[Val],
+    idx: usize,
+    kw: &KwArgs,
+    key: &str,
+    line: usize,
+    err_msg: &str,
+) -> Result<usize, CoreError> {
+    pos.get(idx)
+        .or_else(|| kw.get(key))
+        .ok_or_else(|| line_err(line, err_msg))?
+        .as_pos_usize(line, key)
+}
+
+#[inline(never)]
+fn pos_or_kw_req_str<'a>(
+    pos: &'a [Val],
+    idx: usize,
+    kw: &'a KwArgs,
+    key: &str,
+    line: usize,
+    err_msg: &str,
+) -> Result<&'a str, CoreError> {
+    pos.get(idx)
+        .or_else(|| kw.get(key))
+        .ok_or_else(|| line_err(line, err_msg))?
+        .as_str(line, key)
+}
+
 pub fn eval_script(
     state: &mut BoardState,
     src: &str,
@@ -176,7 +337,7 @@ pub fn eval_script(
 ) -> Result<EvalOutcome, CoreError> {
     let stmts = parse_script(src)?;
     // Rehydrate persisted `def` macros from BoardState.def_sources across Turn-2 evals
-    let mut defs = BTreeMap::new();
+    let mut defs: Vec<(String, UserDef)> = Vec::new();
     for (def_name, def_src) in state.def_sources.iter() {
         let parsed = parse_script(def_src)?;
         for s in parsed {
@@ -184,14 +345,17 @@ pub fn eval_script(
                 name, params, body, ..
             } = s
             {
-                defs.insert(
-                    if name.is_empty() {
-                        def_name.clone()
-                    } else {
-                        name
-                    },
-                    UserDef { params, body },
-                );
+                let key = if name.is_empty() {
+                    def_name.clone()
+                } else {
+                    name
+                };
+                let ud = UserDef { params, body };
+                if let Some(slot) = defs.iter_mut().find(|(k, _)| k == &key) {
+                    slot.1 = ud;
+                } else {
+                    defs.push((key, ud));
+                }
             }
         }
     }
@@ -220,8 +384,8 @@ pub fn eval_script(
 struct Evaluator<'a> {
     state: &'a mut BoardState,
     hooks: &'a mut dyn EvalHooks,
-    defs: BTreeMap<String, UserDef>,
-    locals: Vec<BTreeMap<String, Val>>,
+    defs: Vec<(String, UserDef)>,
+    locals: Vec<KwArgs>,
     steps: usize,
     rec_depth: usize,
     outcome: EvalOutcome,
@@ -269,13 +433,15 @@ impl<'a> Evaluator<'a> {
                         line, name
                     )));
                 }
-                self.defs.insert(
-                    name.clone(),
-                    UserDef {
-                        params: params.clone(),
-                        body: body.clone(),
-                    },
-                );
+                let ud = UserDef {
+                    params: params.clone(),
+                    body: body.clone(),
+                };
+                if let Some(slot) = self.defs.iter_mut().find(|(k, _)| k == name) {
+                    slot.1 = ud;
+                } else {
+                    self.defs.push((name.clone(), ud));
+                }
                 Arc::make_mut(&mut self.state.def_sources).insert(name.clone(), source.clone());
                 Ok(())
             }
@@ -302,6 +468,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[inline(never)]
     fn bind_name(&mut self, name: &str, val: Val, line: usize) -> Result<(), CoreError> {
         match val {
             Val::CompDraft {
@@ -320,7 +487,7 @@ impl<'a> Evaluator<'a> {
                         frame.insert(name.to_string(), Val::CompRef(refdes));
                     } else {
                         self.locals
-                            .push(BTreeMap::from([(name.to_string(), Val::CompRef(refdes))]));
+                            .push(KwArgs::from_single(name.to_string(), Val::CompRef(refdes)));
                     }
                 }
                 Ok(())
@@ -348,7 +515,7 @@ impl<'a> Evaluator<'a> {
                     if let Some(frame) = self.locals.last_mut() {
                         frame.insert(name.to_string(), v);
                     } else {
-                        self.locals.push(BTreeMap::from([(name.to_string(), v)]));
+                        self.locals.push(KwArgs::from_single(name.to_string(), v));
                     }
                 }
                 Ok(())
@@ -363,7 +530,7 @@ impl<'a> Evaluator<'a> {
                         frame.insert(name.to_string(), Val::CompRef(r));
                     } else {
                         self.locals
-                            .push(BTreeMap::from([(name.to_string(), Val::CompRef(r))]));
+                            .push(KwArgs::from_single(name.to_string(), Val::CompRef(r)));
                     }
                 }
                 Ok(())
@@ -381,13 +548,15 @@ impl<'a> Evaluator<'a> {
                 } else if let Some(frame) = self.locals.last_mut() {
                     frame.insert(name.to_string(), other);
                 } else {
-                    self.locals.push(BTreeMap::from([(name.to_string(), other)]));
+                    self.locals
+                        .push(KwArgs::from_single(name.to_string(), other));
                 }
                 Ok(())
             }
         }
     }
 
+    #[inline(never)]
     fn commit_component(
         &mut self,
         refdes: String,
@@ -505,7 +674,8 @@ impl<'a> Evaluator<'a> {
                         }
                         _ => item,
                     };
-                    self.locals.push(BTreeMap::from([(var.clone(), bound)]));
+                    self.locals
+                        .push(KwArgs::from_single(var.clone(), bound));
                     let res = self.eval_expr(body);
                     self.locals.pop();
                     out.push(res?);
@@ -610,6 +780,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[inline(never)]
     fn resolve_field(&self, bv: Val, field: &str, line: usize) -> Result<Val, CoreError> {
         let refdes = match bv {
             Val::CompRef(r) => r,
@@ -638,9 +809,10 @@ impl<'a> Evaluator<'a> {
         Ok(Val::PadRefs(pads))
     }
 
-    fn eval_args(&mut self, args: &[Arg]) -> Result<(Vec<Val>, BTreeMap<String, Val>), CoreError> {
+    #[inline(never)]
+    fn eval_args(&mut self, args: &[Arg]) -> Result<(Vec<Val>, KwArgs), CoreError> {
         let mut pos = Vec::new();
-        let mut kw = BTreeMap::new();
+        let mut kw = KwArgs::default();
         for a in args {
             let v = self.eval_expr(&a.value)?;
             if let Some(k) = &a.key {
@@ -686,7 +858,7 @@ impl<'a> Evaluator<'a> {
                 pos.len()
             )));
         }
-        for k in kw.keys() {
+        for (k, _) in &kw.0 {
             if !def.params.iter().any(|p| p.name == *k) {
                 self.rec_depth -= 1;
                 return Err(CoreError::new(format!(
@@ -698,7 +870,7 @@ impl<'a> Evaluator<'a> {
 
         // Lexical scoping: isolate callee from outer caller frames (only globals + own frame visible)
         let saved_locals = std::mem::take(&mut self.locals);
-        let mut frame = BTreeMap::new();
+        let mut frame = KwArgs::default();
         for (idx, p) in def.params.iter().enumerate() {
             let v = if let Some(kv) = kw.get(&p.name) {
                 if idx < pos.len() {
@@ -740,190 +912,581 @@ impl<'a> Evaluator<'a> {
 
     fn eval_call(&mut self, name: &str, args: &[Arg], line: usize) -> Result<Val, CoreError> {
         // Check user-defined `def` macro first (isolated stack frame for safe recursion)
-        if let Some(def) = self.defs.get(name).cloned() {
+        if let Some(def) = self.defs.iter().find(|(k, _)| k == name).map(|(_, d)| d.clone()) {
             return self.call_user_def(name, &def, args, line);
         }
         self.eval_builtin_call(name, args, line)
     }
 
     #[inline(never)]
-    fn eval_builtin_call(&mut self, name: &str, args: &[Arg], line: usize) -> Result<Val, CoreError> {
+    fn require_board(&self, op: &str, line: usize) -> Result<(), CoreError> {
+        if self.state.outline.is_none() {
+            return Err(CoreError::new(format!(
+                "line {}: board(...) required for {}()",
+                line, op
+            )));
+        }
+        Ok(())
+    }
 
+    #[inline(never)]
+    fn parse_board_common(
+        &self,
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<(DesignRules, u8, StackupKind, u8, i64), CoreError> {
+        let (rules_name, layer_count, stackup) = resolve_board_stackup_and_rules(kw, line)?;
+        if layer_count < 4 && state_has_inner_layer_geometry(self.state) {
+            return Err(line_err(
+                line,
+                "cannot downgrade 4-layer board to 2-layer while In1/In2 geometry exists",
+            ));
+        }
+        let copper_oz = kw
+            .get("copper_oz")
+            .map(|v| v.as_int(line, "copper_oz"))
+            .transpose()?
+            .unwrap_or(1);
+        if !(1..=2).contains(&copper_oz) {
+            return Err(line_err(line, "copper_oz must be 1 or 2"));
+        }
+        let thickness = kw
+            .get("thickness")
+            .map(|v| mm_to_nm(v.as_num(line, "thickness")?))
+            .transpose()?
+            .unwrap_or(BoardState::DEFAULT_THICKNESS_NM);
+        if !(400_000..=3_200_000).contains(&thickness) {
+            return Err(line_err(line, "thickness must be 0.4..=3.2 mm"));
+        }
+        let rules = DesignRules::from_preset(rules_name)?.with_copper_oz(copper_oz as u8);
+        Ok((rules, layer_count, stackup, copper_oz as u8, thickness))
+    }
+
+    #[inline(never)]
+    fn finish_board_update(&mut self, rules: DesignRules, outline: BoardOutline) {
+        self.state.rules = Arc::new(rules);
+        self.state.outline = Some(Arc::new(outline));
+        // Turn-2 board resize dirties all DAG-placed components (center/edge/near/beside)
+        let dag_keys: Vec<String> = self.state.placement_dag.keys().cloned().collect();
+        Arc::make_mut(&mut self.state.placement_dirty).extend(dag_keys);
+        self.state.pours_dirty = true;
+    }
+
+    #[inline(never)]
+    fn eval_builtin_call(&mut self, name: &str, args: &[Arg], line: usize) -> Result<Val, CoreError> {
         let (pos, kw) = self.eval_args(args)?;
         match name {
-            "mil" => {
-                reject_unknown_kwargs(&kw, &[], "mil", line)?;
-                let v = pos
-                    .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: mil(x) requires 1 arg", line)))?
-                    .as_num(line, "mil")?;
-                Ok(Val::Num(v * (NM_PER_MIL as f64) / (NM_PER_MM as f64)))
+            "res" | "cap" | "ind" | "led" | "diode" | "sot23" | "sot223" | "soic" | "ssop"
+            | "tssop" | "qfn" | "dfn" | "lqfp" | "dpak" | "usblc6" | "xtal_3225"
+            | "tact_switch" | "jst_ph" | "screw_terminal" | "kicad_mod" | "pad"
+            | "custom_footprint" | "header" | "testpoint" | "fiducial" | "hole" | "usb_c"
+            | "jst_sh" | "ch340c" | "ams1117" => self.eval_fp_builtin(name, &pos, &kw, line),
+
+            "board" | "board_poly" | "panelize" | "keepout" | "legalize" | "autoroute"
+            | "stitch_vias" | "label" | "teardrops" | "remove" | "drc" | "erc" => {
+                self.eval_board_builtin(name, &pos, &kw, line)
             }
-            "str" => {
-                reject_unknown_kwargs(&kw, &[], "str", line)?;
-                if pos.len() != 1 {
+
+            "net" | "net_add" | "net_remove" | "diff_pair" | "pour" | "unpour" | "via"
+            | "route" | "unroute" => self.eval_net_builtin(name, &pos, &kw, line),
+
+            "mil" | "str" | "ipc_width" | "ipc_clearance" | "imp_width" | "range"
+            | "import_kicad" | "import_kicad_sch" | "import_netlist" => {
+                self.eval_misc_builtin(name, &pos, &kw, line)
+            }
+
+            other => Err(CoreError::new(format!(
+                "line {}: unknown function '{}'",
+                line, other
+            ))),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_fp_builtin(
+        &mut self,
+        name: &str,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        match name {
+            // Passives
+            "res" | "cap" | "ind" | "led" | "diode" => {
+                reject_unknown_kwargs(kw, &["pkg", "val", "value", "lcsc", "mpn", "dnp"], name, line)?;
+                let pkg = pos
+                    .first()
+                    .or_else(|| kw.get("pkg"))
+                    .ok_or_else(|| bad_args(line, name, "(pkg, val) requires package"))?
+                    .as_str(line, "pkg")?;
+                let val_str = pos
+                    .get(1)
+                    .or_else(|| kw.get("val"))
+                    .or_else(|| kw.get("value"))
+                    .map(|v| v.as_str(line, "value"))
+                    .transpose()?
+                    .unwrap_or("");
+                let comp = if name == "diode"
+                    && matches!(
+                        pkg.to_ascii_uppercase().as_str(),
+                        "SMA" | "SMB" | "SOD-323" | "SOD-123"
+                    ) {
+                    diode_pkg(pkg, val_str, &self.state.rules)?
+                } else {
+                    smd_chip(name, pkg, val_str, &self.state.rules)?
+                };
+                finish_fp_draft(comp, kw, line, false)
+            }
+            // Fixed-package ICs, switches & presets
+            "sot223" | "dpak" | "usblc6" | "xtal_3225" | "tact_switch" | "ch340c" | "ams1117" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    name,
+                    line,
+                )?;
+                let comp = match name {
+                    "sot223" => sot223(&self.state.rules),
+                    "dpak" => dpak(&self.state.rules),
+                    "usblc6" => usblc6(&self.state.rules),
+                    "xtal_3225" => xtal_3225(&self.state.rules),
+                    "tact_switch" => tact_switch(&self.state.rules),
+                    "ch340c" => ch340c(&self.state.rules),
+                    _ => ams1117(&self.state.rules),
+                };
+                finish_fp_draft(comp, kw, line, true)
+            }
+            // Variable-pin-count presets with default pin counts
+            "sot23" | "jst_ph" | "jst_sh" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["pins", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    name,
+                    line,
+                )?;
+                let def_n = match name {
+                    "sot23" => 3,
+                    "jst_ph" => 2,
+                    _ => 4,
+                };
+                let n = pos_or_kw_opt_usize(pos, 0, kw, "pins", line, def_n)?;
+                let comp = match name {
+                    "sot23" => sot23(n, &self.state.rules)?,
+                    "jst_ph" => jst_ph(n, &self.state.rules)?,
+                    _ => jst_sh(n, &self.state.rules)?,
+                };
+                finish_fp_draft(comp, kw, line, true)
+            }
+            "soic" | "ssop" | "tssop" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["pins", "pitch", "body_w", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    name,
+                    line,
+                )?;
+                let n = pos
+                    .first()
+                    .or_else(|| kw.get("pins"))
+                    .ok_or_else(|| bad_args(line, name, "(n) requires pin count"))?
+                    .as_pos_usize(line, "pins")?;
+                let def_pitch = if name == "soic" { 1.27 } else { 0.65 };
+                let def_bw = if name == "soic" { 3.9 } else { 4.4 };
+                let pitch = kw_opt_mm(kw, "pitch", line, def_pitch)?;
+                let bw = kw_opt_mm(kw, "body_w", line, def_bw)?;
+                let comp = gullwing_ic(name, n, pitch, bw, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, true)
+            }
+            "qfn" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["pins", "pitch", "body", "epad", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    "qfn",
+                    line,
+                )?;
+                let n = pos_or_kw_req_usize(pos, 0, kw, "pins", line, "qfn(n, ...) requires pin count")?;
+                let pitch = kw_opt_mm(kw, "pitch", line, 0.5)?;
+                let body = kw_opt_mm(kw, "body", line, 3.0)?;
+                let epad = kw_opt_mm(kw, "epad", line, 0.0)?;
+                let comp = qfn(n, pitch, body, epad, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, true)
+            }
+            "dfn" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["pins", "pitch", "body", "epad", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    "dfn",
+                    line,
+                )?;
+                let n = pos_or_kw_req_usize(pos, 0, kw, "pins", line, "dfn(n, ...) requires pin count")?;
+                let pitch = kw_opt_mm(kw, "pitch", line, 0.5)?;
+                let (body_w, body_h) = match kw.get("body") {
+                    Some(v) => parse_size_or_pair(v, line, "body")?,
+                    None => (3_000_000, 3_000_000),
+                };
+                let (epad_w, epad_h) = match kw.get("epad") {
+                    Some(v) => parse_size_or_pair(v, line, "epad")?,
+                    None => (0, 0),
+                };
+                let comp = dfn(n, pitch, body_w, body_h, epad_w, epad_h, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, true)
+            }
+            "lqfp" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["pins", "pitch", "body", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    "lqfp",
+                    line,
+                )?;
+                let n = pos_or_kw_req_usize(pos, 0, kw, "pins", line, "lqfp(n, ...) requires pin count")?;
+                let pitch = kw_opt_mm(kw, "pitch", line, 0.5)?;
+                let body = kw_opt_mm(kw, "body", line, 7.0)?;
+                let comp = lqfp(n, pitch, body, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, true)
+            }
+            "screw_terminal" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["pins", "pitch", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    "screw_terminal",
+                    line,
+                )?;
+                let n = pos_or_kw_opt_usize(pos, 0, kw, "pins", line, 2)?;
+                let pitch = kw_opt_mm(kw, "pitch", line, 5.08)?;
+                let comp = screw_terminal(n, pitch, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, true)
+            }
+            "kicad_mod" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["src", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    "kicad_mod",
+                    line,
+                )?;
+                let src = pos_or_kw_req_str(
+                    pos,
+                    0,
+                    kw,
+                    "src",
+                    line,
+                    "kicad_mod(src) requires S-expr string",
+                )?;
+                let comp = parse_kicad_mod(src, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, true)
+            }
+            "pad" => self.eval_pad_builtin(pos, kw, line),
+            "custom_footprint" => self.eval_custom_footprint_builtin(pos, kw, line),
+            "header" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["rows", "cols", "pitch", "val", "value", "lcsc", "mpn", "dnp"],
+                    "header",
+                    line,
+                )?;
+                let rows = pos_or_kw_req_usize(pos, 0, kw, "rows", line, "header(rows, cols) requires rows")?;
+                let cols = pos_or_kw_req_usize(pos, 1, kw, "cols", line, "header(rows, cols) requires cols")?;
+                let pitch = kw_opt_mm(kw, "pitch", line, 2.54)?;
+                let comp = header(rows, cols, pitch, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, false)
+            }
+            "testpoint" => {
+                reject_unknown_kwargs(kw, &["dia", "val", "value"], "testpoint", line)?;
+                let dia = mm_to_nm(
+                    pos.first()
+                        .or_else(|| kw.get("dia"))
+                        .map(|v| v.as_num(line, "dia"))
+                        .transpose()?
+                        .unwrap_or(1.2),
+                )?;
+                let comp = testpoint(dia, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, false)
+            }
+            "fiducial" => {
+                reject_unknown_kwargs(kw, &["at"], "fiducial", line)?;
+                let mut constraint = None;
+                if let Some(at_v) = kw.get("at") {
+                    constraint = Some(PlacementConstraint::Fixed(at_v.as_pt_mm(line, "at")?));
+                }
+                Ok(Val::CompDraft {
+                    comp: Box::new(fiducial(&self.state.rules)),
+                    constraint,
+                    custom_ref: None,
+                    unused_nc: false,
+                })
+            }
+            "hole" => {
+                reject_unknown_kwargs(kw, &["dia", "plated"], "hole", line)?;
+                let dia = mm_to_nm(
+                    pos.first()
+                        .or_else(|| kw.get("dia"))
+                        .ok_or_else(|| line_err(line, "hole(dia) requires dia"))?
+                        .as_num(line, "dia")?,
+                )?;
+                let plated = kw_opt_bool(kw, "plated", line, false)?;
+                Ok(make_comp_draft(hole(dia, plated, &self.state.rules)?, false))
+            }
+            "usb_c" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["variant", "unused", "val", "value", "lcsc", "mpn", "dnp"],
+                    "usb_c",
+                    line,
+                )?;
+                let variant = pos
+                    .first()
+                    .or_else(|| kw.get("variant"))
+                    .map(|v| v.as_str(line, "variant"))
+                    .transpose()?
+                    .unwrap_or("16p_m12");
+                let comp = usb_c(variant, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, true)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_pad_builtin(
+        &self,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        reject_unknown_kwargs(
+            kw,
+            &[
+                "id", "at", "size", "rot", "shape", "r", "radius", "hole", "plated",
+                "drill", "slot", "mask", "thermal", "paste",
+            ],
+            "pad",
+            line,
+        )?;
+        let id_val = pos
+            .first()
+            .or_else(|| kw.get("id"))
+            .ok_or_else(|| line_err(line, "pad(id, ...) requires pad id"))?;
+        let id = match id_val {
+            Val::Str(s) => s.clone(),
+            Val::Num(n) => (n.round() as i64).to_string(),
+            _ => return Err(line_err(line, "pad id must be string or integer")),
+        };
+        let at = kw
+            .get("at")
+            .or_else(|| pos.get(1))
+            .map(|v| v.as_pt_mm(line, "at"))
+            .transpose()?
+            .unwrap_or(Pt::new(0, 0));
+        let size = kw
+            .get("size")
+            .or_else(|| pos.get(2))
+            .map(|v| parse_size_or_pair(v, line, "size"))
+            .transpose()?
+            .unwrap_or((0, 0));
+        let rot_mdeg = deg_to_mdeg(kw_opt_num(kw, "rot", line, 0.0)?)?;
+        let drill_nm = kw_opt_mm(kw, "drill", line, 0.0)?;
+        let slot_nm = kw
+            .get("slot")
+            .map(|v| parse_size_or_pair(v, line, "slot"))
+            .transpose()?;
+        let hole_type = if let Some(h) = kw.get("hole") {
+            match h.as_str(line, "hole")? {
+                "none" | "smd" => HoleType::None,
+                "pth" | "thru_hole" => HoleType::Pth,
+                "npth" | "np_thru_hole" => HoleType::Npth,
+                other => {
                     return Err(CoreError::new(format!(
-                        "line {}: str(x) requires exactly 1 positional argument",
-                        line
-                    )));
+                        "line {}: unknown pad hole type '{}' (expected none|pth|npth)",
+                        line, other
+                    )))
                 }
-                let s = match &pos[0] {
-                    Val::Str(s) => s.clone(),
-                    Val::Num(v) => {
-                        if (*v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
-                            format!("{}", v.round() as i64)
-                        } else {
-                            format!("{}", v)
-                        }
-                    }
-                    Val::Bool(b) => {
-                        if *b {
-                            "true".to_string()
-                        } else {
-                            "false".to_string()
-                        }
-                    }
-                    Val::CompRef(r) => r.clone(),
-                    Val::NetRef(n) => n.clone(),
-                    other => {
-                        return Err(CoreError::new(format!(
-                            "line {}: str() cannot format {:?}",
-                            line, other
-                        )))
-                    }
-                };
-                Ok(Val::Str(s))
             }
-            "ipc_width" => {
-                reject_unknown_kwargs(&kw, &["current", "temp_rise", "oz", "copper_oz"], "ipc_width", line)?;
-                let current = pos
-                    .first()
-                    .or_else(|| kw.get("current"))
-                    .ok_or_else(|| {
-                        CoreError::new(format!("line {}: ipc_width(current, ...) requires current (A)", line))
-                    })?
-                    .as_num(line, "current")?;
-                let temp_rise = pos
-                    .get(1)
-                    .or_else(|| kw.get("temp_rise"))
-                    .map(|v| v.as_num(line, "temp_rise"))
+        } else if let Some(pl) = kw.get("plated") {
+            if pl.as_bool(line, "plated")? {
+                HoleType::Pth
+            } else {
+                HoleType::Npth
+            }
+        } else if drill_nm > 0 || slot_nm.is_some() {
+            HoleType::Pth
+        } else {
+            HoleType::None
+        };
+        let shape_str = kw_opt_str(kw, "shape", line)?.unwrap_or("rect");
+        let shape = match shape_str {
+            "rect" => PadShape::Rect,
+            "circle" => PadShape::Circle,
+            "oval" | "obround" => PadShape::Obround,
+            "roundrect" => {
+                let r_nm = kw
+                    .get("r")
+                    .or_else(|| kw.get("radius"))
+                    .map(|v| mm_to_nm(v.as_num(line, "radius")?))
                     .transpose()?
-                    .unwrap_or(10.0);
-                let default_oz = self
-                    .state
-                    .outline
-                    .as_ref()
-                    .map(|o| o.copper_oz as i64)
-                    .unwrap_or(1);
-                let oz = pos
-                    .get(2)
-                    .or_else(|| kw.get("oz"))
-                    .or_else(|| kw.get("copper_oz"))
-                    .map(|v| v.as_int(line, "oz"))
-                    .transpose()?
-                    .unwrap_or(default_oz);
-                if !(1..=4).contains(&oz) {
+                    .unwrap_or_else(|| (size.0.min(size.1)) / 4);
+                PadShape::RoundedRect {
+                    radius_nm: r_nm.max(0),
+                }
+            }
+            other => {
+                return Err(CoreError::new(format!(
+                    "line {}: unknown pad shape '{}' (expected rect|roundrect|circle|oval)",
+                    line, other
+                )))
+            }
+        };
+        let mask_expansion_nm = kw
+            .get("mask")
+            .map(|v| mm_to_nm(v.as_num(line, "mask")?))
+            .transpose()?;
+        let thermal_relief = kw
+            .get("thermal")
+            .map(|v| v.as_bool(line, "thermal"))
+            .transpose()?;
+        let paste = kw
+            .get("paste")
+            .map(|v| v.as_bool(line, "paste"))
+            .transpose()?;
+        Ok(Val::CustomPad(CustomPadDraft {
+            spec: CustomPadSpec {
+                id,
+                pos: at,
+                size,
+                rot_mdeg,
+                shape,
+                hole_type,
+                drill_nm,
+                slot_nm,
+            },
+            mask_expansion_nm,
+            thermal_relief,
+            paste,
+        }))
+    }
+
+    #[inline(never)]
+    fn eval_custom_footprint_builtin(
+        &self,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        reject_unknown_kwargs(
+            kw,
+            &[
+                "name",
+                "pads",
+                "body",
+                "courtyard",
+                "crtyd",
+                "mount",
+                "overhang",
+                "unused",
+                "val",
+                "value",
+                "lcsc",
+                "mpn",
+                "dnp",
+            ],
+            "custom_footprint",
+            line,
+        )?;
+        let fp_name = pos_or_kw_req_str(
+            pos,
+            0,
+            kw,
+            "name",
+            line,
+            "custom_footprint(name, pads=[...]) requires name",
+        )?;
+        let pads_val = kw
+            .get("pads")
+            .or_else(|| pos.get(1))
+            .ok_or_else(|| line_err(line, "custom_footprint requires pads=[pad(...), ...]"))?;
+        let Val::List(pad_vals) = pads_val else {
+            return Err(line_err(
+                line,
+                "custom_footprint pads must be a list of pad(...)",
+            ));
+        };
+        let mut drafts = Vec::with_capacity(pad_vals.len());
+        for pv in pad_vals {
+            match pv {
+                Val::CustomPad(d) => drafts.push(d.clone()),
+                _ => {
+                    return Err(line_err(
+                        line,
+                        "custom_footprint pads entries must be pad(...)",
+                    ))
+                }
+            }
+        }
+        let specs: Vec<CustomPadSpec> = drafts.iter().map(|d| d.spec.clone()).collect();
+        let body_rect = kw
+            .get("body")
+            .map(|v| parse_rect_mm(v, line, "body"))
+            .transpose()?;
+        let mut comp =
+            custom_footprint(fp_name, specs, body_rect, Vec::new(), &self.state.rules)?;
+        // Apply explicit per-pad overrides (mask margin, thermal relief, paste, NPTH size)
+        for (pad, draft) in comp.pads.iter_mut().zip(drafts.iter()) {
+            if let Some(m) = draft.mask_expansion_nm {
+                pad.mask_expansion_nm = Some(match pad.mask_expansion_nm {
+                    Some(clamped) => m.min(clamped),
+                    None => m,
+                });
+            }
+            if let Some(tr) = draft.thermal_relief {
+                pad.thermal_relief = tr;
+            }
+            if let Some(has_paste) = draft.paste {
+                if !has_paste {
+                    pad.paste_apertures.clear();
+                } else if pad.paste_apertures.is_empty()
+                    && pad.hole_type == HoleType::None
+                    && pad.size.0 > 0
+                    && pad.size.1 > 0
+                {
+                    pad.paste_apertures
+                        .push(RectNm::from_center_size(Pt::new(0, 0), pad.size.0, pad.size.1));
+                }
+            }
+            if pad.hole_type == HoleType::Npth && draft.spec.size == (0, 0) {
+                pad.size = (0, 0);
+            }
+        }
+        if let Some(cv) = kw.get("courtyard").or_else(|| kw.get("crtyd")) {
+            comp.courtyard = parse_rect_mm(cv, line, "courtyard")?;
+        }
+        if let Some(mv) = kw.get("mount") {
+            comp.mount_type = match mv.as_str(line, "mount")? {
+                "smd" => MountType::Smd,
+                "tht" => MountType::Tht,
+                "mech" => MountType::Mech,
+                other => {
                     return Err(CoreError::new(format!(
-                        "line {}: ipc_width oz must be in 1..=4",
-                        line
-                    )));
+                        "line {}: unknown mount type '{}' (expected smd|tht|mech)",
+                        line, other
+                    )))
                 }
-                let nm = ipc2152_width_nm(current, oz as u8, temp_rise)?;
-                Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
-            }
-            "ipc_clearance" => {
-                reject_unknown_kwargs(&kw, &["voltage", "coated"], "ipc_clearance", line)?;
-                let voltage = pos
-                    .first()
-                    .or_else(|| kw.get("voltage"))
-                    .ok_or_else(|| {
-                        CoreError::new(format!(
-                            "line {}: ipc_clearance(voltage, ...) requires voltage (V peak)",
-                            line
-                        ))
-                    })?
-                    .as_num(line, "voltage")?;
-                let coated = pos
-                    .get(1)
-                    .or_else(|| kw.get("coated"))
-                    .map(|v| v.as_bool(line, "coated"))
-                    .transpose()?
-                    .unwrap_or(false);
-                let nm = ipc2221_clearance_nm(voltage, coated)?;
-                Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
-            }
-            "imp_width" => {
-                reject_unknown_kwargs(&kw, &["z", "z_ohm", "diff", "stackup"], "imp_width", line)?;
-                let z_ohm = pos
-                    .first()
-                    .or_else(|| kw.get("z"))
-                    .or_else(|| kw.get("z_ohm"))
-                    .ok_or_else(|| {
-                        CoreError::new(format!(
-                            "line {}: imp_width(z_ohm, diff=false) requires target impedance (ohm)",
-                            line
-                        ))
-                    })?
-                    .as_num(line, "z_ohm")?;
-                let diff = pos
-                    .get(1)
-                    .or_else(|| kw.get("diff"))
-                    .map(|v| v.as_bool(line, "diff"))
-                    .transpose()?
-                    .unwrap_or(false);
-                let stackup = match kw.get("stackup").map(|v| v.as_str(line, "stackup")).transpose()? {
-                    Some(s) => parse_stackup_kind(s, line)?,
-                    None => self.state.stackup(),
-                };
-                let nm = imp_width_nm(stackup, z_ohm, diff)?;
-                Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
-            }
-            "teardrops" => {
-                let cfg = parse_teardrop_cfg(&pos, &kw, line)?;
-                if cfg.is_none() {
-                    Arc::make_mut(&mut self.state.teardrops).clear();
-                }
-                self.state.teardrops_cfg = cfg;
-                self.state.pours_dirty = true;
-                Ok(Val::Unit)
-            }
-            "range" => {
-                reject_unknown_kwargs(&kw, &[], "range", line)?;
-                let (start, stop, step) = match pos.len() {
-                    1 => (0, pos[0].as_int(line, "stop")?, 1),
-                    2 => (pos[0].as_int(line, "start")?, pos[1].as_int(line, "stop")?, 1),
-                    3 => (
-                        pos[0].as_int(line, "start")?,
-                        pos[1].as_int(line, "stop")?,
-                        pos[2].as_int(line, "step")?,
-                    ),
-                    _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: range() expects 1..=3 integer args",
-                            line
-                        )))
-                    }
-                };
-                if step == 0 {
-                    return Err(CoreError::new(format!("line {}: range() step cannot be 0", line)));
-                }
-                let mut out = Vec::new();
-                let mut cur = start;
-                while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
-                    if out.len() >= MAX_LIST_LEN {
-                        return Err(CoreError::new(format!(
-                            "line {}: range() exceeds {} items",
-                            line, MAX_LIST_LEN
-                        )));
-                    }
-                    out.push(Val::Num(cur as f64));
-                    cur += step;
-                }
-                Ok(Val::List(out))
-            }
+            };
+        }
+        if let Some(ov) = kw.get("overhang") {
+            comp.allow_edge_overhang = ov.as_bool(line, "overhang")?;
+        }
+        finish_fp_draft(comp, kw, line, true)
+    }
+
+    #[inline(never)]
+    fn eval_board_builtin(
+        &mut self,
+        name: &str,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        match name {
             "board" => {
                 reject_unknown_kwargs(
-                    &kw,
+                    kw,
                     &[
                         "w",
                         "width",
@@ -942,84 +1505,44 @@ impl<'a> Evaluator<'a> {
                     pos.first()
                         .or_else(|| kw.get("w"))
                         .or_else(|| kw.get("width"))
-                        .ok_or_else(|| CoreError::new(format!("line {}: board(w, h) requires width", line)))?
+                        .ok_or_else(|| line_err(line, "board(w, h) requires width"))?
                         .as_num(line, "width")?,
                 )?;
                 let h = mm_to_nm(
                     pos.get(1)
                         .or_else(|| kw.get("h"))
                         .or_else(|| kw.get("height"))
-                        .ok_or_else(|| CoreError::new(format!("line {}: board(w, h) requires height", line)))?
+                        .ok_or_else(|| line_err(line, "board(w, h) requires height"))?
                         .as_num(line, "height")?,
                 )?;
                 if !(MIN_BOARD_DIM_NM..=MAX_BOARD_DIM_NM).contains(&w)
                     || !(MIN_BOARD_DIM_NM..=MAX_BOARD_DIM_NM).contains(&h)
                 {
-                    return Err(CoreError::new(format!(
-                        "line {}: board dimensions must be within [2.0, 500.0] mm",
-                        line
-                    )));
+                    return Err(line_err(
+                        line,
+                        "board dimensions must be within [2.0, 500.0] mm",
+                    ));
                 }
-                let (rules_name, layer_count, stackup) =
-                    resolve_board_stackup_and_rules(&kw, line)?;
-                if layer_count < 4 && state_has_inner_layer_geometry(self.state) {
-                    return Err(CoreError::new(format!(
-                        "line {}: cannot downgrade 4-layer board to 2-layer while In1/In2 geometry exists",
-                        line
-                    )));
-                }
-                let copper_oz = kw
-                    .get("copper_oz")
-                    .map(|v| v.as_int(line, "copper_oz"))
-                    .transpose()?
-                    .unwrap_or(1);
-                if !(1..=2).contains(&copper_oz) {
-                    return Err(CoreError::new(format!(
-                        "line {}: copper_oz must be 1 or 2",
-                        line
-                    )));
-                }
-                let thickness = kw
-                    .get("thickness")
-                    .map(|v| mm_to_nm(v.as_num(line, "thickness")?))
-                    .transpose()?
-                    .unwrap_or(BoardState::DEFAULT_THICKNESS_NM);
-                if !(400_000..=3_200_000).contains(&thickness) {
-                    return Err(CoreError::new(format!(
-                        "line {}: thickness must be 0.4..=3.2 mm",
-                        line
-                    )));
-                }
-                let rules = DesignRules::from_preset(rules_name)?.with_copper_oz(copper_oz as u8);
-                self.state.rules = Arc::new(rules);
-                self.state.outline = Some(Arc::new(
-                    BoardOutline::rect(w, h, thickness, copper_oz as u8)
-                        .with_stackup(layer_count, stackup),
-                ));
-                // Turn-2 board resize dirties all DAG-placed components (center/edge/near/beside)
-                let dag_keys: Vec<String> = self.state.placement_dag.keys().cloned().collect();
-                Arc::make_mut(&mut self.state.placement_dirty).extend(dag_keys);
-                self.state.pours_dirty = true;
+                let (rules, layer_count, stackup, copper_oz, thickness) =
+                    self.parse_board_common(kw, line)?;
+                let outline = BoardOutline::rect(w, h, thickness, copper_oz)
+                    .with_stackup(layer_count, stackup);
+                self.finish_board_update(rules, outline);
                 Ok(Val::BoardRef)
             }
             "board_poly" => {
                 reject_unknown_kwargs(
-                    &kw,
+                    kw,
                     &["rules", "layers", "stackup", "copper_oz", "thickness"],
                     "board_poly",
                     line,
                 )?;
-                let pts_val = pos.first().ok_or_else(|| {
-                    CoreError::new(format!("line {}: board_poly([(x,y), ...]) requires vertex list", line))
-                })?;
+                let pts_val = pos
+                    .first()
+                    .ok_or_else(|| line_err(line, "board_poly([(x,y), ...]) requires vertex list"))?;
                 let list = match pts_val {
                     Val::List(xs) => xs,
-                    _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: board_poly expects a list of (x, y) tuples",
-                            line
-                        )))
-                    }
+                    _ => return Err(line_err(line, "board_poly expects a list of (x, y) tuples")),
                 };
                 if list.len() < 3 || list.len() > MAX_OUTLINE_VERTS {
                     return Err(CoreError::new(format!(
@@ -1032,10 +1555,10 @@ impl<'a> Evaluator<'a> {
                     pts.push(v.as_pt_mm(line, "board_poly vertex")?);
                 }
                 if polygon_area_2x(&pts) == 0 || polygon_is_self_intersecting(&pts) {
-                    return Err(CoreError::new(format!(
-                        "line {}: board_poly must be non-degenerate and non-self-intersecting",
-                        line
-                    )));
+                    return Err(line_err(
+                        line,
+                        "board_poly must be non-degenerate and non-self-intersecting",
+                    ));
                 }
                 if polygon_area_2x(&pts) < 0 {
                     pts.reverse();
@@ -1044,981 +1567,516 @@ impl<'a> Evaluator<'a> {
                 if !(MIN_BOARD_DIM_NM..=MAX_BOARD_DIM_NM).contains(&bb.width())
                     || !(MIN_BOARD_DIM_NM..=MAX_BOARD_DIM_NM).contains(&bb.height())
                 {
-                    return Err(CoreError::new(format!(
-                        "line {}: board_poly bbox must be within [2.0, 500.0] mm",
-                        line
-                    )));
+                    return Err(line_err(
+                        line,
+                        "board_poly bbox must be within [2.0, 500.0] mm",
+                    ));
                 }
                 // Normalize origin so Edge.Cuts bbox bottom-left is (0, 0)
                 for p in &mut pts {
                     p.x -= bb.min_x;
                     p.y -= bb.min_y;
                 }
-                let (rules_name, layer_count, stackup) =
-                    resolve_board_stackup_and_rules(&kw, line)?;
-                if layer_count < 4 && state_has_inner_layer_geometry(self.state) {
-                    return Err(CoreError::new(format!(
-                        "line {}: cannot downgrade 4-layer board to 2-layer while In1/In2 geometry exists",
-                        line
-                    )));
-                }
-                let copper_oz = kw
-                    .get("copper_oz")
-                    .map(|v| v.as_int(line, "copper_oz"))
-                    .transpose()?
-                    .unwrap_or(1);
-                if !(1..=2).contains(&copper_oz) {
-                    return Err(CoreError::new(format!(
-                        "line {}: copper_oz must be 1 or 2",
-                        line
-                    )));
-                }
-                let thickness = kw
-                    .get("thickness")
-                    .map(|v| mm_to_nm(v.as_num(line, "thickness")?))
-                    .transpose()?
-                    .unwrap_or(BoardState::DEFAULT_THICKNESS_NM);
-                if !(400_000..=3_200_000).contains(&thickness) {
-                    return Err(CoreError::new(format!(
-                        "line {}: thickness must be 0.4..=3.2 mm",
-                        line
-                    )));
-                }
-                let rules = DesignRules::from_preset(rules_name)?.with_copper_oz(copper_oz as u8);
-                self.state.rules = Arc::new(rules);
-                self.state.outline = Some(Arc::new(BoardOutline {
+                let (rules, layer_count, stackup, copper_oz, thickness) =
+                    self.parse_board_common(kw, line)?;
+                let outline = BoardOutline {
                     width_nm: bb.width(),
                     height_nm: bb.height(),
                     corner_radius_nm: 0,
                     outer: pts,
                     cutouts: Vec::new(),
                     thickness_nm: thickness,
-                    copper_oz: copper_oz as u8,
+                    copper_oz,
                     layer_count,
                     stackup,
                     vscore_lines: Vec::new(),
-                }));
-                let dag_keys: Vec<String> = self.state.placement_dag.keys().cloned().collect();
-                Arc::make_mut(&mut self.state.placement_dirty).extend(dag_keys);
-                self.state.pours_dirty = true;
+                };
+                self.finish_board_update(rules, outline);
                 Ok(Val::BoardRef)
             }
-            // Passives
-            "res" | "cap" | "ind" | "led" | "diode" => {
-                reject_unknown_kwargs(&kw, &["pkg", "val", "value", "lcsc", "mpn", "dnp"], name, line)?;
-                let pkg = pos
-                    .first()
-                    .or_else(|| kw.get("pkg"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: {}(pkg, val) requires package", line, name)))?
-                    .as_str(line, "pkg")?;
-                let val_str = pos
-                    .get(1)
-                    .or_else(|| kw.get("val"))
-                    .or_else(|| kw.get("value"))
-                    .map(|v| v.as_str(line, "value"))
-                    .transpose()?
-                    .unwrap_or("");
-                let mut comp = if name == "diode"
-                    && matches!(
-                        pkg.to_ascii_uppercase().as_str(),
-                        "SMA" | "SMB" | "SOD-323" | "SOD-123"
-                    ) {
-                    diode_pkg(pkg, val_str, &self.state.rules)?
-                } else {
-                    smd_chip(name, pkg, val_str, &self.state.rules)?
-                };
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc: false,
-                })
-            }
-            // ICs & Connectors
-            "sot23" => {
+            "panelize" => {
                 reject_unknown_kwargs(
-                    &kw,
-                    &["pins", "unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    "sot23",
+                    kw,
+                    &["cols", "rows", "rail", "gap", "style"],
+                    "panelize",
                     line,
                 )?;
-                let n = pos
-                    .first()
-                    .or_else(|| kw.get("pins"))
-                    .map(|v| v.as_pos_usize(line, "pins"))
-                    .transpose()?
-                    .unwrap_or(3);
-                let mut comp = sot23(n, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "sot223" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    "sot223",
-                    line,
-                )?;
-                let mut comp = sot223(&self.state.rules);
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "soic" | "ssop" | "tssop" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["pins", "pitch", "body_w", "unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    name,
-                    line,
-                )?;
-                let n = pos
-                    .first()
-                    .or_else(|| kw.get("pins"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: {}(n) requires pin count", line, name)))?
-                    .as_pos_usize(line, "pins")?;
-                let def_pitch = if name == "soic" { 1.27 } else { 0.65 };
-                let def_bw = if name == "soic" { 3.9 } else { 4.4 };
-                let pitch = mm_to_nm(
-                    kw.get("pitch")
-                        .map(|v| v.as_num(line, "pitch"))
-                        .transpose()?
-                        .unwrap_or(def_pitch),
-                )?;
-                let bw = mm_to_nm(
-                    kw.get("body_w")
-                        .map(|v| v.as_num(line, "body_w"))
-                        .transpose()?
-                        .unwrap_or(def_bw),
-                )?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                let mut comp = gullwing_ic(name, n, pitch, bw, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "qfn" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["pins", "pitch", "body", "epad", "unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    "qfn",
-                    line,
-                )?;
-                let n = pos
-                    .first()
-                    .or_else(|| kw.get("pins"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: qfn(n, ...) requires pin count", line)))?
-                    .as_pos_usize(line, "pins")?;
-                let pitch = mm_to_nm(
-                    kw.get("pitch")
-                        .map(|v| v.as_num(line, "pitch"))
-                        .transpose()?
-                        .unwrap_or(0.5),
-                )?;
-                let body = mm_to_nm(
-                    kw.get("body")
-                        .map(|v| v.as_num(line, "body"))
-                        .transpose()?
-                        .unwrap_or(3.0),
-                )?;
-                let epad = mm_to_nm(
-                    kw.get("epad")
-                        .map(|v| v.as_num(line, "epad"))
-                        .transpose()?
-                        .unwrap_or(0.0),
-                )?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                let mut comp = qfn(n, pitch, body, epad, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "dfn" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["pins", "pitch", "body", "epad", "unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    "dfn",
-                    line,
-                )?;
-                let n = pos
-                    .first()
-                    .or_else(|| kw.get("pins"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: dfn(n, ...) requires pin count", line)))?
-                    .as_pos_usize(line, "pins")?;
-                let pitch = mm_to_nm(
-                    kw.get("pitch")
-                        .map(|v| v.as_num(line, "pitch"))
-                        .transpose()?
-                        .unwrap_or(0.5),
-                )?;
-                let (body_w, body_h) = match kw.get("body") {
-                    Some(v) => parse_size_or_pair(v, line, "body")?,
-                    None => (3_000_000, 3_000_000),
-                };
-                let (epad_w, epad_h) = match kw.get("epad") {
-                    Some(v) => parse_size_or_pair(v, line, "epad")?,
-                    None => (0, 0),
-                };
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                let mut comp = dfn(n, pitch, body_w, body_h, epad_w, epad_h, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "lqfp" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["pins", "pitch", "body", "unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    "lqfp",
-                    line,
-                )?;
-                let n = pos
-                    .first()
-                    .or_else(|| kw.get("pins"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: lqfp(n, ...) requires pin count", line)))?
-                    .as_pos_usize(line, "pins")?;
-                let pitch = mm_to_nm(
-                    kw.get("pitch")
-                        .map(|v| v.as_num(line, "pitch"))
-                        .transpose()?
-                        .unwrap_or(0.5),
-                )?;
-                let body = mm_to_nm(
-                    kw.get("body")
-                        .map(|v| v.as_num(line, "body"))
-                        .transpose()?
-                        .unwrap_or(7.0),
-                )?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                let mut comp = lqfp(n, pitch, body, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "dpak" => {
-                reject_unknown_kwargs(&kw, &["unused", "val", "value", "lcsc", "mpn", "dnp"], "dpak", line)?;
-                let mut comp = dpak(&self.state.rules);
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "usblc6" => {
-                reject_unknown_kwargs(&kw, &["unused", "val", "value", "lcsc", "mpn", "dnp"], "usblc6", line)?;
-                let mut comp = usblc6(&self.state.rules);
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "xtal_3225" => {
-                reject_unknown_kwargs(&kw, &["unused", "val", "value", "lcsc", "mpn", "dnp"], "xtal_3225", line)?;
-                let mut comp = xtal_3225(&self.state.rules);
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "tact_switch" => {
-                reject_unknown_kwargs(&kw, &["unused", "val", "value", "lcsc", "mpn", "dnp"], "tact_switch", line)?;
-                let mut comp = tact_switch(&self.state.rules);
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "jst_ph" => {
-                reject_unknown_kwargs(&kw, &["pins", "unused", "val", "value", "lcsc", "mpn", "dnp"], "jst_ph", line)?;
-                let n = pos
-                    .first()
-                    .or_else(|| kw.get("pins"))
-                    .map(|v| v.as_pos_usize(line, "pins"))
-                    .transpose()?
-                    .unwrap_or(2);
-                let mut comp = jst_ph(n, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "screw_terminal" => {
-                reject_unknown_kwargs(&kw, &["pins", "pitch", "unused", "val", "value", "lcsc", "mpn", "dnp"], "screw_terminal", line)?;
-                let n = pos
-                    .first()
-                    .or_else(|| kw.get("pins"))
-                    .map(|v| v.as_pos_usize(line, "pins"))
-                    .transpose()?
-                    .unwrap_or(2);
-                let pitch = mm_to_nm(
-                    kw.get("pitch")
-                        .map(|v| v.as_num(line, "pitch"))
-                        .transpose()?
-                        .unwrap_or(5.08),
-                )?;
-                let mut comp = screw_terminal(n, pitch, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "kicad_mod" => {
-                reject_unknown_kwargs(&kw, &["src", "unused", "val", "value", "lcsc", "mpn", "dnp"], "kicad_mod", line)?;
-                let src = pos
-                    .first()
-                    .or_else(|| kw.get("src"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: kicad_mod(src) requires S-expr string", line)))?
-                    .as_str(line, "src")?;
-                let mut comp = parse_kicad_mod(src, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "pad" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &[
-                        "id", "at", "size", "rot", "shape", "r", "radius", "hole", "plated",
-                        "drill", "slot", "mask", "thermal", "paste",
-                    ],
-                    "pad",
-                    line,
-                )?;
-                let id_val = pos.first().or_else(|| kw.get("id")).ok_or_else(|| {
-                    CoreError::new(format!("line {}: pad(id, ...) requires pad id", line))
-                })?;
-                let id = match id_val {
-                    Val::Str(s) => s.clone(),
-                    Val::Num(n) => (n.round() as i64).to_string(),
-                    _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: pad id must be string or integer",
-                            line
-                        )))
-                    }
-                };
-                let at = kw
-                    .get("at")
-                    .or_else(|| pos.get(1))
-                    .map(|v| v.as_pt_mm(line, "at"))
-                    .transpose()?
-                    .unwrap_or(Pt::new(0, 0));
-                let size = kw
-                    .get("size")
-                    .or_else(|| pos.get(2))
-                    .map(|v| parse_size_or_pair(v, line, "size"))
-                    .transpose()?
-                    .unwrap_or((0, 0));
-                let rot_mdeg = deg_to_mdeg(
-                    kw.get("rot")
-                        .map(|v| v.as_num(line, "rot"))
-                        .transpose()?
-                        .unwrap_or(0.0),
-                )?;
-                let drill_nm = kw
-                    .get("drill")
-                    .map(|v| mm_to_nm(v.as_num(line, "drill")?))
-                    .transpose()?
-                    .unwrap_or(0);
-                let slot_nm = kw
-                    .get("slot")
-                    .map(|v| parse_size_or_pair(v, line, "slot"))
-                    .transpose()?;
-                let hole_type = if let Some(h) = kw.get("hole") {
-                    match h.as_str(line, "hole")? {
-                        "none" | "smd" => HoleType::None,
-                        "pth" | "thru_hole" => HoleType::Pth,
-                        "npth" | "np_thru_hole" => HoleType::Npth,
-                        other => {
-                            return Err(CoreError::new(format!(
-                                "line {}: unknown pad hole type '{}' (expected none|pth|npth)",
-                                line, other
-                            )))
-                        }
-                    }
-                } else if let Some(pl) = kw.get("plated") {
-                    if pl.as_bool(line, "plated")? {
-                        HoleType::Pth
-                    } else {
-                        HoleType::Npth
-                    }
-                } else if drill_nm > 0 || slot_nm.is_some() {
-                    HoleType::Pth
-                } else {
-                    HoleType::None
-                };
-                let shape_str = kw
-                    .get("shape")
-                    .map(|v| v.as_str(line, "shape"))
-                    .transpose()?
-                    .unwrap_or("rect");
-                let shape = match shape_str {
-                    "rect" => PadShape::Rect,
-                    "circle" => PadShape::Circle,
-                    "oval" | "obround" => PadShape::Obround,
-                    "roundrect" => {
-                        let r_nm = kw
-                            .get("r")
-                            .or_else(|| kw.get("radius"))
-                            .map(|v| mm_to_nm(v.as_num(line, "radius")?))
-                            .transpose()?
-                            .unwrap_or_else(|| (size.0.min(size.1)) / 4);
-                        PadShape::RoundedRect {
-                            radius_nm: r_nm.max(0),
-                        }
+                self.require_board("panelize", line)?;
+                let cols = pos_or_kw_opt_usize(pos, 0, kw, "cols", line, 2)?;
+                let rows = pos_or_kw_opt_usize(pos, 1, kw, "rows", line, 2)?;
+                if cols.saturating_mul(rows) > 64 {
+                    return Err(CoreError::new(format!(
+                        "line {}: panelize cols*rows ({}) exceeds limit (64)",
+                        line,
+                        cols.saturating_mul(rows)
+                    )));
+                }
+                let style_str = kw_opt_str(kw, "style", line)?.unwrap_or("vscore");
+                let style = match style_str.to_ascii_lowercase().as_str() {
+                    "vscore" | "v-score" | "v_score" => PanelStyle::VScore,
+                    "mousebite" | "mouse-bite" | "mouse_bite" | "mousebites" => {
+                        PanelStyle::MouseBite
                     }
                     other => {
                         return Err(CoreError::new(format!(
-                            "line {}: unknown pad shape '{}' (expected rect|roundrect|circle|oval)",
+                            "line {}: unknown panelize style '{}' (expected \"vscore\" or \"mousebite\")",
                             line, other
                         )))
                     }
                 };
-                let mask_expansion_nm = kw
-                    .get("mask")
-                    .map(|v| mm_to_nm(v.as_num(line, "mask")?))
-                    .transpose()?;
-                let thermal_relief = kw
-                    .get("thermal")
-                    .map(|v| v.as_bool(line, "thermal"))
-                    .transpose()?;
-                let paste = kw
-                    .get("paste")
-                    .map(|v| v.as_bool(line, "paste"))
-                    .transpose()?;
-                Ok(Val::CustomPad(CustomPadDraft {
-                    spec: CustomPadSpec {
-                        id,
-                        pos: at,
-                        size,
-                        rot_mdeg,
-                        shape,
-                        hole_type,
-                        drill_nm,
-                        slot_nm,
-                    },
-                    mask_expansion_nm,
-                    thermal_relief,
-                    paste,
-                }))
-            }
-            "custom_footprint" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &[
-                        "name",
-                        "pads",
-                        "body",
-                        "courtyard",
-                        "crtyd",
-                        "mount",
-                        "overhang",
-                        "unused",
-                        "val",
-                        "value",
-                        "lcsc",
-                        "mpn",
-                        "dnp",
-                    ],
-                    "custom_footprint",
-                    line,
-                )?;
-                let fp_name = pos
-                    .first()
-                    .or_else(|| kw.get("name"))
-                    .ok_or_else(|| {
-                        CoreError::new(format!(
-                            "line {}: custom_footprint(name, pads=[...]) requires name",
-                            line
-                        ))
-                    })?
-                    .as_str(line, "name")?;
-                let pads_val = kw.get("pads").or_else(|| pos.get(1)).ok_or_else(|| {
-                    CoreError::new(format!(
-                        "line {}: custom_footprint requires pads=[pad(...), ...]",
-                        line
-                    ))
-                })?;
-                let Val::List(pad_vals) = pads_val else {
-                    return Err(CoreError::new(format!(
-                        "line {}: custom_footprint pads must be a list of pad(...)",
-                        line
-                    )));
+                let rail_mm = kw_opt_num(kw, "rail", line, 5.0)?;
+                if rail_mm < 0.0 {
+                    return Err(line_err(line, "panelize rail must be >= 0"));
+                }
+                let default_gap = match style {
+                    PanelStyle::VScore => 0.0,
+                    PanelStyle::MouseBite => 2.0,
                 };
-                let mut drafts = Vec::with_capacity(pad_vals.len());
-                for pv in pad_vals {
-                    match pv {
-                        Val::CustomPad(d) => drafts.push(d.clone()),
-                        _ => {
-                            return Err(CoreError::new(format!(
-                                "line {}: custom_footprint pads entries must be pad(...)",
-                                line
-                            )))
-                        }
-                    }
+                let gap_mm = kw_opt_num(kw, "gap", line, default_gap)?;
+                if gap_mm < 0.0 {
+                    return Err(line_err(line, "panelize gap must be >= 0"));
                 }
-                let specs: Vec<CustomPadSpec> = drafts.iter().map(|d| d.spec.clone()).collect();
-                let body_rect = kw
-                    .get("body")
-                    .map(|v| parse_rect_mm(v, line, "body"))
-                    .transpose()?;
-                let mut comp =
-                    custom_footprint(fp_name, specs, body_rect, Vec::new(), &self.state.rules)?;
-                // Apply explicit per-pad overrides (mask margin, thermal relief, paste, NPTH size)
-                for (pad, draft) in comp.pads.iter_mut().zip(drafts.iter()) {
-                    if let Some(m) = draft.mask_expansion_nm {
-                        pad.mask_expansion_nm = Some(match pad.mask_expansion_nm {
-                            Some(clamped) => m.min(clamped),
-                            None => m,
-                        });
-                    }
-                    if let Some(tr) = draft.thermal_relief {
-                        pad.thermal_relief = tr;
-                    }
-                    if let Some(has_paste) = draft.paste {
-                        if !has_paste {
-                            pad.paste_apertures.clear();
-                        } else if pad.paste_apertures.is_empty()
-                            && pad.hole_type == HoleType::None
-                            && pad.size.0 > 0
-                            && pad.size.1 > 0
-                        {
-                            pad.paste_apertures
-                                .push(RectNm::from_center_size(Pt::new(0, 0), pad.size.0, pad.size.1));
-                        }
-                    }
-                    if pad.hole_type == HoleType::Npth && draft.spec.size == (0, 0) {
-                        pad.size = (0, 0);
-                    }
-                }
-                if let Some(cv) = kw.get("courtyard").or_else(|| kw.get("crtyd")) {
-                    comp.courtyard = parse_rect_mm(cv, line, "courtyard")?;
-                }
-                if let Some(mv) = kw.get("mount") {
-                    comp.mount_type = match mv.as_str(line, "mount")? {
-                        "smd" => MountType::Smd,
-                        "tht" => MountType::Tht,
-                        "mech" => MountType::Mech,
-                        other => {
-                            return Err(CoreError::new(format!(
-                                "line {}: unknown mount type '{}' (expected smd|tht|mech)",
-                                line, other
-                            )))
-                        }
-                    };
-                }
-                if let Some(ov) = kw.get("overhang") {
-                    comp.allow_edge_overhang = ov.as_bool(line, "overhang")?;
-                }
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc =
-                    kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "import_kicad" => {
-                reject_unknown_kwargs(&kw, &["src", "rules"], "import_kicad", line)?;
-                let src = pos
-                    .first()
-                    .or_else(|| kw.get("src"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: import_kicad(src) requires KiCad S-expr string", line)))?
-                    .as_str(line, "src")?;
-                let rules = if let Some(rv) = kw.get("rules") {
-                    DesignRules::from_preset(rv.as_str(line, "rules")?)?
-                } else {
-                    self.state.rules.as_ref().clone()
-                };
-                let (parsed, notes) = parse_kicad_pcb_with_notes(src, &rules)?;
-                *self.state = parsed;
-                self.outcome.notes.extend(notes);
-                Ok(Val::BoardRef)
-            }
-            "import_netlist" => {
-                reject_unknown_kwargs(&kw, &["src", "strict"], "import_netlist", line)?;
-                let src = pos
-                    .first()
-                    .or_else(|| kw.get("src"))
-                    .ok_or_else(|| {
-                        CoreError::new(format!(
-                            "line {}: import_netlist(src) requires KiCad .net S-expr string",
-                            line
-                        ))
-                    })?
-                    .as_str(line, "src")?;
-                let strict = kw
-                    .get("strict")
-                    .map(|v| v.as_bool(line, "strict"))
-                    .transpose()?
-                    .unwrap_or(false);
-                let netlist = parse_kicad_netlist(src)?;
-
-                // 1. Populate missing component metadata from netlist (non-destructive)
-                {
-                    let comps = Arc::make_mut(&mut self.state.components);
-                    for nc in &netlist.components {
-                        if let Some(comp) = comps.get_mut(&nc.refdes) {
-                            if comp.value.is_empty() && !nc.value.is_empty() {
-                                comp.value = nc.value.clone();
-                            }
-                            if comp.lcsc.is_none() && nc.lcsc.is_some() {
-                                comp.lcsc = nc.lcsc.clone();
-                            }
-                            if comp.mpn.is_none() && nc.mpn.is_some() {
-                                comp.mpn = nc.mpn.clone();
-                            }
-                            if nc.dnp {
-                                comp.dnp = true;
-                            }
-                        }
-                    }
-                }
-
-                // 2. Wire nets onto existing components by refdes + pin
-                let mut warnings: Vec<String> = Vec::new();
-                let mut wired_nets = 0usize;
-                let mut nc_marks: Vec<(String, String)> = Vec::new();
-                let mut resolved_nets: Vec<(String, Vec<PadRef>, bool)> = Vec::new();
-
-                for nl_net in &netlist.nets {
-                    let is_nc_net = nl_net.nodes.len() == 1
-                        && (nl_net.name.starts_with("unconnected-")
-                            || nl_net.nodes[0].pintype.as_deref() == Some("no_connect"));
-                    if is_nc_net {
-                        let node = &nl_net.nodes[0];
-                        if let Some(comp) = self.state.components.get(&node.refdes) {
-                            let mut idxs = comp.resolve_pad_indices(&node.pin);
-                            if idxs.is_empty() {
-                                if let Some(ref pf) = node.pinfunction {
-                                    idxs = comp.resolve_pad_indices(pf);
-                                }
-                            }
-                            for idx in idxs {
-                                nc_marks.push((node.refdes.clone(), comp.pads[idx].id.clone()));
-                            }
-                        }
-                        continue;
-                    }
-
-                    let mut pads: Vec<PadRef> = Vec::new();
-                    let mut has_pwr_out = false;
-                    for node in &nl_net.nodes {
-                        if node.pintype.as_deref() == Some("power_out") {
-                            has_pwr_out = true;
-                        }
-                        let Some(comp) = self.state.components.get(&node.refdes) else {
-                            warnings.push(format!(
-                                "import_netlist: net '{}' references missing component '{}'",
-                                nl_net.name, node.refdes
-                            ));
-                            continue;
-                        };
-                        let mut idxs = comp.resolve_pad_indices(&node.pin);
-                        if idxs.is_empty() {
-                            if let Some(ref pf) = node.pinfunction {
-                                idxs = comp.resolve_pad_indices(pf);
-                            }
-                        }
-                        if idxs.is_empty() {
-                            warnings.push(format!(
-                                "import_netlist: net '{}' references missing pin '{}.{}'",
-                                nl_net.name, node.refdes, node.pin
-                            ));
-                            continue;
-                        }
-                        for idx in idxs {
-                            let pr = PadRef::new(node.refdes.clone(), comp.pads[idx].id.clone());
-                            if !pads.contains(&pr) {
-                                pads.push(pr);
-                            }
-                        }
-                    }
-                    if !pads.is_empty() {
-                        resolved_nets.push((nl_net.name.clone(), pads, has_pwr_out));
-                    }
-                }
-
-                if strict && !warnings.is_empty() {
-                    return Err(CoreError::new(format!(
-                        "line {}: {}",
+                let rail_nm = mm_to_nm(rail_mm)?;
+                let gap_nm = mm_to_nm(gap_mm)?;
+                if style == PanelStyle::MouseBite && gap_nm < NM_PER_MM {
+                    return Err(line_err(
                         line,
-                        warnings.join("; ")
-                    )));
+                        "panelize style=\"mousebite\" requires gap >= 1.0 mm",
+                    ));
                 }
-
-                if !nc_marks.is_empty() {
-                    let comps = Arc::make_mut(&mut self.state.components);
-                    for (refdes, pid) in nc_marks {
-                        if let Some(comp) = comps.get_mut(&refdes) {
-                            comp.nc_pads.insert(pid);
-                        }
-                    }
-                }
-
-                {
-                    let nets = Arc::make_mut(&mut self.state.nets);
-                    for (net_name, pads, has_pwr_out) in resolved_nets {
-                        if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
-                            return Err(CoreError::new(format!(
-                                "line {}: net limit ({}) exceeded during import_netlist()",
-                                line, MAX_NETS
-                            )));
-                        }
-                        let existing = nets.get(&net_name).cloned();
-                        let net = Net {
-                            name: net_name.clone(),
-                            pads,
-                            class: existing.as_ref().map(|n| n.class.clone()).unwrap_or_default(),
-                            power_source: existing.map(|n| n.power_source).unwrap_or(false)
-                                || has_pwr_out,
-                        };
-                        nets.insert(net_name, net);
-                        wired_nets += 1;
-                    }
-                }
-
-                self.state.pours_dirty = true;
-                self.outcome.notes.push(format!(
-                    "imported netlist: {} net(s), {} warning(s)",
-                    wired_nets,
-                    warnings.len()
-                ));
-                self.outcome.notes.extend(warnings);
+                self.state.panel = Some(PanelConfig {
+                    cols,
+                    rows,
+                    rail_nm,
+                    gap_nm,
+                    style,
+                });
                 Ok(Val::Unit)
             }
-            "header" => {
+            "keepout" => {
                 reject_unknown_kwargs(
-                    &kw,
-                    &["rows", "cols", "pitch", "val", "value", "lcsc", "mpn", "dnp"],
-                    "header",
+                    kw,
+                    &[
+                        "w",
+                        "width",
+                        "h",
+                        "height",
+                        "dia",
+                        "radius",
+                        "at",
+                        "layers",
+                        "copper",
+                        "vias",
+                        "components",
+                    ],
+                    "keepout",
                     line,
                 )?;
-                let rows = pos
+                let at = kw
+                    .get("at")
+                    .ok_or_else(|| line_err(line, "keepout requires at=(x, y)"))?
+                    .as_pt_mm(line, "at")?;
+                let shape = if let Some(dv) = kw.get("dia") {
+                    let dia = mm_to_nm(dv.as_num(line, "dia")?)?;
+                    if dia <= 0 {
+                        return Err(line_err(line, "keepout dia must be > 0"));
+                    }
+                    KeepoutShape::Circle {
+                        center: at,
+                        radius_nm: dia / 2,
+                    }
+                } else if let Some(rv) = kw.get("radius") {
+                    let rad = mm_to_nm(rv.as_num(line, "radius")?)?;
+                    if rad <= 0 {
+                        return Err(line_err(line, "keepout radius must be > 0"));
+                    }
+                    KeepoutShape::Circle {
+                        center: at,
+                        radius_nm: rad,
+                    }
+                } else {
+                    let w = mm_to_nm(
+                        pos.first()
+                            .or_else(|| kw.get("w"))
+                            .or_else(|| kw.get("width"))
+                            .ok_or_else(|| line_err(line, "keepout(w, h, at=(x,y))"))?
+                            .as_num(line, "w")?,
+                    )?;
+                    let h = mm_to_nm(
+                        pos.get(1)
+                            .or_else(|| kw.get("h"))
+                            .or_else(|| kw.get("height"))
+                            .ok_or_else(|| line_err(line, "keepout(w, h, at=(x,y))"))?
+                            .as_num(line, "h")?,
+                    )?;
+                    if w <= 0 || h <= 0 {
+                        return Err(line_err(line, "keepout width and height must be > 0"));
+                    }
+                    KeepoutShape::Rect(RectNm::from_center_size(at, w, h))
+                };
+                let layers = match kw_opt_str(kw, "layers", line)? {
+                    Some("top") | Some("F.Cu") => KeepoutLayers::Top,
+                    Some("bottom") | Some("B.Cu") => KeepoutLayers::Bottom,
+                    Some("in1") | Some("In1.Cu") => {
+                        if self.state.layer_count() < 4 {
+                            return Err(line_err(
+                                line,
+                                "keepout layer 'in1' requires a 4-layer board",
+                            ));
+                        }
+                        KeepoutLayers::In1
+                    }
+                    Some("in2") | Some("In2.Cu") => {
+                        if self.state.layer_count() < 4 {
+                            return Err(line_err(
+                                line,
+                                "keepout layer 'in2' requires a 4-layer board",
+                            ));
+                        }
+                        KeepoutLayers::In2
+                    }
+                    Some("both") | Some("all") | None => KeepoutLayers::Both,
+                    Some(other) => {
+                        return Err(CoreError::new(format!(
+                            "line {}: unknown keepout layers '{}' (expected top|in1|in2|bottom|both|all)",
+                            line, other
+                        )))
+                    }
+                };
+                let block_copper = kw_opt_bool(kw, "copper", line, true)?;
+                let block_vias = kw_opt_bool(kw, "vias", line, true)?;
+                let block_components = kw_opt_bool(kw, "components", line, true)?;
+                Arc::make_mut(&mut self.state.keepouts).push(Keepout {
+                    label: "keepout".into(),
+                    shape,
+                    layers,
+                    block_copper,
+                    block_vias,
+                    block_components,
+                });
+                self.state.pours_dirty = true;
+                Ok(Val::Unit)
+            }
+            "legalize" => {
+                reject_unknown_kwargs(kw, &[], "legalize", line)?;
+                self.require_board("legalize", line)?;
+                let moved = legalize(self.state)?;
+                refresh_auto_refdes(self.state);
+                self.outcome.moved = moved;
+                Ok(Val::Unit)
+            }
+            "autoroute" => {
+                reject_unknown_kwargs(kw, &["ripup", "via_cost", "grid", "nets"], "autoroute", line)?;
+                self.require_board("autoroute", line)?;
+                if !self.state.placement_dirty.is_empty() {
+                    resolve_placement(self.state, false)?;
+                }
+                let ripup = kw
+                    .get("ripup")
+                    .map(|v| v.as_int(line, "ripup"))
+                    .transpose()?
+                    .unwrap_or(25);
+                if !(MIN_RIPUP as i64..=MAX_RIPUP as i64).contains(&ripup) {
+                    return Err(CoreError::new(format!(
+                        "line {}: ripup must be in {}..={}",
+                        line, MIN_RIPUP, MAX_RIPUP
+                    )));
+                }
+                let via_cost = kw_opt_num(kw, "via_cost", line, 8.0)?;
+                if !(MIN_VIA_COST..=MAX_VIA_COST).contains(&via_cost) {
+                    return Err(CoreError::new(format!(
+                        "line {}: via_cost must be in {}..={}",
+                        line, MIN_VIA_COST, MAX_VIA_COST
+                    )));
+                }
+                let grid_nm = kw_opt_mm(kw, "grid", line, 0.125)?;
+                if !(50_000..=500_000).contains(&grid_nm) {
+                    return Err(line_err(line, "routing grid must be 0.05..=0.50 mm"));
+                }
+                let nets = if let Some(Val::List(xs)) = kw.get("nets") {
+                    let mut v = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        v.push(x.as_str(line, "nets item")?.to_string());
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                let summary = self.hooks.autoroute(
+                    self.state,
+                    RouteConfig {
+                        ripup: ripup as usize,
+                        via_cost,
+                        grid_nm,
+                        nets,
+                    },
+                )?;
+                refresh_auto_refdes(self.state);
+                self.outcome.route_summary = Some(summary);
+                Ok(Val::Unit)
+            }
+            "stitch_vias" => {
+                reject_unknown_kwargs(kw, &["pitch"], "stitch_vias", line)?;
+                self.require_board("stitch_vias", line)?;
+                let net = pos
                     .first()
-                    .or_else(|| kw.get("rows"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: header(rows, cols) requires rows", line)))?
-                    .as_pos_usize(line, "rows")?;
-                let cols = pos
-                    .get(1)
-                    .or_else(|| kw.get("cols"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: header(rows, cols) requires cols", line)))?
-                    .as_pos_usize(line, "cols")?;
-                let pitch = mm_to_nm(
+                    .ok_or_else(|| line_err(line, "stitch_vias(net, pitch=...) requires net"))?
+                    .as_str(line, "net")?
+                    .to_string();
+                let pitch_nm = mm_to_nm(
                     kw.get("pitch")
+                        .or_else(|| pos.get(1))
                         .map(|v| v.as_num(line, "pitch"))
                         .transpose()?
-                        .unwrap_or(2.54),
+                        .unwrap_or(5.0),
                 )?;
-                let mut comp = header(rows, cols, pitch, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc: false,
-                })
-            }
-            "testpoint" => {
-                reject_unknown_kwargs(&kw, &["dia", "val", "value"], "testpoint", line)?;
-                let dia = mm_to_nm(
-                    pos.first()
-                        .or_else(|| kw.get("dia"))
-                        .map(|v| v.as_num(line, "dia"))
-                        .transpose()?
-                        .unwrap_or(1.2),
-                )?;
-                let mut comp = testpoint(dia, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc: false,
-                })
-            }
-            "fiducial" => {
-                reject_unknown_kwargs(&kw, &["at"], "fiducial", line)?;
-                let mut constraint = None;
-                if let Some(at_v) = kw.get("at") {
-                    constraint = Some(PlacementConstraint::Fixed(at_v.as_pt_mm(line, "at")?));
+                if pitch_nm < 1_000_000 {
+                    return Err(line_err(line, "stitch_vias pitch must be >= 1.0 mm"));
                 }
-                Ok(Val::CompDraft {
-                    comp: Box::new(fiducial(&self.state.rules)),
-                    constraint,
-                    custom_ref: None,
-                    unused_nc: false,
-                })
+                if self.state.pours_dirty {
+                    self.hooks.materialize_pours(self.state)?;
+                }
+                let count = self
+                    .hooks
+                    .stitch_vias(self.state, StitchConfig { net, pitch_nm })?;
+                self.outcome
+                    .notes
+                    .push(format!("stitched {} vias", count));
+                Ok(Val::Unit)
             }
-            "hole" => {
-                reject_unknown_kwargs(&kw, &["dia", "plated"], "hole", line)?;
-                let dia = mm_to_nm(
-                    pos.first()
-                        .or_else(|| kw.get("dia"))
-                        .ok_or_else(|| CoreError::new(format!("line {}: hole(dia) requires dia", line)))?
-                        .as_num(line, "dia")?,
-                )?;
-                let plated = kw
-                    .get("plated")
-                    .map(|v| v.as_bool(line, "plated"))
-                    .transpose()?
-                    .unwrap_or(false);
-                Ok(Val::CompDraft {
-                    comp: Box::new(hole(dia, plated, &self.state.rules)?),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc: false,
-                })
-            }
-            // 4 Datasheet-verified presets
-            "usb_c" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["variant", "unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    "usb_c",
-                    line,
-                )?;
-                let variant = pos
+            "label" => {
+                reject_unknown_kwargs(kw, &["at", "layer", "size", "rot"], "label", line)?;
+                let text = pos
                     .first()
-                    .or_else(|| kw.get("variant"))
-                    .map(|v| v.as_str(line, "variant"))
-                    .transpose()?
-                    .unwrap_or("16p_m12");
-                let mut comp = usb_c(variant, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
-            }
-            "jst_sh" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["pins", "unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    "jst_sh",
+                    .ok_or_else(|| line_err(line, "label(text, at=(x,y)) requires text"))?
+                    .as_str(line, "text")?
+                    .to_string();
+                if text.chars().count() > MAX_LABEL_CHARS {
+                    return Err(CoreError::new(format!(
+                        "line {}: label exceeds {} chars",
+                        line, MAX_LABEL_CHARS
+                    )));
+                }
+                if self.state.labels.len() >= MAX_LABELS {
+                    return Err(CoreError::new(format!(
+                        "line {}: label limit ({}) exceeded",
+                        line, MAX_LABELS
+                    )));
+                }
+                let at = kw
+                    .get("at")
+                    .ok_or_else(|| line_err(line, "label requires at=(x, y)"))?
+                    .as_pt_mm(line, "at")?;
+                let layer = parse_outer_layer(
+                    kw_opt_str(kw, "layer", line)?.unwrap_or("top"),
                     line,
+                    "label",
                 )?;
-                let n = pos
-                    .first()
-                    .or_else(|| kw.get("pins"))
-                    .map(|v| v.as_pos_usize(line, "pins"))
-                    .transpose()?
-                    .unwrap_or(4);
-                let mut comp = jst_sh(n, &self.state.rules)?;
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
+                let size_nm = kw_opt_mm(kw, "size", line, 1.0)?;
+                let rot_mdeg = deg_to_mdeg(kw_opt_num(kw, "rot", line, 0.0)?)?;
+                let stroke_nm = self.state.rules.min_silk_width_nm;
+                Arc::make_mut(&mut self.state.labels).push(SilkLabel {
+                    text,
+                    pos: at,
+                    layer,
+                    size_nm: size_nm.max(self.state.rules.min_silk_height_nm),
+                    stroke_nm,
+                    rot_mdeg,
+                    auto_refdes: None,
+                });
+                Ok(Val::Unit)
             }
-            "ch340c" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    "ch340c",
+            "teardrops" => {
+                let cfg = parse_teardrop_cfg(pos, kw, line)?;
+                if cfg.is_none() {
+                    Arc::make_mut(&mut self.state.teardrops).clear();
+                }
+                self.state.teardrops_cfg = cfg;
+                self.state.pours_dirty = true;
+                Ok(Val::Unit)
+            }
+            "remove" => self.eval_remove_builtin(pos, kw, line),
+            "drc" | "erc" => {
+                reject_unknown_kwargs(kw, &[], name, line)?;
+                if self.state.outline.is_some() && self.state.pours_dirty {
+                    self.hooks.materialize_pours(self.state)?;
+                }
+                let rep = self.hooks.verify(self.state)?;
+                self.outcome.notes.push(format!(
+                    "ERC={} DRC={} UNROUTED={}",
+                    rep.erc_count(),
+                    rep.drc_count(),
+                    rep.unrouted_count()
+                ));
+                Ok(Val::Unit)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_remove_builtin(
+        &mut self,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        reject_unknown_kwargs(kw, &[], "remove", line)?;
+        let refdes = match pos.first() {
+            Some(Val::CompRef(r)) | Some(Val::Str(r)) => r.clone(),
+            _ => {
+                return Err(line_err(
                     line,
-                )?;
-                let mut comp = ch340c(&self.state.rules);
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
+                    "remove(refdes) requires a component or name",
+                ))
             }
-            "ams1117" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["unused", "val", "value", "lcsc", "mpn", "dnp"],
-                    "ams1117",
-                    line,
-                )?;
-                let mut comp = ams1117(&self.state.rules);
-                apply_common_comp_kwargs(&mut comp, &kw, line)?;
-                let unused_nc = kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc");
-                Ok(Val::CompDraft {
-                    comp: Box::new(comp),
-                    constraint: None,
-                    custom_ref: None,
-                    unused_nc,
-                })
+        };
+        if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
+            resolve_placement(self.state, false)?;
+        }
+        let Some(removed_comp) = Arc::make_mut(&mut self.state.components).remove(&refdes) else {
+            return Err(CoreError::new(format!(
+                "line {}: component '{}' does not exist",
+                line, refdes
+            )));
+        };
+        let removed_pad_pts: Vec<Pt> = removed_comp
+            .pads
+            .iter()
+            .map(|p| removed_comp.pad_world_pos(p))
+            .collect();
+
+        Arc::make_mut(&mut self.state.placement_dag).remove(&refdes);
+        Arc::make_mut(&mut self.state.placement_dirty).remove(&refdes);
+        // Freeze any DAG children referencing `refdes` at their current resolved position
+        let frozen_children: Vec<(String, Pt)> = self
+            .state
+            .placement_dag
+            .iter()
+            .filter(|(_, c)| c.dependencies().contains(&refdes.as_str()))
+            .filter_map(|(child, _)| {
+                self.state
+                    .components
+                    .get(child)
+                    .map(|comp| (child.clone(), comp.pos))
+            })
+            .collect();
+        for (child, pos_pt) in frozen_children {
+            Arc::make_mut(&mut self.state.placement_dag)
+                .insert(child, PlacementConstraint::Fixed(pos_pt));
+        }
+        // Prune pads from nets and collect affected/ghost nets
+        let mut affected_nets = std::collections::BTreeSet::new();
+        let mut ghost_nets = std::collections::BTreeSet::new();
+        let mut singleton_nets = std::collections::BTreeSet::new();
+        {
+            let nets = Arc::make_mut(&mut self.state.nets);
+            for (nname, net) in nets.iter_mut() {
+                let before = net.pads.len();
+                net.pads.retain(|p| p.refdes != refdes);
+                if net.pads.len() < before {
+                    affected_nets.insert(nname.clone());
+                    if net.pads.is_empty() {
+                        ghost_nets.insert(nname.clone());
+                    } else if net.pads.len() < 2 {
+                        singleton_nets.insert(nname.clone());
+                    }
+                }
             }
-            // Connectivity
+            for gn in &ghost_nets {
+                nets.remove(gn);
+            }
+        }
+        // Prune plane intents and diff pairs referencing ghost nets
+        if !ghost_nets.is_empty() {
+            Arc::make_mut(&mut self.state.plane_intents).retain(|p| !ghost_nets.contains(&p.net));
+            Arc::make_mut(&mut self.state.diff_pairs)
+                .retain(|d| !ghost_nets.contains(&d.net_p) && !ghost_nets.contains(&d.net_n));
+        }
+        // Prune orphaned tracks and vias
+        let touches_removed_pad = |pt: Pt| -> bool {
+            removed_pad_pts
+                .iter()
+                .any(|pp| (pt.x - pp.x).abs() <= 5_000 && (pt.y - pp.y).abs() <= 5_000)
+        };
+        Arc::make_mut(&mut self.state.tracks).retain(|t| {
+            if matches!(&t.origin, CopperOrigin::Thermal(r) if r == &refdes) {
+                return false;
+            }
+            if ghost_nets.contains(&t.net) {
+                return false;
+            }
+            if singleton_nets.contains(&t.net) && matches!(t.origin, CopperOrigin::Auto) {
+                return false;
+            }
+            if affected_nets.contains(&t.net)
+                && (touches_removed_pad(t.a) || touches_removed_pad(t.b))
+            {
+                return false;
+            }
+            true
+        });
+        Arc::make_mut(&mut self.state.vias).retain(|v| {
+            if matches!(&v.origin, CopperOrigin::Thermal(r) if r == &refdes) {
+                return false;
+            }
+            if ghost_nets.contains(&v.net) {
+                return false;
+            }
+            if singleton_nets.contains(&v.net) && matches!(v.origin, CopperOrigin::Auto) {
+                return false;
+            }
+            if affected_nets.contains(&v.net) && touches_removed_pad(v.pos) {
+                return false;
+            }
+            true
+        });
+        Arc::make_mut(&mut self.state.teardrops)
+            .retain(|td| !ghost_nets.contains(&td.net) && !affected_nets.contains(&td.net));
+        // Prune stale CompRef/PadRefs entries in scalars and locals
+        {
+            let scalars = Arc::make_mut(&mut self.state.scalars);
+            let mut remove_keys = Vec::new();
+            for (k, sv) in scalars.iter_mut() {
+                if k == &refdes || prune_scalar_comp(sv, &refdes) {
+                    remove_keys.push(k.clone());
+                }
+            }
+            for k in remove_keys {
+                scalars.remove(&k);
+            }
+        }
+        for frame in &mut self.locals {
+            frame
+                .0
+                .retain(|(k, v)| k != &refdes && !matches!(v, Val::CompRef(r) if r == &refdes));
+        }
+        // Remove auto-refdes silkscreen label
+        Arc::make_mut(&mut self.state.labels)
+            .retain(|l| l.auto_refdes.as_deref() != Some(refdes.as_str()));
+        self.state.pours_dirty = true;
+        Ok(Val::Unit)
+    }
+
+    #[inline(never)]
+    fn eval_net_builtin(
+        &mut self,
+        name: &str,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        match name {
             "net" | "net_add" | "net_remove" => {
-                reject_unknown_kwargs(&kw, &[], name, line)?;
+                reject_unknown_kwargs(kw, &[], name, line)?;
                 let net_name = pos
                     .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: {}(name, [...]) requires net name", line, name)))?
+                    .ok_or_else(|| bad_args(line, name, "(name, [...]) requires net name"))?
                     .as_str(line, "net name")?
                     .to_string();
-                let list_val = pos.get(1).ok_or_else(|| {
-                    CoreError::new(format!("line {}: {}(name, [...]) requires pad list", line, name))
-                })?;
+                let list_val = pos
+                    .get(1)
+                    .ok_or_else(|| bad_args(line, name, "(name, [...]) requires pad list"))?;
                 let pads = flatten_pad_list(list_val, line)?;
                 let nets = Arc::make_mut(&mut self.state.nets);
                 if name == "net" {
@@ -2067,28 +2125,20 @@ impl<'a> Evaluator<'a> {
                 Ok(Val::NetRef(net_name))
             }
             "diff_pair" => {
-                reject_unknown_kwargs(&kw, &["max_skew"], "diff_pair", line)?;
+                reject_unknown_kwargs(kw, &["max_skew"], "diff_pair", line)?;
                 let np = pos
                     .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: diff_pair(p, n) requires 2 net names", line)))?
+                    .ok_or_else(|| line_err(line, "diff_pair(p, n) requires 2 net names"))?
                     .as_str(line, "net_p")?
                     .to_string();
                 let nn = pos
                     .get(1)
-                    .ok_or_else(|| CoreError::new(format!("line {}: diff_pair(p, n) requires 2 net names", line)))?
+                    .ok_or_else(|| line_err(line, "diff_pair(p, n) requires 2 net names"))?
                     .as_str(line, "net_n")?
                     .to_string();
-                let max_skew = mm_to_nm(
-                    kw.get("max_skew")
-                        .map(|v| v.as_num(line, "max_skew"))
-                        .transpose()?
-                        .unwrap_or(2.0),
-                )?;
+                let max_skew = kw_opt_mm(kw, "max_skew", line, 2.0)?;
                 if max_skew < 0 {
-                    return Err(CoreError::new(format!(
-                        "line {}: diff_pair max_skew must be >= 0",
-                        line
-                    )));
+                    return Err(line_err(line, "diff_pair max_skew must be >= 0"));
                 }
                 let dp = Arc::make_mut(&mut self.state.diff_pairs);
                 dp.retain(|d| !(d.net_p == np && d.net_n == nn));
@@ -2099,249 +2149,12 @@ impl<'a> Evaluator<'a> {
                 });
                 Ok(Val::Unit)
             }
-            // Pours & routing
-            "panelize" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["cols", "rows", "rail", "gap", "style"],
-                    "panelize",
-                    line,
-                )?;
-                let cols = pos
-                    .first()
-                    .or_else(|| kw.get("cols"))
-                    .map(|v| v.as_pos_usize(line, "cols"))
-                    .transpose()?
-                    .unwrap_or(2);
-                let rows = pos
-                    .get(1)
-                    .or_else(|| kw.get("rows"))
-                    .map(|v| v.as_pos_usize(line, "rows"))
-                    .transpose()?
-                    .unwrap_or(2);
-                if cols.saturating_mul(rows) > 64 {
-                    return Err(CoreError::new(format!(
-                        "line {}: panelize cols*rows ({}) exceeds limit (64)",
-                        line,
-                        cols.saturating_mul(rows)
-                    )));
-                }
-                let style_str = kw
-                    .get("style")
-                    .map(|v| v.as_str(line, "style"))
-                    .transpose()?
-                    .unwrap_or("vscore");
-                let style = match style_str.to_ascii_lowercase().as_str() {
-                    "vscore" | "v-score" | "v_score" => PanelStyle::VScore,
-                    "mousebite" | "mouse-bite" | "mouse_bite" | "mousebites" => {
-                        PanelStyle::MouseBite
-                    }
-                    other => {
-                        return Err(CoreError::new(format!(
-                            "line {}: unknown panelize style '{}' (expected \"vscore\" or \"mousebite\")",
-                            line, other
-                        )))
-                    }
-                };
-                let rail_mm = kw
-                    .get("rail")
-                    .map(|v| v.as_num(line, "rail"))
-                    .transpose()?
-                    .unwrap_or(5.0);
-                if rail_mm < 0.0 {
-                    return Err(CoreError::new(format!(
-                        "line {}: panelize rail must be >= 0",
-                        line
-                    )));
-                }
-                let default_gap = match style {
-                    PanelStyle::VScore => 0.0,
-                    PanelStyle::MouseBite => 2.0,
-                };
-                let gap_mm = kw
-                    .get("gap")
-                    .map(|v| v.as_num(line, "gap"))
-                    .transpose()?
-                    .unwrap_or(default_gap);
-                if gap_mm < 0.0 {
-                    return Err(CoreError::new(format!(
-                        "line {}: panelize gap must be >= 0",
-                        line
-                    )));
-                }
-                let rail_nm = mm_to_nm(rail_mm)?;
-                let gap_nm = mm_to_nm(gap_mm)?;
-                if style == PanelStyle::MouseBite && gap_nm < NM_PER_MM {
-                    return Err(CoreError::new(format!(
-                        "line {}: panelize style=\"mousebite\" requires gap >= 1.0 mm",
-                        line
-                    )));
-                }
-                self.state.panel = Some(PanelConfig {
-                    cols,
-                    rows,
-                    rail_nm,
-                    gap_nm,
-                    style,
-                });
-                Ok(Val::Unit)
-            }
-            "pour" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["layer", "clearance", "clr", "thermal", "spoke_w", "rect"],
-                    "pour",
-                    line,
-                )?;
-                let net_name = pos
-                    .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: pour(net, ...) requires net name", line)))?
-                    .as_str(line, "net")?
-                    .to_string();
-                if net_name.trim().is_empty() {
-                    return Err(CoreError::new(format!(
-                        "line {}: pour net name cannot be empty",
-                        line
-                    )));
-                }
-                let layer_str = kw
-                    .get("layer")
-                    .map(|v| v.as_str(line, "layer"))
-                    .transpose()?
-                    .unwrap_or("bottom");
-                let layer = parse_board_layer(layer_str, self.state.layer_count(), line)?;
-                let clearance = mm_to_nm(
-                    kw.get("clearance")
-                        .or_else(|| kw.get("clr"))
-                        .map(|v| v.as_num(line, "clearance"))
-                        .transpose()?
-                        .unwrap_or(0.25),
-                )?;
-                if clearance <= 0 {
-                    return Err(CoreError::new(format!(
-                        "line {}: pour clearance must be > 0",
-                        line
-                    )));
-                }
-                let thermal = kw
-                    .get("thermal")
-                    .map(|v| v.as_bool(line, "thermal"))
-                    .transpose()?
-                    .unwrap_or(true);
-                let spoke_w = mm_to_nm(
-                    kw.get("spoke_w")
-                        .map(|v| v.as_num(line, "spoke_w"))
-                        .transpose()?
-                        .unwrap_or(0.25),
-                )?;
-                if spoke_w <= 0 {
-                    return Err(CoreError::new(format!(
-                        "line {}: pour spoke_w must be > 0",
-                        line
-                    )));
-                }
-                let bounds = if let Some(rv) = kw.get("rect") {
-                    match rv {
-                        Val::Tuple(v) if v.len() == 4 => {
-                            let x1 = mm_to_nm(v[0].as_num(line, "rect.x1")?)?;
-                            let y1 = mm_to_nm(v[1].as_num(line, "rect.y1")?)?;
-                            let x2 = mm_to_nm(v[2].as_num(line, "rect.x2")?)?;
-                            let y2 = mm_to_nm(v[3].as_num(line, "rect.y2")?)?;
-                            if x1 >= x2 || y1 >= y2 {
-                                return Err(CoreError::new(format!(
-                                    "line {}: pour rect=(x1, y1, x2, y2) requires x1 < x2 and y1 < y2",
-                                    line
-                                )));
-                            }
-                            Some(RectNm::new(x1, y1, x2, y2))
-                        }
-                        _ => {
-                            return Err(CoreError::new(format!(
-                                "line {}: pour rect must be a 4-tuple (x1, y1, x2, y2) in mm",
-                                line
-                            )))
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                let min_clr_rule = self.state.rules.min_clearance_nm;
-                let new_net_clr = self.state.net_clearance(&net_name);
-                let existing_intents = self.state.plane_intents.as_ref().clone();
-                for existing in existing_intents
-                    .iter()
-                    .filter(|p| p.layer == layer && p.net != net_name)
-                {
-                    match (bounds, existing.bounds) {
-                        (Some(b_new), Some(b_ex)) => {
-                            let req_sep = clearance
-                                .max(existing.clearance_nm)
-                                .max(min_clr_rule)
-                                .max(new_net_clr)
-                                .max(self.state.net_clearance(&existing.net));
-                            let dx = (b_new.min_x - b_ex.max_x)
-                                .max(b_ex.min_x - b_new.max_x)
-                                .max(0) as i128;
-                            let dy = (b_new.min_y - b_ex.max_y)
-                                .max(b_ex.min_y - b_new.max_y)
-                                .max(0) as i128;
-                            let req2 = (req_sep as i128) * (req_sep as i128);
-                            if dx * dx + dy * dy < req2 {
-                                return Err(CoreError::new(format!(
-                                    "line {}: bounded pour '{}' on layer '{}' overlaps or violates {}mm clearance with existing '{}' pour; separate rect bounds by >= {}mm or call unpour(\"{}\", layer=\"{}\")",
-                                    line,
-                                    net_name,
-                                    layer.as_str(),
-                                    fmt_nm_mm(req_sep, 3),
-                                    existing.net,
-                                    fmt_nm_mm(req_sep, 3),
-                                    existing.net,
-                                    layer.as_str()
-                                )));
-                            }
-                        }
-                        _ => {
-                            return Err(CoreError::new(format!(
-                                "line {}: layer '{}' already has a full-board pour for net '{}'; call unpour(\"{}\", layer=\"{}\") first or pour \"{}\" on layer=\"{}\" (or use disjoint rect=(x1,y1,x2,y2) split pours)",
-                                line,
-                                layer.as_str(),
-                                existing.net,
-                                existing.net,
-                                layer.as_str(),
-                                net_name,
-                                layer.opposite().as_str()
-                            )));
-                        }
-                    }
-                }
-
-                let intents = Arc::make_mut(&mut self.state.plane_intents);
-                if bounds.is_none() {
-                    intents.retain(|p| !(p.layer == layer && p.net == net_name));
-                } else {
-                    intents.retain(|p| {
-                        !(p.layer == layer
-                            && p.net == net_name
-                            && (p.bounds.is_none() || p.bounds == bounds))
-                    });
-                }
-                intents.push(PlaneIntent {
-                    net: net_name,
-                    layer,
-                    clearance_nm: clearance,
-                    thermal,
-                    spoke_width_nm: spoke_w.max(self.state.rules.min_pour_width_nm),
-                    bounds,
-                });
-                self.state.pours_dirty = true;
-                Ok(Val::Unit)
-            }
+            "pour" => self.eval_pour_builtin(pos, kw, line),
             "unpour" => {
-                reject_unknown_kwargs(&kw, &["layer"], "unpour", line)?;
+                reject_unknown_kwargs(kw, &["layer"], "unpour", line)?;
                 let net_name = pos
                     .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: unpour(net, layer=...) requires net", line)))?
+                    .ok_or_else(|| line_err(line, "unpour(net, layer=...) requires net"))?
                     .as_str(line, "net")?;
                 let layer_str = pos
                     .get(1)
@@ -2359,19 +2172,19 @@ impl<'a> Evaluator<'a> {
             }
             "via" => {
                 reject_unknown_kwargs(
-                    &kw,
+                    kw,
                     &["drill", "dia", "od", "tented", "tented_top", "tented_bottom", "to"],
                     "via",
                     line,
                 )?;
                 let x = mm_to_nm(
                     pos.first()
-                        .ok_or_else(|| CoreError::new(format!("line {}: via(x, y) requires x, y", line)))?
+                        .ok_or_else(|| line_err(line, "via(x, y) requires x, y"))?
                         .as_num(line, "x")?,
                 )?;
                 let y = mm_to_nm(
                     pos.get(1)
-                        .ok_or_else(|| CoreError::new(format!("line {}: via(x, y) requires x, y", line)))?
+                        .ok_or_else(|| line_err(line, "via(x, y) requires x, y"))?
                         .as_num(line, "y")?,
                 )?;
                 let drill_nm = kw
@@ -2410,182 +2223,15 @@ impl<'a> Evaluator<'a> {
                     to_layer,
                 })
             }
-            "route" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &["layer", "width", "w", "tag", "lock", "pts"],
-                    "route",
-                    line,
-                )?;
-                if self.state.outline.is_none() {
-                    return Err(CoreError::new(format!("line {}: board() required before route()", line)));
-                }
-                if !self.state.placement_dirty.is_empty() {
-                    resolve_placement(self.state, false)?;
-                }
-                let net_name = pos
-                    .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: route(net, pts=[...]) requires net", line)))?
-                    .as_str(line, "net")?
-                    .to_string();
-                let mut cur_layer = parse_board_layer(
-                    kw.get("layer")
-                        .map(|v| v.as_str(line, "layer"))
-                        .transpose()?
-                        .unwrap_or("top"),
-                    self.state.layer_count(),
-                    line,
-                )?;
-                let width = kw
-                    .get("width")
-                    .or_else(|| kw.get("w"))
-                    .map(|v| mm_to_nm(v.as_num(line, "width")?))
-                    .transpose()?
-                    .unwrap_or_else(|| self.state.net_trace_width(&net_name));
-                if width <= 0 {
-                    return Err(CoreError::new(format!("line {}: route width must be > 0", line)));
-                }
-                let tag = kw
-                    .get("tag")
-                    .map(|v| v.as_str(line, "tag").map(String::from))
-                    .transpose()?;
-                let lock = kw
-                    .get("lock")
-                    .map(|v| v.as_bool(line, "lock"))
-                    .transpose()?
-                    .unwrap_or(true);
-                let pts_val = kw.get("pts").or_else(|| pos.get(1)).ok_or_else(|| {
-                    CoreError::new(format!("line {}: route() requires pts=[...]", line))
-                })?;
-                let list = match pts_val {
-                    Val::List(xs) => xs,
-                    _ => return Err(CoreError::new(format!("line {}: pts must be a list", line))),
-                };
-                // Idempotent upsert if tag is given
-                if let Some(ref t) = tag {
-                    Arc::make_mut(&mut self.state.tracks).retain(|seg| {
-                        !(seg.net == net_name && seg.origin == CopperOrigin::Manual(Some(t.clone())))
-                    });
-                    Arc::make_mut(&mut self.state.vias).retain(|v| {
-                        !(v.net == net_name && v.origin == CopperOrigin::Manual(Some(t.clone())))
-                    });
-                }
-                let origin = CopperOrigin::Manual(tag);
-                let (def_drill, def_od) = self.state.net_via_spec(&net_name);
-                let mut prev: Option<Pt> = None;
-                let mut new_tracks = Vec::new();
-                let mut new_vias = Vec::new();
-                for item in list {
-                    match item {
-                        Val::Tuple(_) => {
-                            let pt = item.as_pt_mm(line, "route waypoint")?;
-                            if let Some(a) = prev {
-                                if a != pt {
-                                    new_tracks.push(TrackSegment {
-                                        layer: cur_layer,
-                                        a,
-                                        b: pt,
-                                        width_nm: width,
-                                        net: net_name.clone(),
-                                        origin: origin.clone(),
-                                        locked: lock,
-                                    });
-                                }
-                            }
-                            prev = Some(pt);
-                        }
-                        Val::PadRefs(prs) => {
-                            let pr = prs.first().ok_or_else(|| {
-                                CoreError::new(format!("line {}: empty pad ref in route()", line))
-                            })?;
-                            let (_, _, pt) = self.state.resolve_pad(pr).ok_or_else(|| {
-                                CoreError::new(format!(
-                                    "line {}: unresolved pad {}.{}",
-                                    line, pr.refdes, pr.pad_id
-                                ))
-                            })?;
-                            if let Some(a) = prev {
-                                if a != pt {
-                                    new_tracks.push(TrackSegment {
-                                        layer: cur_layer,
-                                        a,
-                                        b: pt,
-                                        width_nm: width,
-                                        net: net_name.clone(),
-                                        origin: origin.clone(),
-                                        locked: lock,
-                                    });
-                                }
-                            }
-                            prev = Some(pt);
-                        }
-                        Val::ViaWaypoint {
-                            pos: vpt,
-                            drill_nm,
-                            od_nm,
-                            tented_top,
-                            tented_bottom,
-                            to_layer,
-                        } => {
-                            if let Some(a) = prev {
-                                if a != *vpt {
-                                    new_tracks.push(TrackSegment {
-                                        layer: cur_layer,
-                                        a,
-                                        b: *vpt,
-                                        width_nm: width,
-                                        net: net_name.clone(),
-                                        origin: origin.clone(),
-                                        locked: lock,
-                                    });
-                                }
-                            }
-                            let drill = drill_nm.unwrap_or(def_drill);
-                            let od = od_nm.unwrap_or(def_od);
-                            if drill <= 0 || drill >= od {
-                                return Err(CoreError::new(format!(
-                                    "line {}: via drill must be > 0 and < dia",
-                                    line
-                                )));
-                            }
-                            new_vias.push(Via {
-                                pos: *vpt,
-                                drill_nm: drill,
-                                outer_dia_nm: od,
-                                net: net_name.clone(),
-                                origin: origin.clone(),
-                                tented_top: tented_top.unwrap_or(true),
-                                tented_bottom: tented_bottom.unwrap_or(true),
-                                locked: lock,
-                            });
-                            cur_layer = to_layer.unwrap_or_else(|| cur_layer.opposite());
-                            prev = Some(*vpt);
-                        }
-                        _ => {
-                            return Err(CoreError::new(format!(
-                                "line {}: route pts must be (x,y), pad ref, or via(x,y)",
-                                line
-                            )))
-                        }
-                    }
-                }
-                Arc::make_mut(&mut self.state.tracks).extend(new_tracks);
-                Arc::make_mut(&mut self.state.vias).extend(new_vias);
-                self.state.pours_dirty = true;
-                Ok(Val::Unit)
-            }
+            "route" => self.eval_route_builtin(pos, kw, line),
             "unroute" => {
-                reject_unknown_kwargs(&kw, &["net", "include_locked"], "unroute", line)?;
+                reject_unknown_kwargs(kw, &["net", "include_locked"], "unroute", line)?;
                 let target_net = pos
                     .first()
                     .or_else(|| kw.get("net"))
                     .map(|v| v.as_str(line, "net").map(String::from))
                     .transpose()?;
-                let include_locked = kw
-                    .get("include_locked")
-                    .map(|v| v.as_bool(line, "include_locked"))
-                    .transpose()?
-                    .unwrap_or(false);
+                let include_locked = kw_opt_bool(kw, "include_locked", line, false)?;
                 Arc::make_mut(&mut self.state.tracks).retain(|t| {
                     let net_match = target_net.as_deref().is_none_or(|n| t.net == n);
                     !(net_match && (include_locked || !t.locked))
@@ -2601,443 +2247,674 @@ impl<'a> Evaluator<'a> {
                 self.state.pours_dirty = true;
                 Ok(Val::Unit)
             }
-            "remove" => {
-                reject_unknown_kwargs(&kw, &[], "remove", line)?;
-                let refdes = match pos.first() {
-                    Some(Val::CompRef(r)) | Some(Val::Str(r)) => r.clone(),
-                    _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: remove(refdes) requires a component or name",
-                            line
-                        )))
-                    }
-                };
-                if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
-                    resolve_placement(self.state, false)?;
-                }
-                let Some(removed_comp) = Arc::make_mut(&mut self.state.components).remove(&refdes) else {
-                    return Err(CoreError::new(format!(
-                        "line {}: component '{}' does not exist",
-                        line, refdes
-                    )));
-                };
-                let removed_pad_pts: Vec<Pt> = removed_comp
-                    .pads
-                    .iter()
-                    .map(|p| removed_comp.pad_world_pos(p))
-                    .collect();
+            _ => unreachable!(),
+        }
+    }
 
-                Arc::make_mut(&mut self.state.placement_dag).remove(&refdes);
-                Arc::make_mut(&mut self.state.placement_dirty).remove(&refdes);
-                // Freeze any DAG children referencing `refdes` at their current resolved position
-                let frozen_children: Vec<(String, Pt)> = self
-                    .state
-                    .placement_dag
-                    .iter()
-                    .filter(|(_, c)| c.dependencies().contains(&refdes.as_str()))
-                    .filter_map(|(child, _)| {
-                        self.state.components.get(child).map(|comp| (child.clone(), comp.pos))
-                    })
-                    .collect();
-                for (child, pos_pt) in frozen_children {
-                    Arc::make_mut(&mut self.state.placement_dag)
-                        .insert(child, PlacementConstraint::Fixed(pos_pt));
+    #[inline(never)]
+    fn eval_pour_builtin(
+        &mut self,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        reject_unknown_kwargs(
+            kw,
+            &["layer", "clearance", "clr", "thermal", "spoke_w", "rect"],
+            "pour",
+            line,
+        )?;
+        self.require_board("pour", line)?;
+        let net_name = pos
+            .first()
+            .ok_or_else(|| line_err(line, "pour(net, ...) requires net name"))?
+            .as_str(line, "net")?
+            .to_string();
+        if net_name.trim().is_empty() {
+            return Err(line_err(line, "pour net name cannot be empty"));
+        }
+        let layer_str = kw_opt_str(kw, "layer", line)?.unwrap_or("bottom");
+        let layer = parse_board_layer(layer_str, self.state.layer_count(), line)?;
+        let clearance = mm_to_nm(
+            kw.get("clearance")
+                .or_else(|| kw.get("clr"))
+                .map(|v| v.as_num(line, "clearance"))
+                .transpose()?
+                .unwrap_or(0.25),
+        )?;
+        if clearance <= 0 {
+            return Err(line_err(line, "pour clearance must be > 0"));
+        }
+        let thermal = kw_opt_bool(kw, "thermal", line, true)?;
+        let spoke_w = kw_opt_mm(kw, "spoke_w", line, 0.25)?;
+        if spoke_w <= 0 {
+            return Err(line_err(line, "pour spoke_w must be > 0"));
+        }
+        let bounds = if let Some(rv) = kw.get("rect") {
+            match rv {
+                Val::Tuple(v) if v.len() == 4 => {
+                    let x1 = mm_to_nm(v[0].as_num(line, "rect.x1")?)?;
+                    let y1 = mm_to_nm(v[1].as_num(line, "rect.y1")?)?;
+                    let x2 = mm_to_nm(v[2].as_num(line, "rect.x2")?)?;
+                    let y2 = mm_to_nm(v[3].as_num(line, "rect.y2")?)?;
+                    if x1 >= x2 || y1 >= y2 {
+                        return Err(line_err(
+                            line,
+                            "pour rect=(x1, y1, x2, y2) requires x1 < x2 and y1 < y2",
+                        ));
+                    }
+                    Some(RectNm::new(x1, y1, x2, y2))
                 }
-                // Prune pads from nets and collect affected/ghost nets
-                let mut affected_nets = std::collections::BTreeSet::new();
-                let mut ghost_nets = std::collections::BTreeSet::new();
-                let mut singleton_nets = std::collections::BTreeSet::new();
-                {
-                    let nets = Arc::make_mut(&mut self.state.nets);
-                    for (nname, net) in nets.iter_mut() {
-                        let before = net.pads.len();
-                        net.pads.retain(|p| p.refdes != refdes);
-                        if net.pads.len() < before {
-                            affected_nets.insert(nname.clone());
-                            if net.pads.is_empty() {
-                                ghost_nets.insert(nname.clone());
-                            } else if net.pads.len() < 2 {
-                                singleton_nets.insert(nname.clone());
-                            }
-                        }
-                    }
-                    for gn in &ghost_nets {
-                        nets.remove(gn);
-                    }
+                _ => {
+                    return Err(line_err(
+                        line,
+                        "pour rect must be a 4-tuple (x1, y1, x2, y2) in mm",
+                    ))
                 }
-                // Prune plane intents and diff pairs referencing ghost nets
-                if !ghost_nets.is_empty() {
-                    Arc::make_mut(&mut self.state.plane_intents)
-                        .retain(|p| !ghost_nets.contains(&p.net));
-                    Arc::make_mut(&mut self.state.diff_pairs)
-                        .retain(|d| !ghost_nets.contains(&d.net_p) && !ghost_nets.contains(&d.net_n));
-                }
-                // Prune orphaned tracks and vias
-                let touches_removed_pad = |pt: Pt| -> bool {
-                    removed_pad_pts
-                        .iter()
-                        .any(|pp| (pt.x - pp.x).abs() <= 5_000 && (pt.y - pp.y).abs() <= 5_000)
-                };
-                Arc::make_mut(&mut self.state.tracks).retain(|t| {
-                    if matches!(&t.origin, CopperOrigin::Thermal(r) if r == &refdes) {
-                        return false;
-                    }
-                    if ghost_nets.contains(&t.net) {
-                        return false;
-                    }
-                    if singleton_nets.contains(&t.net) && matches!(t.origin, CopperOrigin::Auto) {
-                        return false;
-                    }
-                    if affected_nets.contains(&t.net)
-                        && (touches_removed_pad(t.a) || touches_removed_pad(t.b))
-                    {
-                        return false;
-                    }
-                    true
-                });
-                Arc::make_mut(&mut self.state.vias).retain(|v| {
-                    if matches!(&v.origin, CopperOrigin::Thermal(r) if r == &refdes) {
-                        return false;
-                    }
-                    if ghost_nets.contains(&v.net) {
-                        return false;
-                    }
-                    if singleton_nets.contains(&v.net) && matches!(v.origin, CopperOrigin::Auto) {
-                        return false;
-                    }
-                    if affected_nets.contains(&v.net) && touches_removed_pad(v.pos) {
-                        return false;
-                    }
-                    true
-                });
-                Arc::make_mut(&mut self.state.teardrops).retain(|td| {
-                    !ghost_nets.contains(&td.net) && !affected_nets.contains(&td.net)
-                });
-                // Prune stale CompRef/PadRefs entries in scalars and locals
-                {
-                    let scalars = Arc::make_mut(&mut self.state.scalars);
-                    let mut remove_keys = Vec::new();
-                    for (k, sv) in scalars.iter_mut() {
-                        if k == &refdes || prune_scalar_comp(sv, &refdes) {
-                            remove_keys.push(k.clone());
-                        }
-                    }
-                    for k in remove_keys {
-                        scalars.remove(&k);
-                    }
-                }
-                for frame in &mut self.locals {
-                    frame.retain(|k, v| {
-                        k != &refdes && !matches!(v, Val::CompRef(r) if r == &refdes)
-                    });
-                }
-                // Remove auto-refdes silkscreen label
-                Arc::make_mut(&mut self.state.labels)
-                    .retain(|l| l.auto_refdes.as_deref() != Some(refdes.as_str()));
-                self.state.pours_dirty = true;
-                Ok(Val::Unit)
             }
-            "keepout" => {
-                reject_unknown_kwargs(
-                    &kw,
-                    &[
-                        "w",
-                        "width",
-                        "h",
-                        "height",
-                        "dia",
-                        "radius",
-                        "at",
-                        "layers",
-                        "copper",
-                        "vias",
-                        "components",
-                    ],
-                    "keepout",
-                    line,
-                )?;
-                let at = kw
-                    .get("at")
-                    .ok_or_else(|| CoreError::new(format!("line {}: keepout requires at=(x, y)", line)))?
-                    .as_pt_mm(line, "at")?;
-                let shape = if let Some(dv) = kw.get("dia") {
-                    let dia = mm_to_nm(dv.as_num(line, "dia")?)?;
-                    if dia <= 0 {
-                        return Err(CoreError::new(format!("line {}: keepout dia must be > 0", line)));
-                    }
-                    KeepoutShape::Circle {
-                        center: at,
-                        radius_nm: dia / 2,
-                    }
-                } else if let Some(rv) = kw.get("radius") {
-                    let rad = mm_to_nm(rv.as_num(line, "radius")?)?;
-                    if rad <= 0 {
-                        return Err(CoreError::new(format!("line {}: keepout radius must be > 0", line)));
-                    }
-                    KeepoutShape::Circle {
-                        center: at,
-                        radius_nm: rad,
-                    }
-                } else {
-                    let w = mm_to_nm(
-                        pos.first()
-                            .or_else(|| kw.get("w"))
-                            .or_else(|| kw.get("width"))
-                            .ok_or_else(|| {
-                                CoreError::new(format!("line {}: keepout(w, h, at=(x,y))", line))
-                            })?
-                            .as_num(line, "w")?,
-                    )?;
-                    let h = mm_to_nm(
-                        pos.get(1)
-                            .or_else(|| kw.get("h"))
-                            .or_else(|| kw.get("height"))
-                            .ok_or_else(|| {
-                                CoreError::new(format!("line {}: keepout(w, h, at=(x,y))", line))
-                            })?
-                            .as_num(line, "h")?,
-                    )?;
-                    if w <= 0 || h <= 0 {
+        } else {
+            None
+        };
+
+        let min_clr_rule = self.state.rules.min_clearance_nm;
+        let new_net_clr = self.state.net_clearance(&net_name);
+        let existing_intents = self.state.plane_intents.as_ref().clone();
+        for existing in existing_intents
+            .iter()
+            .filter(|p| p.layer == layer && p.net != net_name)
+        {
+            match (bounds, existing.bounds) {
+                (Some(b_new), Some(b_ex)) => {
+                    let req_sep = clearance
+                        .max(existing.clearance_nm)
+                        .max(min_clr_rule)
+                        .max(new_net_clr)
+                        .max(self.state.net_clearance(&existing.net));
+                    let dx = (b_new.min_x - b_ex.max_x)
+                        .max(b_ex.min_x - b_new.max_x)
+                        .max(0) as i128;
+                    let dy = (b_new.min_y - b_ex.max_y)
+                        .max(b_ex.min_y - b_new.max_y)
+                        .max(0) as i128;
+                    let req2 = (req_sep as i128) * (req_sep as i128);
+                    if dx * dx + dy * dy < req2 {
                         return Err(CoreError::new(format!(
-                            "line {}: keepout width and height must be > 0",
-                            line
+                            "line {}: bounded pour '{}' on layer '{}' overlaps or violates {}mm clearance with existing '{}' pour; separate rect bounds by >= {}mm or call unpour(\"{}\", layer=\"{}\")",
+                            line,
+                            net_name,
+                            layer.as_str(),
+                            fmt_nm_mm(req_sep, 3),
+                            existing.net,
+                            fmt_nm_mm(req_sep, 3),
+                            existing.net,
+                            layer.as_str()
                         )));
                     }
-                    KeepoutShape::Rect(RectNm::from_center_size(at, w, h))
-                };
-                let layers = match kw.get("layers").map(|v| v.as_str(line, "layers")).transpose()? {
-                    Some("top") | Some("F.Cu") => KeepoutLayers::Top,
-                    Some("bottom") | Some("B.Cu") => KeepoutLayers::Bottom,
-                    Some("in1") | Some("In1.Cu") => {
-                        if self.state.layer_count() < 4 {
-                            return Err(CoreError::new(format!(
-                                "line {}: keepout layer 'in1' requires a 4-layer board",
-                                line
-                            )));
+                }
+                _ => {
+                    return Err(CoreError::new(format!(
+                        "line {}: layer '{}' already has a full-board pour for net '{}'; call unpour(\"{}\", layer=\"{}\") first or pour \"{}\" on layer=\"{}\" (or use disjoint rect=(x1,y1,x2,y2) split pours)",
+                        line,
+                        layer.as_str(),
+                        existing.net,
+                        existing.net,
+                        layer.as_str(),
+                        net_name,
+                        layer.opposite().as_str()
+                    )));
+                }
+            }
+        }
+
+        let intents = Arc::make_mut(&mut self.state.plane_intents);
+        if bounds.is_none() {
+            intents.retain(|p| !(p.layer == layer && p.net == net_name));
+        } else {
+            intents.retain(|p| {
+                !(p.layer == layer
+                    && p.net == net_name
+                    && (p.bounds.is_none() || p.bounds == bounds))
+            });
+        }
+        intents.push(PlaneIntent {
+            net: net_name,
+            layer,
+            clearance_nm: clearance,
+            thermal,
+            spoke_width_nm: spoke_w.max(self.state.rules.min_pour_width_nm),
+            bounds,
+        });
+        self.state.pours_dirty = true;
+        Ok(Val::Unit)
+    }
+
+    #[inline(never)]
+    fn eval_route_builtin(
+        &mut self,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        reject_unknown_kwargs(
+            kw,
+            &["layer", "width", "w", "tag", "lock", "pts"],
+            "route",
+            line,
+        )?;
+        self.require_board("route", line)?;
+        if !self.state.placement_dirty.is_empty() {
+            resolve_placement(self.state, false)?;
+        }
+        let net_name = pos
+            .first()
+            .ok_or_else(|| line_err(line, "route(net, pts=[...]) requires net"))?
+            .as_str(line, "net")?
+            .to_string();
+        let mut cur_layer = parse_board_layer(
+            kw_opt_str(kw, "layer", line)?.unwrap_or("top"),
+            self.state.layer_count(),
+            line,
+        )?;
+        let width = kw
+            .get("width")
+            .or_else(|| kw.get("w"))
+            .map(|v| mm_to_nm(v.as_num(line, "width")?))
+            .transpose()?
+            .unwrap_or_else(|| self.state.net_trace_width(&net_name));
+        if width <= 0 {
+            return Err(line_err(line, "route width must be > 0"));
+        }
+        let tag = kw_opt_str(kw, "tag", line)?.map(String::from);
+        let lock = kw_opt_bool(kw, "lock", line, true)?;
+        let pts_val = kw
+            .get("pts")
+            .or_else(|| pos.get(1))
+            .ok_or_else(|| line_err(line, "route() requires pts=[...]"))?;
+        let list = match pts_val {
+            Val::List(xs) => xs,
+            _ => return Err(line_err(line, "pts must be a list")),
+        };
+        // Idempotent upsert if tag is given
+        if let Some(ref t) = tag {
+            Arc::make_mut(&mut self.state.tracks).retain(|seg| {
+                !(seg.net == net_name && seg.origin == CopperOrigin::Manual(Some(t.clone())))
+            });
+            Arc::make_mut(&mut self.state.vias).retain(|v| {
+                !(v.net == net_name && v.origin == CopperOrigin::Manual(Some(t.clone())))
+            });
+        }
+        let origin = CopperOrigin::Manual(tag);
+        let (def_drill, def_od) = self.state.net_via_spec(&net_name);
+        let mut prev: Option<Pt> = None;
+        let mut new_tracks = Vec::new();
+        let mut new_vias = Vec::new();
+        for item in list {
+            match item {
+                Val::Tuple(_) => {
+                    let pt = item.as_pt_mm(line, "route waypoint")?;
+                    if let Some(a) = prev {
+                        if a != pt {
+                            new_tracks.push(TrackSegment {
+                                layer: cur_layer,
+                                a,
+                                b: pt,
+                                width_nm: width,
+                                net: net_name.clone(),
+                                origin: origin.clone(),
+                                locked: lock,
+                            });
                         }
-                        KeepoutLayers::In1
                     }
-                    Some("in2") | Some("In2.Cu") => {
-                        if self.state.layer_count() < 4 {
-                            return Err(CoreError::new(format!(
-                                "line {}: keepout layer 'in2' requires a 4-layer board",
-                                line
-                            )));
+                    prev = Some(pt);
+                }
+                Val::PadRefs(prs) => {
+                    let pr = prs
+                        .first()
+                        .ok_or_else(|| line_err(line, "empty pad ref in route()"))?;
+                    let (_, _, pt) = self.state.resolve_pad(pr).ok_or_else(|| {
+                        CoreError::new(format!(
+                            "line {}: unresolved pad {}.{}",
+                            line, pr.refdes, pr.pad_id
+                        ))
+                    })?;
+                    if let Some(a) = prev {
+                        if a != pt {
+                            new_tracks.push(TrackSegment {
+                                layer: cur_layer,
+                                a,
+                                b: pt,
+                                width_nm: width,
+                                net: net_name.clone(),
+                                origin: origin.clone(),
+                                locked: lock,
+                            });
                         }
-                        KeepoutLayers::In2
                     }
-                    Some("both") | Some("all") | None => KeepoutLayers::Both,
-                    Some(other) => {
+                    prev = Some(pt);
+                }
+                Val::ViaWaypoint {
+                    pos: vpt,
+                    drill_nm,
+                    od_nm,
+                    tented_top,
+                    tented_bottom,
+                    to_layer,
+                } => {
+                    if let Some(a) = prev {
+                        if a != *vpt {
+                            new_tracks.push(TrackSegment {
+                                layer: cur_layer,
+                                a,
+                                b: *vpt,
+                                width_nm: width,
+                                net: net_name.clone(),
+                                origin: origin.clone(),
+                                locked: lock,
+                            });
+                        }
+                    }
+                    let drill = drill_nm.unwrap_or(def_drill);
+                    let od = od_nm.unwrap_or(def_od);
+                    if drill <= 0 || drill >= od {
+                        return Err(line_err(line, "via drill must be > 0 and < dia"));
+                    }
+                    new_vias.push(Via {
+                        pos: *vpt,
+                        drill_nm: drill,
+                        outer_dia_nm: od,
+                        net: net_name.clone(),
+                        origin: origin.clone(),
+                        tented_top: tented_top.unwrap_or(true),
+                        tented_bottom: tented_bottom.unwrap_or(true),
+                        locked: lock,
+                    });
+                    cur_layer = to_layer.unwrap_or_else(|| cur_layer.opposite());
+                    prev = Some(*vpt);
+                }
+                _ => {
+                    return Err(line_err(
+                        line,
+                        "route pts must be (x,y), pad ref, or via(x,y)",
+                    ))
+                }
+            }
+        }
+        Arc::make_mut(&mut self.state.tracks).extend(new_tracks);
+        Arc::make_mut(&mut self.state.vias).extend(new_vias);
+        self.state.pours_dirty = true;
+        Ok(Val::Unit)
+    }
+
+    #[inline(never)]
+    fn eval_misc_builtin(
+        &mut self,
+        name: &str,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        match name {
+            "mil" => {
+                reject_unknown_kwargs(kw, &[], "mil", line)?;
+                let v = pos
+                    .first()
+                    .ok_or_else(|| line_err(line, "mil(x) requires 1 arg"))?
+                    .as_num(line, "mil")?;
+                Ok(Val::Num(v * (NM_PER_MIL as f64) / (NM_PER_MM as f64)))
+            }
+            "str" => {
+                reject_unknown_kwargs(kw, &[], "str", line)?;
+                if pos.len() != 1 {
+                    return Err(line_err(
+                        line,
+                        "str(x) requires exactly 1 positional argument",
+                    ));
+                }
+                let s = match &pos[0] {
+                    Val::Str(s) => s.clone(),
+                    Val::Num(v) => {
+                        if (*v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+                            format!("{}", v.round() as i64)
+                        } else {
+                            format!("{}", v)
+                        }
+                    }
+                    Val::Bool(b) => {
+                        if *b {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }
+                    }
+                    Val::CompRef(r) => r.clone(),
+                    Val::NetRef(n) => n.clone(),
+                    other => {
                         return Err(CoreError::new(format!(
-                            "line {}: unknown keepout layers '{}' (expected top|in1|in2|bottom|both|all)",
+                            "line {}: str() cannot format {:?}",
                             line, other
                         )))
                     }
                 };
-                let block_copper = kw
-                    .get("copper")
-                    .map(|v| v.as_bool(line, "copper"))
-                    .transpose()?
-                    .unwrap_or(true);
-                let block_vias = kw
-                    .get("vias")
-                    .map(|v| v.as_bool(line, "vias"))
-                    .transpose()?
-                    .unwrap_or(true);
-                let block_components = kw
-                    .get("components")
-                    .map(|v| v.as_bool(line, "components"))
-                    .transpose()?
-                    .unwrap_or(true);
-                Arc::make_mut(&mut self.state.keepouts).push(Keepout {
-                    label: "keepout".into(),
-                    shape,
-                    layers,
-                    block_copper,
-                    block_vias,
-                    block_components,
-                });
-                self.state.pours_dirty = true;
-                Ok(Val::Unit)
+                Ok(Val::Str(s))
             }
-            "legalize" => {
-                reject_unknown_kwargs(&kw, &[], "legalize", line)?;
-                let moved = legalize(self.state)?;
-                refresh_auto_refdes(self.state);
-                self.outcome.moved = moved;
-                Ok(Val::Unit)
-            }
-            "autoroute" => {
-                reject_unknown_kwargs(&kw, &["ripup", "via_cost", "grid", "nets"], "autoroute", line)?;
-                if self.state.outline.is_none() {
-                    return Err(CoreError::new(format!("line {}: board() required before autoroute()", line)));
-                }
-                if !self.state.placement_dirty.is_empty() {
-                    resolve_placement(self.state, false)?;
-                }
-                let ripup = kw
-                    .get("ripup")
-                    .map(|v| v.as_int(line, "ripup"))
-                    .transpose()?
-                    .unwrap_or(25);
-                if !(MIN_RIPUP as i64..=MAX_RIPUP as i64).contains(&ripup) {
-                    return Err(CoreError::new(format!(
-                        "line {}: ripup must be in {}..={}",
-                        line, MIN_RIPUP, MAX_RIPUP
-                    )));
-                }
-                let via_cost = kw
-                    .get("via_cost")
-                    .map(|v| v.as_num(line, "via_cost"))
-                    .transpose()?
-                    .unwrap_or(8.0);
-                if !(MIN_VIA_COST..=MAX_VIA_COST).contains(&via_cost) {
-                    return Err(CoreError::new(format!(
-                        "line {}: via_cost must be in {}..={}",
-                        line, MIN_VIA_COST, MAX_VIA_COST
-                    )));
-                }
-                let grid_nm = mm_to_nm(
-                    kw.get("grid")
-                        .map(|v| v.as_num(line, "grid"))
-                        .transpose()?
-                        .unwrap_or(0.125),
-                )?;
-                if !(50_000..=500_000).contains(&grid_nm) {
-                    return Err(CoreError::new(format!(
-                        "line {}: routing grid must be 0.05..=0.50 mm",
-                        line
-                    )));
-                }
-                let nets = if let Some(Val::List(xs)) = kw.get("nets") {
-                    let mut v = Vec::with_capacity(xs.len());
-                    for x in xs {
-                        v.push(x.as_str(line, "nets item")?.to_string());
-                    }
-                    Some(v)
-                } else {
-                    None
-                };
-                let summary = self.hooks.autoroute(
-                    self.state,
-                    RouteConfig {
-                        ripup: ripup as usize,
-                        via_cost,
-                        grid_nm,
-                        nets,
-                    },
-                )?;
-                refresh_auto_refdes(self.state);
-                self.outcome.route_summary = Some(summary);
-                Ok(Val::Unit)
-            }
-            "stitch_vias" => {
-                reject_unknown_kwargs(&kw, &["pitch"], "stitch_vias", line)?;
-                let net = pos
-                    .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: stitch_vias(net, pitch=...) requires net", line)))?
-                    .as_str(line, "net")?
-                    .to_string();
-                let pitch_nm = mm_to_nm(
-                    kw.get("pitch")
-                        .or_else(|| pos.get(1))
-                        .map(|v| v.as_num(line, "pitch"))
-                        .transpose()?
-                        .unwrap_or(5.0),
-                )?;
-                if pitch_nm < 1_000_000 {
-                    return Err(CoreError::new(format!(
-                        "line {}: stitch_vias pitch must be >= 1.0 mm",
-                        line
-                    )));
-                }
-                if self.state.pours_dirty {
-                    self.hooks.materialize_pours(self.state)?;
-                }
-                let count = self
-                    .hooks
-                    .stitch_vias(self.state, StitchConfig { net, pitch_nm })?;
-                self.outcome
-                    .notes
-                    .push(format!("stitched {} vias", count));
-                Ok(Val::Unit)
-            }
-            "label" => {
-                reject_unknown_kwargs(&kw, &["at", "layer", "size", "rot"], "label", line)?;
-                let text = pos
-                    .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: label(text, at=(x,y)) requires text", line)))?
-                    .as_str(line, "text")?
-                    .to_string();
-                if text.chars().count() > MAX_LABEL_CHARS {
-                    return Err(CoreError::new(format!(
-                        "line {}: label exceeds {} chars",
-                        line, MAX_LABEL_CHARS
-                    )));
-                }
-                if self.state.labels.len() >= MAX_LABELS {
-                    return Err(CoreError::new(format!(
-                        "line {}: label limit ({}) exceeded",
-                        line, MAX_LABELS
-                    )));
-                }
-                let at = kw
-                    .get("at")
-                    .ok_or_else(|| CoreError::new(format!("line {}: label requires at=(x, y)", line)))?
-                    .as_pt_mm(line, "at")?;
-                let layer = parse_outer_layer(
-                    kw.get("layer")
-                        .map(|v| v.as_str(line, "layer"))
-                        .transpose()?
-                        .unwrap_or("top"),
+            "ipc_width" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["current", "temp_rise", "oz", "copper_oz"],
+                    "ipc_width",
                     line,
-                    "label",
                 )?;
-                let size_nm = mm_to_nm(
-                    kw.get("size")
-                        .map(|v| v.as_num(line, "size"))
-                        .transpose()?
-                        .unwrap_or(1.0),
-                )?;
-                let rot_mdeg = deg_to_mdeg(
-                    kw.get("rot")
-                        .map(|v| v.as_num(line, "rot"))
-                        .transpose()?
-                        .unwrap_or(0.0),
-                )?;
-                let stroke_nm = self.state.rules.min_silk_width_nm;
-                Arc::make_mut(&mut self.state.labels).push(SilkLabel {
-                    text,
-                    pos: at,
-                    layer,
-                    size_nm: size_nm.max(self.state.rules.min_silk_height_nm),
-                    stroke_nm,
-                    rot_mdeg,
-                    auto_refdes: None,
-                });
-                Ok(Val::Unit)
-            }
-            "drc" | "erc" => {
-                reject_unknown_kwargs(&kw, &[], name, line)?;
-                if self.state.pours_dirty {
-                    self.hooks.materialize_pours(self.state)?;
+                let current = pos
+                    .first()
+                    .or_else(|| kw.get("current"))
+                    .ok_or_else(|| {
+                        line_err(line, "ipc_width(current, ...) requires current (A)")
+                    })?
+                    .as_num(line, "current")?;
+                let temp_rise = pos
+                    .get(1)
+                    .or_else(|| kw.get("temp_rise"))
+                    .map(|v| v.as_num(line, "temp_rise"))
+                    .transpose()?
+                    .unwrap_or(10.0);
+                let default_oz = self
+                    .state
+                    .outline
+                    .as_ref()
+                    .map(|o| o.copper_oz as i64)
+                    .unwrap_or(1);
+                let oz = pos
+                    .get(2)
+                    .or_else(|| kw.get("oz"))
+                    .or_else(|| kw.get("copper_oz"))
+                    .map(|v| v.as_int(line, "oz"))
+                    .transpose()?
+                    .unwrap_or(default_oz);
+                if !(1..=4).contains(&oz) {
+                    return Err(line_err(line, "ipc_width oz must be in 1..=4"));
                 }
-                let rep = self.hooks.verify(self.state)?;
+                let nm = ipc2152_width_nm(current, oz as u8, temp_rise)?;
+                Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
+            }
+            "ipc_clearance" => {
+                reject_unknown_kwargs(kw, &["voltage", "coated"], "ipc_clearance", line)?;
+                let voltage = pos
+                    .first()
+                    .or_else(|| kw.get("voltage"))
+                    .ok_or_else(|| {
+                        line_err(line, "ipc_clearance(voltage, ...) requires voltage (V peak)")
+                    })?
+                    .as_num(line, "voltage")?;
+                let coated = pos
+                    .get(1)
+                    .or_else(|| kw.get("coated"))
+                    .map(|v| v.as_bool(line, "coated"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let nm = ipc2221_clearance_nm(voltage, coated)?;
+                Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
+            }
+            "imp_width" => {
+                reject_unknown_kwargs(kw, &["z", "z_ohm", "diff", "stackup"], "imp_width", line)?;
+                let z_ohm = pos
+                    .first()
+                    .or_else(|| kw.get("z"))
+                    .or_else(|| kw.get("z_ohm"))
+                    .ok_or_else(|| {
+                        line_err(
+                            line,
+                            "imp_width(z_ohm, diff=false) requires target impedance (ohm)",
+                        )
+                    })?
+                    .as_num(line, "z_ohm")?;
+                let diff = pos
+                    .get(1)
+                    .or_else(|| kw.get("diff"))
+                    .map(|v| v.as_bool(line, "diff"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let stackup = match kw_opt_str(kw, "stackup", line)? {
+                    Some(s) => parse_stackup_kind(s, line)?,
+                    None => self.state.stackup(),
+                };
+                let nm = imp_width_nm(stackup, z_ohm, diff)?;
+                Ok(Val::Num(nm as f64 / NM_PER_MM as f64))
+            }
+            "range" => {
+                reject_unknown_kwargs(kw, &[], "range", line)?;
+                let (start, stop, step) = match pos.len() {
+                    1 => (0, pos[0].as_int(line, "stop")?, 1),
+                    2 => (pos[0].as_int(line, "start")?, pos[1].as_int(line, "stop")?, 1),
+                    3 => (
+                        pos[0].as_int(line, "start")?,
+                        pos[1].as_int(line, "stop")?,
+                        pos[2].as_int(line, "step")?,
+                    ),
+                    _ => return Err(line_err(line, "range() expects 1..=3 integer args")),
+                };
+                if step == 0 {
+                    return Err(line_err(line, "range() step cannot be 0"));
+                }
+                let mut out = Vec::new();
+                let mut cur = start;
+                while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                    if out.len() >= MAX_LIST_LEN {
+                        return Err(CoreError::new(format!(
+                            "line {}: range() exceeds {} items",
+                            line, MAX_LIST_LEN
+                        )));
+                    }
+                    out.push(Val::Num(cur as f64));
+                    cur += step;
+                }
+                Ok(Val::List(out))
+            }
+            "import_kicad" => {
+                reject_unknown_kwargs(kw, &["src", "rules"], "import_kicad", line)?;
+                let src = pos_or_kw_req_str(
+                    pos,
+                    0,
+                    kw,
+                    "src",
+                    line,
+                    "import_kicad(src) requires KiCad S-expr string",
+                )?;
+                let rules = if let Some(rv) = kw_opt_str(kw, "rules", line)? {
+                    DesignRules::from_preset(rv)?
+                } else {
+                    self.state.rules.as_ref().clone()
+                };
+                let (parsed, notes) = parse_kicad_pcb_with_notes(src, &rules)?;
+                *self.state = parsed;
+                self.outcome.notes.extend(notes);
+                Ok(Val::BoardRef)
+            }
+            "import_kicad_sch" => {
+                reject_unknown_kwargs(kw, &["src"], "import_kicad_sch", line)?;
+                let src = pos_or_kw_req_str(
+                    pos,
+                    0,
+                    kw,
+                    "src",
+                    line,
+                    "import_kicad_sch(src) requires KiCad .kicad_sch S-expr string",
+                )?;
+                let prev_comp_count = self.state.components.len();
+                let prev_net_count = self.state.nets.len();
+                let summary = import_kicad_sch(src, self.state)?;
+                if self.state.outline.is_some()
+                    && (summary.components > 0
+                        || summary.nets > 0
+                        || self.state.components.len() != prev_comp_count
+                        || self.state.nets.len() != prev_net_count)
+                {
+                    self.state.pours_dirty = true;
+                }
                 self.outcome.notes.push(format!(
-                    "ERC={} DRC={} UNROUTED={}",
-                    rep.erc_count(),
-                    rep.drc_count(),
-                    rep.unrouted_count()
+                    "imported KiCad .kicad_sch: {} part(s), {} net(s)",
+                    summary.components, summary.nets
                 ));
+                self.outcome.notes.extend(summary.notes);
                 Ok(Val::Unit)
             }
-            other => Err(CoreError::new(format!(
-                "line {}: unknown function '{}'",
-                line, other
-            ))),
+            "import_netlist" => self.eval_import_netlist_builtin(pos, kw, line),
+            _ => unreachable!(),
         }
     }
 
+    #[inline(never)]
+    fn eval_import_netlist_builtin(
+        &mut self,
+        pos: &[Val],
+        kw: &KwArgs,
+        line: usize,
+    ) -> Result<Val, CoreError> {
+        reject_unknown_kwargs(kw, &["src", "strict"], "import_netlist", line)?;
+        let src = pos_or_kw_req_str(
+            pos,
+            0,
+            kw,
+            "src",
+            line,
+            "import_netlist(src) requires KiCad .net S-expr string",
+        )?;
+        let strict = kw_opt_bool(kw, "strict", line, false)?;
+        let netlist = parse_kicad_netlist(src)?;
+
+        // 1. Populate missing component metadata from netlist (non-destructive)
+        {
+            let comps = Arc::make_mut(&mut self.state.components);
+            for nc in &netlist.components {
+                if let Some(comp) = comps.get_mut(&nc.refdes) {
+                    if comp.value.is_empty() && !nc.value.is_empty() {
+                        comp.value = nc.value.clone();
+                    }
+                    if comp.lcsc.is_none() && nc.lcsc.is_some() {
+                        comp.lcsc = nc.lcsc.clone();
+                    }
+                    if comp.mpn.is_none() && nc.mpn.is_some() {
+                        comp.mpn = nc.mpn.clone();
+                    }
+                    if nc.dnp {
+                        comp.dnp = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Wire nets onto existing components by refdes + pin
+        let mut warnings: Vec<String> = Vec::new();
+        let mut wired_nets = 0usize;
+        let mut nc_marks: Vec<(String, String)> = Vec::new();
+        let mut resolved_nets: Vec<(String, Vec<PadRef>, bool)> = Vec::new();
+
+        for nl_net in &netlist.nets {
+            let is_nc_net = nl_net.nodes.len() == 1
+                && (nl_net.name.starts_with("unconnected-")
+                    || nl_net.nodes[0].pintype.as_deref() == Some("no_connect"));
+            if is_nc_net {
+                let node = &nl_net.nodes[0];
+                if let Some(comp) = self.state.components.get(&node.refdes) {
+                    let mut idxs = comp.resolve_pad_indices(&node.pin);
+                    if idxs.is_empty() {
+                        if let Some(ref pf) = node.pinfunction {
+                            idxs = comp.resolve_pad_indices(pf);
+                        }
+                    }
+                    for idx in idxs {
+                        nc_marks.push((node.refdes.clone(), comp.pads[idx].id.clone()));
+                    }
+                }
+                continue;
+            }
+
+            let mut pads: Vec<PadRef> = Vec::new();
+            let mut has_pwr_out = false;
+            for node in &nl_net.nodes {
+                if node.pintype.as_deref() == Some("power_out") {
+                    has_pwr_out = true;
+                }
+                let Some(comp) = self.state.components.get(&node.refdes) else {
+                    warnings.push(format!(
+                        "import_netlist: net '{}' references missing component '{}'",
+                        nl_net.name, node.refdes
+                    ));
+                    continue;
+                };
+                let mut idxs = comp.resolve_pad_indices(&node.pin);
+                if idxs.is_empty() {
+                    if let Some(ref pf) = node.pinfunction {
+                        idxs = comp.resolve_pad_indices(pf);
+                    }
+                }
+                if idxs.is_empty() {
+                    warnings.push(format!(
+                        "import_netlist: net '{}' references missing pin '{}.{}'",
+                        nl_net.name, node.refdes, node.pin
+                    ));
+                    continue;
+                }
+                for idx in idxs {
+                    let pr = PadRef::new(node.refdes.clone(), comp.pads[idx].id.clone());
+                    if !pads.contains(&pr) {
+                        pads.push(pr);
+                    }
+                }
+            }
+            if !pads.is_empty() {
+                resolved_nets.push((nl_net.name.clone(), pads, has_pwr_out));
+            }
+        }
+
+        if strict && !warnings.is_empty() {
+            return Err(CoreError::new(format!(
+                "line {}: {}",
+                line,
+                warnings.join("; ")
+            )));
+        }
+
+        if !nc_marks.is_empty() {
+            let comps = Arc::make_mut(&mut self.state.components);
+            for (refdes, pid) in nc_marks {
+                if let Some(comp) = comps.get_mut(&refdes) {
+                    comp.nc_pads.insert(pid);
+                }
+            }
+        }
+
+        {
+            let nets = Arc::make_mut(&mut self.state.nets);
+            for (net_name, pads, has_pwr_out) in resolved_nets {
+                if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
+                    return Err(CoreError::new(format!(
+                        "line {}: net limit ({}) exceeded during import_netlist()",
+                        line, MAX_NETS
+                    )));
+                }
+                let existing = nets.get(&net_name).cloned();
+                let net = Net {
+                    name: net_name.clone(),
+                    pads,
+                    class: existing.as_ref().map(|n| n.class.clone()).unwrap_or_default(),
+                    power_source: existing.map(|n| n.power_source).unwrap_or(false) || has_pwr_out,
+                };
+                nets.insert(net_name, net);
+                wired_nets += 1;
+            }
+        }
+
+        self.state.pours_dirty = true;
+        self.outcome.notes.push(format!(
+            "imported netlist: {} net(s), {} warning(s)",
+            wired_nets,
+            warnings.len()
+        ));
+        self.outcome.notes.extend(warnings);
+        Ok(Val::Unit)
+    }
+
+    #[inline(never)]
     fn eval_pipe(
         &mut self,
         target: Val,
@@ -3117,7 +2994,9 @@ impl<'a> Evaluator<'a> {
                 if geometry_changed {
                     Arc::make_mut(&mut self.state.placement_dirty).insert(refdes.clone());
                 }
-                self.state.pours_dirty = true;
+                if !matches!(op, "rating" | "group") {
+                    self.state.pours_dirty = true;
+                }
                 if let Some(new_ref) = custom_ref {
                     if new_ref != refdes {
                         self.rename_component(&refdes, &new_ref, line)?;
@@ -3137,6 +3016,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[inline(never)]
     fn rename_component(
         &mut self,
         old_ref: &str,
@@ -3208,7 +3088,7 @@ impl<'a> Evaluator<'a> {
             rename_scalar_refs(sv, old_ref, new_ref);
         }
         for frame in &mut self.locals {
-            for v in frame.values_mut() {
+            for (_, v) in &mut frame.0 {
                 rename_val_refs(v, old_ref, new_ref);
             }
         }
@@ -3216,15 +3096,19 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     fn apply_board_pipe(
         &mut self,
         op: &str,
         pos: &[Val],
-        kw: &BTreeMap<String, Val>,
+        kw: &KwArgs,
         line: usize,
     ) -> Result<(), CoreError> {
         if self.state.outline.is_none() {
-            return Err(CoreError::new(format!("line {}: no active board", line)));
+            return Err(CoreError::new(format!(
+                "line {}: board(...) required for {}()",
+                line, op
+            )));
         }
         if op == "teardrops" {
             let cfg = parse_teardrop_cfg(pos, kw, line)?;
@@ -3426,6 +3310,7 @@ impl<'a> Evaluator<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn apply_comp_pipe(
         &self,
         comp: &mut Component,
@@ -3433,7 +3318,7 @@ impl<'a> Evaluator<'a> {
         custom_ref: &mut Option<String>,
         op: &str,
         pos: &[Val],
-        kw: &BTreeMap<String, Val>,
+        kw: &KwArgs,
         line: usize,
     ) -> Result<(), CoreError> {
         match op {
@@ -3480,6 +3365,60 @@ impl<'a> Evaluator<'a> {
                         .as_str(line, "mpn")?
                         .to_string(),
                 );
+                Ok(())
+            }
+            "rating" => {
+                reject_unknown_kwargs(kw, &["v", "mw"], "rating", line)?;
+                if !pos.is_empty() {
+                    return Err(CoreError::new(format!(
+                        "line {}: rating() expects keyword arguments v=... and/or mw=...",
+                        line
+                    )));
+                }
+                if !kw.contains_key("v") && !kw.contains_key("mw") {
+                    return Err(CoreError::new(format!(
+                        "line {}: rating() requires at least one of v=... or mw=...",
+                        line
+                    )));
+                }
+                if let Some(vv) = kw.get("v") {
+                    let volts = vv.as_num(line, "v")?;
+                    if !volts.is_finite() || volts <= 0.0 || volts > 1_000_000.0 {
+                        return Err(CoreError::new(format!(
+                            "line {}: rating v must be > 0",
+                            line
+                        )));
+                    }
+                    comp.voltage_rating_mv = Some((volts * 1000.0).round() as i64);
+                }
+                if let Some(mwv) = kw.get("mw") {
+                    let mw = mwv.as_num(line, "mw")?;
+                    if !mw.is_finite() || mw <= 0.0 || mw > 1_000_000_000.0 {
+                        return Err(CoreError::new(format!(
+                            "line {}: rating mw must be > 0",
+                            line
+                        )));
+                    }
+                    comp.power_rating_mw = Some(mw.round() as i64);
+                }
+                Ok(())
+            }
+            "group" => {
+                reject_unknown_kwargs(kw, &[], "group", line)?;
+                let g = pos
+                    .first()
+                    .ok_or_else(|| {
+                        CoreError::new(format!("line {}: group(name) requires string", line))
+                    })?
+                    .as_str(line, "group")?
+                    .to_string();
+                if g.trim().is_empty() {
+                    return Err(CoreError::new(format!(
+                        "line {}: group(name) cannot be empty",
+                        line
+                    )));
+                }
+                comp.sch_group = Some(g);
                 Ok(())
             }
             "dnp" => {
@@ -3548,7 +3487,7 @@ impl<'a> Evaluator<'a> {
                 Ok(())
             }
             "pins" => {
-                for (pad_key, val) in kw {
+                for (pad_key, val) in &kw.0 {
                     let alias = val.as_str(line, "pin alias")?.to_string();
                     if !comp.pads.iter().any(|p| p.id == *pad_key) {
                         return Err(CoreError::new(format!(
@@ -3564,7 +3503,7 @@ impl<'a> Evaluator<'a> {
                 Ok(())
             }
             "pin_types" => {
-                for (pin_key, val) in kw {
+                for (pin_key, val) in &kw.0 {
                     let pt = match val.as_str(line, "pin_type")? {
                         "passive" => PinType::Passive,
                         "in" => PinType::In,
@@ -3827,12 +3766,13 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[inline(never)]
     fn apply_net_pipe(
         &mut self,
         net_name: &str,
         op: &str,
         pos: &[Val],
-        kw: &BTreeMap<String, Val>,
+        kw: &KwArgs,
         line: usize,
     ) -> Result<(), CoreError> {
         let rules = self.state.rules.clone();
@@ -3884,12 +3824,24 @@ impl<'a> Evaluator<'a> {
                         .transpose()?;
                     let ipc_w = if let Some(v) = kw.get("current") {
                         let current_a = v.as_num(line, "current")?;
+                        if !current_a.is_finite() || current_a < 0.0 {
+                            return Err(CoreError::new(format!(
+                                "line {}: current must be >= 0",
+                                line
+                            )));
+                        }
                         let temp_rise_c = kw
                             .get("temp_rise")
                             .map(|tr| tr.as_num(line, "temp_rise"))
                             .transpose()?
                             .unwrap_or(10.0);
-                        Some(ipc2152_width_nm(current_a, copper_oz, temp_rise_c)?)
+                        let w = if current_a > 0.0 {
+                            Some(ipc2152_width_nm(current_a, copper_oz, temp_rise_c)?)
+                        } else {
+                            None
+                        };
+                        net.class.current_ma = Some((current_a * 1000.0).round() as i64);
+                        w
                     } else {
                         if let Some(tr) = kw.get("temp_rise") {
                             let _ = tr.as_num(line, "temp_rise")?;
@@ -3922,12 +3874,19 @@ impl<'a> Evaluator<'a> {
                         .transpose()?;
                     let ipc_c = if let Some(v) = kw.get("voltage") {
                         let voltage_v = v.as_num(line, "voltage")?;
+                        if !voltage_v.is_finite() || voltage_v < 0.0 {
+                            return Err(CoreError::new(format!(
+                                "line {}: voltage must be >= 0",
+                                line
+                            )));
+                        }
                         let coated = kw
                             .get("coated")
                             .map(|c| c.as_bool(line, "coated"))
                             .transpose()?
                             .unwrap_or(false);
                         let clr_nm = ipc2221_clearance_nm(voltage_v, coated)?;
+                        net.class.voltage_mv = Some((voltage_v * 1000.0).round() as i64);
                         if voltage_v > 30.0 && coated {
                             let v_i32 = voltage_v.round() as i32;
                             net.class.voltage_coated_warn_v = Some(v_i32);
@@ -4034,13 +3993,14 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+#[inline(never)]
 fn reject_unknown_kwargs(
-    kw: &BTreeMap<String, Val>,
+    kw: &KwArgs,
     allowed: &[&str],
     fn_name: &str,
     line: usize,
 ) -> Result<(), CoreError> {
-    for k in kw.keys() {
+    for (k, _) in &kw.0 {
         if !allowed.contains(&k.as_str()) {
             return Err(CoreError::new(format!(
                 "line {}: unknown keyword argument '{}' for {}() (allowed: {})",
@@ -4058,6 +4018,7 @@ fn reject_unknown_kwargs(
     Ok(())
 }
 
+#[inline(never)]
 fn parse_size_or_pair(val: &Val, line: usize, ctx: &str) -> Result<(i64, i64), CoreError> {
     match val {
         Val::Num(_) => {
@@ -4076,6 +4037,7 @@ fn parse_size_or_pair(val: &Val, line: usize, ctx: &str) -> Result<(i64, i64), C
     }
 }
 
+#[inline(never)]
 fn parse_rect_mm(val: &Val, line: usize, ctx: &str) -> Result<RectNm, CoreError> {
     match val {
         Val::Tuple(xs) if xs.len() == 2 => {
@@ -4097,9 +4059,10 @@ fn parse_rect_mm(val: &Val, line: usize, ctx: &str) -> Result<RectNm, CoreError>
     }
 }
 
+#[inline(never)]
 fn apply_common_comp_kwargs(
     comp: &mut Component,
-    kw: &BTreeMap<String, Val>,
+    kw: &KwArgs,
     line: usize,
 ) -> Result<(), CoreError> {
     if let Some(v) = kw.get("value").or_else(|| kw.get("val")) {
@@ -4117,9 +4080,10 @@ fn apply_common_comp_kwargs(
     Ok(())
 }
 
+#[inline(never)]
 fn parse_teardrop_cfg(
     pos: &[Val],
-    kw: &BTreeMap<String, Val>,
+    kw: &KwArgs,
     line: usize,
 ) -> Result<Option<TeardropConfig>, CoreError> {
     reject_unknown_kwargs(kw, &["length", "width", "max_len"], "teardrops", line)?;
@@ -4256,6 +4220,7 @@ fn prune_scalar_comp(sv: &mut ScalarValue, refdes: &str) -> bool {
     }
 }
 
+#[inline(never)]
 fn parse_stackup_kind(s: &str, line: usize) -> Result<StackupKind, CoreError> {
     match s {
         "7628" | "JLC04161H-7628" | "jlc04161h-7628" => Ok(StackupKind::Jlc04161h7628),
@@ -4279,8 +4244,9 @@ fn state_has_inner_layer_geometry(state: &BoardState) -> bool {
             .any(|k| matches!(k.layers, KeepoutLayers::In1 | KeepoutLayers::In2))
 }
 
+#[inline(never)]
 fn resolve_board_stackup_and_rules(
-    kw: &BTreeMap<String, Val>,
+    kw: &KwArgs,
     line: usize,
 ) -> Result<(&str, u8, StackupKind), CoreError> {
     let rules_kw = kw
@@ -4356,6 +4322,7 @@ fn resolve_board_stackup_and_rules(
     Ok((rules_name, layer_count, stackup))
 }
 
+#[inline(never)]
 fn parse_board_layer(s: &str, layer_count: u8, line: usize) -> Result<Layer, CoreError> {
     match s {
         "top" | "F.Cu" => Ok(Layer::Top),
@@ -4387,6 +4354,7 @@ fn parse_board_layer(s: &str, layer_count: u8, line: usize) -> Result<Layer, Cor
     }
 }
 
+#[inline(never)]
 fn parse_outer_layer(s: &str, line: usize, ctx_name: &str) -> Result<Layer, CoreError> {
     match s {
         "top" | "F.Cu" => Ok(Layer::Top),
@@ -4402,6 +4370,7 @@ fn parse_outer_layer(s: &str, line: usize, ctx_name: &str) -> Result<Layer, Core
     }
 }
 
+#[inline(never)]
 fn flatten_pad_list(val: &Val, line: usize) -> Result<Vec<PadRef>, CoreError> {
     let mut out = Vec::new();
     match val {
@@ -5115,5 +5084,161 @@ legalize()
                 rel
             );
         }
+    }
+
+    #[test]
+    fn test_v14_class_voltage_current_rating_group_and_turn2_no_geom_dirty() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        eval_script(
+            &mut st,
+            r#"
+board(30, 20)
+C1 = cap("0805", "10uF") | rating(v=50, mw=250) | group("power") | at(10, 10)
+R1 = res("0603", "10k") | rating(mw=100) | group("pullups") | at(20, 10)
+net("VMOT", [C1.1, R1.1]) | class(voltage=24, current=1.5) | power_source()
+net("GND", [C1.2, R1.2]) | class(voltage=0, current=0)
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+
+        let c1 = &st.components["C1"];
+        assert_eq!(c1.voltage_rating_mv, Some(50_000));
+        assert_eq!(c1.power_rating_mw, Some(250));
+        assert_eq!(c1.sch_group.as_deref(), Some("power"));
+
+        let r1 = &st.components["R1"];
+        assert_eq!(r1.voltage_rating_mv, None);
+        assert_eq!(r1.power_rating_mw, Some(100));
+        assert_eq!(r1.sch_group.as_deref(), Some("pullups"));
+
+        let vmot = &st.nets["VMOT"];
+        assert_eq!(vmot.class.voltage_mv, Some(24_000));
+        assert_eq!(vmot.class.current_ma, Some(1_500));
+        assert!(vmot.class.width_nm.unwrap_or(0) >= 400_000);
+        assert!(vmot.class.clearance_nm.unwrap_or(0) >= 100_000);
+
+        let gnd = &st.nets["GND"];
+        assert_eq!(gnd.class.voltage_mv, Some(0));
+        assert_eq!(gnd.class.current_ma, Some(0));
+
+        // Turn-2 CompRef metadata updates MUST NOT dirty placement_dirty or pours_dirty!
+        st.pours_dirty = false;
+        assert!(st.placement_dirty.is_empty());
+        eval_script(
+            &mut st,
+            r#"
+C1 | rating(v=100, mw=500)
+R1 | group("analog")
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+        assert!(st.placement_dirty.is_empty(), "rating/group must not mark geometry_changed");
+        assert!(!st.pours_dirty, "rating/group must not dirty pours");
+        assert_eq!(st.components["C1"].voltage_rating_mv, Some(100_000));
+        assert_eq!(st.components["C1"].power_rating_mw, Some(500));
+        assert_eq!(st.components["R1"].sch_group.as_deref(), Some("analog"));
+
+        // Invalid rating / group / negative class voltage or current must error cleanly
+        for bad in [
+            r#"C1 | rating()"#,
+            r#"C1 | rating(50)"#,
+            r#"C1 | rating(v=0)"#,
+            r#"C1 | rating(v=-10)"#,
+            r#"C1 | rating(mw=0)"#,
+            r#"C1 | group("")"#,
+            r#"C1 | group("   ")"#,
+            r#"net("BAD_V", [C1.1, R1.1]) | class(voltage=-5)"#,
+            r#"net("BAD_I", [C1.1, R1.1]) | class(current=-0.5)"#,
+        ] {
+            let mut st_bad = st.clone();
+            assert!(
+                eval_script(&mut st_bad, bad, &mut hooks).is_err(),
+                "expected error for: {}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_v14_phase1_circuit_only_guards_and_import_kicad_sch() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        let circuit_src = r#"
+R1 = res("0603", "10k") | rating(v=50, mw=100) | group("divider")
+C1 = cap("0603", "100nF") | rating(v=25) | group("divider")
+net("3V3", [R1.1, C1.1]) | class(voltage=3.3, current=0.2) | power_source()
+net("GND", [R1.2, C1.2])
+"#;
+        eval_script(&mut st, circuit_src, &mut hooks).unwrap();
+        assert!(st.outline.is_none(), "Phase-1 script must leave outline as None");
+        assert_eq!(st.components.len(), 2);
+        assert_eq!(st.nets.len(), 2);
+        assert!(st.labels.is_empty(), "auto_place_refdes must be skipped in Phase-1");
+
+        // Decompile & re-eval round-trip in Phase-1
+        let dec = tracera_fp::decompile_board_to_trc(&st);
+        let mut st_rt = BoardState::new();
+        eval_script(&mut st_rt, &dec, &mut hooks).unwrap();
+        assert!(st_rt.outline.is_none());
+        assert_eq!(st_rt.components["R1"].power_rating_mw, Some(100));
+        assert_eq!(st_rt.components["R1"].sch_group.as_deref(), Some("divider"));
+        assert_eq!(st_rt.nets["3V3"].class.voltage_mv, Some(3_300));
+        assert_eq!(st_rt.nets["3V3"].class.current_ma, Some(200));
+
+        // Physical PCB operations must error cleanly with "board(...) required for ..."
+        for cmd in [
+            r#"stitch_vias("GND", pitch=5.0)"#,
+            r#"autoroute()"#,
+            r#"pour("GND", layer="bottom")"#,
+            r#"panelize(2, 2)"#,
+            r#"legalize()"#,
+            r#"route("3V3", pts=[R1.1, C1.1])"#,
+        ] {
+            let mut st_cmd = st.clone();
+            let err = eval_script(&mut st_cmd, cmd, &mut hooks).unwrap_err();
+            assert!(
+                err.msg.contains("board(...) required for"),
+                "unexpected error for {}: {}",
+                cmd,
+                err.msg
+            );
+        }
+
+        // import_kicad_sch(src) builtin in Phase-1 leaves outline None & imports parts/nets
+        let min_sch = r#"(kicad_sch (version 20231120) (generator "test") (uuid "00000000-0000-0000-0000-000000000001") (paper "A4")
+          (lib_symbols
+            (symbol "Device:R" (in_bom yes) (on_board yes)
+              (property "Reference" "R" (at 0 0 0) (effects (font (size 1.27 1.27))))
+              (property "Value" "R" (at 0 0 0) (effects (font (size 1.27 1.27))))
+              (symbol "R_1_1"
+                (pin passive line (at 0 3.81 270) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+                (pin passive line (at 0 -3.81 90) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))
+              )))
+          (symbol (lib_id "Device:R") (at 50.8 50.8 0) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid "00000000-0000-0000-0000-000000000002")
+            (property "Reference" "R9" (at 50.8 50.8 0) (effects (font (size 1.27 1.27))))
+            (property "Value" "4.7k" (at 50.8 50.8 0) (effects (font (size 1.27 1.27))))
+            (property "Footprint" "tracera:0603" (at 50.8 50.8 0) (effects (font (size 1.27 1.27))))
+            (instances (project "" (path "/00000000-0000-0000-0000-000000000001" (reference "R9") (unit 1)))))
+          (label "NET_A" (at 50.8 46.99 0) (effects (font (size 1.27 1.27))))
+          (label "NET_B" (at 50.8 54.61 0) (effects (font (size 1.27 1.27))))
+        )"#;
+        let escaped = min_sch.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
+        let call = format!("import_kicad_sch(\"{}\")", escaped);
+        let mut st_sch = BoardState::new();
+        eval_script(&mut st_sch, &call, &mut hooks).unwrap();
+        assert!(st_sch.outline.is_none());
+        assert!(st_sch.components.contains_key("R9"));
+
+        // And in Phase-2, import_kicad_sch preserves outline & marks pours_dirty
+        let mut st_p2 = BoardState::new();
+        eval_script(&mut st_p2, "board(20, 20)", &mut hooks).unwrap();
+        st_p2.pours_dirty = false;
+        eval_script(&mut st_p2, &call, &mut hooks).unwrap();
+        assert!(st_p2.outline.is_some());
+        assert!(st_p2.components.contains_key("R9"));
+        assert!(st_p2.pours_dirty);
     }
 }

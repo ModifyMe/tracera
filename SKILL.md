@@ -1,11 +1,11 @@
 ---
 name: tracera
-description: Design, place, route, verify (ERC/DRC/SI/PI), render, panelize, and export fab-ready 2-layer & 4-layer PCBs and 3D glTF/STEP models in milliseconds using Tracera v1.3 (a ~1.96 MB pure-Rust headless PCB engine — CLI, 4-tool MCP server, Bun/TS SDK, and WASM). Use whenever a task involves 2L/4L PCB layout, Gerber X2/RS-274X, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6/7/8/9 .kicad_pcb/.kicad_pro/.kicad_dru/.net import/export/decompile, 3D glTF/STEP, panelization, IPC-2152/2221 sizing, or zero-GPU PCB rendering.
+description: Design, place, route, verify (ERC/circuit-lint/DRC/SI/PI), render schematics & PCBs, panelize, and export fab-ready 2-layer & 4-layer PCBs, KiCad 8 schematics, SPICE3 netlists, and 3D glTF/STEP models in milliseconds using Tracera v1.4 (a ~2.47 MB pure-Rust headless engine — CLI, 4-tool MCP server, Bun/TS SDK, and WASM). Use whenever a task involves 2L/4L PCB layout, on-demand schematics, Gerber X2/RS-274X, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6/7/8/9 .kicad_sch/.kicad_pcb/.kicad_pro/.kicad_dru/.net import/export/decompile, SPICE3 .cir, 3D glTF/STEP, panelization, IPC-2152/2221 sizing, or zero-GPU rendering.
 ---
 
-# Tracera v1.3 — Headless 2-Layer & 4-Layer PCB Design Skill
+# Tracera v1.4 — Headless 2-Layer & 4-Layer PCB + On-Demand Schematic Skill
 
-Tracera is a single-binary pure-Rust **2-layer & 4-layer** PCB engine built for AI agents. It evaluates a compact declarative pipe DSL (`Tracera-Pipe`) into exact `i64`/`i128` nanometer geometry, runs 2L/4L plane-preserving A\* + 3-phase PathFinder negotiated-congestion routing + octilinear smoothing + 45°-chamfered diff-pair trombone meandering + drilled-junction teardrops + integer `i_overlay` full & split regional copper pours + exact-nm ERC/DRC/SI/PI verification, renders zero-GPU 2L/4L PNG/SVG previews, and exports byte-deterministic 9-file 2L / 11-file 4L Gerber X2 ZIP, Excellon (`G85` slots), JLCPCB BOM/CPL, KiCad 8.0 (`.kicad_pcb` + v3 `.kicad_pro`), V-score/mouse-bite panels, and zero-dep **glTF 2.0 + STEP AP214 3D** models in milliseconds.
+Tracera is a single-binary pure-Rust **2-layer & 4-layer PCB + schematic** engine built for AI agents. Direct 1-shot PCB design stays the default; whenever requested, Tracera also generates crisp `8.0 px/mm` zero-GPU Schematic PNGs, vector Schematic SVGs, UUID-linked KiCad 8.0 `.kicad_sch` schematics (passing real `kicad-cli sch erc`), and runnable SPICE3/ngspice `.cir` netlists — or evaluates Phase-1 circuit-only `.trc` files (no `board(...)` required) with 10 pre-layout circuit lint rules. It also exports byte-deterministic 9-file 2L / 11-file 4L Gerber X2 ZIP, Excellon (`G85` slots), JLCPCB BOM/CPL, KiCad 8.0 `.kicad_pcb` + v3 `.kicad_pro`, V-score/mouse-bite panels, and zero-dep **glTF 2.0 + STEP AP214 3D** models in milliseconds.
 
 ## 1. Interfaces
 
