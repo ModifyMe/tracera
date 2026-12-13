@@ -272,7 +272,9 @@ fn make_comp_draft(comp: Component, unused_nc: bool) -> Val {
 
 #[inline(never)]
 fn unused_is_nc(kw: &KwArgs, line: usize) -> bool {
-    kw.get("unused").and_then(|v| v.as_str(line, "unused").ok()) == Some("nc")
+    kw.get("unused")
+        .and_then(|v| v.as_str(line, "unused").ok())
+        .is_some_and(|s| s.eq_ignore_ascii_case("nc"))
 }
 
 #[inline(never)]
@@ -405,11 +407,13 @@ pub fn eval_script(
         plugin_calls: 0,
         in_trc_delta: false,
         in_top_level_stmt: false,
+        auto_unused_nc_comps: BTreeSet::new(),
         outcome: EvalOutcome::default(),
     };
     for stmt in stmts {
         ctx.exec_stmt(&stmt)?;
     }
+    ctx.finalize_unused_nc();
     // Resolve any pending dirty placement constraints and refresh auto-refdes before exiting
     if ctx.state.outline.is_some() {
         if !ctx.state.placement_dirty.is_empty() {
@@ -435,10 +439,37 @@ struct Evaluator<'a> {
     plugin_calls: usize,
     in_trc_delta: bool,
     in_top_level_stmt: bool,
+    auto_unused_nc_comps: BTreeSet<String>,
     outcome: EvalOutcome,
 }
 
 impl<'a> Evaluator<'a> {
+    #[inline(never)]
+    fn finalize_unused_nc(&mut self) {
+        if self.auto_unused_nc_comps.is_empty() {
+            return;
+        }
+        let mut connected: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for net in self.state.nets.values() {
+            for pr in &net.pads {
+                connected.insert((pr.refdes.as_str(), pr.pad_id.as_str()));
+            }
+        }
+        let comps = Arc::make_mut(&mut self.state.components);
+        for refdes in &self.auto_unused_nc_comps {
+            if let Some(comp) = comps.get_mut(refdes) {
+                for pad in &comp.pads {
+                    if pad.has_copper() {
+                        if !connected.contains(&(refdes.as_str(), pad.id.as_str())) {
+                            comp.nc_pads.insert(pad.id.clone());
+                        } else if pad.pin_type != PinType::Nc {
+                            comp.nc_pads.remove(&pad.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn tick(&mut self, line: usize) -> Result<(), CoreError> {
         self.steps += 1;
         if self.steps > MAX_EVAL_STEPS {
@@ -524,7 +555,32 @@ impl<'a> Evaluator<'a> {
                 let res = self.eval_expr(expr);
                 self.in_top_level_stmt = false;
                 let val = res?;
-                if matches!(val, Val::CompDraft { .. }) {
+                if let Val::CompDraft {
+                    comp,
+                    constraint,
+                    custom_ref,
+                    unused_nc,
+                } = val
+                {
+                    if comp.mount_type == MountType::Mech {
+                        let refdes = custom_ref.unwrap_or_else(|| {
+                            let prefix = if comp.footprint_name.starts_with("Fiducial") {
+                                "FID"
+                            } else {
+                                "H"
+                            };
+                            let mut n = 1usize;
+                            while self
+                                .state
+                                .components
+                                .contains_key(&format!("{}{}", prefix, n))
+                            {
+                                n += 1;
+                            }
+                            format!("{}{}", prefix, n)
+                        });
+                        return self.commit_component(refdes, *comp, constraint, unused_nc, *line);
+                    }
                     return Err(CoreError::new(format!(
                         "line {}: unassigned component draft (assign to a refdes like `R1 = ...`)",
                         line
@@ -657,17 +713,7 @@ impl<'a> Evaluator<'a> {
             )));
         }
         if unused_nc {
-            // Mark any pad without a named alias as NC (nets added later also connect freely)
-            let aliased: std::collections::BTreeSet<&str> = comp
-                .pin_aliases
-                .values()
-                .flat_map(|v| v.iter().map(|s| s.as_str()))
-                .collect();
-            for p in &comp.pads {
-                if !aliased.contains(p.id.as_str()) {
-                    comp.nc_pads.insert(p.id.clone());
-                }
-            }
+            self.auto_unused_nc_comps.insert(refdes.clone());
         }
         comp.refdes = refdes.clone();
         Arc::make_mut(&mut self.state.components).insert(refdes.clone(), comp);
@@ -865,8 +911,11 @@ impl<'a> Evaluator<'a> {
         let idxs = comp.resolve_pad_indices(field);
         if idxs.is_empty() {
             return Err(CoreError::new(format!(
-                "line {}: component '{}' has no pin or alias '{}'",
-                line, refdes, field
+                "line {}: component '{}' has no pin or alias '{}'{}",
+                line,
+                refdes,
+                field,
+                format_available_pads(comp)
             )));
         }
         let pads = idxs
@@ -1358,7 +1407,7 @@ impl<'a> Evaluator<'a> {
             "header" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["rows", "cols", "pitch", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
+                    &["rows", "cols", "pitch", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
                     "header",
                     line,
                 )?;
@@ -1366,7 +1415,7 @@ impl<'a> Evaluator<'a> {
                 let cols = pos_or_kw_req_usize(pos, 1, kw, "cols", line, "header(rows, cols) requires cols")?;
                 let pitch = kw_opt_mm(kw, "pitch", line, 2.54)?;
                 let comp = header(rows, cols, pitch, &self.state.rules)?;
-                finish_fp_draft(comp, kw, line, false)
+                finish_fp_draft(comp, kw, line, true)
             }
             "testpoint" => {
                 reject_unknown_kwargs(kw, &["dia", "val", "value"], "testpoint", line)?;
@@ -1986,8 +2035,44 @@ impl<'a> Evaluator<'a> {
                 if pitch_nm < 1_000_000 {
                     return Err(line_err(line, "stitch_vias pitch must be >= 1.0 mm"));
                 }
+                if !self.state.nets.contains_key(&net) {
+                    return Err(CoreError::new(format!(
+                        "line {}: stitch_vias: unknown net '{}'",
+                        line, net
+                    )));
+                }
                 if self.state.pours_dirty {
                     self.hooks.materialize_pours(self.state)?;
+                }
+                let mut mat_mask: u8 = 0;
+                for p in self.state.pours.iter() {
+                    if p.net == net && !p.shapes.is_empty() {
+                        mat_mask |= 1u8 << p.layer.idx();
+                    }
+                }
+                let mut intent_mask: u8 = 0;
+                for p in self.state.plane_intents.iter() {
+                    if p.net == net {
+                        intent_mask |= 1u8 << p.layer.idx();
+                    }
+                }
+                let pour_layers = if !self.state.pours.is_empty() {
+                    mat_mask.count_ones()
+                } else {
+                    intent_mask.count_ones()
+                };
+                if pour_layers == 0 {
+                    return Err(CoreError::new(format!(
+                        "line {}: stitch_vias('{}') requires copper pours (none found for net '{}')",
+                        line, net, net
+                    )));
+                }
+                if pour_layers == 1 {
+                    self.outcome.notes.push(format!(
+                        "stitch_vias('{}') skipped: only 1 poured layer",
+                        net
+                    ));
+                    return Ok(Val::Unit);
                 }
                 let count = self
                     .hooks
@@ -2051,6 +2136,7 @@ impl<'a> Evaluator<'a> {
             "remove" => self.eval_remove_builtin(pos, kw, line),
             "drc" | "erc" => {
                 reject_unknown_kwargs(kw, &[], name, line)?;
+                self.finalize_unused_nc();
                 if self.state.outline.is_some() && self.state.pours_dirty {
                     self.hooks.materialize_pours(self.state)?;
                 }
@@ -2101,6 +2187,7 @@ impl<'a> Evaluator<'a> {
 
         Arc::make_mut(&mut self.state.placement_dag).remove(&refdes);
         Arc::make_mut(&mut self.state.placement_dirty).remove(&refdes);
+        self.auto_unused_nc_comps.remove(&refdes);
         // Freeze any DAG children referencing `refdes` at their current resolved position
         let frozen_children: Vec<(String, Pt)> = self
             .state
@@ -2230,7 +2317,7 @@ impl<'a> Evaluator<'a> {
                 let list_val = pos
                     .get(1)
                     .ok_or_else(|| bad_args(line, name, "(name, [...]) requires pad list"))?;
-                let pads = flatten_pad_list(list_val, line)?;
+                let pads = flatten_pad_list(list_val, &self.state.components, line)?;
                 let nets = Arc::make_mut(&mut self.state.nets);
                 if name == "net" {
                     if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
@@ -3515,17 +3602,25 @@ impl<'a> Evaluator<'a> {
                 mut comp,
                 mut constraint,
                 mut custom_ref,
-                unused_nc,
+                mut unused_nc,
             } => {
-                self.apply_comp_pipe(
-                    &mut comp,
-                    &mut constraint,
-                    &mut custom_ref,
-                    op,
-                    &pos,
-                    &kw,
-                    line,
-                )?;
+                if op == "unused_nc" {
+                    reject_unknown_kwargs(&kw, &[], "unused_nc", line)?;
+                    if !pos.is_empty() {
+                        return Err(line_err(line, "unused_nc() takes no arguments"));
+                    }
+                    unused_nc = true;
+                } else {
+                    self.apply_comp_pipe(
+                        &mut comp,
+                        &mut constraint,
+                        &mut custom_ref,
+                        op,
+                        &pos,
+                        &kw,
+                        line,
+                    )?;
+                }
                 Ok(Val::CompDraft {
                     comp,
                     constraint,
@@ -3534,6 +3629,20 @@ impl<'a> Evaluator<'a> {
                 })
             }
             Val::CompRef(refdes) => {
+                if op == "unused_nc" {
+                    reject_unknown_kwargs(&kw, &[], "unused_nc", line)?;
+                    if !pos.is_empty() {
+                        return Err(line_err(line, "unused_nc() takes no arguments"));
+                    }
+                    if !self.state.components.contains_key(&refdes) {
+                        return Err(CoreError::new(format!(
+                            "line {}: unknown component '{}'",
+                            line, refdes
+                        )));
+                    }
+                    self.auto_unused_nc_comps.insert(refdes.clone());
+                    return Ok(Val::CompRef(refdes));
+                }
                 let mut comp = self
                     .state
                     .components
@@ -3624,6 +3733,9 @@ impl<'a> Evaluator<'a> {
         })?;
         comp.refdes = new_ref.to_string();
         comps.insert(new_ref.to_string(), comp);
+        if self.auto_unused_nc_comps.remove(old_ref) {
+            self.auto_unused_nc_comps.insert(new_ref.to_string());
+        }
 
         {
             let dag = Arc::make_mut(&mut self.state.placement_dag);
@@ -4122,8 +4234,11 @@ impl<'a> Evaluator<'a> {
                     let alias = val.as_str(line, "pin alias")?.to_string();
                     if !comp.pads.iter().any(|p| p.id == *pad_key) {
                         return Err(CoreError::new(format!(
-                            "line {}: footprint '{}' has no physical pad '{}'",
-                            line, comp.footprint_name, pad_key
+                            "line {}: footprint '{}' has no physical pad '{}'{}",
+                            line,
+                            comp.footprint_name,
+                            pad_key,
+                            format_available_pads(comp)
                         )));
                     }
                     let entry = comp.pin_aliases.entry(alias).or_default();
@@ -4153,8 +4268,11 @@ impl<'a> Evaluator<'a> {
                     let idxs = comp.resolve_pad_indices(pin_key);
                     if idxs.is_empty() {
                         return Err(CoreError::new(format!(
-                            "line {}: pin_types: footprint '{}' has no pin or alias '{}'",
-                            line, comp.footprint_name, pin_key
+                            "line {}: pin_types: footprint '{}' has no pin or alias '{}'{}",
+                            line,
+                            comp.footprint_name,
+                            pin_key,
+                            format_available_pads(comp)
                         )));
                     }
                     for i in idxs {
@@ -4168,14 +4286,15 @@ impl<'a> Evaluator<'a> {
             }
             "nc" => {
                 reject_unknown_kwargs(kw, &[], "nc", line)?;
-                let list = match pos.first() {
-                    Some(Val::List(xs)) => xs,
-                    _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: nc([...]) expects a list of pin names/numbers",
-                            line
-                        )))
+                let list: &[Val] = match pos {
+                    [Val::List(xs)] => xs.as_slice(),
+                    [] => {
+                        return Err(line_err(
+                            line,
+                            "nc([...]) expects pin name(s) or a list of pin names/numbers",
+                        ))
                     }
+                    _ => pos,
                 };
                 for item in list {
                     let key = match item {
@@ -4191,8 +4310,11 @@ impl<'a> Evaluator<'a> {
                     let idxs = comp.resolve_pad_indices(&key);
                     if idxs.is_empty() {
                         return Err(CoreError::new(format!(
-                            "line {}: nc() pin '{}' not found on '{}'",
-                            line, key, comp.footprint_name
+                            "line {}: nc() pin '{}' not found on '{}'{}",
+                            line,
+                            key,
+                            comp.footprint_name,
+                            format_available_pads(comp)
                         )));
                     }
                     for i in idxs {
@@ -5269,7 +5391,114 @@ fn kwargs_to_json(kw: &KwArgs, skip: &[&str], line: usize) -> Result<Json, CoreE
 }
 
 #[inline(never)]
-fn flatten_pad_list(val: &Val, line: usize) -> Result<Vec<PadRef>, CoreError> {
+fn format_available_pads(comp: &Component) -> String {
+    const MAX_ALIASES: usize = 12;
+    const MAX_PADS: usize = 16;
+    let mut out = String::new();
+    let has_aliases = !comp.pin_aliases.is_empty();
+    let mut pad_ids: Vec<&str> = Vec::new();
+    let mut more_pads = false;
+    for p in &comp.pads {
+        let id = p.id.as_str();
+        if pad_ids.contains(&id) {
+            continue;
+        }
+        if pad_ids.len() < MAX_PADS {
+            pad_ids.push(id);
+        } else {
+            more_pads = true;
+            break;
+        }
+    }
+    if !has_aliases && pad_ids.is_empty() {
+        return out;
+    }
+    out.push_str(" (");
+    if has_aliases {
+        out.push_str("aliases: ");
+        for (i, k) in comp.pin_aliases.keys().take(MAX_ALIASES).enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(k);
+        }
+        if comp.pin_aliases.len() > MAX_ALIASES {
+            out.push_str(", ...");
+        }
+        if !pad_ids.is_empty() {
+            out.push_str("; ");
+        }
+    }
+    if !pad_ids.is_empty() {
+        out.push_str("pads: ");
+        for (i, id) in pad_ids.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(id);
+        }
+        if more_pads {
+            out.push_str(", ...");
+        }
+    }
+    out.push(')');
+    out
+}
+
+#[inline(never)]
+fn resolve_comp_single_pad(
+    refdes: &str,
+    comps: &BTreeMap<String, Component>,
+    line: usize,
+) -> Result<PadRef, CoreError> {
+    let comp = comps
+        .get(refdes)
+        .ok_or_else(|| CoreError::new(format!("line {}: unknown component '{}'", line, refdes)))?;
+    let mut first_copper: Option<&str> = None;
+    let mut copper_count = 0usize;
+    for p in &comp.pads {
+        if p.has_copper() {
+            if first_copper.is_none() {
+                first_copper = Some(p.id.as_str());
+            }
+            copper_count += 1;
+            if copper_count > 1 {
+                break;
+            }
+        }
+    }
+    match (copper_count, first_copper) {
+        (1, Some(pid)) => Ok(PadRef::new(refdes.to_string(), pid.to_string())),
+        (0, _) => Err(CoreError::new(format!(
+            "line {}: component '{}' has no electrical copper pads",
+            line, refdes
+        ))),
+        (_, Some(first_pid)) => {
+            let sample = comp
+                .pin_aliases
+                .keys()
+                .next()
+                .map(|s| s.as_str())
+                .unwrap_or(first_pid);
+            Err(CoreError::new(format!(
+                "line {}: component '{}' has multiple pads; specify a pad reference like {}.{}{}",
+                line,
+                refdes,
+                refdes,
+                sample,
+                format_available_pads(comp)
+            )))
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn flatten_pad_list(
+    val: &Val,
+    comps: &BTreeMap<String, Component>,
+    line: usize,
+) -> Result<Vec<PadRef>, CoreError> {
     let mut out = Vec::new();
     match val {
         Val::List(xs) => {
@@ -5282,8 +5511,14 @@ fn flatten_pad_list(val: &Val, line: usize) -> Result<Vec<PadRef>, CoreError> {
                             }
                         }
                     }
+                    Val::CompRef(refdes) => {
+                        let p = resolve_comp_single_pad(refdes, comps, line)?;
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
                     Val::List(_) => {
-                        for p in flatten_pad_list(x, line)? {
+                        for p in flatten_pad_list(x, comps, line)? {
                             if !out.contains(&p) {
                                 out.push(p);
                             }
@@ -5299,6 +5534,7 @@ fn flatten_pad_list(val: &Val, line: usize) -> Result<Vec<PadRef>, CoreError> {
             }
         }
         Val::PadRefs(prs) => out.extend(prs.iter().cloned()),
+        Val::CompRef(refdes) => out.push(resolve_comp_single_pad(refdes, comps, line)?),
         _ => {
             return Err(CoreError::new(format!(
                 "line {}: expected list of pad references",
@@ -6555,5 +6791,311 @@ diff_pair("PCIE_P", "PCIE_N", max_skew=0.2, gap=0.18, impedance=85)
                 bad_pre_board
             );
         }
+    }
+
+    #[test]
+    fn test_v211_single_pad_compref_auto_resolve_and_multipad_error() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        let src = r#"
+board(30, 20)
+R1 = res("0603", "1k") | at(10, 10)
+TP1 = testpoint(1.0) | at(15, 10)
+TP2 = testpoint(1.0) | at(18, 10)
+H_PTH = hole(3.2, plated=true) | at(5, 5)
+H_NPTH = hole(3.2) | at(25, 5)
+J1 = usb_c() | edge("west")
+net("VBUS", [R1.1, TP1])
+net_add("VBUS", [TP2, H_PTH])
+net_remove("VBUS", [TP2])
+"#;
+        eval_script(&mut st, src, &mut hooks).expect("single-pad CompRef should auto-resolve");
+        let vbus = &st.nets["VBUS"];
+        assert!(vbus.pads.contains(&PadRef::new("TP1", "1")));
+        assert!(vbus.pads.contains(&PadRef::new("H_PTH", "1")));
+        assert!(!vbus.pads.contains(&PadRef::new("TP2", "1")));
+
+        // NPTH hole (0 copper pads) gives clear error
+        let err_npth = eval_script(&mut st, "net_add(\"VBUS\", [H_NPTH])\n", &mut hooks).unwrap_err();
+        assert!(
+            err_npth.msg.contains("has no electrical copper pads"),
+            "unexpected NPTH error: {}",
+            err_npth.msg
+        );
+
+        // Multi-pad pre-aliased component J1 lists aliases + physical pads
+        let err_j1 = eval_script(&mut st, "net_add(\"VBUS\", [J1])\n", &mut hooks).unwrap_err();
+        assert!(err_j1.msg.contains("has multiple pads"), "got: {}", err_j1.msg);
+        assert!(err_j1.msg.contains("specify a pad reference like J1."), "got: {}", err_j1.msg);
+        assert!(err_j1.msg.contains("aliases:"), "got: {}", err_j1.msg);
+        assert!(err_j1.msg.contains("VBUS"), "got: {}", err_j1.msg);
+        assert!(err_j1.msg.contains("pads:"), "got: {}", err_j1.msg);
+        assert!(err_j1.msg.contains("A1"), "got: {}", err_j1.msg);
+
+        // Multi-pad un-aliased component R1 lists physical pads
+        let err_r1 = eval_script(&mut st, "net_add(\"VBUS\", [R1])\n", &mut hooks).unwrap_err();
+        assert!(err_r1.msg.contains("like R1.1 (pads: 1, 2)"), "got: {}", err_r1.msg);
+    }
+
+    #[test]
+    fn test_v211_actionable_pad_and_alias_hints() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+
+        // 1. pins(...) on usb_c with nonexistent pad '1' surfaces pre-aliased names + real pads
+        let err_pins = eval_script(
+            &mut st,
+            "board(30, 20)\nJ1 = usb_c() | pins(1=\"VBUS\")\n",
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err_pins.msg.contains("has no physical pad '1'"),
+            "got: {}",
+            err_pins.msg
+        );
+        assert!(err_pins.msg.contains("aliases:"), "got: {}", err_pins.msg);
+        assert!(err_pins.msg.contains("VBUS"), "got: {}", err_pins.msg);
+        assert!(err_pins.msg.contains("CC1"), "got: {}", err_pins.msg);
+        assert!(err_pins.msg.contains("pads:"), "got: {}", err_pins.msg);
+        assert!(err_pins.msg.contains("A1"), "got: {}", err_pins.msg);
+
+        // 2. comp.BAD and comp["BAD"] both surface aliases + pads
+        let mut st2 = BoardState::new();
+        eval_script(
+            &mut st2,
+            "board(30, 20)\nJ1 = usb_c() | edge(\"west\")\nU1 = qfn(32, body=5.0) | at(15, 10)\n",
+            &mut hooks,
+        )
+        .unwrap();
+        for bad_expr in ["net(\"X\", [J1.BAD])\n", "net(\"X\", [J1[\"BAD\"]])\n"] {
+            let err = eval_script(&mut st2, bad_expr, &mut hooks).unwrap_err();
+            assert!(err.msg.contains("has no pin or alias 'BAD'"), "got: {}", err.msg);
+            assert!(err.msg.contains("aliases:"), "got: {}", err.msg);
+            assert!(err.msg.contains("VBUS"), "got: {}", err.msg);
+            assert!(err.msg.contains("pads:"), "got: {}", err.msg);
+        }
+
+        // 3. Large QFN-32 caps pad list with ", ..."
+        let err_qfn = eval_script(&mut st2, "net(\"X\", [U1.NOPE])\n", &mut hooks).unwrap_err();
+        assert!(err_qfn.msg.contains("(pads: 1, 2,"), "got: {}", err_qfn.msg);
+        assert!(err_qfn.msg.contains(", ...)"), "got: {}", err_qfn.msg);
+        assert!(!err_qfn.msg.contains(", 32"), "should cap at 16 pads, got: {}", err_qfn.msg);
+
+        // 4. nc() unknown pad also includes available pads/aliases
+        let err_nc = eval_script(&mut st2, "J1 | nc(\"NOPE\")\n", &mut hooks).unwrap_err();
+        assert!(err_nc.msg.contains("aliases:"), "got: {}", err_nc.msg);
+        assert!(err_nc.msg.contains("pads:"), "got: {}", err_nc.msg);
+    }
+
+    #[test]
+    fn test_v211_universal_unused_nc_and_pipe() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        let src = r#"
+board(50, 30)
+J1 = usb_c(unused="nc") | edge("west")
+J2 = usb_c() | unused_nc() | edge("east")
+J3 = usb_c() | at(25, 22)
+H1 = header(1, 4, unused="nc") | at(25, 6)
+R1 = res("0603", "5.1k") | at(12, 10)
+R2 = res("0603", "5.1k") | at(12, 14)
+R3 = res("0603", "5.1k") | at(38, 10)
+R4 = res("0603", "5.1k") | at(38, 14)
+net("VBUS", [J1.VBUS, J2.VBUS, J3.VBUS, H1.1])
+net("GND", [J1.GND, J2.GND, J3.GND, H1.2, R1.2, R2.2, R3.2, R4.2])
+net("CC1", [J1.CC1, R1.1])
+net("CC2", [J1.CC2, R2.1])
+net("CC1_B", [J2.CC1, R3.1])
+net("CC2_B", [J2.CC2, R4.1])
+J3 | unused_nc()
+"#;
+        eval_script(&mut st, src, &mut hooks).expect("unused_nc script must succeed");
+
+        // Collect all wired (refdes, pad_id) pairs
+        let mut wired: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for net in st.nets.values() {
+            for pr in &net.pads {
+                wired.insert((pr.refdes.as_str(), pr.pad_id.as_str()));
+            }
+        }
+        // For J1, J2, J3, H1: every copper pad is EITHER wired OR in nc_pads, never both!
+        for refdes in ["J1", "J2", "J3", "H1"] {
+            let comp = &st.components[refdes];
+            for pad in &comp.pads {
+                if !pad.has_copper() {
+                    continue;
+                }
+                let is_wired = wired.contains(&(refdes, pad.id.as_str()));
+                let is_nc = comp.nc_pads.contains(&pad.id);
+                assert_ne!(
+                    is_wired, is_nc,
+                    "{}.{} must be exclusively wired ({}) or nc ({})",
+                    refdes, pad.id, is_wired, is_nc
+                );
+            }
+        }
+        // Specifically check J1: DP/DN/SBU1/SBU2 are NC, VBUS/GND/CC1/CC2 are NOT NC
+        let j1 = &st.components["J1"];
+        for pid in ["A6", "B6", "A7", "B7", "A8", "B8"] {
+            assert!(j1.nc_pads.contains(pid), "J1.{} should be NC", pid);
+        }
+        for pid in ["A1", "A4", "A5", "B5"] {
+            assert!(!j1.nc_pads.contains(pid), "wired J1.{} must NOT be NC", pid);
+        }
+        // Check header(1, 4, unused="nc"): 1,2 wired; 3,4 NC
+        let h1 = &st.components["H1"];
+        assert!(!h1.nc_pads.contains("1") && !h1.nc_pads.contains("2"));
+        assert!(h1.nc_pads.contains("3") && h1.nc_pads.contains("4"));
+
+        // Single-string and variadic | nc("...") syntax also works
+        let mut st_nc = BoardState::new();
+        eval_script(
+            &mut st_nc,
+            "board(30, 20)\nJ1 = usb_c() | nc(\"A8\") | nc(\"B8\", \"A6\") | nc([\"B6\"])\n",
+            &mut hooks,
+        )
+        .unwrap();
+        for pid in ["A8", "B8", "A6", "B6"] {
+            assert!(st_nc.components["J1"].nc_pads.contains(pid));
+        }
+
+        // Mid-script erc() + wiring a previously unconnected pad clears auto-NC on that pad
+        let mut st_mid = BoardState::new();
+        eval_script(
+            &mut st_mid,
+            "board(30, 20)\nH1 = header(1, 3, unused=\"nc\") | at(10, 10)\nR1 = res(\"0603\", \"1k\") | at(20, 10)\nnet(\"N1\", [H1.1, R1.1])\nerc()\nnet(\"N2\", [H1.2, R1.2])\n",
+            &mut hooks,
+        )
+        .unwrap();
+        let h_mid = &st_mid.components["H1"];
+        assert!(!h_mid.nc_pads.contains("1"));
+        assert!(!h_mid.nc_pads.contains("2"), "wired after erc() must clear auto-NC");
+        assert!(h_mid.nc_pads.contains("3"));
+    }
+
+    #[test]
+    fn test_v211_stitch_vias_graceful_1_pour_layer() {
+        struct StitchCountingHooks {
+            stitch_calls: usize,
+            materialize: bool,
+        }
+        impl EvalHooks for StitchCountingHooks {
+            fn autoroute(
+                &mut self,
+                _state: &mut BoardState,
+                _cfg: RouteConfig,
+            ) -> Result<String, CoreError> {
+                Ok("noop".into())
+            }
+            fn verify(
+                &mut self,
+                _state: &mut BoardState,
+            ) -> Result<tracera_core::VerifyReport, CoreError> {
+                Ok(tracera_core::VerifyReport::default())
+            }
+            fn materialize_pours(&mut self, state: &mut BoardState) -> Result<(), CoreError> {
+                if self.materialize {
+                    let pours: Vec<tracera_core::CopperPour> = state
+                        .plane_intents
+                        .iter()
+                        .map(|pi| tracera_core::CopperPour {
+                            net: pi.net.clone(),
+                            layer: pi.layer,
+                            clearance_nm: pi.clearance_nm,
+                            shapes: vec![tracera_core::PourShape {
+                                outer: vec![
+                                    Pt::new(0, 0),
+                                    Pt::new(10_000_000, 0),
+                                    Pt::new(10_000_000, 10_000_000),
+                                    Pt::new(0, 10_000_000),
+                                ],
+                                holes: Vec::new(),
+                            }],
+                            spokes: Vec::new(),
+                        })
+                        .collect();
+                    *Arc::make_mut(&mut state.pours) = pours;
+                    state.pours_dirty = false;
+                }
+                Ok(())
+            }
+            fn stitch_vias(
+                &mut self,
+                _state: &mut BoardState,
+                _cfg: StitchConfig,
+            ) -> Result<usize, CoreError> {
+                self.stitch_calls += 1;
+                Ok(4)
+            }
+        }
+
+        // 1. Single-layer pour -> graceful skip with note (both NoopHooks and materialized pours)
+        for materialize in [false, true] {
+            let mut st = BoardState::new();
+            let mut hooks = StitchCountingHooks {
+                stitch_calls: 0,
+                materialize,
+            };
+            let out = eval_script(
+                &mut st,
+                r#"
+board(20, 20)
+R1 = res("0603", "1k") | at(8, 10)
+R2 = res("0603", "1k") | at(12, 10)
+net("GND", [R1.1, R2.1])
+pour("GND", layer="bottom")
+stitch_vias("GND", pitch=5.0)
+"#,
+                &mut hooks,
+            )
+            .expect("1-layer pour stitch_vias must skip gracefully");
+            assert_eq!(hooks.stitch_calls, 0, "must not call hooks.stitch_vias on 1 layer");
+            assert!(
+                out.notes
+                    .iter()
+                    .any(|n| n == "stitch_vias('GND') skipped: only 1 poured layer"),
+                "expected skip note, got: {:?}",
+                out.notes
+            );
+        }
+
+        // 2. 0 pours for net -> Err
+        let mut st0 = BoardState::new();
+        let mut hooks0 = NoopHooks;
+        let err0 = eval_script(
+            &mut st0,
+            "board(20, 20)\nR1 = res(\"0603\", \"1k\")\nR2 = res(\"0603\", \"1k\")\nnet(\"GND\", [R1.1, R2.1])\nstitch_vias(\"GND\")\n",
+            &mut hooks0,
+        )
+        .unwrap_err();
+        assert!(err0.msg.contains("requires copper pours"), "got: {}", err0.msg);
+
+        // 3. Unknown net -> Err
+        let err_unk = eval_script(&mut st0, "stitch_vias(\"NOPE\")\n", &mut hooks0).unwrap_err();
+        assert!(err_unk.msg.contains("unknown net 'NOPE'"), "got: {}", err_unk.msg);
+
+        // 4. 2 poured layers -> calls hooks.stitch_vias
+        let mut st2 = BoardState::new();
+        let mut hooks2 = StitchCountingHooks {
+            stitch_calls: 0,
+            materialize: true,
+        };
+        let out2 = eval_script(
+            &mut st2,
+            r#"
+board(20, 20)
+R1 = res("0603", "1k") | at(8, 10)
+R2 = res("0603", "1k") | at(12, 10)
+net("GND", [R1.1, R2.1])
+pour("GND", layer="top")
+pour("GND", layer="bottom")
+stitch_vias("GND", pitch=5.0)
+"#,
+            &mut hooks2,
+        )
+        .unwrap();
+        assert_eq!(hooks2.stitch_calls, 1);
+        assert!(out2.notes.iter().any(|n| n == "stitched 4 vias"));
     }
 }

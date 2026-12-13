@@ -6,7 +6,7 @@
  *   - `--manifest` CLI flag
  *   - `plugin/info`
  *   - `model3d/resolve_batch`
- *   - `export/generate` (`gltf-detailed` -> `board_detailed.gltf`, `step-detailed` -> `board_detailed.step`)
+ *   - `export/generate` (`gltf-detailed` -> `board_detailed.gltf`, `step-detailed` -> `board_detailed.step`, `3d-html` -> `board_3d.html`)
  */
 
 import {
@@ -27,17 +27,18 @@ import {
   PadIr,
 } from "./ir.ts";
 import { exportStepDetailed, StepExportOptions } from "./step_detailed.ts";
+import { exportDetailed3dHtml, Html3dExportOptions } from "./viewer_html.ts";
 
 export const PLUGIN_MANIFEST = {
   schema_version: 1,
   name: "3d",
   version: "1.0.0",
   description:
-    "Official Tracera procedural 3D glTF 2.0 (12 PBR materials, 9 closed-solid component archetypes) and STEP AP214 mechanical envelope exporter",
+    "Official Tracera procedural 3D glTF 2.0 (12 PBR materials, 9 closed-solid component archetypes), STEP AP214 mechanical envelope, and offline WebGL 3D HTML viewer exporter",
   protocol: "jsonrpc-2.0-stdio",
   command: ["bun", "run", "src/index.ts"],
   capabilities: ["export", "model3d"],
-  export_formats: ["gltf-detailed", "step-detailed"],
+  export_formats: ["gltf-detailed", "step-detailed", "3d-html"],
   timeout_ms: 10000,
   persistent: true,
   permissions: {
@@ -314,8 +315,25 @@ export function handleExportGenerate(params: Record<string, unknown>): unknown {
     };
   }
 
+  if (rawFormat === "3d-html" || rawFormat === "html-3d") {
+    const res = exportDetailed3dHtml(board, options as Html3dExportOptions);
+    const buf = Buffer.from(res.html, "utf8");
+    return {
+      format: "3d-html",
+      files: [
+        {
+          rel_path: "board_3d.html",
+          content_b64: buf.toString("base64"),
+          mime_type: "text/html; charset=utf-8",
+          byte_length: buf.byteLength,
+        },
+      ],
+      stats: res.stats,
+    };
+  }
+
   throw new Error(
-    `unsupported export format '${rawFormat}' (expected 'gltf-detailed' or 'step-detailed')`,
+    `unsupported export format '${rawFormat}' (expected 'gltf-detailed', 'step-detailed', or '3d-html')`,
   );
 }
 

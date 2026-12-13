@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+"""
+Tracera Multi-Model LLM PCB Design Benchmark Harness.
+
+Runs a progressive 4-tier PCB design gauntlet against any OpenAI-compatible
+inference endpoint(s) in parallel, executing an iterative Tracera `eval --strict`
+feedback loop, classifying every failure mode, and saving full transcripts +
+generated `.trc` files + JSON/Markdown scorecards.
+
+Usage:
+  python3 scripts/llm_bench.py \
+    --worker "qwen4-nothink=http://192.168.64.115:8091/v1|qwen4-35b-a3b|t1_usbc_ldo_2l,t2_i2c_dual_sensor_2l|0|0" \
+    --worker "deepseek-think=http://192.168.64.110:8012/v1|deepseek-v4.1-flash-coder|t1_usbc_ldo_2l,t2_i2c_dual_sensor_2l|0|1"
+"""
+
+import argparse
+import base64
+import concurrent.futures
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+TRACERA_BIN = ROOT / "target" / "release" / "tracera"
+
+TASKS = [
+    {
+        "id": "t1_usbc_ldo_2l",
+        "tier": "Tier 1 (Easy 2L)",
+        "name": "USB-C 5V -> 3.3V LDO Power Board",
+        "prompt": (
+            "Design a complete, fab-ready 2-layer PCB (32 x 22 mm, rules=\"jlcpcb_2l\") "
+            "for a USB-C 5V to 3.3V LDO power supply:\n"
+            "- USB-C receptacle (usb_c()) on the west edge with 2x 5.1k 0603 CC1/CC2 pull-down resistors to GND\n"
+            "- 3.3V LDO regulator (ams1117() or sot223()) converting VBUS -> 3V3\n"
+            "- 10uF 0805 input cap (VBUS-GND), 10uF 0805 + 100nF 0603 output caps (3V3-GND)\n"
+            "- Power LED (led(\"0603\", \"GREEN\")) + 1k 0603 series resistor from 3V3 to GND\n"
+            "- 1x4 2.54 mm output header on the east edge (VBUS, 3V3, GND, GND)\n"
+            "- Bottom GND copper pour, legalize(), and autoroute().\n"
+            "- Must pass strictly with ERC=0, DRC=0, UNROUTED=0!"
+        ),
+        "min_parts": 9,
+        "min_nets": 5,
+        "req_layers": 2,
+    },
+    {
+        "id": "t2_i2c_dual_sensor_2l",
+        "tier": "Tier 2 (Medium 2L)",
+        "name": "Dual I2C Sensor + Button Breakout",
+        "prompt": (
+            "Design a complete, fab-ready 2-layer PCB (35 x 25 mm, rules=\"jlcpcb_2l\") "
+            "with rounded corners and 2x M2 mounting holes:\n"
+            "- 1x4 JST-SH or 2.54mm header (3V3 power_source, GND, SDA, SCL) on the south edge\n"
+            "- Two I2C sensor ICs: U1 (qfn(16, pitch=0.5, body=3.0, epad=1.6, unused=\"nc\")) and "
+            "U2 (soic(8, unused=\"nc\")), both sharing 3V3, GND, SDA, SCL\n"
+            "- Local 100nF 0603 decoupling cap near U1 and near U2\n"
+            "- Shared 4.7k 0603 I2C pull-ups on SDA and SCL to 3V3\n"
+            "- Tactile switch (tact_switch()) wired from an INT/BTN net to GND with a 10k pull-up to 3V3, "
+            "connected to a pin on U1\n"
+            "- Bottom GND pour, legalize(), autoroute().\n"
+            "- Must pass strictly with ERC=0, DRC=0, UNROUTED=0!"
+        ),
+        "min_parts": 10,
+        "min_nets": 5,
+        "req_layers": 2,
+    },
+    {
+        "id": "t3_usbc_mcu_4l_diffpair",
+        "tier": "Tier 3 (Hard 4L + Diff Pair)",
+        "name": "4-Layer USB-C QFN-32 MCU w/ 90-Ohm Diff Pair & Crystal",
+        "prompt": (
+            "Design a complete, fab-ready 4-layer PCB (42 x 30 mm, rules=\"jlcpcb_4l\") "
+            "for a compact USB-C microcontroller board:\n"
+            "- USB-C connector (usb_c()) on west edge with 5.1k CC1/CC2 pull-downs to GND and usblc6() ESD protection on USB_DP/USB_DM\n"
+            "- 3.3V LDO (sot223() or ams1117()) from VBUS -> 3V3 with 10uF input + 10uF output caps\n"
+            "- QFN-32 MCU (qfn(32, pitch=0.5, body=5.0, epad=3.2, unused=\"nc\")) at center with thermal vias to GND, "
+            "pins for VDD, GND, USB_DP, USB_DM, XTAL_IN, XTAL_OUT, NRST, UART_TX, UART_RX, SWDIO, SWCLK\n"
+            "- 3225 crystal (xtal_3225()) with 2x 18pF 0603 load caps to GND connected to XTAL_IN/XTAL_OUT\n"
+            "- 2x 100nF 0603 decoupling caps near the MCU + 10k NRST pull-up to 3V3\n"
+            "- 1x6 debug/UART header on east edge (3V3, GND, UART_TX, UART_RX, SWDIO, SWCLK)\n"
+            "- Declare diff_pair(\"USB_DP\", \"USB_DM\", max_skew=1.0, impedance=90)\n"
+            "- 4-layer pours: GND on in1, 3V3 on in2, plus GND on bottom\n"
+            "- legalize(), autoroute(). Must pass strictly with ERC=0, DRC=0, UNROUTED=0!"
+        ),
+        "min_parts": 14,
+        "min_nets": 10,
+        "req_layers": 4,
+    },
+    {
+        "id": "t4_motor_ctrl_4l_mixed",
+        "tier": "Tier 4 (Expert 4L Mixed-Signal)",
+        "name": "4-Layer 2-Channel MOSFET Motor + Telemetry Controller",
+        "prompt": (
+            "Design a complete, fab-ready 4-layer PCB (48 x 32 mm, rules=\"jlcpcb_4l\") "
+            "for a dual-channel brushed motor controller with current/voltage sensing:\n"
+            "- Power input: 1x2 screw_terminal() (VBAT power_source, GND) on west edge + bulk 100uF/22uF 1206 cap\n"
+            "- 3.3V LDO (sot223() or ams1117()) stepping VBAT -> 3V3 with 10uF input/output caps\n"
+            "- MCU: lqfp(32, pitch=0.8, body=7.0, unused=\"nc\") with VDD, GND, PWM1, PWM2, VBAT_SENSE, UART_TX, UART_RX, LED_PIN\n"
+            "- 2x MOSFET low-side motor channels: Q1 & Q2 (sot23(3)) each with 100 ohm gate resistor from PWM1/PWM2, "
+            "10k gate pull-down to GND, flyback diode (diode(\"0805\")) across motor output (M1_OUT/M2_OUT to VBAT), "
+            "and 1x4 motor output header (VBAT, M1_OUT, VBAT, M2_OUT) on east edge\n"
+            "- VBAT resistor divider (100k + 10k 0603) feeding VBAT_SENSE + 100nF filter cap to GND\n"
+            "- Status LED + 1k resistor on LED_PIN, 1x4 telemetry header (3V3, GND, UART_TX, UART_RX) on south edge\n"
+            "- 4x M2.5 mounting holes in corners, 4-layer pours (GND on in1, 3V3 on in2), wider power nets (width=0.6 on VBAT/M1_OUT/M2_OUT)\n"
+            "- legalize(), autoroute(). Must pass strictly with ERC=0, DRC=0, UNROUTED=0!"
+        ),
+        "min_parts": 18,
+        "min_nets": 10,
+        "req_layers": 4,
+    },
+]
+
+
+def load_system_prompt() -> str:
+    spec = subprocess.check_output([str(TRACERA_BIN), "spec"], text=True)
+    fp_spec = subprocess.check_output([str(TRACERA_BIN), "spec", "--topic", "footprints"], text=True)
+    ex = (ROOT / "examples" / "sensor_breakout.trc").read_text()
+    return (
+        "You are an expert PCB design engineer writing Tracera DSL (`.trc`) code.\n"
+        "Respond with a SINGLE complete, runnable `.trc` program inside a ```trc ... ``` fenced code block.\n"
+        "Do NOT omit earlier code when fixing errors — always emit the full updated `.trc` file.\n"
+        "Keep comments brief (no long ASCII banners) so the full .trc file fits cleanly.\n\n"
+        "=== TRACERA CORE SPEC ===\n"
+        f"{spec}\n\n"
+        "=== FOOTPRINTS & PINS REFERENCE ===\n"
+        f"{fp_spec}\n\n"
+        "=== WORKING GOLDEN EXAMPLE ===\n"
+        f"```trc\n{ex}\n```\n"
+    )
+
+
+def strip_think_tags(text: str) -> str:
+    """Remove <think>...</think> blocks and stray leading </think> tokens."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    cleaned = re.sub(r"^\s*</think>\s*", "", cleaned)
+    # Handle endpoints where prompt template opens <think> so only closing </think> appears
+    if "</think>" in cleaned:
+        after = cleaned.rsplit("</think>", 1)[1].strip()
+        if after:
+            cleaned = after
+    return cleaned
+
+
+def extract_trc(text: str) -> str | None:
+    text = strip_think_tags(text)
+    blocks = re.findall(r"```(?:trc|tracera|python|txt)?\s*\n(.*?)```", text, re.S)
+    if blocks:
+        # Prefer the longest block containing board(
+        for b in reversed(blocks):
+            if "board(" in b:
+                return b.strip()
+        return max(blocks, key=len).strip()
+    if "board(" in text:
+        idx = text.find("board(")
+        return text[idx:].strip()
+    return None
+
+
+def classify_failure(stdout: str, stderr: str) -> list[str]:
+    cats = []
+    combined = stdout + "\n" + stderr
+    if "ERR_PARSE" in combined or "ERR_LEX" in combined or "expected " in stderr:
+        cats.append("syntax_parse")
+    if (
+        "unknown builtin" in combined
+        or "unknown keyword" in combined
+        or "unknown kwarg" in combined
+        or "unknown pipe" in combined
+        or "unknown pad" in combined
+        or "unknown pin" in combined
+        or "unknown identifier" in combined
+        or "no such pad" in combined
+        or "not found" in stderr
+    ):
+        cats.append("unknown_builtin_or_kwarg_or_pin")
+    if "ERR_EVAL" in combined and not cats:
+        cats.append("eval_runtime_error")
+    if re.search(r"UNROUTED=[1-9]", stdout):
+        cats.append("unrouted")
+    if re.search(r"ERC=[1-9]", stdout):
+        cats.append("erc_connectivity")
+    if re.search(r"DRC=[1-9]", stdout):
+        if "courtyard" in combined.lower() or "outside board" in combined.lower() or "edge" in combined.lower():
+            cats.append("placement_or_courtyard")
+        else:
+            cats.append("drc_clearance_or_geometry")
+    if not cats and "OK |" not in stdout:
+        cats.append("other_failure")
+    return cats
+
+
+def eval_trc(trc_code: str, work_dir: pathlib.Path, render_png: bool = False) -> dict:
+    trc_path = work_dir / "board.trc"
+    trc_path.write_text(trc_code)
+    cmd = [str(TRACERA_BIN), "eval", "--strict", "--critique"]
+    png_path = work_dir / "preview.png"
+    if render_png:
+        cmd += ["--render", str(png_path)]
+    cmd.append(str(trc_path))
+    t0 = time.perf_counter()
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    dt_ms = (time.perf_counter() - t0) * 1000
+    out = p.stdout.strip()
+    err = p.stderr.strip()
+
+    # On FAIL_VERIFY (rc == 2), fetch full [Error] list via `tracera lint` (eval only shows top 3)
+    if p.returncode == 2:
+        pl = subprocess.run(
+            [str(TRACERA_BIN), "lint", str(trc_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        err_lines = [ln for ln in pl.stdout.splitlines() if ln.startswith("[Error]")]
+        if err_lines:
+            out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:15])
+
+    # Parse metrics
+    m_parts = re.search(r"parts=(\d+)", out)
+    m_nets = re.search(r"nets=(\d+)", out)
+    m_layers = re.search(r"\((\d+)L\s+", out)
+    m_erc = re.search(r"ERC=(\d+)", out)
+    m_drc = re.search(r"DRC=(\d+)", out)
+    m_unr = re.search(r"UNROUTED=(\d+)", out)
+
+    ok_strict = (p.returncode == 0 and out.startswith("OK |"))
+    cats = [] if ok_strict else classify_failure(out, err)
+    return {
+        "rc": p.returncode,
+        "ok": ok_strict,
+        "eval_ms": round(dt_ms, 1),
+        "stdout": out,
+        "stderr": err,
+        "parts": int(m_parts.group(1)) if m_parts else 0,
+        "nets": int(m_nets.group(1)) if m_nets else 0,
+        "layers": int(m_layers.group(1)) if m_layers else 0,
+        "erc": int(m_erc.group(1)) if m_erc else None,
+        "drc": int(m_drc.group(1)) if m_drc else None,
+        "unrouted": int(m_unr.group(1)) if m_unr else None,
+        "failure_cats": cats,
+        "png_path": str(png_path) if (render_png and png_path.exists()) else None,
+    }
+
+
+def call_llm(
+    base_url: str,
+    model: str,
+    messages: list,
+    max_tokens: int,
+    temperature: float,
+    timeout: int = 240,
+    think: bool = False,
+) -> dict:
+    url = base_url.rstrip("/") + "/chat/completions"
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    if not think:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode())
+    dt_s = time.perf_counter() - t0
+    choice = data["choices"][0]
+    msg = choice["message"]
+    content = msg.get("content") or ""
+    reasoning = msg.get("reasoning_content") or ""
+    usage = data.get("usage") or {}
+    return {
+        "content": content,
+        "reasoning": reasoning,
+        "finish_reason": choice.get("finish_reason"),
+        "latency_s": round(dt_s, 2),
+        "prompt_tokens": usage.get("prompt_tokens", 0),
+        "completion_tokens": usage.get("completion_tokens", 0),
+    }
+
+
+def parse_worker_spec(spec: str) -> dict:
+    """Parse worker spec: name=http://host:port/v1|model|task_ids_csv|vision(0/1)[|think(0/1)]."""
+    if "=" not in spec:
+        raise ValueError(
+            f"Invalid --worker spec {spec!r}: missing '=' separator"
+        )
+    name, rest = spec.split("=", 1)
+    parts = rest.split("|")
+    if len(parts) not in (4, 5):
+        raise ValueError(
+            f"Invalid --worker spec {spec!r}: expected "
+            "name=http://host:port/v1|model|task_ids_csv|vision(0/1)[|think(0/1)]"
+        )
+    url, model, task_csv, vis_s = [p.strip() for p in parts[:4]]
+    think_s = parts[4].strip() if len(parts) == 5 else "0"
+    if vis_s not in ("0", "1"):
+        raise ValueError(f"Invalid vision flag {vis_s!r} in --worker {name!r} (expected 0 or 1)")
+    if think_s not in ("0", "1"):
+        raise ValueError(f"Invalid think flag {think_s!r} in --worker {name!r} (expected 0 or 1)")
+    t_ids = [x.strip() for x in task_csv.split(",") if x.strip()]
+    return {
+        "name": name.strip(),
+        "url": url,
+        "model": model,
+        "task_ids": t_ids,
+        "vision": vis_s == "1",
+        "think": think_s == "1",
+    }
+
+
+def run_task(
+    target_name: str,
+    base_url: str,
+    model: str,
+    task: dict,
+    sys_prompt: str,
+    out_root: pathlib.Path,
+    max_turns: int,
+    max_tokens: int,
+    vision: bool,
+    think: bool = False,
+    timeout: int = 240,
+) -> dict:
+    task_dir = out_root / target_name / task["id"]
+    task_dir.mkdir(parents=True, exist_ok=True)
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": task["prompt"]},
+    ]
+    turns = []
+    passed_turn = None
+    total_prompt_tok = 0
+    total_comp_tok = 0
+    total_llm_s = 0.0
+
+    for turn in range(1, max_turns + 1):
+        try:
+            res = call_llm(
+                base_url,
+                model,
+                messages,
+                max_tokens=max_tokens,
+                temperature=0.1,
+                timeout=timeout,
+                think=think,
+            )
+        except Exception as e:
+            turns.append({"turn": turn, "llm_error": str(e), "failure_cats": ["llm_http_error"]})
+            break
+
+        total_prompt_tok += res["prompt_tokens"]
+        total_comp_tok += res["completion_tokens"]
+        total_llm_s += res["latency_s"]
+        cleaned_content = strip_think_tags(res["content"]) if not think else res["content"]
+        messages.append({"role": "assistant", "content": cleaned_content or res["content"]})
+
+        trc = extract_trc(res["content"])
+        if not trc:
+            # Sometimes reasoning models hit max_tokens inside reasoning_content
+            turns.append({
+                "turn": turn,
+                "latency_s": res["latency_s"],
+                "completion_tokens": res["completion_tokens"],
+                "finish_reason": res["finish_reason"],
+                "ok": False,
+                "failure_cats": ["no_code_block_or_truncated"],
+                "error": f"No ```trc block found (finish_reason={res['finish_reason']}, content_len={len(res['content'])}, reasoning_len={len(res['reasoning'])})",
+            })
+            messages.append({
+                "role": "user",
+                "content": "You did not output a ```trc ... ``` code block (or ran out of tokens). Keep reasoning concise and output the complete ```trc ... ``` code block now.",
+            })
+            continue
+
+        turn_dir = task_dir / f"turn_{turn}"
+        turn_dir.mkdir(exist_ok=True)
+        ev = eval_trc(trc, turn_dir, render_png=vision)
+
+        # Also check structural requirements (min_parts, min_nets, req_layers)
+        req_issues = []
+        if ev["ok"]:
+            if ev["parts"] < task["min_parts"]:
+                req_issues.append(f"only {ev['parts']} parts (need >= {task['min_parts']})")
+            if ev["nets"] < task["min_nets"]:
+                req_issues.append(f"only {ev['nets']} nets (need >= {task['min_nets']})")
+            if ev["layers"] < task["req_layers"]:
+                req_issues.append(f"only {ev['layers']}L (need {task['req_layers']}L)")
+
+        turn_rec = {
+            "turn": turn,
+            "latency_s": res["latency_s"],
+            "prompt_tokens": res["prompt_tokens"],
+            "completion_tokens": res["completion_tokens"],
+            "finish_reason": res["finish_reason"],
+            **ev,
+            "req_issues": req_issues,
+        }
+        turns.append(turn_rec)
+
+        if ev["ok"] and not req_issues:
+            passed_turn = turn
+            (task_dir / "final_pass.trc").write_text(trc)
+            break
+
+        # Build concise actionable feedback for next turn
+        fb_lines = [f"Turn {turn} verification FAILED:"]
+        if ev["stdout"]:
+            fb_lines.append("STDOUT: " + ev["stdout"][:1800])
+        if ev["stderr"]:
+            fb_lines.append("STDERR: " + ev["stderr"][:1800])
+        if req_issues:
+            fb_lines.append("REQUIREMENT GAPS: " + "; ".join(req_issues))
+        fb_lines.append("Fix ALL issues above and return the complete updated ```trc ... ``` file.")
+        fb_text = "\n".join(fb_lines)
+
+        if vision and ev.get("png_path"):
+            b64 = base64.b64encode(pathlib.Path(ev["png_path"]).read_bytes()).decode()
+            messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": fb_text},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ],
+            })
+        else:
+            messages.append({"role": "user", "content": fb_text})
+
+    summary = {
+        "target": target_name,
+        "model": model,
+        "endpoint": base_url,
+        "vision": vision,
+        "think": think,
+        "max_tokens": max_tokens,
+        "task_id": task["id"],
+        "tier": task["tier"],
+        "passed": passed_turn is not None,
+        "passed_turn": passed_turn,
+        "turns_used": len(turns),
+        "total_llm_s": round(total_llm_s, 2),
+        "total_prompt_tokens": total_prompt_tok,
+        "total_completion_tokens": total_comp_tok,
+        "tok_per_s": round(total_comp_tok / total_llm_s, 1) if total_llm_s > 0 else 0.0,
+        "all_failure_cats": [c for t in turns for c in t.get("failure_cats", [])],
+        "turns": turns,
+    }
+    (task_dir / "result.json").write_text(json.dumps(summary, indent=2))
+    status = f"PASS@T{passed_turn}" if passed_turn else "FAIL"
+    mode_tag = "think" if think else "no-think"
+    print(
+        f"[{target_name:24s}|{mode_tag:8s}] {task['id']:24s} -> {status:7s} "
+        f"({len(turns)} turns, {total_llm_s:5.1f}s, {summary['tok_per_s']:5.1f} tok/s) "
+        f"cats={summary['all_failure_cats']}",
+        flush=True,
+    )
+    return summary
+
+
+def format_markdown_summary(all_results: list[dict], max_turns: int) -> str:
+    """Build a clean per-model Markdown benchmark summary table."""
+    groups: dict[tuple, list[dict]] = {}
+    for r in all_results:
+        key = (r["target"], r["model"], bool(r.get("think", False)), bool(r.get("vision", False)))
+        groups.setdefault(key, []).append(r)
+
+    lines = [
+        f"| Target | Model | Mode | Pass@1 | Pass@{max_turns} | Avg Turns | Avg Latency | Tok/s | Failure Taxonomy |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for key in sorted(groups.keys(), key=lambda k: (k[1], k[0], k[2])):
+        target, model, think, vision = key
+        rows = groups[key]
+        n = len(rows)
+        pass1 = sum(1 for r in rows if r.get("passed_turn") == 1)
+        passk = sum(1 for r in rows if r.get("passed"))
+        avg_turns = sum(r.get("turns_used", 0) for r in rows) / n if n else 0.0
+        avg_lat = sum(r.get("total_llm_s", 0.0) for r in rows) / n if n else 0.0
+        tot_tok = sum(r.get("total_completion_tokens", 0) for r in rows)
+        tot_s = sum(r.get("total_llm_s", 0.0) for r in rows)
+        tok_s = (tot_tok / tot_s) if tot_s > 0 else 0.0
+
+        cats: dict[str, int] = {}
+        for r in rows:
+            for c in r.get("all_failure_cats", []):
+                cats[c] = cats.get(c, 0) + 1
+        cat_str = ", ".join(f"{k}:{v}" for k, v in sorted(cats.items(), key=lambda kv: (-kv[1], kv[0]))) or "-"
+
+        mode = "think" if think else "no-think"
+        if vision:
+            mode += "+vision"
+
+        p1_pct = int(round(100.0 * pass1 / n)) if n else 0
+        pk_pct = int(round(100.0 * passk / n)) if n else 0
+        lines.append(
+            f"| {target} | `{model}` | {mode} | {pass1}/{n} ({p1_pct}%) | "
+            f"{passk}/{n} ({pk_pct}%) | {avg_turns:.2f} | {avg_lat:.1f}s | "
+            f"{tok_s:.1f} | {cat_str} |"
+        )
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Tracera Multi-Model LLM PCB Design Benchmark Harness"
+    )
+    ap.add_argument(
+        "--worker",
+        action="append",
+        required=True,
+        help="Format: name=http://host:port/v1|model|task_ids_csv|vision(0/1)[|think(0/1)] (default think=0)",
+    )
+    ap.add_argument("--max-turns", type=int, default=5, help="Max feedback turns per task (default: 5)")
+    ap.add_argument(
+        "--max-tokens",
+        type=int,
+        default=8192,
+        help="Max completion tokens per turn for no-think runs (default: 8192)",
+    )
+    ap.add_argument(
+        "--think-max-tokens",
+        type=int,
+        default=None,
+        help="Max completion tokens per turn for think=1 runs (default: max(12288, --max-tokens))",
+    )
+    ap.add_argument(
+        "--timeout",
+        type=int,
+        default=240,
+        help="HTTP request timeout in seconds per LLM turn (default: 240)",
+    )
+    ap.add_argument("--out-dir", default="/tmp/tracera_llm_bench", help="Output directory for transcripts and scorecards")
+    args = ap.parse_args()
+
+    task_map = {t["id"]: t for t in TASKS}
+    workers = [parse_worker_spec(w) for w in args.worker]
+    for w in workers:
+        for tid in w["task_ids"]:
+            if tid not in task_map:
+                raise ValueError(
+                    f"Unknown task id {tid!r} in --worker {w['name']!r}; valid: {', '.join(task_map.keys())}"
+                )
+
+    out_root = pathlib.Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    sys_prompt = load_system_prompt()
+
+    def run_worker_queue(worker: dict):
+        think = worker["think"]
+        worker_max_tokens = (
+            (args.think_max_tokens if args.think_max_tokens is not None else max(12288, args.max_tokens))
+            if think
+            else args.max_tokens
+        )
+        results = []
+        for tid in worker["task_ids"]:
+            results.append(
+                run_task(
+                    worker["name"],
+                    worker["url"],
+                    worker["model"],
+                    task_map[tid],
+                    sys_prompt,
+                    out_root,
+                    args.max_turns,
+                    worker_max_tokens,
+                    worker["vision"],
+                    think=think,
+                    timeout=args.timeout,
+                )
+            )
+        return results
+
+    all_results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(workers)) as ex:
+        futs = [ex.submit(run_worker_queue, w) for w in workers]
+        for f in concurrent.futures.as_completed(futs):
+            all_results.extend(f.result())
+
+    # Aggregate failure taxonomy
+    cat_counts = {}
+    for r in all_results:
+        for c in r["all_failure_cats"]:
+            cat_counts[c] = cat_counts.get(c, 0) + 1
+
+    md_table = format_markdown_summary(all_results, args.max_turns)
+
+    report = {
+        "results": sorted(all_results, key=lambda x: (x["model"], x["target"], x["task_id"])),
+        "failure_taxonomy": dict(sorted(cat_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "markdown_summary": md_table,
+    }
+    (out_root / "summary.json").write_text(json.dumps(report, indent=2))
+    (out_root / "summary.md").write_text(md_table + "\n")
+
+    print("\n=== MODEL BENCHMARK SUMMARY ===")
+    print(md_table)
+    print("\n=== FAILURE TAXONOMY ===")
+    for k, v in report["failure_taxonomy"].items():
+        print(f"  {k:32s}: {v}")
+
+
+if __name__ == "__main__":
+    main()

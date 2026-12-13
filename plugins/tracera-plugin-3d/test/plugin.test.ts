@@ -9,6 +9,11 @@ import {
 import { handleRpcRequest, PLUGIN_MANIFEST } from "../src/index.ts";
 import { BoardIrV1, ComponentIr, NM_PER_MM, PadIr } from "../src/ir.ts";
 import { exportStepDetailed } from "../src/step_detailed.ts";
+import {
+  escapeHtml,
+  escapeJsonForScript,
+  exportDetailed3dHtml,
+} from "../src/viewer_html.ts";
 
 const mm = (v: number) => Math.round(v * NM_PER_MM);
 
@@ -715,7 +720,7 @@ describe("tracera-plugin-3d", () => {
     expect(diskManifest.protocol).toBe("jsonrpc-2.0-stdio");
     expect(diskManifest.command).toEqual(["bun", "run", "src/index.ts"]);
     expect(diskManifest.capabilities).toEqual(["export", "model3d"]);
-    expect(diskManifest.export_formats).toEqual(["gltf-detailed", "step-detailed"]);
+    expect(diskManifest.export_formats).toEqual(["gltf-detailed", "step-detailed", "3d-html"]);
     expect(diskManifest.timeout_ms).toBe(10000);
     expect(diskManifest.permissions).toEqual({ network: false, offline_cache: true });
     expect(diskManifest).toEqual(PLUGIN_MANIFEST);
@@ -927,6 +932,7 @@ describe("tracera-plugin-3d", () => {
       JSON.stringify({ jsonrpc: "2.0", id: "info-1", method: "plugin/info" }),
       JSON.stringify({ jsonrpc: "2.0", id: "batch-1", method: "model3d/resolve_batch", params: { board } }),
       JSON.stringify({ jsonrpc: "2.0", id: "step-1", method: "export/generate", params: { format: "step-detailed", board } }),
+      JSON.stringify({ jsonrpc: "2.0", id: "html-1", method: "export/generate", params: { format: "3d-html", board } }),
     ].join("\n") + "\n";
 
     const proc = Bun.spawn([process.execPath, "run", entryPath], {
@@ -941,17 +947,21 @@ describe("tracera-plugin-3d", () => {
     expect(code).toBe(0);
     expect(stderr).toBe("");
     const lines = stdout.trim().split("\n");
-    expect(lines.length).toBe(3);
+    expect(lines.length).toBe(4);
 
     const r0 = JSON.parse(lines[0]);
     const r1 = JSON.parse(lines[1]);
     const r2 = JSON.parse(lines[2]);
+    const r3 = JSON.parse(lines[3]);
     expect(r0.id).toBe("info-1");
     expect(r0.result.name).toBe("3d");
+    expect(r0.result.export_formats).toEqual(["gltf-detailed", "step-detailed", "3d-html"]);
     expect(r1.id).toBe("batch-1");
     expect(r1.result.summary.component_count).toBe(17);
     expect(r2.id).toBe("step-1");
     expect(r2.result.files[0].rel_path).toBe("board_detailed.step");
+    expect(r3.id).toBe("html-1");
+    expect(r3.result.files[0].rel_path).toBe("board_3d.html");
   });
 
   test("byte-for-byte determinism across repeated runs and shuffled component order", () => {
@@ -1505,5 +1515,102 @@ describe("tracera-plugin-3d", () => {
     const jstGoldPos = fullDoc.accessors[jstGoldPrim.attributes.POSITION];
     expect(jstGoldPos.min[2]).toBeGreaterThan(0.0008); // sits on top copper (0.84 mm), zero back protrusion
     expect(jstGoldPos.max[2]).toBeLessThanOrEqual(0.00205); // <= 0.835 + 1.2 mm = 2.035 mm (NO 8.5 mm spike!)
+  });
+
+  test("export/generate 3d-html emits self-contained offline WebGL2/WebGL1 HTML viewer with Z-up orbit, mobile touch, valid JS, and XSS escaping", () => {
+    const board = makeRichTestBoard();
+
+    // 1. JSON-RPC export/generate with format "3d-html"
+    const resp = handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 42,
+      method: "export/generate",
+      params: { format: "3d-html", board },
+    });
+    expect("result" in resp).toBe(true);
+    if (!("result" in resp)) return;
+
+    const r = resp.result as {
+      format: string;
+      files: { rel_path: string; content_b64: string; mime_type: string; byte_length: number }[];
+      stats: {
+        component_count: number;
+        triangle_count: number;
+        width_mm: number;
+        height_mm: number;
+        z_span_mm: number;
+        html_bytes: number;
+      };
+    };
+    expect(r.format).toBe("3d-html");
+    expect(r.files.length).toBe(1);
+    expect(r.files[0].rel_path).toBe("board_3d.html");
+    expect(r.files[0].mime_type).toBe("text/html; charset=utf-8");
+
+    const html = Buffer.from(r.files[0].content_b64, "base64").toString("utf8");
+    expect(Buffer.byteLength(html, "utf8")).toBe(r.files[0].byte_length);
+    expect(r.stats.html_bytes).toBe(r.files[0].byte_length);
+    expect(r.stats.component_count).toBe(17);
+    expect(r.stats.width_mm).toBeGreaterThanOrEqual(75);
+    expect(r.stats.height_mm).toBeGreaterThanOrEqual(46);
+    expect(r.stats.z_span_mm).toBeGreaterThan(10);
+
+    // 2. Self-contained offline HTML: zero external URLs / CDNs / external scripts or stylesheets
+    expect(html.startsWith("<!DOCTYPE html>")).toBe(true);
+    expect(html).not.toMatch(/https?:\/\//i);
+    expect(html).not.toMatch(/<script[^>]+src=/i);
+    expect(html).not.toMatch(/<link[^>]+href=/i);
+
+    // 3. Embedded glTF 2.0 binary payload is present
+    expect(html).toContain("data:application/octet-stream;base64,");
+
+    // 4. Valid JavaScript syntax check via new Function()
+    const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    expect(scriptMatches.length).toBe(1);
+    const jsBody = scriptMatches[0][1];
+    expect(() => new Function(jsBody)).not.toThrow();
+
+    // 5. Z-up spherical orbit & W x H x Z mm stats & camera presets
+    expect(jsBody).toContain("lookAt(eye, tgt, [0, 0, 1])");
+    expect(html).toContain(`${r.stats.width_mm.toFixed(1)} \u00d7 ${r.stats.height_mm.toFixed(1)} \u00d7 ${r.stats.z_span_mm.toFixed(1)} mm`);
+    for (const label of [">Iso<", ">Top<", ">Bottom<", ">Front<", ">Side<", ">Spin<", ">Wire<"]) {
+      expect(html).toContain(label);
+    }
+
+    // 6. WebGL2 + WebGL1 fallback & OES_element_index_uint handling
+    expect(jsBody).toContain('"webgl2"');
+    expect(jsBody).toContain('"webgl"');
+    expect(jsBody).toContain("OES_element_index_uint");
+
+    // 7. Mobile touch + desktop controls + responsive compact mobile HUD
+    expect(html).toContain("touch-action: none;");
+    expect(html).toContain("overscroll-behavior: none;");
+    expect(html).toContain("user-select: none;");
+    expect(html).toContain("@media (max-width: 640px)");
+    expect(jsBody).toContain('"touchstart"');
+    expect(jsBody).toContain('"touchmove"');
+    expect(jsBody).toContain('"touchend"');
+    expect(jsBody).toContain('"touchcancel"');
+    expect(jsBody).toContain("{ passive: false }");
+
+    // 8. Determinism across shuffled components
+    const boardShuffled = makeRichTestBoard();
+    boardShuffled.components = [...(boardShuffled.components ?? [])].reverse();
+    const htmlShuffled = exportDetailed3dHtml(boardShuffled).html;
+    expect(htmlShuffled).toBe(html);
+
+    // 9. XSS escaping for hostile titles and script-breaking JSON sequences
+    const hostileTitle = '</script><img src=x onerror="alert(1)"> & \'test\'';
+    const xssRes = exportDetailed3dHtml(board, { title: hostileTitle });
+    expect(xssRes.html).not.toContain('<img src=x onerror="alert(1)">');
+    expect(xssRes.html).toContain(escapeHtml(hostileTitle));
+    const xssScripts = [...xssRes.html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    expect(xssScripts.length).toBe(1);
+    expect(() => new Function(xssScripts[0][1])).not.toThrow();
+
+    const escapedJson = escapeJsonForScript('{"name":"</script><!--\\u2028\\u2029"}');
+    expect(escapedJson).not.toContain("</script>");
+    expect(escapedJson).not.toContain("<!--");
+    expect(escapedJson).toContain("<\\/script>");
   });
 });

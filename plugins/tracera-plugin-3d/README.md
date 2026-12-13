@@ -21,7 +21,11 @@ Zero-dependency TypeScript/Bun Tier 2 external plugin for Tracera (`jsonrpc-2.0-
    - Exact PCB substrate slab with `FACE_BOUND` cutout holes.
    - True mechanical XY envelopes (`body ∪ pad_extents`), 16-gon cylindrical electrolytic cans, stepped dual-solids for tact switches / headers / USB-C shells, and `-2.5 mm` bottom THT pin-tail protrusion keepout solids for enclosure fit-checks.
 
-3. **Batch 3D Metadata & Z-Envelope Resolver (`model3d/resolve_batch`)**
+3. **Self-Contained Offline 3D HTML Viewer (`3d-html` → `board_3d.html`)**
+   - Embeds the detailed 12-material PBR glTF 2.0 assembly directly into a 100% offline WebGL2/WebGL1 HTML viewer (zero external CDNs/fonts/scripts, XSS-safe escaping).
+   - Z-up spherical orbit camera (`+Z` up, `W × H × Z mm` HUD stats), camera presets (`Iso`, `Top`, `Bottom`, `Front`, `Side`, `Spin`, `Wire`), toggleable material legend, desktop mouse orbit/pan/zoom, and dedicated non-passive mobile touch controls (1-finger 360° orbit + 2-finger pinch-to-zoom & midpoint pan).
+
+4. **Batch 3D Metadata & Z-Envelope Resolver (`model3d/resolve_batch`)**
    - Resolves component archetypes, heights (`height_nm`), per-component Z spans, THT tail flags, and board-wide Z-envelope summaries.
 
 ## Usage

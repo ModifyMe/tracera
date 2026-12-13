@@ -616,7 +616,7 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
             let key = (comp.refdes.as_str(), pad.id.as_str());
             if pad_to_net.binary_search_by_key(&key, |e| e.0).is_err() {
                 let hint = format!(
-                    "connect {}.{} to a net or mark it with `| nc([\"{}\"])`",
+                    "connect {}.{} to a net or add `| unused_nc()` or `| nc(\"{}\")`",
                     comp.refdes, pad.id, pad.id
                 );
                 push_viol_target(
@@ -629,7 +629,10 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                     } else {
                         None
                     },
-                    format_args!("unconnected pin {}.{}", comp.refdes, pad.id),
+                    format_args!(
+                        "unconnected pin {}.{} (add | unused_nc() or | nc(\"{}\"))",
+                        comp.refdes, pad.id, pad.id
+                    ),
                     Some(&hint),
                     Some(&comp.refdes),
                     Some(&pad.id),
@@ -4659,6 +4662,103 @@ mod tests {
                 .any(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP")),
             "self-pair must not emit DIFF_PAIR_GAP: {:?}",
             rep_self.lint_warnings
+        );
+    }
+
+    #[test]
+    fn test_v211_erc_unconnected_pin_hint_and_unused_nc_zero_erc() {
+        let mut st = base_board(30, 20);
+        let j1 = make_comp(
+            "J1",
+            Pt::new(8 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![
+                make_smd_pad("A1", Pt::new(0, 0), 400_000, 400_000),
+                make_smd_pad("A4", Pt::new(1_000_000, 0), 400_000, 400_000),
+                make_smd_pad("A5", Pt::new(2_000_000, 0), 400_000, 400_000),
+                make_smd_pad("A6", Pt::new(3_000_000, 0), 400_000, 400_000),
+                make_smd_pad("A8", Pt::new(4_000_000, 0), 400_000, 400_000),
+            ],
+        );
+        let r1 = make_comp(
+            "R1",
+            Pt::new(18 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, 0), 400_000, 400_000),
+                make_smd_pad("2", Pt::new(1_500_000, 0), 400_000, 400_000),
+            ],
+        );
+        let r2 = make_comp(
+            "R2",
+            Pt::new(18 * NM_PER_MM, 14 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, 0), 400_000, 400_000),
+                make_smd_pad("2", Pt::new(1_500_000, 0), 400_000, 400_000),
+            ],
+        );
+        Arc::make_mut(&mut st.components).insert("J1".into(), j1);
+        Arc::make_mut(&mut st.components).insert("R1".into(), r1);
+        Arc::make_mut(&mut st.components).insert("R2".into(), r2);
+        Arc::make_mut(&mut st.nets).insert(
+            "VBUS".into(),
+            Net {
+                name: "VBUS".into(),
+                pads: vec![PadRef::new("J1", "A4"), PadRef::new("R1", "1")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![
+                    PadRef::new("J1", "A1"),
+                    PadRef::new("R1", "2"),
+                    PadRef::new("R2", "2"),
+                ],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "CC1".into(),
+            Net {
+                name: "CC1".into(),
+                pads: vec![PadRef::new("J1", "A5"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+
+        // 1. Before NC marks: A6 and A8 emit ErcUnconnectedPin with actionable unused_nc()/nc() hint
+        let rep1 = verify_board(&st);
+        assert_eq!(rep1.erc_errors.len(), 2, "expected 2 unconnected ERC errors: {:?}", rep1.erc_errors);
+        let a6_err = rep1
+            .erc_errors
+            .iter()
+            .find(|e| e.pad_id.as_deref() == Some("A6"))
+            .expect("expected A6 ERC error");
+        assert_eq!(a6_err.kind, ViolationKind::ErcUnconnectedPin);
+        assert_eq!(
+            a6_err.message,
+            "unconnected pin J1.A6 (add | unused_nc() or | nc(\"A6\"))"
+        );
+        assert!(
+            a6_err.hint.as_deref().unwrap_or("").contains("| unused_nc()"),
+            "hint should mention unused_nc(): {:?}",
+            a6_err.hint
+        );
+
+        // 2. After marking unused pads A6 & A8 in nc_pads -> ERC = 0!
+        let comps = Arc::make_mut(&mut st.components);
+        let j1_mut = comps.get_mut("J1").unwrap();
+        j1_mut.nc_pads.insert("A6".into());
+        j1_mut.nc_pads.insert("A8".into());
+        let rep2 = verify_board(&st);
+        assert!(
+            rep2.erc_errors.is_empty(),
+            "expected ERC=0 after marking unused pads NC: {:?}",
+            rep2.erc_errors
         );
     }
 }
