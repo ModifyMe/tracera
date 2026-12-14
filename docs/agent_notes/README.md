@@ -22,6 +22,7 @@ Distilled engineering invariants, mathematical proofs, fab-spec verifications, a
 | 19 | v2.1.1 AI Ergonomics | [v2_1_1_ai_ergonomics.md](v2_1_1_ai_ergonomics.md) | Single-pad auto-resolve, unknown-pad hints, universal `unused_nc()`, 1L `stitch_vias` graceful skip |
 | 20 | v2.1.1 3D HTML & LLM Bench | [v2_1_1_3d_html_and_llm_bench.md](v2_1_1_3d_html_and_llm_bench.md) | Offline WebGL `--export 3d-html`, thinking vs no-think hygiene, multi-model benchmark harness |
 | 21 | v2.1.2 Empirical LLM Loop (R4–R7) | [v2_1_2_empirical_llm_loop.md](v2_1_2_empirical_llm_loop.md) | Bidirectional trapped-pad A*, 4L/6L outer-pour & PathFinder reserve, edge THT auto-orient, flyback schematic fix, 6L 10:1 via DFM, fiducial stitch-via contrast ring, Tier 5 6L KiCad-verified pass |
+| 22 | v2.1.3 MCP Delta & 8L BGA (R8–R11) | [v2_1_3_mcp_delta_and_8l_bga.md](v2_1_3_mcp_delta_and_8l_bga.md) | Persistent MCP Turn-2 delta A/B (Tier 6 4L Drone FC + DeepSeek Tier 5 6L), Turn-2 auto-NC unmarking, `legalize()` fixed-point exit + Gauss-Seidel + edge-locked keepout sliding, off-grid 45° BGA dogbone plane-via fallback, live Tier 7 8L 36-ball BGA KiCad-verified pass |
 
 ## Top 12 Golden Invariants Across All Agents
 
