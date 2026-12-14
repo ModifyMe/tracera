@@ -533,7 +533,10 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                         ViolationKind::ErcShort,
                         if has_outline { Some(comp.side) } else { None },
                         if has_outline { Some(pos) } else { None },
-                        format_args!("NC pin {}.{} is wired to net '{}'", pr.refdes, pr.pad_id, net.name),
+                        format_args!(
+                            "NC pin {}.{} is wired to net '{}' (remove nc() or run {} | clear_nc())",
+                            pr.refdes, pr.pad_id, net.name, pr.refdes
+                        ),
                         Some("disconnect the NC pin from the net or remove it from `nc([...])`"),
                         Some(&pr.refdes),
                         Some(&pr.pad_id),
@@ -620,33 +623,63 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                     .iter()
                     .find(|(_, ids)| ids.iter().any(|id| id == &pad.id))
                     .map(|(a, _)| a.as_str());
-                let hint = format!(
-                    "connect {}.{} to a net or add `| unused_nc()` or `| nc(\"{}\")`",
-                    comp.refdes, pad.id, pad.id
-                );
+                let is_two_pin = comp.pads.len() == 2;
+                let hint = if is_two_pin {
+                    format!(
+                        "wire {}.{} via net_add(\"<NET>\", [{}.{}])",
+                        comp.refdes, pad.id, comp.refdes, pad.id
+                    )
+                } else {
+                    format!(
+                        "connect {}.{} to a net or add `| unused_nc()` or `| nc(\"{}\")`",
+                        comp.refdes, pad.id, pad.id
+                    )
+                };
                 let msg_alias = match alias {
                     Some(a) if a != pad.id => format!(" [{}]", a),
                     _ => String::new(),
                 };
-                push_viol_target(
-                    &mut rep.erc_errors,
-                    Severity::Error,
-                    ViolationKind::ErcUnconnectedPin,
-                    if has_outline { Some(comp.side) } else { None },
-                    if has_outline {
-                        Some(comp.pad_world_pos(pad))
-                    } else {
-                        None
-                    },
-                    format_args!(
-                        "unconnected pin {}.{}{} (add | unused_nc() or | nc(\"{}\"))",
-                        comp.refdes, pad.id, msg_alias, pad.id
-                    ),
-                    Some(&hint),
-                    Some(&comp.refdes),
-                    Some(&pad.id),
-                    None,
-                );
+                if is_two_pin {
+                    push_viol_target(
+                        &mut rep.erc_errors,
+                        Severity::Error,
+                        ViolationKind::ErcUnconnectedPin,
+                        if has_outline { Some(comp.side) } else { None },
+                        if has_outline {
+                            Some(comp.pad_world_pos(pad))
+                        } else {
+                            None
+                        },
+                        format_args!(
+                            "unconnected pin {}.{}{} (wire via net_add(...) to connect)",
+                            comp.refdes, pad.id, msg_alias
+                        ),
+                        Some(&hint),
+                        Some(&comp.refdes),
+                        Some(&pad.id),
+                        None,
+                    );
+                } else {
+                    push_viol_target(
+                        &mut rep.erc_errors,
+                        Severity::Error,
+                        ViolationKind::ErcUnconnectedPin,
+                        if has_outline { Some(comp.side) } else { None },
+                        if has_outline {
+                            Some(comp.pad_world_pos(pad))
+                        } else {
+                            None
+                        },
+                        format_args!(
+                            "unconnected pin {}.{}{} (add | unused_nc() or | nc(\"{}\"))",
+                            comp.refdes, pad.id, msg_alias, pad.id
+                        ),
+                        Some(&hint),
+                        Some(&comp.refdes),
+                        Some(&pad.id),
+                        None,
+                    );
+                }
             }
         }
     }
@@ -4768,6 +4801,23 @@ mod tests {
             rep2.erc_errors.is_empty(),
             "expected ERC=0 after marking unused pads NC: {:?}",
             rep2.erc_errors
+        );
+
+        // 3. 2-pin passive unconnected pin suggests net_add(...) rather than nc()
+        let mut r3 = st.components["R1"].clone();
+        r3.refdes = "R3".into();
+        r3.pos = Pt::new(15_000_000, 15_000_000);
+        Arc::make_mut(&mut st.components).insert("R3".into(), r3);
+        let rep3 = verify_board(&st);
+        let r3_err = rep3
+            .erc_errors
+            .iter()
+            .find(|e| e.refdes.as_deref() == Some("R3"))
+            .expect("expected R3 unconnected ERC error");
+        assert!(
+            r3_err.message.contains("wire via net_add(...)"),
+            "2-pin passive ERC should suggest net_add: {}",
+            r3_err.message
         );
     }
 }

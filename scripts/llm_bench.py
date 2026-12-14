@@ -383,7 +383,10 @@ def eval_trc(
             [str(TRACERA_BIN), "lint"] + plugin_flags + [str(trc_path)],
             capture_output=True, text=True, timeout=45,
         )
-        err_lines = [ln for ln in pl.stdout.splitlines() if ln.startswith("[Error]")]
+        err_lines = [
+            ln for ln in pl.stdout.splitlines()
+            if ln.startswith("[Error]") or ln.startswith("[UNROUTED]")
+        ]
         if err_lines:
             out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:15])
 
@@ -589,7 +592,10 @@ def eval_trc_mcp(
         if not out.startswith("OK |"):
             ltxt, lerr = mcp.call_tool("inspect", {"lint": True})
             if not lerr:
-                err_lines = [ln for ln in ltxt.splitlines() if ln.startswith("[Error]")]
+                err_lines = [
+                    ln for ln in ltxt.splitlines()
+                    if ln.startswith("[Error]") or ln.startswith("[UNROUTED]")
+                ]
                 if err_lines:
                     out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:15])
     m_parts = re.search(r"parts=(\d+)", out)

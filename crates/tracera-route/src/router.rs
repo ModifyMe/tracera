@@ -2001,7 +2001,24 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             for li in 0..n_layers {
                 if (poured_layer_mask & (1u8 << li)) != 0 {
                     let layer = Layer::from_idx(li).unwrap();
-                    layer_mult[li] = if layer.is_outer() { 3 } else { 8 };
+                    if layer.is_outer() {
+                        // On 4L+ boards, if every net poured on this outer layer already has
+                        // a dedicated inner plane (e.g. In1=GND + Bottom=GND), keep Bottom
+                        // as a full-speed 1x secondary signal layer instead of starving 4L routing.
+                        let backed_by_inner = state
+                            .plane_intents
+                            .iter()
+                            .filter(|p| p.layer == layer)
+                            .all(|p| {
+                                plane_nets
+                                    .get(&p.net)
+                                    .map(|&m| (m & !0b11) != 0)
+                                    .unwrap_or(false)
+                            });
+                        layer_mult[li] = if backed_by_inner { 1 } else { 3 };
+                    } else {
+                        layer_mult[li] = 8;
+                    }
                 }
             }
         }
@@ -3121,6 +3138,48 @@ fn append_bottleneck_components(state: &BoardState, bneck: &mut String) {
         }
         bneck.push_str(r);
     }
+    // Suggest a concrete 2.0 mm shift away from the bottleneck for the nearest movable non-edge part
+    if let Some(bb) = state.outline.as_ref().map(|o| o.bbox()) {
+        let shift_cand = near.iter().find_map(|&(_, r)| {
+            let c = state.components.get(r)?;
+            if c.locked
+                || state
+                    .placement_dag
+                    .get(r)
+                    .and_then(|pc| pc.locks_edge_axis())
+                    .is_some()
+            {
+                return None;
+            }
+            Some((r, c))
+        });
+        if let Some((r, c)) = shift_cand {
+            let mut dx = c.pos.x - pt.x;
+            let mut dy = c.pos.y - pt.y;
+            if dx == 0 && dy == 0 {
+                let ctr = bb.center();
+                dx = ctr.x - pt.x;
+                dy = ctr.y - pt.y;
+            }
+            let (sx, sy) = if dx.abs() >= dy.abs() {
+                (if dx >= 0 { 2_000_000 } else { -2_000_000 }, 0)
+            } else {
+                (0, if dy >= 0 { 2_000_000 } else { -2_000_000 })
+            };
+            let nx = (c.pos.x + sx).clamp(bb.min_x + 2_000_000, bb.max_x - 2_000_000);
+            let ny = (c.pos.y + sy).clamp(bb.min_y + 2_000_000, bb.max_y - 2_000_000);
+            let _ = std::fmt::Write::write_fmt(
+                bneck,
+                format_args!(
+                    " — try {} | at({:.1}, {:.1})",
+                    r,
+                    nx as f64 / 1e6,
+                    ny as f64 / 1e6
+                ),
+            );
+            return;
+        }
+    }
     bneck.push_str(" — increase spacing/gap");
 }
 
@@ -4214,6 +4273,9 @@ fn route_reversed_multi_terminal(
 
     let mut best_frontier_pt = source_pads[0].pos;
     let mut best_frontier_h = u32::MAX;
+    // Focus PathFinder negotiation (1.5x) so high congestion history does not degrade A* into Dijkstra
+    let (h_num, h_den): (u32, u32) = if negotiate { (3, 2) } else { (5, 4) };
+    let mut prev_exhaustive: Option<(usize, usize, usize, usize, bool)> = None;
 
     for (corridor, reverse, pass_cap) in passes {
         if *global_pops >= global_pop_limit {
@@ -4227,6 +4289,9 @@ fn route_reversed_multi_terminal(
         let max_cy = ((corridor.max_y - grid.oy).div_euclid(grid.step))
             .min(grid.rows as i64 - 2)
             .max(1) as usize;
+        if prev_exhaustive == Some((min_cx, max_cx, min_cy, max_cy, reverse)) {
+            continue;
+        }
 
         let tep = grid.next_target_epoch();
         let search_ep = grid.next_epoch();
@@ -4270,7 +4335,7 @@ fn route_reversed_multi_terminal(
                     let qx = (cx as isize).clamp(gx0, gx1);
                     let qy = (cy as isize).clamp(gy0, gy1);
                     let h = octile_h(cx, cy, qx, qy);
-                    heap.push(Reverse((h * 5 / 4, Reverse(0), li, cy, cx)));
+                    heap.push(Reverse((h * h_num / h_den, Reverse(0), li, cy, cx)));
                 }
             }
         } else {
@@ -4292,7 +4357,7 @@ fn route_reversed_multi_terminal(
                     grid.g_cost[li][ci] = 0;
                     grid.parent[li][ci] = u32::MAX;
                     let h = octile_h(cx, cy, gx0, gy0);
-                    heap.push(Reverse((h * 5 / 4, Reverse(0), li, cy, cx)));
+                    heap.push(Reverse((h * h_num / h_den, Reverse(0), li, cy, cx)));
                 }
             }
         }
@@ -4339,7 +4404,13 @@ fn route_reversed_multi_terminal(
 
             let cur_pt = grid.cell_pt(cx, cy);
             let cur_layer = Layer::from_idx(li).unwrap();
-            let layer_mult = ctx.layer_mult[li];
+            // During PathFinder negotiation, relax poured outer-layer penalty so A* can jump under
+            // top-layer walls cleanly without exhausting pops on 2L/4L boards (inner planes stay 8x).
+            let layer_mult = if negotiate && cur_layer.is_outer() {
+                ctx.layer_mult[li].min(2)
+            } else {
+                ctx.layer_mult[li]
+            };
 
             for &(dx, dy, base_step) in &DIRS {
                 let nx = cx as isize + dx;
@@ -4388,7 +4459,7 @@ fn route_reversed_multi_terminal(
                     (ux as isize).clamp(gx0, gx1),
                     (uy as isize).clamp(gy0, gy1),
                 );
-                heap.push(Reverse((ng.saturating_add(h * 5 / 4), Reverse(ng), li, uy, ux)));
+                heap.push(Reverse((ng.saturating_add(h * h_num / h_den), Reverse(ng), li, uy, ux)));
             }
 
             // Through-via transitions to all other active layers `oli != li`, caching `via_is_clear` once per pop!
@@ -4460,13 +4531,17 @@ fn route_reversed_multi_terminal(
                     (cy as isize).clamp(gy0, gy1),
                 );
                 heap.push(Reverse((
-                    ng_via.saturating_add(h * 5 / 4),
+                    ng_via.saturating_add(h * h_num / h_den),
                     Reverse(ng_via),
                     oli,
                     cy,
                     cx,
                 )));
             }
+        }
+
+        if hit.is_none() && pops <= pass_cap && *global_pops < global_pop_limit {
+            prev_exhaustive = Some((min_cx, max_cx, min_cy, max_cy, reverse));
         }
 
         if let Some((hli, hcx, hcy)) = hit {
@@ -7153,5 +7228,97 @@ mod tests {
         let rep = tracera_drc::verify_board(&st);
         assert_eq!(rep.unrouted_count(), 0, "BGA inner ball plane-via must escape ({res}): {:?}", rep.airwires);
         assert_eq!(rep.drc_count(), 0, "BGA dogbone drc={:?}", rep.drc_errors);
+    }
+
+    #[test]
+    fn test_v23_4l_dual_gnd_pour_uses_bottom_signal_layer_cleanly() {
+        // 4L board with In1=GND, In2=3V3 AND Bottom=GND must route crossing nets on Bottom
+        // cleanly without exhausting pops (Bottom is backed by In1=GND -> 1x secondary signal layer).
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            30 * NM_PER_MM,
+            24 * NM_PER_MM,
+            0,
+            4,
+        )));
+        st.rules = Arc::new(DesignRules::jlcpcb_4l());
+        let mk_pads = || -> Vec<Pad> {
+            let mut ps = Vec::new();
+            for i in 0..4_i64 {
+                let mut p = make_smd_pad(
+                    &(i + 1).to_string(),
+                    Pt::new(-1_500_000, (i * 2 - 3) * 250_000),
+                    600_000,
+                    250_000,
+                );
+                p.fine_pitch = true;
+                ps.push(p);
+            }
+            ps.push(make_smd_pad("5", Pt::new(1_500_000, 0), 600_000, 400_000));
+            ps.push(make_smd_pad("epad", Pt::new(0, 0), 1_400_000, 1_400_000));
+            ps
+        };
+        Arc::make_mut(&mut st.components).insert(
+            "U1".into(),
+            make_comp("U1", Layer::Top, Pt::new(10 * NM_PER_MM, 12 * NM_PER_MM), mk_pads()),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "U2".into(),
+            make_comp("U2", Layer::Top, Pt::new(20 * NM_PER_MM, 12 * NM_PER_MM), mk_pads()),
+        );
+        for (i, name) in ["S1", "S2", "S3", "S4"].iter().enumerate() {
+            let p1 = (i + 1).to_string();
+            let p2 = (4 - i).to_string();
+            Arc::make_mut(&mut st.nets).insert(
+                (*name).into(),
+                Net {
+                    name: (*name).into(),
+                    pads: vec![PadRef::new("U1", &p1), PadRef::new("U2", &p2)],
+                    class: NetClass::default(),
+                    power_source: false,
+                },
+            );
+        }
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("U1", "epad"), PadRef::new("U2", "epad")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "3V3".into(),
+            Net {
+                name: "3V3".into(),
+                pads: vec![PadRef::new("U1", "5"), PadRef::new("U2", "5")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        for (net, layer) in [("GND", Layer::In1), ("3V3", Layer::In2), ("GND", Layer::Bottom)] {
+            Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+                net: net.into(),
+                layer,
+                clearance_nm: 250_000,
+                thermal: true,
+                spoke_width_nm: 250_000,
+                bounds: None,
+            });
+        }
+        let res = autoroute_board(
+            &mut st,
+            RouteConfig {
+                grid_nm: 125_000,
+                ripup: 15,
+                via_cost: 8.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0, "4L dual-GND must route cleanly ({res}): {:?}", rep.airwires);
+        assert_eq!(rep.drc_count(), 0, "DRC={:?}", rep.drc_errors);
     }
 }

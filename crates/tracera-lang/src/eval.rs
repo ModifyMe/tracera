@@ -2008,17 +2008,18 @@ impl<'a> Evaluator<'a> {
                 if !self.state.placement_dirty.is_empty() {
                     resolve_placement(self.state, false)?;
                 }
-                let ripup = kw
+                let ripup_raw = kw
                     .get("ripup")
                     .map(|v| v.as_int(line, "ripup"))
                     .transpose()?
                     .unwrap_or(25);
-                if !(MIN_RIPUP as i64..=MAX_RIPUP as i64).contains(&ripup) {
+                if !(MIN_RIPUP as i64..=200).contains(&ripup_raw) {
                     return Err(CoreError::new(format!(
                         "line {}: ripup must be in {}..={}",
                         line, MIN_RIPUP, MAX_RIPUP
                     )));
                 }
+                let ripup = ripup_raw.min(MAX_RIPUP as i64);
                 let via_cost = kw_opt_num(kw, "via_cost", line, 8.0)?;
                 if !(MIN_VIA_COST..=MAX_VIA_COST).contains(&via_cost) {
                     return Err(CoreError::new(format!(
@@ -2343,6 +2344,12 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Val, CoreError> {
         match name {
             "net" | "net_add" | "net_remove" => {
+                if kw.contains_key("diff_pair") {
+                    return Err(line_err(
+                        line,
+                        "unknown keyword argument 'diff_pair' for net() — use top-level diff_pair(\"P\", \"N\", max_skew=..., impedance=...)",
+                    ));
+                }
                 reject_unknown_kwargs(kw, &[], name, line)?;
                 let net_name = pos
                     .first()
@@ -3681,6 +3688,9 @@ impl<'a> Evaluator<'a> {
                     self.auto_unused_nc_comps.insert(refdes.clone());
                     return Ok(Val::CompRef(refdes));
                 }
+                if op == "clear_nc" {
+                    self.auto_unused_nc_comps.remove(&refdes);
+                }
                 let mut comp = self
                     .state
                     .components
@@ -4559,6 +4569,27 @@ impl<'a> Evaluator<'a> {
                 });
                 Ok(())
             }
+            "clear_nc" => {
+                reject_unknown_kwargs(kw, &[], "clear_nc", line)?;
+                if !pos.is_empty() {
+                    return Err(line_err(line, "clear_nc() takes no arguments"));
+                }
+                comp.nc_pads.clear();
+                for p in &mut comp.pads {
+                    if p.pin_type == PinType::Nc {
+                        p.pin_type = PinType::Passive;
+                    }
+                }
+                Ok(())
+            }
+            "part" => Err(line_err(
+                line,
+                "unknown component pipe operator 'part' — part() is a constructor, not a pipe: write R1 = part(\"basic:...\") | at(...)",
+            )),
+            "net_add" | "net_remove" => Err(CoreError::new(format!(
+                "line {}: unknown component pipe operator '{}' — {}() is a top-level statement, not a pipe",
+                line, op, op
+            ))),
             other => Err(CoreError::new(format!(
                 "line {}: unknown component pipe operator '{}'",
                 line, other
@@ -7300,5 +7331,26 @@ legalize()
             "edge(west) header must slide south along Y clear of NW screw keepout, got {:?}",
             swd.pos
         );
+
+        // 12. clear_nc() undoes explicit nc(...) in MCP delta turns & ripup>50 clamps gracefully
+        let mut st_cnc = BoardState::new();
+        eval_script(
+            &mut st_cnc,
+            "board(20,20)\nR1=res(\"0603\",\"1k\")|at(5,5)|nc(\"1\")\nR2=res(\"0603\",\"1k\")|at(10,5)\nnet(\"A\",[R1.1,R2.1])\nnet(\"GND\",[R1.2,R2.2])\n",
+            &mut hooks,
+        )
+        .unwrap();
+        assert!(st_cnc.components["R1"].nc_pads.contains("1"));
+        eval_script(&mut st_cnc, "R1 | clear_nc()\nautoroute(ripup=80)\n", &mut hooks).unwrap();
+        assert!(st_cnc.components["R1"].nc_pads.is_empty());
+        assert_eq!(st_cnc.components["R1"].pads[0].pin_type, PinType::Passive);
+
+        // 13. Actionable error hints for part()/net_add() pipes and net(..., diff_pair=...)
+        let e1 = eval_script(&mut st_cnc, "R1 | part(\"basic:res:0603:1k\")\n", &mut hooks).unwrap_err();
+        assert!(e1.msg.contains("constructor"), "e1={}", e1.msg);
+        let e2 = eval_script(&mut st_cnc, "R1 | net_add(\"GND\", [R1.1])\n", &mut hooks).unwrap_err();
+        assert!(e2.msg.contains("top-level"), "e2={}", e2.msg);
+        let e3 = eval_script(&mut st_cnc, "net(\"X\", [R1.1, R2.1], diff_pair=true)\n", &mut hooks).unwrap_err();
+        assert!(e3.msg.contains("diff_pair("), "e3={}", e3.msg);
     }
 }

@@ -1248,9 +1248,13 @@ impl Session {
                 top.push(format!("{}{}", v.message, loc));
             }
             for aw in res.report.airwires.iter().take(2) {
+                let la = nearest_pad_tag(&self.state, &aw.net, aw.a);
+                let lb = nearest_pad_tag(&self.state, &aw.net, aw.b);
                 top.push(format!(
-                    "UNROUTED({}) ({},{})->({},{})",
+                    "UNROUTED({}) {}->{} ({},{})->({},{})",
                     aw.net,
+                    la,
+                    lb,
                     fmt_nm_mm(aw.a.x, 1),
                     fmt_nm_mm(aw.a.y, 1),
                     fmt_nm_mm(aw.b.x, 1),
@@ -1706,6 +1710,34 @@ fn extract_span_drl_suffix(fname_lower: &str) -> Option<String> {
 #[cfg(feature = "native")]
 fn parse_import_kicad_sch_file_call(trimmed: &str) -> Option<String> {
     parse_single_str_file_call(trimmed, "import_kicad_sch_file")
+}
+
+#[inline(never)]
+fn nearest_pad_tag(state: &BoardState, net_name: &str, pt: tracera_core::Pt) -> String {
+    let Some(net) = state.nets.get(net_name) else {
+        return "?".into();
+    };
+    let mut best_d2: i128 = i128::MAX;
+    let mut best = String::new();
+    for pr in &net.pads {
+        if let Some((_, _, p)) = state.resolve_pad(pr) {
+            let dx = (p.x - pt.x) as i128;
+            let dy = (p.y - pt.y) as i128;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best.clear();
+                best.push_str(&pr.refdes);
+                best.push('.');
+                best.push_str(&pr.pad_id);
+            }
+        }
+    }
+    if best.is_empty() {
+        "?".into()
+    } else {
+        best
+    }
 }
 
 pub fn core_spec_text() -> &'static str {
