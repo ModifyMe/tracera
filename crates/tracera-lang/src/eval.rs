@@ -7285,5 +7285,20 @@ legalize()
                 );
             }
         }
+
+        // 11. Edge-locked header hitting a corner screw keepout slides along its free edge axis
+        let mut st_ek = BoardState::new();
+        eval_script(
+            &mut st_ek,
+            "board(36,36)\n  | mount_holes(dia=3.2,head_dia=5.6,inset=3.0,corners=[\"nw\",\"ne\",\"sw\",\"se\"])\nJ_SWD=header(1,4,pitch=2.54)|edge(\"west\",inset=2.5,offset=11.0)\nlegalize()\n",
+            &mut hooks,
+        )
+        .unwrap();
+        let swd = &st_ek.components["J_SWD"];
+        assert!(
+            swd.pos.y < 27_000_000,
+            "edge(west) header must slide south along Y clear of NW screw keepout, got {:?}",
+            swd.pos
+        );
     }
 }

@@ -441,6 +441,7 @@ fn keepout_push(
     ci: &Component,
     bi: RectNm,
     board_bbox: RectNm,
+    locked_edge: Option<CardinalDir>,
 ) -> Option<(i64, i64, i64)> {
     let kb = k.shape.bbox();
     let ox = bi.max_x.min(kb.max_x) - bi.min_x.max(kb.min_x);
@@ -459,7 +460,14 @@ fn keepout_push(
     }
     let kcenter = kb.center();
     let bcenter = board_bbox.center();
-    let (sx, sy) = if ox <= oy {
+    // Respect edge-normal lock: an East/West edge component can only slide along Y,
+    // and a North/South edge component can only slide along X.
+    let push_x = match locked_edge {
+        Some(CardinalDir::East | CardinalDir::West) => false,
+        Some(CardinalDir::North | CardinalDir::South) => true,
+        None => ox <= oy,
+    };
+    let (sx, sy) = if push_x {
         let near_edge = (kcenter.x - bcenter.x).abs() * 4 >= board_bbox.width();
         let dir = if ci.pos.x == kcenter.x || near_edge {
             if bcenter.x >= kcenter.x { 1 } else { -1 }
@@ -601,11 +609,12 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
             }
             let ci = &comps[name];
             let bi = ci.world_courtyard_bbox();
+            let elock = edge_lock.get(name).copied();
             for k in keepouts.iter() {
                 if !keepout_applies_to_comp(k, ci) {
                     continue;
                 }
-                if let Some((sx, sy, ov)) = keepout_push(k, ci, bi, board_bbox) {
+                if let Some((sx, sy, ov)) = keepout_push(k, ci, bi, board_bbox, elock) {
                     max_overlap = max_overlap.max(ov);
                     let e = deltas.entry(name.clone()).or_default();
                     e.0 += sx;
@@ -730,11 +739,12 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                 {
                     let ci = &comps[name];
                     let bi = ci.world_courtyard_bbox();
+                    let elock = edge_lock.get(name).copied();
                     for k in keepouts.iter() {
                         if !keepout_applies_to_comp(k, ci) {
                             continue;
                         }
-                        if let Some((sx, sy, ov)) = keepout_push(k, ci, bi, board_bbox) {
+                        if let Some((sx, sy, ov)) = keepout_push(k, ci, bi, board_bbox, elock) {
                             max_ov = max_ov.max(ov);
                             kdx += sx;
                             kdy += sy;

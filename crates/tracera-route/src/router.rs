@@ -3726,6 +3726,108 @@ fn live_pad_entry_cells(
 }
 
 /// Plane via-drop fanout from an SMD pad on `escape_layer` to a through-via reaching any poured plane layer.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn try_dogbone_plane_via(
+    grid: &RouteGrid,
+    ctx: &RouteCtx<'_>,
+    escape_layer: Layer,
+    term: &PadTerminal,
+    plane_bounds: Option<RectNm>,
+    dyn_grid: &DynSegGrid,
+    dyn_vias: &[DynVia],
+    same_net_vias: &[Via],
+    scratch: &mut Scratch,
+    negotiate: bool,
+) -> Option<(Vec<TrackSegment>, Option<Via>)> {
+    let via_in_bounds = |p: Pt| -> bool {
+        let Some(b) = plane_bounds else {
+            return true;
+        };
+        let inset = ctx.v_od / 2 + POUR_GUARD_BAND_NM;
+        p.x >= b.min_x + inset
+            && p.x <= b.max_x - inset
+            && p.y >= b.min_y + inset
+            && p.y <= b.max_y - inset
+    };
+    let dogbone_w = ctx.neck_w.min(ctx.full_w);
+    // Exact off-grid 45-deg BGA quadrant dogbone pockets (0.8mm/1.0mm/0.65mm pitches)
+    // followed by short cardinal escapes for dense QFN/SOIC pads when the routing grid
+    // cannot align with the narrow inter-ball pocket.
+    const DIAG_OFFSETS: [i64; 5] = [400_000, 500_000, 325_000, 350_000, 450_000];
+    const DIAG_DIRS: [(i64, i64); 4] = [(1, 1), (-1, 1), (1, -1), (-1, -1)];
+    const CARD_OFFSETS: [i64; 2] = [500_000, 600_000];
+    const CARD_DIRS: [(i64, i64); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+    let mut try_candidate = |vp: Pt| -> Option<(Vec<TrackSegment>, Option<Via>)> {
+        let via_pad_ok = !term.thermal_relief
+            || point_to_oriented_roundrect_dist(vp, &term.rect) >= ctx.v_od / 2 + 120_000;
+        if !via_pad_ok || !via_in_bounds(vp) {
+            return None;
+        }
+        if !ctx.via_is_clear_mode(
+            grid,
+            vp,
+            dyn_grid,
+            dyn_vias,
+            same_net_vias,
+            scratch,
+            negotiate,
+        ) {
+            return None;
+        }
+        if !ctx.seg_is_clear_mode(
+            grid,
+            escape_layer,
+            term.pos,
+            vp,
+            dogbone_w,
+            dyn_grid,
+            dyn_vias,
+            scratch,
+            negotiate,
+        ) {
+            return None;
+        }
+        Some((
+            vec![TrackSegment {
+                layer: escape_layer,
+                a: term.pos,
+                b: vp,
+                width_nm: dogbone_w,
+                net: ctx.net.to_string(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            }],
+            Some(Via::through(
+                vp,
+                ctx.v_drill,
+                ctx.v_od,
+                ctx.net.to_string(),
+                CopperOrigin::Auto,
+            )),
+        ))
+    };
+
+    for &d in &DIAG_OFFSETS {
+        for &(sx, sy) in &DIAG_DIRS {
+            let vp = Pt::new(term.pos.x + sx * d, term.pos.y + sy * d);
+            if let Some(res) = try_candidate(vp) {
+                return Some(res);
+            }
+        }
+    }
+    for &d in &CARD_OFFSETS {
+        for &(sx, sy) in &CARD_DIRS {
+            let vp = Pt::new(term.pos.x + sx * d, term.pos.y + sy * d);
+            if let Some(res) = try_candidate(vp) {
+                return Some(res);
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_plane_via_drop(
     grid: &mut RouteGrid,
@@ -3864,7 +3966,18 @@ fn route_plane_via_drop(
 
     let seeds = live_pad_entry_cells(grid, ctx, term, dyn_grid, dyn_vias, scratch, negotiate);
     if seeds.is_empty() {
-        return None;
+        return try_dogbone_plane_via(
+            grid,
+            ctx,
+            escape_layer,
+            term,
+            plane_bounds,
+            dyn_grid,
+            dyn_vias,
+            same_net_vias,
+            scratch,
+            negotiate,
+        );
     }
 
     let search_ep = grid.next_epoch();
@@ -3956,7 +4069,20 @@ fn route_plane_via_drop(
         }
     }
 
-    let (vx, vy) = found_cell?;
+    let Some((vx, vy)) = found_cell else {
+        return try_dogbone_plane_via(
+            grid,
+            ctx,
+            escape_layer,
+            term,
+            plane_bounds,
+            dyn_grid,
+            dyn_vias,
+            same_net_vias,
+            scratch,
+            negotiate,
+        );
+    };
     let mut grid_pts = Vec::new();
     let mut cur = grid.idx(vx, vy) as u32;
     while cur != u32::MAX {
@@ -6946,5 +7072,86 @@ mod tests {
             rep_fb.airwires
         );
         assert_eq!(rep_fb.drc_count(), 0, "fallback drc={:?}", rep_fb.drc_errors);
+    }
+
+    #[test]
+    fn test_bga_08mm_inner_ball_dogbone_plane_via_escape() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            30 * NM_PER_MM,
+            30 * NM_PER_MM,
+            0,
+            6,
+        )));
+        st.rules = Arc::new(DesignRules::jlcpcb_6l());
+        // 6x6 0.8mm pitch BGA centered at (15mm, 15mm); 0.40mm pads -> 0.125mm grid cannot hit
+        // the exact 45-deg dogbone pocket (+/-0.4mm, +/-0.4mm) with 0.40mm via + 0.10mm clearance.
+        let mut pads = Vec::new();
+        for r in 0..6_i64 {
+            for c in 0..6_i64 {
+                let id = format!("{}{}", (b'A' + r as u8) as char, c + 1);
+                let px = (c * 2 - 5) * 400_000;
+                let py = (5 - r * 2) * 400_000;
+                let mut p = make_smd_pad(&id, Pt::new(px, py), 400_000, 400_000);
+                p.shape = PadShape::Circle;
+                p.fine_pitch = true;
+                pads.push(p);
+            }
+        }
+        Arc::make_mut(&mut st.components).insert(
+            "U1".into(),
+            make_comp(
+                "U1",
+                Layer::Top,
+                Pt::new(15 * NM_PER_MM, 15 * NM_PER_MM),
+                pads,
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "C1".into(),
+            make_comp(
+                "C1",
+                Layer::Top,
+                Pt::new(6 * NM_PER_MM, 15 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![
+                    PadRef::new("U1", "C3"),
+                    PadRef::new("U1", "D4"),
+                    PadRef::new("C1", "1"),
+                ],
+                class: NetClass {
+                    width_nm: Some(400_000),
+                    ..Default::default()
+                },
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::In1,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: None,
+        });
+        let res = autoroute_board(
+            &mut st,
+            RouteConfig {
+                grid_nm: 125_000,
+                ripup: 10,
+                via_cost: 8.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0, "BGA inner ball plane-via must escape ({res}): {:?}", rep.airwires);
+        assert_eq!(rep.drc_count(), 0, "BGA dogbone drc={:?}", rep.drc_errors);
     }
 }
