@@ -1,6 +1,6 @@
 {
   "name": "@tracera/darwin-x64",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Precompiled native Tracera PCB engine binary for darwin-x64",
   "license": "MIT OR Apache-2.0",
   "repository": {

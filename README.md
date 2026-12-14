@@ -1,22 +1,22 @@
-# Tracera (`v2.1`)
+# Tracera (`v2.2`)
 
-**Pure-Rust, zero-bloat, modular AI-native headless 2L/4L/6L/8L PCB + on-demand schematic engine, plugin host, 3D CAD exporter, SPICE netlister, and bidirectional KiCad 6/7/8/9 oracle** — **`2.43 MiB`** single binary (zero GPU, zero external runtime dependencies), with a **3-tier plugin & module architecture** so anyone can build part libraries, detailed 3D exporters, BGA/RF transforms, and manufacturing sign-off modules without bloating core.
+**Pure-Rust, zero-bloat, modular AI-native headless 2L/4L/6L/8L PCB + on-demand schematic engine, plugin host, 3D CAD & WebGL HTML exporter, SPICE netlister, and bidirectional KiCad 6/7/8/9/10 oracle** — **`2.44 MiB`** single binary (zero GPU, zero external runtime dependencies), with a **3-tier plugin & module architecture** so anyone can build part libraries, detailed 3D exporters, BGA/RF transforms, and manufacturing sign-off modules without bloating core.
 
-Built for LLM coding agents, automated hardware pipelines, and engineers who want declarative, version-controllable 2L–8L PCBs with optional on-demand schematics (vector SVG, `8.0 px/mm` zero-GPU PNG, UUID-linked KiCad 8.0 `.kicad_sch`, SPICE3/ngspice `.cir`) and pluggable modules — verified in CI by **real `kicad-cli 8.0.9` (`sch erc` + `pcb drc --schematic-parity`), `gerbv`, `ngspice -b`, and glTF/STEP watertightness checks**.
+Built for LLM coding agents, automated hardware pipelines, and engineers who want declarative, version-controllable 2L–8L PCBs with optional on-demand schematics (vector SVG, `8.0 px/mm` zero-GPU PNG, UUID-linked KiCad 8.0 `.kicad_sch`, SPICE3/ngspice `.cir`) and pluggable modules — verified in CI by **real `kicad-cli 8.0.9` (`sch erc` + `pcb drc --schematic-parity`), `gerbv`, `ngspice -b`, and glTF/STEP watertightness checks**, and empirically proven with local 35B-A3B LLMs autonomously designing **verified 8-layer 36-ball BGA boards (`ERC=0 DRC=0 UNROUTED=0 DFM_ERR=0` + KiCad 9.0.2 parity) in `< 2 min`**.
 
 ---
 
 ## Why Tracera?
 
-| Property | Tracera `v2.1` |
+| Property | Tracera `v2.2` |
 |---|---|
-| **Razor-Thin Core (`< 2.5 MiB`)** | **`2.43 MiB`** stripped native binary + compact `@tracera/wasm` (`606 KiB` `.tgz`) — zero GPU, zero proc-macros, only 9 tiny pure-Rust crates in `Cargo.lock` |
+| **Razor-Thin Core (`< 2.5 MiB`)** | **`2.44 MiB`** stripped native binary + compact `@tracera/wasm` (`606 KiB` `.tgz`) — zero GPU, zero proc-macros, only 9 tiny pure-Rust crates in `Cargo.lock` |
 | **3-Tier Plugin & Module System** | **Tier 1:** `.trc` modules (`use()`/`import()`) · **Tier 2:** language-agnostic JSON-RPC 2.0 stdio plugins (`tracera-plugin-*` in TS/Bun, Python, Rust, Go with 5 hooks: `part`, `drc`, `export`, `transform`, `model3d`, **persistent warm workers** at `~2.6 ms`/RPC, **session `part_cache`** at `~1.8 ms`, default-deny sandbox, `-pgid` tree kill, host-only atomic writes) · **Tier 3:** zero-dep Rust traits (`tracera-core/src/plugin.rs`) |
-| **4 Official First-Party Plugins (`plugins/`, 0 B in core)** | `tracera-plugin-parts` (~130 JLCPCB Basic Parts, EasyEDA v6 JSON, KiCad `.kicad_sym`, 16 IPC packages, `.trc` modules) · `tracera-plugin-3d` (12 PBR materials, 9 closed 2-manifold glTF/STEP archetypes + THT pin-tails) · `tracera-plugin-advanced` (BGA dogbone/POFV/microvia fanout, RF CPWG via fence, bus length matching, FreeRouting `.dsn`/`.ses`) · `tracera-plugin-manufacturing` (**`--export ibom`** self-contained interactive HTML BOM & canvas viewer, 80-col IPC-D-356A, Fab & Assembly SVG drawings, 6 industrial DFM checks) |
-| **2L / 4L / 6L / 8L, HDI & Diff-Pairs** | 2L/4L/6L/8L JLCPCB stackups (`7628`, `3313`, `6l_3313`, `6l_2116`, `8l_3313`) with microstrip + Wadell stripline `imp_width()`, **coupled diff-pair routing + `DIFF_PAIR_GAP` coupled-ratio DRC**, parametric JEDEC `bga(...)`, blind/buried/microvia spans + IPC-2226 aspect ratio + per-span Excellon, 3-phase PathFinder router, bounded split pours |
+| **4 Official First-Party Plugins (`plugins/`, 0 B in core)** | `tracera-plugin-parts` (~130 JLCPCB Basic Parts, EasyEDA v6 JSON, KiCad `.kicad_sym`, 16 IPC packages, `.trc` modules) · `tracera-plugin-3d` (12 PBR materials, 10 closed 2-manifold glTF/STEP archetypes incl. **`RfShieldModule`** + **`--export 3d-html`** Z-up mobile/desktop WebGL viewer) · `tracera-plugin-advanced` (BGA dogbone/POFV/microvia fanout, RF CPWG via fence, bus length matching, FreeRouting `.dsn`/`.ses`) · `tracera-plugin-manufacturing` (**`--export ibom`** mobile+desktop interactive HTML BOM & canvas viewer, 80-col IPC-D-356A, Fab & Assembly SVG drawings, 6 industrial DFM checks) |
+| **2L / 4L / 6L / 8L, HDI & Diff-Pairs** | 2L/4L/6L/8L JLCPCB stackups (`7628`, `3313`, `6l_3313`, `6l_2116`, `8l_3313`) with microstrip + Wadell stripline `imp_width()`, **coupled diff-pair routing + `DIFF_PAIR_GAP` DRC**, parametric JEDEC `bga(...)` with **off-grid 45° BGA dogbone plane-via escape**, **bidirectional trapped-pad A\* escape**, Gauss-Seidel legalizer + edge-locked keepout sliding, blind/buried/microvia spans, 3-phase PathFinder router |
 | **On-Demand Schematics & Circuit Lint** | Direct 1-shot PCB stays default; request schematics anytime (`.sch.png` at `8.0 px/mm`, `.sch.svg`, `.kicad_sch`, `.cir`) with **direct local Manhattan wiring** + **automatic multi-sheet pagination** (`> 48` parts, `S1`/`S2` cross-sheet ports), or omit `board(...)` for Phase-1 circuit-only mode with 10 pre-layout circuit lints |
-| **Multi-Tool Manufacturing Trust & KiCad 3D Handoff** | Auto-clipped Gerber X2 (`G01*`, circular BGA paste, literal macros) + per-span Excellon 2 + UUID-linked KiCad 8.0 `.kicad_sch`/`.kicad_pcb` with automatic **`${KICAD8_3DMODEL_DIR}` 3D STEP + `.model3d()` pass-through** (ready for KiCad `Alt+3` 3D view) — verified in CI by **real `kicad-cli 8.0.9` (`sch erc` + `pcb drc --schematic-parity`), `gerbv`, `ngspice -b`, and glTF/STEP 2-manifold proofs** |
-| **AI-Native DX** | Compact pipe DSL (`< 750` core spec tokens), unambiguous GBNF grammar, **4-tool MCP server** (`< 950` schema tokens), `Arc`-CoW Turn-2 delta & rollback, precompiled **Bun/npm SDK** (`tracera/plugin` TS types) & **`@tracera/wasm`** |
+| **Multi-Tool Manufacturing Trust & KiCad 6–10 Handoff** | Bidirectional **KiCad 6/7/8/9/10.0** reader (`32 MiB` / `2.5M` tokens, string-only KiCad 10 nets, auto 4L/6L/8L rules) + auto-clipped Gerber X2 + per-span Excellon 2 + UUID-linked KiCad 8.0 `.kicad_sch`/`.kicad_pcb` with automatic **`${KICAD8_3DMODEL_DIR}` 3D STEP + `.model3d()` pass-through** — verified in CI by **real `kicad-cli 8.0.9` (`sch erc` + `pcb drc --schematic-parity`), `gerbv`, `ngspice -b`, and glTF/STEP 2-manifold proofs** |
+| **AI-Native DX** | Compact pipe DSL (`< 750` core spec tokens), unambiguous GBNF grammar, **4-tool MCP server** (`< 950` schema tokens), `Arc`-CoW Turn-2 delta & rollback (with auto-NC unmarking on rewire), actionable pad/alias/bottleneck hints, precompiled **Bun/npm SDK** (`tracera/plugin` TS types), **`@tracera/wasm`**, and reproducible **multi-model LLM benchmark gauntlet** ([`scripts/llm_bench.py`](scripts/llm_bench.py)) |
 
 ---
 
@@ -39,8 +39,8 @@ Read the full, candid engineering comparison (including where KiCad still wins a
 
 ## Quick Start
 
-### 1. Precompiled Releases (`v2.1.0`)
-Download standalone binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`), npm tarballs, or `tracera-v2.1.0-wasm32-unknown-unknown.wasm` from [GitHub Releases](https://github.com/ModifyMe/tracera/releases/tag/v2.1.0), or build from source:
+### 1. Precompiled Releases (`v2.2.0`)
+Download standalone binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`), npm tarballs, or `tracera-v2.2.0-wasm32-unknown-unknown.wasm` from [GitHub Releases](https://github.com/ModifyMe/tracera/releases/tag/v2.2.0), or build from source:
 
 ```bash
 cargo build --release

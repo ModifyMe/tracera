@@ -241,7 +241,7 @@ export class TraceraSession {
       await s.rpc("initialize", {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "tracera-bun-sdk", version: "2.1.0" },
+        clientInfo: { name: "tracera-bun-sdk", version: "2.2.0" },
       });
     } catch (err) {
       await s.close().catch(() => {});
