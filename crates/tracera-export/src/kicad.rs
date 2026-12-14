@@ -1302,6 +1302,11 @@ pub fn export_kicad_pro(state: &BoardState) -> String {
         .iter()
         .any(|v| matches!(v.kind, ViaKind::Blind | ViaKind::Buried));
     let allow_microvias = all_vias.iter().any(|v| matches!(v.kind, ViaKind::Micro));
+    let kicad_via_annular_nm = if allow_microvias {
+        r.min_via_annular_nm.min(r.min_microvia_annular_nm)
+    } else {
+        r.min_via_annular_nm
+    };
 
     format!(
         r#"{{
@@ -1350,7 +1355,7 @@ pub fn export_kicad_pro(state: &BoardState) -> String {
         fmt_nm_mm(r.min_silk_to_mask_nm, 4),
         fmt_nm_mm(r.min_via_drill_nm, 4),
         fmt_nm_mm(r.min_trace_nm, 4),
-        fmt_nm_mm(r.min_via_annular_nm, 4),
+        fmt_nm_mm(kicad_via_annular_nm, 4),
         fmt_nm_mm(r.min_via_od_nm, 4),
         fmt_nm_mm(r.min_mask_bridge_nm, 4),
         classes_json,
@@ -1581,5 +1586,32 @@ mod tests {
             expected_models.len(),
             "fiducials, mounting holes, testpoints, and custom footprints must emit zero (model ...) blocks"
         );
+    }
+
+    #[test]
+    fn test_v23_kicad_pro_microvia_annular_width_parity() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(30_000_000, 30_000_000, 1_600_000, 8)));
+        st.rules = Arc::new(tracera_core::DesignRules::jlcpcb_8l());
+        // Without microvias: min_via_annular_width stays 0.1000 mm
+        let pro_no_u = export_kicad_pro(&st);
+        assert!(pro_no_u.contains("\"allow_microvias\": false"));
+        assert!(pro_no_u.contains("\"min_via_annular_width\": 0.1000"));
+        // With a microvia: min_via_annular_width lowers to min_microvia_annular_nm (0.0500 mm)
+        // so KiCad 8/9 DRC does not false-fail JLCPCB 0.10/0.20 mm laser microvias.
+        let mut mv = tracera_core::Via::through(
+            Pt::new(15_000_000, 15_000_000),
+            100_000,
+            200_000,
+            "GND".into(),
+            tracera_core::CopperOrigin::Manual(None),
+        );
+        mv.start_layer = Layer::Top;
+        mv.end_layer = Layer::In1;
+        mv.kind = ViaKind::Micro;
+        Arc::make_mut(&mut st.vias).push(mv);
+        let pro_u = export_kicad_pro(&st);
+        assert!(pro_u.contains("\"allow_microvias\": true"));
+        assert!(pro_u.contains("\"min_via_annular_width\": 0.0500"));
     }
 }

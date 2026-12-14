@@ -199,10 +199,67 @@ TASKS = [
         "plugins": ["parts", "manufacturing", "3d"],
         "exports": ["ibom", "3d-html"],
     },
+    {
+        "id": "t8a_8l_bga64_hdi_3diffpair",
+        "tier": "Tier 8A (8L 64-Ball BGA + HDI Micro/Blind Vias + 3x Diff Pairs)",
+        "name": "8-Layer 64-Ball BGA HDI Compute Board w/ 3x Diff Pairs & DFM",
+        "prompt": (
+            "Design a complete, fab-ready 8-layer HDI PCB (50 x 38 mm, rules=\"jlcpcb_8l\", layers=8) "
+            "for a 64-ball BGA compute board with 3 differential pairs, blind/microvias, JLCPCB Basic Parts, and DFM=0:\n"
+            "- USB-C receptacle (usb_c(\"16p_m12\")) on west edge with 2x 5.1k CC1/CC2 pull-downs "
+            "(part(\"basic:res:0603:5.1k\")) + usblc6() ESD on USB_DP/USB_DM (or use(\"std/usbc_5v\"))\n"
+            "- 3.3V LDO (ams1117()) stepping VBUS -> 3V3 with 10uF 0805 input/output caps (lcsc(\"C15850\")) (or use(\"std/ldo_3v3\"))\n"
+            "- 64-ball 0.8mm BGA SoC: bga(8, 8, pitch=0.8, unused=\"nc\") near center (rows A..H, cols 1..8), "
+            "assigning BOTH outer-ring AND inner-ring pins (e.g. C3, F6 signals + D4/D5/E4/E5 VDD/GND!) for "
+            "VDD, GND, USB_DP, USB_DM, CAN_TX, CAN_RX, LVDS_P, LVDS_N, XTAL_IN, XTAL_OUT, NRST, SWDIO, SWCLK, AUX_SIG1, AUX_SIG2\n"
+            "- 3225 crystal (xtal_3225()) + 2x 18pF 0603 load caps (lcsc(\"C1647\")) (or use(\"std/xtal_3225\"))\n"
+            "- 2x 100nF 0603 BGA decoupling caps (part(\"basic:cap:0603:100nF\")) + 10k NRST pull-up (part(\"basic:res:0603:10k\"))\n"
+            "- CAN transceiver (soic(8, unused=\"nc\")) + local part(\"basic:cap:0603:100nF\") + 120R termination + 1x2 CAN header (dnp()) on east edge (or use(\"std/can_bus\"))\n"
+            "- 1x4 high-speed LVDS + AUX header (LVDS_P, LVDS_N, AUX_SIG1, AUX_SIG2, dnp()) on north edge + 1x4 SWD header (3V3, GND, SWDIO, SWCLK, dnp()) on south edge\n"
+            "- Include at least one HDI microvia (`via(x, y, net=\"GND\", span=(\"top\",\"in1\"), kind=\"micro\")`) and one blind via (`via(x, y, net=\"3V3\", span=(\"top\",\"in2\"), kind=\"blind\")`) in clear space\n"
+            "- 3x asymmetric fiducials >= 4.0 mm from edges + 4x M2.5 mounting holes\n"
+            "- Declare ALL THREE diff pairs: diff_pair(\"USB_DP\",\"USB_DM\", max_skew=1.5, impedance=90), "
+            "diff_pair(\"CAN_H\",\"CAN_L\", max_skew=2.0, impedance=120), diff_pair(\"LVDS_P\",\"LVDS_N\", max_skew=1.5, impedance=100)\n"
+            "- 8-layer pours with clearance=0.15 (BGA-friendly anti-pads!): GND on in1, 3V3 on in2, GND on in5, GND on in6\n"
+            "- legalize(), autoroute(), stitch_vias(\"GND\", pitch=5.0). Must pass strictly with ERC=0, DRC=0, UNROUTED=0, DFM_ERR=0!"
+        ),
+        "min_parts": 22,
+        "min_nets": 16,
+        "req_layers": 8,
+        "req_hdi_vias": True,
+        "plugins": ["parts", "manufacturing", "3d"],
+        "exports": ["ibom", "3d-html"],
+    },
+    {
+        "id": "t8b_6l_multisheet_fc_50parts",
+        "tier": "Tier 8B (6L 50+ Part Multi-Sheet Flight Controller SBC)",
+        "name": "6-Layer 50+ Part Dual-IMU Flight Controller / SBC (Multi-Sheet Schematic)",
+        "prompt": (
+            "Design a complete, fab-ready 6-layer high-density Flight Controller / SBC PCB "
+            "(52 x 48 mm, rules=\"jlcpcb_6l\", layers=6) with >= 50 components (triggering multi-sheet schematic pagination!):\n"
+            "- Corner radius 2.0mm + 4x M3 mounting holes (dia=3.2, head_dia=5.5, inset=3.2) + 3x asymmetric fiducials (>= 4.2mm from edges)\n"
+            "- Power tree: USB-C (usb_c(\"16p_m12\")) on south edge + 2x 5.1k CC Rd + usblc6() ESD + 1x2 VBAT screw_terminal() on west edge "
+            "+ VBAT 100k/10k resistor divider + 100nF filter cap to VBAT_SENSE + 3.3V LDO (ams1117()) + 10uF in/out caps + 2x 100nF rail caps + 3x status/power LEDs each with 1k series resistors\n"
+            "- Main MCU: qfn(48, pitch=0.5, body=7.0, epad=5.2, unused=\"nc\") at center with thermal_vias(grid=(2,2)) + 4x 100nF local decoupling caps + 10k NRST pull-up + 100nF NRST cap + 3225 crystal + 2x 18pF load caps\n"
+            "- Dual SPI IMUs: U_IMU1 & U_IMU2 (each qfn(16, pitch=0.5, body=3.0, epad=1.6, unused=\"nc\") with 100nF cap + 10k CS pull-up) sharing SPI_SCK/SPI_MOSI/SPI_MISO with separate IMU1_CS & IMU2_CS\n"
+            "- I2C sensors: U_BARO & U_MAG (each soic(8, unused=\"nc\") + 100nF cap) sharing I2C_SDA/I2C_SCL + 2x 4.7k pull-up resistors\n"
+            "- 4x Motor ESC PWM outputs on north 1x6 header (M1_PWM..M4_PWM, 3V3, GND, dnp()) each with 100 ohm series damping resistor + 10k pull-down resistor (8 resistors total!)\n"
+            "- Peripherals: 1x4 GPS UART header (3V3, GND, GPS_TX, GPS_RX, dnp()), 1x4 Telemetry UART header (3V3, GND, TEL_TX, TEL_RX, dnp()), 1x4 SWD header (3V3, GND, SWDIO, SWCLK, dnp()), plus 4x testpoints (VBUS, 3V3, GND, NRST)\n"
+            "- Declare diff_pair(\"USB_DP\", \"USB_DM\", max_skew=1.5, impedance=90)\n"
+            "- 6-layer pours: GND on in1, 3V3 on in2, GND on in4 (leaving top, in3, bottom for clean routing)\n"
+            "- legalize() (or autoplace()), autoroute(), stitch_vias(\"GND\", pitch=5.0). Must pass strictly with >= 50 parts, ERC=0, DRC=0, UNROUTED=0!"
+        ),
+        "min_parts": 50,
+        "min_nets": 24,
+        "req_layers": 6,
+        "plugins": ["3d"],
+        "exports": ["ibom", "3d-html", "kicad"],
+        "render_schematic": True,
+    },
 ]
 
 
-def load_system_prompt(include_advanced_topics: bool = False) -> str:
+def load_system_prompt(include_advanced_topics: bool = False, std_modules: bool = False) -> str:
     spec = subprocess.check_output([str(TRACERA_BIN), "spec"], text=True)
     fp_spec = subprocess.check_output([str(TRACERA_BIN), "spec", "--topic", "footprints"], text=True)
     ex = (ROOT / "examples" / "sensor_breakout.trc").read_text()
@@ -210,11 +267,26 @@ def load_system_prompt(include_advanced_topics: bool = False) -> str:
     if include_advanced_topics:
         rules_spec = subprocess.check_output([str(TRACERA_BIN), "spec", "--topic", "rules"], text=True)
         plug_spec = subprocess.check_output([str(TRACERA_BIN), "spec", "--topic", "plugins"], text=True)
+        route_spec = subprocess.check_output([str(TRACERA_BIN), "spec", "--topic", "routing"], text=True)
         extra = (
             "\n=== RULES & 4L/6L/8L STACKUPS ===\n"
             f"{rules_spec}\n\n"
-            "=== PLUGINS & BASIC PARTS ===\n"
+            "=== ROUTING, PLACEMENT & BGA/HDI ===\n"
+            f"{route_spec}\n\n"
+            "=== PLUGINS, BASIC PARTS & STD MODULES ===\n"
             f"{plug_spec}\n"
+        )
+    if std_modules:
+        extra += (
+            "\n=== TIER-1 REUSABLE STD MODULES (STRONGLY RECOMMENDED!) ===\n"
+            "You can compose verified, KiCad-ERC-clean sub-circuits with zero pin-swap bugs:\n"
+            "- use(\"std/usbc_5v\")      -> J_USB (west edge), R_CC1, R_CC2, U_ESD + VBUS/GND/CC1/CC2/USB_DP/USB_DM (90-ohm diff_pair); move with `J_USB | edge(\"south\", inset=0.0)`\n"
+            "- use(\"std/ldo_3v3\")      -> U_LDO (AMS1117-3.3), C_LDO_IN (10uF), C_LDO_OUT (10uF), C_LDO_HF (100nF) + VBUS/3V3/GND; move with `U_LDO | at(x, y)`\n"
+            "- use(\"std/xtal_3225\")    -> Y1 (3225 xtal), C_XL1 (18pF), C_XL2 (18pF) + XTAL_IN/XTAL_OUT/GND; move with `Y1 | at(x, y)`\n"
+            "- use(\"std/i2c_pullups\")  -> R_I2C_SDA (4.7k), R_I2C_SCL (4.7k) + 3V3/I2C_SDA/I2C_SCL\n"
+            "- use(\"std/can_bus\")      -> U_CAN (SOIC-8), C_CAN (100nF), R_CAN_TERM (120R), J_CAN (east edge, dnp) + 3V3/GND/CAN_TX/CAN_RX/CAN_H/CAN_L (120-ohm diff_pair)\n"
+            "- use(\"std/mosfet_lowside\") -> Q_M1, R_G1, R_PD1, D_FB1 + PWM1/M1_GATE/M1_OUT/VBAT/GND\n"
+            "After `use(...)`, simply connect your MCU/BGA pins using `net_add(...)` (NEVER overwrite module nets with `net(...)`!).\n"
         )
     return (
         "You are an expert PCB design engineer writing Tracera DSL (`.trc`) code.\n"
@@ -533,6 +605,16 @@ def post_verify_artifacts(
         if p.returncode != 0:
             issues.append(f"post-pass export failed (rc={p.returncode}): {p.stderr.strip() or p.stdout.strip()[:200]}")
             return issues
+        if "ibom" in exports and not (exp_dir / "board_ibom.html").exists():
+            issues.append("missing board_ibom.html export")
+        if "3d-html" in exports and not (exp_dir / "board_3d.html").exists():
+            issues.append("missing board_3d.html export")
+        if task.get("render_schematic") and not (exp_dir / "sch.png").exists():
+            issues.append("missing sch.png schematic render")
+        if task.get("req_hdi_vias") and (exp_dir / "board.kicad_pcb").exists():
+            ktxt = (exp_dir / "board.kicad_pcb").read_text()
+            if "(via micro" not in ktxt and "(via blind" not in ktxt:
+                issues.append("missing required HDI microvia or blind via (add via(..., span=(\"top\",\"in1\"), kind=\"micro\"))")
     if verify_kicad:
         kpcb = exp_dir / "board.kicad_pcb"
         ksch = exp_dir / "board.kicad_sch"
@@ -638,8 +720,9 @@ def run_task(
     timeout: int = 240,
     verify_kicad: bool = False,
     mcp_delta: bool = False,
+    trial_suffix: str = "",
 ) -> dict:
-    task_dir = out_root / target_name / task["id"]
+    task_dir = out_root / target_name / f"{task['id']}{trial_suffix}"
     task_dir.mkdir(parents=True, exist_ok=True)
     messages = [
         {"role": "system", "content": sys_prompt},
@@ -900,6 +983,11 @@ def main():
         action="store_true",
         help="Enable persistent `tracera mcp` Turn-2+ delta retry mode for all workers",
     )
+    ap.add_argument(
+        "--std-modules",
+        action="store_true",
+        help="Include Tier-1 modules/std/ sub-circuit catalog in system prompt",
+    )
     args = ap.parse_args()
 
     task_map = {t["id"]: t for t in TASKS}
@@ -917,7 +1005,7 @@ def main():
 
     out_root = pathlib.Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    sys_prompt = load_system_prompt(include_advanced_topics=needs_advanced)
+    sys_prompt = load_system_prompt(include_advanced_topics=needs_advanced, std_modules=args.std_modules)
 
     def run_worker_queue(worker: dict):
         think = worker["think"]
@@ -927,7 +1015,10 @@ def main():
             else args.max_tokens
         )
         results = []
+        seen_counts: dict[str, int] = {}
         for tid in worker["task_ids"]:
+            seen_counts[tid] = seen_counts.get(tid, 0) + 1
+            suffix = "" if seen_counts[tid] == 1 else f"_r{seen_counts[tid]}"
             results.append(
                 run_task(
                     worker["name"],
@@ -943,6 +1034,7 @@ def main():
                     timeout=args.timeout,
                     verify_kicad=args.verify_kicad,
                     mcp_delta=(args.mcp_delta or worker["mcp_delta"]),
+                    trial_suffix=suffix,
                 )
             )
         return results
