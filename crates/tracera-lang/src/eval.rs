@@ -470,6 +470,41 @@ impl<'a> Evaluator<'a> {
             }
         }
     }
+    /// Clear auto-NC marks (`unused="nc"` / `unused_nc()`) when a subsequent turn
+    /// wires those pads via `net()` or `net_add()`. Explicit `| nc(...)` pads have
+    /// `pin_type == PinType::Nc` and remain strictly guarded by ERC.
+    #[inline(never)]
+    fn clear_auto_nc_for_pads(&mut self, pads: &[PadRef]) {
+        if pads.is_empty() {
+            return;
+        }
+        let needs_clear = pads.iter().any(|pr| {
+            self.state.components.get(&pr.refdes).is_some_and(|c| {
+                c.nc_pads.contains(&pr.pad_id)
+                    && c.pads
+                        .iter()
+                        .find(|p| p.id == pr.pad_id)
+                        .is_some_and(|p| p.pin_type != PinType::Nc)
+            })
+        });
+        if !needs_clear {
+            return;
+        }
+        let comps = Arc::make_mut(&mut self.state.components);
+        for pr in pads {
+            if let Some(comp) = comps.get_mut(&pr.refdes) {
+                if comp.nc_pads.contains(&pr.pad_id)
+                    && comp
+                        .pads
+                        .iter()
+                        .find(|p| p.id == pr.pad_id)
+                        .is_some_and(|p| p.pin_type != PinType::Nc)
+                {
+                    comp.nc_pads.remove(&pr.pad_id);
+                }
+            }
+        }
+    }
     fn tick(&mut self, line: usize) -> Result<(), CoreError> {
         self.steps += 1;
         if self.steps > MAX_EVAL_STEPS {
@@ -2318,6 +2353,9 @@ impl<'a> Evaluator<'a> {
                     .get(1)
                     .ok_or_else(|| bad_args(line, name, "(name, [...]) requires pad list"))?;
                 let pads = flatten_pad_list(list_val, &self.state.components, line)?;
+                if name == "net" || name == "net_add" {
+                    self.clear_auto_nc_for_pads(&pads);
+                }
                 let nets = Arc::make_mut(&mut self.state.nets);
                 if name == "net" {
                     if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
@@ -7196,5 +7234,56 @@ legalize()
         )
         .unwrap_err();
         assert!(es.msg.contains("6l_3313"), "got: {}", es.msg);
+
+        // 9. Turn-2 delta net_add() clears auto-NC (`unused="nc"`) while keeping explicit `| nc(...)`
+        let mut st_mc = BoardState::new();
+        eval_script(
+            &mut st_mc,
+            "board(30,20)\nU1=soic(8,unused=\"nc\")|nc(\"7\")|at(15,10)\nR1=res(\"0603\",\"1k\")|at(5,10)\nnet(\"A\",[U1.1,R1.1])\n",
+            &mut hooks,
+        )
+        .unwrap();
+        assert!(st_mc.components["U1"].nc_pads.contains("6"));
+        assert!(st_mc.components["U1"].nc_pads.contains("7"));
+        eval_script(
+            &mut st_mc,
+            "net_add(\"B\",[U1.6,R1.2])\nnet_add(\"C\",[U1.7])\n",
+            &mut hooks,
+        )
+        .unwrap();
+        assert!(
+            !st_mc.components["U1"].nc_pads.contains("6"),
+            "auto-NC pad wired on Turn 2 must be unmarked"
+        );
+        assert!(
+            st_mc.components["U1"].nc_pads.contains("7"),
+            "explicit | nc() pad must stay NC so ERC catches wiring it"
+        );
+
+        // 10. Dense north-stacked BGA cluster resolves all courtyard overlaps via Gauss-Seidel polish
+        let mut st_cl = BoardState::new();
+        eval_script(
+            &mut st_cl,
+            "board(46,34,layers=8)\nU_LDO=ams1117()|at(14,28)\nC_OUT=cap(\"0805\",\"10uF\")|near(U_LDO.VOUT,gap=1.0,side=\"east\")\nU_SOC=bga(6,6,pitch=0.8)|at(20,17)\nY1=xtal_3225()|near(U_SOC.B1,gap=2.0,side=\"north\")\nC_XL1=cap(\"0603\",\"18pF\")|near(Y1.X1,gap=0.8,side=\"west\")\nC_XL2=cap(\"0603\",\"18pF\")|near(Y1.X2,gap=0.8,side=\"east\")\nC_DEC1=cap(\"0603\",\"100nF\")|near(U_SOC.A1,gap=1.0,side=\"north\")\nR_RST=res(\"0603\",\"10k\")|near(U_SOC.A6,gap=1.2,side=\"north\")\nlegalize()\n",
+            &mut hooks,
+        )
+        .unwrap();
+        let names: Vec<_> = st_cl.components.keys().cloned().collect();
+        for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                let bi = st_cl.components[&names[i]].world_courtyard_bbox();
+                let bj = st_cl.components[&names[j]].world_courtyard_bbox();
+                let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x);
+                let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y);
+                assert!(
+                    ox <= 1_000 || oy <= 1_000,
+                    "courtyard overlap remained between {} and {}: ox={} oy={}",
+                    names[i],
+                    names[j],
+                    ox,
+                    oy
+                );
+            }
+        }
     }
 }

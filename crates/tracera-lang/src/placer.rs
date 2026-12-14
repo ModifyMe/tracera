@@ -405,6 +405,84 @@ fn keepout_applies_to_comp(k: &tracera_core::Keepout, c: &Component) -> bool {
             && (k.layers.applies_to(Layer::Top) || k.layers.applies_to(Layer::Bottom)))
 }
 
+#[inline(never)]
+fn clamp_comp_to_board(
+    comp: &mut Component,
+    name: &str,
+    edge_lock: &BTreeMap<String, CardinalDir>,
+    board_bbox: RectNm,
+    edge_margin: i64,
+) -> bool {
+    let old = comp.pos;
+    let b = comp.world_courtyard_bbox();
+    let overhang_dir = if comp.allow_edge_overhang {
+        edge_lock.get(name).copied()
+    } else {
+        None
+    };
+    if overhang_dir != Some(CardinalDir::West) && b.min_x < board_bbox.min_x + edge_margin {
+        comp.pos.x += (board_bbox.min_x + edge_margin) - b.min_x;
+    }
+    if overhang_dir != Some(CardinalDir::East) && b.max_x > board_bbox.max_x - edge_margin {
+        comp.pos.x -= b.max_x - (board_bbox.max_x - edge_margin);
+    }
+    if overhang_dir != Some(CardinalDir::South) && b.min_y < board_bbox.min_y + edge_margin {
+        comp.pos.y += (board_bbox.min_y + edge_margin) - b.min_y;
+    }
+    if overhang_dir != Some(CardinalDir::North) && b.max_y > board_bbox.max_y - edge_margin {
+        comp.pos.y -= b.max_y - (board_bbox.max_y - edge_margin);
+    }
+    comp.pos != old
+}
+
+#[inline(never)]
+fn keepout_push(
+    k: &tracera_core::Keepout,
+    ci: &Component,
+    bi: RectNm,
+    board_bbox: RectNm,
+) -> Option<(i64, i64, i64)> {
+    let kb = k.shape.bbox();
+    let ox = bi.max_x.min(kb.max_x) - bi.min_x.max(kb.min_x);
+    let oy = bi.max_y.min(kb.max_y) - bi.min_y.max(kb.min_y);
+    if ox <= 0 || oy <= 0 {
+        return None;
+    }
+    if let KeepoutShape::Circle { center, radius_nm } = k.shape {
+        let cx = center.x.clamp(bi.min_x, bi.max_x);
+        let cy = center.y.clamp(bi.min_y, bi.max_y);
+        let dx = (center.x - cx) as f64;
+        let dy = (center.y - cy) as f64;
+        if dx * dx + dy * dy >= (radius_nm as f64) * (radius_nm as f64) {
+            return None;
+        }
+    }
+    let kcenter = kb.center();
+    let bcenter = board_bbox.center();
+    let (sx, sy) = if ox <= oy {
+        let near_edge = (kcenter.x - bcenter.x).abs() * 4 >= board_bbox.width();
+        let dir = if ci.pos.x == kcenter.x || near_edge {
+            if bcenter.x >= kcenter.x { 1 } else { -1 }
+        } else if ci.pos.x < kcenter.x {
+            -1
+        } else {
+            1
+        };
+        (dir * (ox + 100_000), 0)
+    } else {
+        let near_edge = (kcenter.y - bcenter.y).abs() * 4 >= board_bbox.height();
+        let dir = if ci.pos.y == kcenter.y || near_edge {
+            if bcenter.y >= kcenter.y { 1 } else { -1 }
+        } else if ci.pos.y < kcenter.y {
+            -1
+        } else {
+            1
+        };
+        (0, dir * (oy + 100_000))
+    };
+    Some((sx, sy, ox.min(oy)))
+}
+
 /// Damped iterative courtyard/keepout/outline legalizer (§5.2).
 /// Returns `(refdes, displacement_nm)` for every component moved > 10 um.
 pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError> {
@@ -443,7 +521,8 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
     let keepouts = state.keepouts.clone();
     let comps = Arc::make_mut(&mut state.components);
 
-    // 2. Damped projection loop (damping = 0.6, max 30 iterations)
+    // 2. Damped projection loop (damping = 0.6, max MAX_LEGALIZE_ITERS iterations)
+    let mut last_max_overlap = 0_i64;
     for _iter in 0..MAX_LEGALIZE_ITERS {
         let mut deltas: BTreeMap<String, (i64, i64)> = BTreeMap::new();
         let mut max_overlap = 0_i64;
@@ -526,53 +605,17 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                 if !keepout_applies_to_comp(k, ci) {
                     continue;
                 }
-                let kb = k.shape.bbox();
-                let ox = bi.max_x.min(kb.max_x) - bi.min_x.max(kb.min_x);
-                let oy = bi.max_y.min(kb.max_y) - bi.min_y.max(kb.min_y);
-                if ox <= 0 || oy <= 0 {
-                    continue;
+                if let Some((sx, sy, ov)) = keepout_push(k, ci, bi, board_bbox) {
+                    max_overlap = max_overlap.max(ov);
+                    let e = deltas.entry(name.clone()).or_default();
+                    e.0 += sx;
+                    e.1 += sy;
                 }
-                // Circle keepout exact distance check
-                if let KeepoutShape::Circle { center, radius_nm } = k.shape {
-                    let cx = center.x.clamp(bi.min_x, bi.max_x);
-                    let cy = center.y.clamp(bi.min_y, bi.max_y);
-                    let dx = (center.x - cx) as f64;
-                    let dy = (center.y - cy) as f64;
-                    if dx * dx + dy * dy >= (radius_nm as f64) * (radius_nm as f64) {
-                        continue;
-                    }
-                }
-                let kcenter = kb.center();
-                let bcenter = board_bbox.center();
-                let (sx, sy) = if ox <= oy {
-                    let near_edge = (kcenter.x - bcenter.x).abs() * 4 >= board_bbox.width();
-                    let dir = if ci.pos.x == kcenter.x || near_edge {
-                        if bcenter.x >= kcenter.x { 1 } else { -1 }
-                    } else if ci.pos.x < kcenter.x {
-                        -1
-                    } else {
-                        1
-                    };
-                    (dir * (ox + 100_000), 0)
-                } else {
-                    let near_edge = (kcenter.y - bcenter.y).abs() * 4 >= board_bbox.height();
-                    let dir = if ci.pos.y == kcenter.y || near_edge {
-                        if bcenter.y >= kcenter.y { 1 } else { -1 }
-                    } else if ci.pos.y < kcenter.y {
-                        -1
-                    } else {
-                        1
-                    };
-                    (0, dir * (oy + 100_000))
-                };
-                max_overlap = max_overlap.max(ox.min(oy));
-                let e = deltas.entry(name.clone()).or_default();
-                e.0 += sx;
-                e.1 += sy;
             }
         }
 
         // 2c. Apply damped displacements + edge-normal lock + board outline clamping
+        let mut any_clamped = false;
         for name in &names {
             if pinned.contains(name) {
                 continue;
@@ -591,32 +634,129 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
             let comp = comps.get_mut(name).unwrap();
             comp.pos.x += dx;
             comp.pos.y += dy;
-
-            // Clamp inside board outline (skipping overhang side if allow_edge_overhang)
-            let b = comp.world_courtyard_bbox();
-            let overhang_dir = if comp.allow_edge_overhang {
-                edge_lock.get(name).copied()
-            } else {
-                None
-            };
-            if overhang_dir != Some(CardinalDir::West) && b.min_x < board_bbox.min_x + edge_margin {
-                comp.pos.x += (board_bbox.min_x + edge_margin) - b.min_x;
-            }
-            if overhang_dir != Some(CardinalDir::East) && b.max_x > board_bbox.max_x - edge_margin {
-                comp.pos.x -= b.max_x - (board_bbox.max_x - edge_margin);
-            }
-            if overhang_dir != Some(CardinalDir::South) && b.min_y < board_bbox.min_y + edge_margin
-            {
-                comp.pos.y += (board_bbox.min_y + edge_margin) - b.min_y;
-            }
-            if overhang_dir != Some(CardinalDir::North) && b.max_y > board_bbox.max_y - edge_margin
-            {
-                comp.pos.y -= b.max_y - (board_bbox.max_y - edge_margin);
+            if clamp_comp_to_board(comp, name, &edge_lock, board_bbox, edge_margin) {
+                any_clamped = true;
             }
         }
 
-        if max_overlap <= 1_000 {
+        last_max_overlap = max_overlap;
+        // Only break at a true fixed point (zero overlap AND no clamping displacement);
+        // breaking at 0 < max_overlap <= 1_000 ignores the 60 um breathing-room push
+        // that Step 2c just applied, which can push a neighbor into a fresh overlap!
+        if max_overlap == 0 && !any_clamped {
             break;
+        }
+    }
+
+    // 3. Gauss-Seidel sequential pairwise polish if damped Jacobi did not reach a zero-overlap fixed point
+    if last_max_overlap > 0 {
+        for p_iter in 0..30 {
+            let mut max_ov = 0_i64;
+            let swap_axis = p_iter >= 6 && p_iter % 4 == 3;
+            for i in 0..names.len() {
+                for j in (i + 1)..names.len() {
+                    let ni = &names[i];
+                    let nj = &names[j];
+                    let (ci_pos, cj_pos, ox, oy) = {
+                        let ci = &comps[ni];
+                        let cj = &comps[nj];
+                        if !layers_collide(ci, cj) {
+                            continue;
+                        }
+                        let bi = ci.world_courtyard_bbox();
+                        let bj = cj.world_courtyard_bbox();
+                        let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x);
+                        let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y);
+                        if ox <= 0 || oy <= 0 {
+                            continue;
+                        }
+                        (ci.pos, cj.pos, ox, oy)
+                    };
+                    max_ov = max_ov.max(ox.min(oy));
+                    let use_x = if swap_axis { ox > oy } else { ox <= oy };
+                    let (sx, sy) = if use_x {
+                        let dir = if ci_pos.x < cj_pos.x || (ci_pos.x == cj_pos.x && i < j) {
+                            -1
+                        } else {
+                            1
+                        };
+                        (dir * (ox + 100_000), 0)
+                    } else {
+                        let dir = if ci_pos.y < cj_pos.y || (ci_pos.y == cj_pos.y && i < j) {
+                            -1
+                        } else {
+                            1
+                        };
+                        (0, dir * (oy + 100_000))
+                    };
+                    let axis_locked = |name: &str| -> bool {
+                        edge_lock.get(name).is_some_and(|d| match d {
+                            CardinalDir::East | CardinalDir::West => sx != 0,
+                            CardinalDir::North | CardinalDir::South => sy != 0,
+                        })
+                    };
+                    let pi = pinned.contains(ni) || axis_locked(ni);
+                    let pj = pinned.contains(nj) || axis_locked(nj);
+                    if pi && pj {
+                        continue;
+                    } else if pi {
+                        let cj = comps.get_mut(nj).unwrap();
+                        cj.pos.x -= sx;
+                        cj.pos.y -= sy;
+                        clamp_comp_to_board(cj, nj, &edge_lock, board_bbox, edge_margin);
+                    } else if pj {
+                        let ci = comps.get_mut(ni).unwrap();
+                        ci.pos.x += sx;
+                        ci.pos.y += sy;
+                        clamp_comp_to_board(ci, ni, &edge_lock, board_bbox, edge_margin);
+                    } else {
+                        let ci = comps.get_mut(ni).unwrap();
+                        ci.pos.x += sx / 2;
+                        ci.pos.y += sy / 2;
+                        clamp_comp_to_board(ci, ni, &edge_lock, board_bbox, edge_margin);
+                        let cj = comps.get_mut(nj).unwrap();
+                        cj.pos.x -= sx / 2;
+                        cj.pos.y -= sy / 2;
+                        clamp_comp_to_board(cj, nj, &edge_lock, board_bbox, edge_margin);
+                    }
+                }
+            }
+            for name in &names {
+                if pinned.contains(name) {
+                    continue;
+                }
+                let mut kdx = 0_i64;
+                let mut kdy = 0_i64;
+                {
+                    let ci = &comps[name];
+                    let bi = ci.world_courtyard_bbox();
+                    for k in keepouts.iter() {
+                        if !keepout_applies_to_comp(k, ci) {
+                            continue;
+                        }
+                        if let Some((sx, sy, ov)) = keepout_push(k, ci, bi, board_bbox) {
+                            max_ov = max_ov.max(ov);
+                            kdx += sx;
+                            kdy += sy;
+                        }
+                    }
+                }
+                if kdx != 0 || kdy != 0 {
+                    if let Some(edir) = edge_lock.get(name) {
+                        match edir {
+                            CardinalDir::North | CardinalDir::South => kdy = 0,
+                            CardinalDir::East | CardinalDir::West => kdx = 0,
+                        }
+                    }
+                    let comp = comps.get_mut(name).unwrap();
+                    comp.pos.x += kdx;
+                    comp.pos.y += kdy;
+                    clamp_comp_to_board(comp, name, &edge_lock, board_bbox, edge_margin);
+                }
+            }
+            if max_ov == 0 {
+                break;
+            }
         }
     }
 
