@@ -34,7 +34,7 @@ const MAX_TRC_DELTA_BYTES: usize = 262_144;
 
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt, UnaryOp};
 use crate::parser::parse_script;
-use crate::placer::{check_placement_cycles, legalize, resolve_placement};
+use crate::placer::{check_placement_cycles, legalize, optimize_placement, resolve_placement};
 
 #[derive(Debug, Clone, Default)]
 pub struct EvalOutcome {
@@ -1093,14 +1093,15 @@ impl<'a> Evaluator<'a> {
                 line, layer_count
             )));
         }
-        let copper_oz = kw
+        let copper_oz_f = kw
             .get("copper_oz")
-            .map(|v| v.as_int(line, "copper_oz"))
+            .map(|v| v.as_num(line, "copper_oz"))
             .transpose()?
-            .unwrap_or(1);
-        if !(1..=2).contains(&copper_oz) {
-            return Err(line_err(line, "copper_oz must be 1 or 2"));
+            .unwrap_or(1.0);
+        if !(0.5..=2.0).contains(&copper_oz_f) {
+            return Err(line_err(line, "copper_oz must be 0.5, 1, or 2"));
         }
+        let copper_oz: i64 = if copper_oz_f >= 1.5 { 2 } else { 1 };
         let thickness = kw
             .get("thickness")
             .map(|v| mm_to_nm(v.as_num(line, "thickness")?))
@@ -1158,8 +1159,8 @@ impl<'a> Evaluator<'a> {
             | "custom_footprint" | "header" | "testpoint" | "fiducial" | "hole" | "usb_c"
             | "jst_sh" | "ch340c" | "ams1117" | "part" => self.eval_fp_builtin(name, &pos, &kw, line),
 
-            "board" | "board_poly" | "panelize" | "keepout" | "legalize" | "autoroute"
-            | "stitch_vias" | "label" | "teardrops" | "remove" | "drc" | "erc" => {
+            "board" | "board_poly" | "panelize" | "keepout" | "legalize" | "autoplace"
+            | "autoroute" | "stitch_vias" | "label" | "teardrops" | "remove" | "drc" | "erc" => {
                 self.eval_board_builtin(name, &pos, &kw, line)
             }
 
@@ -1995,9 +1996,22 @@ impl<'a> Evaluator<'a> {
                 Ok(Val::Unit)
             }
             "legalize" => {
-                reject_unknown_kwargs(kw, &[], "legalize", line)?;
+                reject_unknown_kwargs(kw, &["optimize"], "legalize", line)?;
                 self.require_board("legalize", line)?;
-                let moved = legalize(self.state)?;
+                let optimize = kw_opt_bool(kw, "optimize", line, false)?;
+                let moved = if optimize {
+                    optimize_placement(self.state)?
+                } else {
+                    legalize(self.state)?
+                };
+                refresh_auto_refdes(self.state);
+                self.outcome.moved = moved;
+                Ok(Val::Unit)
+            }
+            "autoplace" => {
+                reject_unknown_kwargs(kw, &[], "autoplace", line)?;
+                self.require_board("autoplace", line)?;
+                let moved = optimize_placement(self.state)?;
                 refresh_auto_refdes(self.state);
                 self.outcome.moved = moved;
                 Ok(Val::Unit)
@@ -7352,5 +7366,22 @@ legalize()
         assert!(e2.msg.contains("top-level"), "e2={}", e2.msg);
         let e3 = eval_script(&mut st_cnc, "net(\"X\", [R1.1, R2.1], diff_pair=true)\n", &mut hooks).unwrap_err();
         assert!(e3.msg.contains("diff_pair("), "e3={}", e3.msg);
+
+        // 14. autoplace() / legalize(optimize=true) pulls connected passives toward their target
+        // while keeping edge() connectors anchored & 0 overlaps, and copper_oz=0.5 is accepted!
+        let mut st_ap = BoardState::new();
+        eval_script(
+            &mut st_ap,
+            "board(40,30,rules=\"jlcpcb_4l\",layers=4,copper_oz=0.5)\nJ1=header(1,2)|edge(\"west\",inset=2.5)\nU1=soic(8,unused=\"nc\")|pins(1=\"SIG1\",2=\"GND\")|at(30,15)\nR1=res(\"0603\",\"10k\")|at(35,28)\nnet(\"SIG1\",[J1.1,R1.1])\nnet(\"SIG2\",[R1.2,U1.SIG1])\nnet(\"GND\",[J1.2,U1.GND])\nautoplace()\n",
+            &mut hooks,
+        )
+        .unwrap();
+        let r1_pos = st_ap.components["R1"].pos;
+        assert!(
+            r1_pos.x < 30_000_000 && r1_pos.y < 26_000_000,
+            "autoplace() should pull R1 toward J1-U1 midpoint, got {:?}",
+            r1_pos
+        );
+        assert_eq!(st_ap.components["J1"].pos.x, 2_500_000, "edge() connector must stay anchored");
     }
 }

@@ -266,7 +266,7 @@ class McpSession:
     """Persistent `tracera mcp` stdio JSON-RPC 2.0 session for Turn-2+ delta retries."""
 
     def __init__(self, root_dir: pathlib.Path, plugins: list[str] | None = None):
-        cmd = [str(TRACERA_BIN), "mcp", "--root", str(root_dir)]
+        cmd = [str(TRACERA_BIN), "mcp", "--root", str(root_dir), "--module-dir", str(ROOT / "modules")]
         if plugins:
             cmd += [
                 "--plugin-dir",
@@ -357,9 +357,9 @@ def eval_trc(
 ) -> dict:
     trc_path = work_dir / "board.trc"
     trc_path.write_text(trc_code)
-    plugin_flags: list[str] = []
+    plugin_flags: list[str] = ["--module-dir", str(ROOT / "modules")]
     if plugins:
-        plugin_flags = [
+        plugin_flags += [
             "--plugin-dir",
             str(ROOT / "plugins"),
             "--allow-plugins",
@@ -505,9 +505,9 @@ def post_verify_artifacts(
     exports = list(task.get("exports") or [])
     if verify_kicad and "kicad" not in exports:
         exports.append("kicad")
-    plugin_flags: list[str] = []
+    plugin_flags: list[str] = ["--module-dir", str(ROOT / "modules")]
     if plugins:
-        plugin_flags = [
+        plugin_flags += [
             "--plugin-dir",
             str(ROOT / "plugins"),
             "--allow-plugins",

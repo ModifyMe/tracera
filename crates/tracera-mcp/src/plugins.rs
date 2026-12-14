@@ -1720,6 +1720,7 @@ impl SandboxModuleLoader {
         let mut roots: Vec<PathBuf> = Vec::new();
         if let Some(base) = &self.base_dir {
             roots.push(base.join(".tracera").join("modules"));
+            roots.push(base.join("modules"));
         }
         for d in &self.module_dirs {
             roots.push(d.clone());

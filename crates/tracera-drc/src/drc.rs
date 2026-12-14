@@ -1143,6 +1143,24 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
     if n_edge >= 3 {
         for it in &items {
             if it.allow_edge_overhang {
+                // Overhanging edge connectors (e.g., USB-C) may place mounting tabs close to the
+                // edge, but copper pad centers must still lie inside the board outline (catching
+                // backwards-rotated edge() connectors).
+                let c = geom_center(&it.geom);
+                if !point_in_polygon(c, &outline.outer) {
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcEdgeClearance,
+                        Some(it.layer),
+                        Some(c),
+                        format_args!(
+                            "{} lies outside board outline (remove | rot(...) on edge() connector)",
+                            it.label
+                        ),
+                        Some("edge() auto-orients overhanging connectors like usb_c(); remove explicit rot()"),
+                    );
+                }
                 continue;
             }
             let req = rules.min_copper_to_edge_nm;
@@ -4818,6 +4836,24 @@ mod tests {
             r3_err.message.contains("wire via net_add(...)"),
             "2-pin passive ERC should suggest net_add: {}",
             r3_err.message
+        );
+
+        // 4. Overhanging connector rotated backwards so its copper pads lie outside board outline
+        // MUST emit DrcEdgeClearance with actionable hint!
+        let mut j_bad = st.components["J1"].clone();
+        j_bad.refdes = "J_BAD".into();
+        j_bad.allow_edge_overhang = true;
+        j_bad.pos = Pt::new(-5_000_000, 10_000_000);
+        Arc::make_mut(&mut st.components).insert("J_BAD".into(), j_bad);
+        let rep4 = verify_board(&st);
+        assert!(
+            rep4.drc_errors.iter().any(|e| {
+                e.kind == ViolationKind::DrcEdgeClearance
+                    && e.message.contains("J_BAD")
+                    && e.message.contains("remove | rot(...)")
+            }),
+            "overhanging connector with pads outside board must emit DrcEdgeClearance: {:?}",
+            rep4.drc_errors
         );
     }
 }

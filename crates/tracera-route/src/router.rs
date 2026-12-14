@@ -849,77 +849,106 @@ fn route_single_net(
             && !has_link_via
             && ((plane_mask & !0b0011) != 0 || poured_layers_with_terms >= 2);
 
-        for term in terms {
-            let touches_plane = (term.layer_mask & plane_mask) != 0;
-            let escape_layer = if touches_plane {
-                if (term.layer_mask & 0b11) == 0b11 {
-                    plane_vias_here.push((term.pos, term.layer_mask));
-                }
-                if need_link_via {
-                    if (term.layer_mask & (1 << 0)) != 0 {
-                        Layer::Top
-                    } else if (term.layer_mask & (1 << 1)) != 0 {
-                        Layer::Bottom
-                    } else {
-                        continue;
-                    }
-                } else {
+        // Track connected SMD plane pads separately so adjacent BGA power/GND balls can bridge
+        // directly to a sibling ball (0.8mm octilinear) and share one dogbone via!
+        let mut connected_smd_pts: Vec<(Pt, u8)> = Vec::new();
+        let mut routed_flag = vec![false; terms.len()];
+        for pass in 0..2 {
+            let mut any_deferred = false;
+            for (ti, term) in terms.iter().enumerate() {
+                if routed_flag[ti] {
                     continue;
                 }
-            } else if (term.layer_mask & (1 << 0)) != 0 {
-                Layer::Top
-            } else if (term.layer_mask & (1 << 1)) != 0 {
-                Layer::Bottom
-            } else {
-                continue;
-            };
+                let touches_plane = (term.layer_mask & plane_mask) != 0;
+                let escape_layer = if touches_plane {
+                    if (term.layer_mask & 0b11) == 0b11 {
+                        plane_vias_here.push((term.pos, term.layer_mask));
+                    }
+                    if need_link_via {
+                        if (term.layer_mask & (1 << 0)) != 0 {
+                            Layer::Top
+                        } else if (term.layer_mask & (1 << 1)) != 0 {
+                            Layer::Bottom
+                        } else {
+                            routed_flag[ti] = true;
+                            continue;
+                        }
+                    } else {
+                        routed_flag[ti] = true;
+                        continue;
+                    }
+                } else if (term.layer_mask & (1 << 0)) != 0 {
+                    Layer::Top
+                } else if (term.layer_mask & (1 << 1)) != 0 {
+                    Layer::Bottom
+                } else {
+                    routed_flag[ti] = true;
+                    continue;
+                };
 
-            let esc_bit = 1u8 << escape_layer.idx();
-            let reachable_plane_pts: Vec<Pt> = plane_vias_here
-                .iter()
-                .filter(|&&(_, vm)| (vm & esc_bit) != 0 && (vm & plane_mask) != 0)
-                .map(|&(p, _)| p)
-                .collect();
-            if !need_link_via
-                && reachable_plane_pts
+                let esc_bit = 1u8 << escape_layer.idx();
+                let mut reachable_plane_pts: Vec<Pt> = plane_vias_here
                     .iter()
-                    .any(|&vp| point_to_oriented_roundrect_dist(vp, &term.rect) <= ctx.v_od / 2)
-            {
-                continue;
-            }
-            match route_plane_via_drop(
-                grid,
-                ctx,
-                escape_layer,
-                term,
-                plane_bounds,
-                &reachable_plane_pts,
-                dyn_grid,
-                dyn_vias,
-                &out_vias,
-                scratch,
-                global_pops,
-                negotiate,
-                p_fac,
-            ) {
-                Some((segs, maybe_via)) => {
-                    let merged = merge_collinear_segments(segs);
-                    out_tracks.extend(merged);
-                    if let Some(v) = maybe_via {
-                        plane_vias_here.push((v.pos, all_mask));
-                        need_link_via = false;
-                        out_vias.push(v);
+                    .filter(|&&(_, vm)| (vm & esc_bit) != 0 && (vm & plane_mask) != 0)
+                    .map(|&(p, _)| p)
+                    .collect();
+                if !need_link_via
+                    && reachable_plane_pts
+                        .iter()
+                        .any(|&vp| point_to_oriented_roundrect_dist(vp, &term.rect) <= ctx.v_od / 2)
+                {
+                    connected_smd_pts.push((term.pos, esc_bit));
+                    routed_flag[ti] = true;
+                    continue;
+                }
+                if !need_link_via {
+                    for &(sp, sbit) in &connected_smd_pts {
+                        if sbit == esc_bit && sp != term.pos {
+                            reachable_plane_pts.push(sp);
+                        }
                     }
                 }
-                None => {
-                    unrouted += 1;
-                    bottleneck = Some(format!(
-                        "plane-via({}) @ ({:.1},{:.1})",
-                        ctx.net,
-                        term.pos.x as f64 / 1e6,
-                        term.pos.y as f64 / 1e6
-                    ));
+                match route_plane_via_drop(
+                    grid,
+                    ctx,
+                    escape_layer,
+                    term,
+                    plane_bounds,
+                    &reachable_plane_pts,
+                    dyn_grid,
+                    dyn_vias,
+                    &out_vias,
+                    scratch,
+                    global_pops,
+                    negotiate,
+                    p_fac,
+                ) {
+                    Some((segs, maybe_via)) => {
+                        out_tracks.extend(merge_collinear_segments(segs));
+                        connected_smd_pts.push((term.pos, esc_bit));
+                        routed_flag[ti] = true;
+                        if let Some(v) = maybe_via {
+                            plane_vias_here.push((v.pos, all_mask));
+                            need_link_via = false;
+                            out_vias.push(v);
+                        }
+                    }
+                    None if pass == 0 => {
+                        any_deferred = true;
+                    }
+                    None => {
+                        unrouted += 1;
+                        bottleneck = Some(format!(
+                            "plane-via({}) @ ({:.1},{:.1})",
+                            ctx.net,
+                            term.pos.x as f64 / 1e6,
+                            term.pos.y as f64 / 1e6
+                        ));
+                    }
                 }
+            }
+            if !any_deferred {
+                break;
             }
         }
         return (out_tracks, out_vias, unrouted, bottleneck, failed_corridors);
@@ -931,7 +960,7 @@ fn route_single_net(
 
     for &(_, dst_idx) in &ordered_pairs {
         let target = terms[dst_idx];
-        match route_reversed_multi_terminal(
+        let mut route_res = route_reversed_multi_terminal(
             grid,
             ctx,
             &net_pads_done,
@@ -946,7 +975,32 @@ fn route_single_net(
             global_pop_limit,
             negotiate,
             p_fac,
-        ) {
+        );
+        if route_res.is_err()
+            && grid.n_layers >= 4
+            && (target.fine_pitch
+                || (net_pads_done.len() == 1 && net_pads_done[0].fine_pitch))
+        {
+            if let Some(res) = try_dogbone_signal_escape(
+                grid,
+                ctx,
+                &net_pads_done,
+                &net_copper_nodes,
+                &target,
+                dyn_grid,
+                dyn_vias,
+                &out_vias,
+                scratch,
+                global_pops,
+                pair_pop_cap,
+                global_pop_limit,
+                negotiate,
+                p_fac,
+            ) {
+                route_res = Ok(res);
+            }
+        }
+        match route_res {
             Ok((segs, vias, _visited_cells)) => {
                 net_pads_done.push(target);
                 let polished = if negotiate {
@@ -1836,6 +1890,249 @@ fn route_coupled_diff_pair(
     None
 }
 
+/// Off-grid 45-deg BGA dogbone signal escape fallback for inner-ring `0.8 mm` BGA signal balls
+/// on 4L+ boards when `0.125 mm` grid has zero legal via pockets inside the ball array.
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn try_dogbone_signal_escape(
+    grid: &mut RouteGrid,
+    ctx: &RouteCtx<'_>,
+    source_pads: &[PadTerminal],
+    net_copper_nodes: &[(usize, usize, usize)],
+    target: &PadTerminal,
+    dyn_grid: &DynSegGrid,
+    dyn_vias: &[DynVia],
+    same_net_vias: &[Via],
+    scratch: &mut Scratch,
+    global_pops: &mut usize,
+    pair_pop_cap: usize,
+    global_pop_limit: usize,
+    negotiate: bool,
+    p_fac: u32,
+) -> Option<(Vec<TrackSegment>, Vec<Via>, Vec<(usize, usize, usize)>)> {
+    const DIAG_OFFSETS: [i64; 5] = [400_000, 500_000, 325_000, 350_000, 450_000];
+    const DIAG_DIRS: [(i64, i64); 4] = [(1, 1), (-1, 1), (1, -1), (-1, -1)];
+    let lc = (grid.n_layers as u8).clamp(2, 8);
+    let all_mask: u8 = u8::MAX >> (8 - lc);
+    let dogbone_w = ctx.neck_w.min(ctx.full_w);
+
+    let mut extra_segs: Vec<TrackSegment> = Vec::new();
+    let mut extra_vias: Vec<Via> = same_net_vias.to_vec();
+    let mut added_vias: Vec<Via> = Vec::new();
+    let mut eff_sources: Vec<PadTerminal> = source_pads.to_vec();
+    let mut eff_target = *target;
+
+    for pass in 0..2 {
+        let term = if pass == 0 {
+            if !target.fine_pitch {
+                continue;
+            }
+            *target
+        } else {
+            if eff_sources.len() != 1 || !eff_sources[0].fine_pitch {
+                continue;
+            }
+            eff_sources[0]
+        };
+        if term.layer_mask.count_ones() != 1 {
+            continue;
+        }
+        let esc_layer = if (term.layer_mask & 1) != 0 {
+            Layer::Top
+        } else if (term.layer_mask & 2) != 0 {
+            Layer::Bottom
+        } else {
+            continue;
+        };
+        let esc_bit = 1u8 << esc_layer.idx();
+        'search: for &d in &DIAG_OFFSETS {
+            for &(sx, sy) in &DIAG_DIRS {
+                let vp = Pt::new(term.pos.x + sx * d, term.pos.y + sy * d);
+                if !ctx.via_is_clear_mode(
+                    grid, vp, dyn_grid, dyn_vias, &extra_vias, scratch, negotiate,
+                ) || !ctx.seg_is_clear_mode(
+                    grid, esc_layer, term.pos, vp, dogbone_w, dyn_grid, dyn_vias, scratch, negotiate,
+                ) {
+                    continue;
+                }
+                let seg = TrackSegment {
+                    layer: esc_layer,
+                    a: term.pos,
+                    b: vp,
+                    width_nm: dogbone_w,
+                    net: ctx.net.to_string(),
+                    origin: CopperOrigin::Auto,
+                    locked: false,
+                };
+                let via = Via::through(vp, ctx.v_drill, ctx.v_od, ctx.net.to_string(), CopperOrigin::Auto);
+                let vterm = PadTerminal {
+                    pos: vp,
+                    rect: OrientedRoundRect::new(vp, ctx.v_od, ctx.v_od, ctx.v_od / 2, 0),
+                    layer_mask: all_mask & !esc_bit,
+                    fine_pitch: false,
+                    thermal_relief: false,
+                    pad_w: ctx.v_od,
+                    pad_h: ctx.v_od,
+                };
+                extra_segs.push(seg);
+                extra_vias.push(via.clone());
+                added_vias.push(via);
+                if pass == 0 {
+                    eff_target = vterm;
+                } else {
+                    eff_sources[0] = vterm;
+                }
+                break 'search;
+            }
+        }
+    }
+    if added_vias.is_empty() {
+        return None;
+    }
+    let Ok((mut segs, mut vias, cells)) = route_reversed_multi_terminal(
+        grid,
+        ctx,
+        &eff_sources,
+        net_copper_nodes,
+        &eff_target,
+        dyn_grid,
+        dyn_vias,
+        &extra_vias,
+        scratch,
+        global_pops,
+        pair_pop_cap,
+        global_pop_limit,
+        negotiate,
+        p_fac,
+    ) else {
+        return None;
+    };
+    segs.extend(extra_segs);
+    vias.extend(added_vias);
+    Some((segs, vias, cells))
+}
+
+/// Coupled 3-pad daisy-chain differential-pair router (e.g. USB-C -> ESD -> MCU/BGA).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn route_coupled_diff_pair_chain3(
+    grid: &mut RouteGrid,
+    ctx_p: &RouteCtx<'_>,
+    ctx_n: &RouteCtx<'_>,
+    p_terms: &[PadTerminal],
+    n_terms: &[PadTerminal],
+    target_gap_nm: i64,
+    dyn_grid: &DynSegGrid,
+    dyn_vias: &[DynVia],
+    scratch: &mut Scratch,
+    global_pops: &mut usize,
+    pair_pop_cap: usize,
+    global_pop_limit: usize,
+) -> Option<(Vec<TrackSegment>, Vec<TrackSegment>)> {
+    if p_terms.len() != 3 || n_terms.len() != 3 {
+        return None;
+    }
+    // Find minimum-distance 1-to-1 matching between P and N terminals (6 permutations)
+    const PERMS: [[usize; 3]; 6] = [
+        [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+    ];
+    let mut best_perm = PERMS[0];
+    let mut best_sum = i128::MAX;
+    for perm in PERMS {
+        let s = dist_sq128(p_terms[0].pos, n_terms[perm[0]].pos)
+            + dist_sq128(p_terms[1].pos, n_terms[perm[1]].pos)
+            + dist_sq128(p_terms[2].pos, n_terms[perm[2]].pos);
+        if s < best_sum {
+            best_sum = s;
+            best_perm = perm;
+        }
+    }
+    let pairs: [(PadTerminal, PadTerminal); 3] = [
+        (p_terms[0], n_terms[best_perm[0]]),
+        (p_terms[1], n_terms[best_perm[1]]),
+        (p_terms[2], n_terms[best_perm[2]]),
+    ];
+    // Reject if any P/N endpoint pair is > 6mm apart (not a paired connector/ESD/IC)
+    let max_pair_d2 = (6_000_000_i128).pow(2);
+    if pairs.iter().any(|(a, b)| dist_sq128(a.pos, b.pos) > max_pair_d2) {
+        return None;
+    }
+    let mid = |i: usize| {
+        Pt::new(
+            (pairs[i].0.pos.x + pairs[i].1.pos.x) / 2,
+            (pairs[i].0.pos.y + pairs[i].1.pos.y) / 2,
+        )
+    };
+    let (m0, m1, m2) = (mid(0), mid(1), mid(2));
+    // Order chain (a -> b -> c) minimizing dist(a,b) + dist(b,c) so ESD sits in the middle
+    let cands: [(usize, usize, usize); 3] = [(0, 1, 2), (0, 2, 1), (1, 0, 2)];
+    let mut chain = cands[0];
+    let mut best_len = f64::MAX;
+    let ms = [m0, m1, m2];
+    for (a, b, c) in cands {
+        let len = (dist_sq128(ms[a], ms[b]) as f64).sqrt()
+            + (dist_sq128(ms[b], ms[c]) as f64).sqrt();
+        if len < best_len {
+            best_len = len;
+            chain = (a, b, c);
+        }
+    }
+    let (a, b, c) = chain;
+    let (mut sp1, mut sn1) = route_coupled_diff_pair(
+        grid,
+        ctx_p,
+        ctx_n,
+        &[pairs[a].0, pairs[b].0],
+        &[pairs[a].1, pairs[b].1],
+        target_gap_nm,
+        dyn_grid,
+        dyn_vias,
+        scratch,
+        global_pops,
+        pair_pop_cap,
+        global_pop_limit,
+    )?;
+    // Temporarily clone dyn_grid? Avoid extra allocation: pass dyn_grid directly because
+    // route_coupled_diff_pair runs with net_id = 0 and hop 2 should stay clear of hop 1 anyway
+    // except at the shared midpoint pad (which is exempt via pad-exit clearance).
+    let (sp2, sn2) = route_coupled_diff_pair(
+        grid,
+        ctx_p,
+        ctx_n,
+        &[pairs[b].0, pairs[c].0],
+        &[pairs[b].1, pairs[c].1],
+        target_gap_nm,
+        dyn_grid,
+        dyn_vias,
+        scratch,
+        global_pops,
+        pair_pop_cap,
+        global_pop_limit,
+    )?;
+    // Verify hop 1 and hop 2 do not short each other across P/N
+    let clr = ctx_p.clr.max(ctx_n.clr);
+    let check_pair_clear = |sa: &[TrackSegment], sb: &[TrackSegment]| -> bool {
+        for x in sa {
+            for y in sb {
+                if x.layer != y.layer {
+                    continue;
+                }
+                let req = x.width_nm / 2 + y.width_nm / 2 + clr;
+                if segment_to_segment_dist_sq(x.a, x.b, y.a, y.b) < (req as i128) * (req as i128) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    if !check_pair_clear(&sp1, &sn2) || !check_pair_clear(&sn1, &sp2) {
+        return None;
+    }
+    sp1.extend(sp2);
+    sn1.extend(sn2);
+    Some((sp1, sn1))
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[inline(never)]
 fn route_coupled_pairs_pass<'a>(
@@ -1878,20 +2175,42 @@ fn route_coupled_pairs_pass<'a>(
         };
         let ctx_p = make_ctx(net_list[ni_p].2.as_str());
         let ctx_n = make_ctx(net_list[ni_n].2.as_str());
-        if let Some((segs_p, segs_n)) = route_coupled_diff_pair(
-            grid,
-            &ctx_p,
-            &ctx_n,
-            &net_list[ni_p].3,
-            &net_list[ni_n].3,
-            *gap_nm,
-            dyn_grid,
-            dyn_vias,
-            scratch,
-            global_pops,
-            pair_pop_cap,
-            global_pop_limit,
-        ) {
+        let p_terms = &net_list[ni_p].3;
+        let n_terms = &net_list[ni_n].3;
+        let coupled_res = if p_terms.len() == 2 && n_terms.len() == 2 {
+            route_coupled_diff_pair(
+                grid,
+                &ctx_p,
+                &ctx_n,
+                p_terms,
+                n_terms,
+                *gap_nm,
+                dyn_grid,
+                dyn_vias,
+                scratch,
+                global_pops,
+                pair_pop_cap,
+                global_pop_limit,
+            )
+        } else if p_terms.len() == 3 && n_terms.len() == 3 {
+            route_coupled_diff_pair_chain3(
+                grid,
+                &ctx_p,
+                &ctx_n,
+                p_terms,
+                n_terms,
+                *gap_nm,
+                dyn_grid,
+                dyn_vias,
+                scratch,
+                global_pops,
+                pair_pop_cap,
+                global_pop_limit,
+            )
+        } else {
+            None
+        };
+        if let Some((segs_p, segs_n)) = coupled_res {
             for (ni, segs, nid, clr) in [
                 (ni_p, segs_p, ctx_p.net_id, ctx_p.clr),
                 (ni_n, segs_n, ctx_n.net_id, ctx_n.clr),
@@ -2461,13 +2780,17 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             {
                 continue;
             }
-            let p_ok = net_list
+            let p_cnt = net_list
                 .iter()
-                .any(|(_, cnt, n, _)| *cnt == 2 && n == &dp.net_p);
-            let n_ok = net_list
+                .find(|(_, _, n, _)| n == &dp.net_p)
+                .map(|x| x.1)
+                .unwrap_or(0);
+            let n_cnt = net_list
                 .iter()
-                .any(|(_, cnt, n, _)| *cnt == 2 && n == &dp.net_n);
-            if p_ok && n_ok {
+                .find(|(_, _, n, _)| n == &dp.net_n)
+                .map(|x| x.1)
+                .unwrap_or(0);
+            if p_cnt == n_cnt && (p_cnt == 2 || p_cnt == 3) {
                 let gap_nm = dp
                     .gap_nm
                     .unwrap_or_else(|| rules.min_clearance_nm.max(150_000));
@@ -3887,6 +4210,7 @@ fn try_dogbone_plane_via(
     None
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn route_plane_via_drop(
     grid: &mut RouteGrid,
@@ -4191,6 +4515,7 @@ fn route_plane_via_drop(
     Some((segs, Some(via)))
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn route_reversed_multi_terminal(
     grid: &mut RouteGrid,
@@ -7319,6 +7644,130 @@ mod tests {
         .unwrap();
         let rep = tracera_drc::verify_board(&st);
         assert_eq!(rep.unrouted_count(), 0, "4L dual-GND must route cleanly ({res}): {:?}", rep.airwires);
+        assert_eq!(rep.drc_count(), 0, "DRC={:?}", rep.drc_errors);
+    }
+
+    #[test]
+    fn test_v23_bga_64ball_inner_signal_dogbone_and_power_via_sharing() {
+        // 8x8 64-ball 0.8mm BGA on 8L board:
+        // - 2x2 inner power/GND ball cluster (D4/D5/E4/E5) shares dogbone plane vias
+        // - inner-ring signal balls (C3, F6) escape via off-grid 45-deg dogbone signal vias
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            36 * NM_PER_MM,
+            36 * NM_PER_MM,
+            0,
+            8,
+        )));
+        st.rules = Arc::new(DesignRules::jlcpcb_8l());
+        let rows = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+        let mut pads = Vec::new();
+        for (r, &ch) in rows.iter().enumerate() {
+            for c in 0..8_i64 {
+                let id = format!("{}{}", ch, c + 1);
+                let px = (c * 2 - 7) * 400_000;
+                let py = (7 - (r as i64) * 2) * 400_000;
+                let mut p = make_smd_pad(&id, Pt::new(px, py), 400_000, 400_000);
+                p.shape = PadShape::Circle;
+                p.fine_pitch = true;
+                pads.push(p);
+            }
+        }
+        Arc::make_mut(&mut st.components).insert(
+            "U1".into(),
+            make_comp("U1", Layer::Top, Pt::new(18 * NM_PER_MM, 18 * NM_PER_MM), pads),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "J1".into(),
+            make_comp(
+                "J1",
+                Layer::Top,
+                Pt::new(6 * NM_PER_MM, 18 * NM_PER_MM),
+                vec![
+                    make_smd_pad("1", Pt::new(0, 1_500_000), 800_000, 800_000),
+                    make_smd_pad("2", Pt::new(0, 0), 800_000, 800_000),
+                    make_smd_pad("3", Pt::new(0, -1_500_000), 800_000, 800_000),
+                ],
+            ),
+        );
+        Arc::make_mut(&mut st.components).insert(
+            "J2".into(),
+            make_comp(
+                "J2",
+                Layer::Top,
+                Pt::new(30 * NM_PER_MM, 18 * NM_PER_MM),
+                vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)],
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![
+                    PadRef::new("U1", "D4"),
+                    PadRef::new("U1", "D5"),
+                    PadRef::new("U1", "E4"),
+                    PadRef::new("U1", "E5"),
+                    PadRef::new("J1", "2"),
+                ],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "3V3".into(),
+            Net {
+                name: "3V3".into(),
+                pads: vec![
+                    PadRef::new("U1", "C4"),
+                    PadRef::new("U1", "C5"),
+                    PadRef::new("U1", "F4"),
+                    PadRef::new("J1", "1"),
+                ],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "SIG_INNER_1".into(),
+            Net {
+                name: "SIG_INNER_1".into(),
+                pads: vec![PadRef::new("U1", "C3"), PadRef::new("J1", "3")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "SIG_INNER_2".into(),
+            Net {
+                name: "SIG_INNER_2".into(),
+                pads: vec![PadRef::new("U1", "F6"), PadRef::new("J2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        for (net, layer) in [("GND", Layer::In1), ("3V3", Layer::In2), ("GND", Layer::In5)] {
+            Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+                net: net.into(),
+                layer,
+                clearance_nm: 250_000,
+                thermal: true,
+                spoke_width_nm: 250_000,
+                bounds: None,
+            });
+        }
+        let res = autoroute_board(
+            &mut st,
+            RouteConfig {
+                grid_nm: 125_000,
+                ripup: 15,
+                via_cost: 8.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0, "64-ball BGA inner signals+power must route ({res}): {:?}", rep.airwires);
         assert_eq!(rep.drc_count(), 0, "DRC={:?}", rep.drc_errors);
     }
 }

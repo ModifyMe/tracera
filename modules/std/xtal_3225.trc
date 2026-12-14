@@ -1,0 +1,11 @@
+# Tracera Std Module: 3225 SMD Crystal + Dual 18pF Load Capacitors
+# Creates: Y1, C_XL1, C_XL2
+# Nets added: XTAL_IN, XTAL_OUT, GND
+# Reposition with `Y1 | at(x, y)` or `Y1 | near(U_MCU.XTAL_IN, gap=1.8, side="north")`
+Y1 = xtal_3225() | value("16MHz") | lcsc("C13738") | at(20.0, 24.0)
+C_XL1 = cap("0603", "18pF") | lcsc("C1647") | near(Y1.X1, gap=0.8, side="west")
+C_XL2 = cap("0603", "18pF") | lcsc("C1647") | near(Y1.X2, gap=0.8, side="east")
+
+net_add("XTAL_IN", [Y1.X1, C_XL1.1])
+net_add("XTAL_OUT", [Y1.X2, C_XL2.1])
+net_add("GND", [Y1.GND, C_XL1.2, C_XL2.2])

@@ -1,0 +1,12 @@
+# Tracera Std Module: AMS1117-3.3 LDO Regulator (VBUS -> 3V3) + Input/Output Caps
+# Creates: U_LDO, C_LDO_IN (10uF 0805), C_LDO_OUT (10uF 0805), C_LDO_HF (100nF 0603)
+# Nets added: VBUS, 3V3 (power_source), GND
+# Reposition with `U_LDO | at(x, y)` (caps follow via near()/beside())
+U_LDO = ams1117() | value("AMS1117-3.3") | lcsc("C6186") | at(14.0, 22.0)
+C_LDO_IN = cap("0805", "10uF") | lcsc("C15850") | near(U_LDO.VIN, gap=1.0, side="west")
+C_LDO_OUT = cap("0805", "10uF") | lcsc("C15850") | near(U_LDO.VOUT, gap=1.0, side="east")
+C_LDO_HF = cap("0603", "100nF") | lcsc("C14663") | beside(C_LDO_OUT, gap=0.8, dir="north")
+
+net_add("VBUS", [U_LDO.VIN, C_LDO_IN.1]) | class(width=0.45)
+net_add("3V3", [U_LDO.VOUT, C_LDO_OUT.1, C_LDO_HF.1]) | class(width=0.35) | power_source()
+net_add("GND", [U_LDO.GND, C_LDO_IN.2, C_LDO_OUT.2, C_LDO_HF.2])

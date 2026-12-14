@@ -1,0 +1,9 @@
+# Tracera Std Module: Dual 4.7k 0603 I2C Bus Pull-Up Resistors
+# Creates: R_I2C_SDA, R_I2C_SCL
+# Nets added: 3V3, I2C_SDA, I2C_SCL
+R_I2C_SDA = res("0603", "4.7k") | lcsc("C23162") | at(24.0, 12.0)
+R_I2C_SCL = res("0603", "4.7k") | lcsc("C23162") | beside(R_I2C_SDA, gap=0.8, dir="east")
+
+net_add("3V3", [R_I2C_SDA.1, R_I2C_SCL.1])
+net_add("I2C_SDA", [R_I2C_SDA.2])
+net_add("I2C_SCL", [R_I2C_SCL.2])

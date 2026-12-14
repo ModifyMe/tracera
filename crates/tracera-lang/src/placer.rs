@@ -785,3 +785,287 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
     }
     Ok(moved)
 }
+
+/// Topology-aware force-directed placement + discrete 90° HPWL rotation optimization,
+/// followed by full overlap/keepout legalization. Honors `locked`, `edge(...)`, `at("center")`,
+/// single-pad mechanical/fiducial parts, and keepouts.
+#[inline(never)]
+pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError> {
+    resolve_placement(state, false)?;
+    let outline = state
+        .outline
+        .as_ref()
+        .ok_or_else(|| CoreError::new("board(...) must be declared before autoplace()"))?
+        .clone();
+    let board_bbox = outline.bbox();
+    let edge_margin = 500_000_i64; // 0.50 mm margin during force relaxation
+
+    let initial_pos: BTreeMap<String, Pt> = state
+        .components
+        .iter()
+        .map(|(k, c)| (k.clone(), c.pos))
+        .collect();
+    let names: Vec<String> = state.components.keys().cloned().collect();
+    if names.len() <= 1 {
+        return legalize(state);
+    }
+
+    let n_comps = names.len();
+    let find_idx = |r: &str| -> usize { names.iter().position(|s| s == r).unwrap_or(usize::MAX) };
+
+    // Identify anchored components (edge connectors, locked parts, fiducials/holes, center MCU,
+    // and the primary >=20-pad IC anchor so peripherals orbit cleanly around it).
+    let mut anchored = vec![false; n_comps];
+    let mut edge_lock: BTreeMap<String, CardinalDir> = BTreeMap::new();
+    let mut primary_ic: (usize, usize) = (0, usize::MAX);
+    for (i, name) in names.iter().enumerate() {
+        let c = &state.components[name];
+        if c.locked || state.has_locked_route(name) || c.pads.len() <= 1 || c.allow_edge_overhang {
+            anchored[i] = true;
+        }
+        if let Some(pc) = state.placement_dag.get(name) {
+            if let Some(dir) = pc.locks_edge_axis() {
+                edge_lock.insert(name.clone(), dir);
+                anchored[i] = true;
+            }
+            if matches!(pc, PlacementConstraint::Center) {
+                anchored[i] = true;
+            }
+        }
+        if c.pads.len() >= 20 && c.pads.len() > primary_ic.0 {
+            primary_ic = (c.pads.len(), i);
+        }
+    }
+    if primary_ic.1 != usize::MAX {
+        anchored[primary_ic.1] = true;
+    }
+
+    // Flat CSR storage for signal nets (2..=8 pads) — avoids nested Vec<Vec<...>> monomorphizations!
+    let mut net_pads_flat: Vec<(usize, usize)> = Vec::new();
+    let mut net_spans: Vec<(usize, usize)> = Vec::new();
+    for n in state.nets.values() {
+        if !(2..=8).contains(&n.pads.len()) {
+            continue;
+        }
+        let start = net_pads_flat.len();
+        for pr in &n.pads {
+            let ci = find_idx(&pr.refdes);
+            if ci == usize::MAX {
+                continue;
+            }
+            let pi = state.components[&names[ci]]
+                .pads
+                .iter()
+                .position(|pd| pd.id == pr.pad_id)
+                .unwrap_or(usize::MAX);
+            net_pads_flat.push((ci, pi));
+        }
+        let len = net_pads_flat.len() - start;
+        if len >= 2 {
+            net_spans.push((start, len));
+        }
+    }
+
+    let mut parent_anchor: Vec<usize> = vec![usize::MAX; n_comps];
+    for (k, pc) in state.placement_dag.iter() {
+        let target_ref = match pc {
+            PlacementConstraint::Near { target_ref, .. }
+            | PlacementConstraint::Beside { target_ref, .. } => target_ref.as_str(),
+            _ => continue,
+        };
+        let ci = find_idx(k);
+        let pi = find_idx(target_ref);
+        if ci != usize::MAX && pi != usize::MAX {
+            parent_anchor[ci] = pi;
+        }
+    }
+
+    let keepouts = state.keepouts.clone();
+    let comps = Arc::make_mut(&mut state.components);
+
+    // 1. Damped force-directed connectivity relaxation (20 deterministic iterations)
+    let mut tx_buf: Vec<i128> = vec![0; n_comps];
+    let mut ty_buf: Vec<i128> = vec![0; n_comps];
+    let mut tw_buf: Vec<i128> = vec![0; n_comps];
+    for _iter in 0..20 {
+        tx_buf.fill(0);
+        ty_buf.fill(0);
+        tw_buf.fill(0);
+        for &(start, len) in &net_spans {
+            let slice = &net_pads_flat[start..start + len];
+            let mut sum_x = 0_i128;
+            let mut sum_y = 0_i128;
+            for &(ci, pi) in slice {
+                let c = &comps[&names[ci]];
+                let p = if pi != usize::MAX {
+                    c.pad_world_pos(&c.pads[pi])
+                } else {
+                    c.pos
+                };
+                sum_x += p.x as i128;
+                sum_y += p.y as i128;
+            }
+            let w: i128 = if len == 2 { 6 } else { 3 };
+            let denom = (len - 1) as i128;
+            for &(ci, pi) in slice {
+                if anchored[ci] {
+                    continue;
+                }
+                let c = &comps[&names[ci]];
+                let p = if pi != usize::MAX {
+                    c.pad_world_pos(&c.pads[pi])
+                } else {
+                    c.pos
+                };
+                let other_cx = (sum_x - p.x as i128) / denom;
+                let other_cy = (sum_y - p.y as i128) / denom;
+                tx_buf[ci] += w * (other_cx - (p.x - c.pos.x) as i128);
+                ty_buf[ci] += w * (other_cy - (p.y - c.pos.y) as i128);
+                tw_buf[ci] += w;
+            }
+        }
+        for (ci, &pi) in parent_anchor.iter().enumerate() {
+            if anchored[ci] || pi == usize::MAX {
+                continue;
+            }
+            let pc = &comps[&names[pi]];
+            tx_buf[ci] += 5 * pc.pos.x as i128;
+            ty_buf[ci] += 5 * pc.pos.y as i128;
+            tw_buf[ci] += 5;
+        }
+        for (ci, name) in names.iter().enumerate() {
+            if anchored[ci] || tw_buf[ci] == 0 {
+                continue;
+            }
+            let comp = comps.get_mut(name).unwrap();
+            let gx = (tx_buf[ci] / tw_buf[ci]) as i64;
+            let gy = (ty_buf[ci] / tw_buf[ci]) as i64;
+            comp.pos.x += (gx - comp.pos.x) / 4;
+            comp.pos.y += (gy - comp.pos.y) / 4;
+            clamp_comp_to_board(comp, name, &edge_lock, board_bbox, edge_margin);
+        }
+        // Mild courtyard repulsion each iteration so connected parts fan out cleanly
+        for i in 0..n_comps {
+            for j in (i + 1)..n_comps {
+                let (pi, pj) = (anchored[i], anchored[j]);
+                if pi && pj {
+                    continue;
+                }
+                let (ni, nj) = (&names[i], &names[j]);
+                let (ox, oy, ci_pos, cj_pos) = {
+                    let (ci, cj) = (&comps[ni], &comps[nj]);
+                    if !layers_collide(ci, cj) {
+                        continue;
+                    }
+                    let bi = ci.world_courtyard_bbox().expand(250_000);
+                    let bj = cj.world_courtyard_bbox().expand(250_000);
+                    let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x);
+                    let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y);
+                    if ox <= 0 || oy <= 0 {
+                        continue;
+                    }
+                    (ox, oy, ci.pos, cj.pos)
+                };
+                let (sx, sy) = if ox <= oy {
+                    (if ci_pos.x <= cj_pos.x { -(ox / 2) } else { ox / 2 }, 0)
+                } else {
+                    (0, if ci_pos.y <= cj_pos.y { -(oy / 2) } else { oy / 2 })
+                };
+                if !pi {
+                    let c = comps.get_mut(ni).unwrap();
+                    c.pos.x += if pj { sx } else { sx / 2 };
+                    c.pos.y += if pj { sy } else { sy / 2 };
+                    clamp_comp_to_board(c, ni, &edge_lock, board_bbox, edge_margin);
+                }
+                if !pj {
+                    let c = comps.get_mut(nj).unwrap();
+                    c.pos.x -= if pi { sx } else { sx / 2 };
+                    c.pos.y -= if pi { sy } else { sy / 2 };
+                    clamp_comp_to_board(c, nj, &edge_lock, board_bbox, edge_margin);
+                }
+            }
+        }
+        for (i, name) in names.iter().enumerate() {
+            if anchored[i] {
+                continue;
+            }
+            let (kdx, kdy) = {
+                let ci = &comps[name];
+                let bi = ci.world_courtyard_bbox();
+                let (mut dx, mut dy) = (0_i64, 0_i64);
+                for k in keepouts.iter() {
+                    if keepout_applies_to_comp(k, ci) {
+                        if let Some((sx, sy, _)) = keepout_push(k, ci, bi, board_bbox, None) {
+                            dx += sx / 2;
+                            dy += sy / 2;
+                        }
+                    }
+                }
+                (dx, dy)
+            };
+            if kdx != 0 || kdy != 0 {
+                let c = comps.get_mut(name).unwrap();
+                c.pos.x += kdx;
+                c.pos.y += kdy;
+                clamp_comp_to_board(c, name, &edge_lock, board_bbox, edge_margin);
+            }
+        }
+    }
+
+    // 2. Discrete 90° rotation optimization (strictly minimizes HPWL on signal nets)
+    for (ci, name) in names.iter().enumerate() {
+        if anchored[ci] {
+            continue;
+        }
+        let orig_rot = comps[name].rot_mdeg;
+        let mut best_rot = orig_rot;
+        let mut best_hpwl = i128::MAX;
+        for cand_rot in [orig_rot, 0, 90_000, 180_000, 270_000] {
+            comps.get_mut(name).unwrap().rot_mdeg = cand_rot;
+            let mut hpwl = 0_i128;
+            for &(start, len) in &net_spans {
+                let slice = &net_pads_flat[start..start + len];
+                if !slice.iter().any(|&(r, _)| r == ci) {
+                    continue;
+                }
+                let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
+                let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
+                for &(r, pi) in slice {
+                    let c = &comps[&names[r]];
+                    let p = if pi != usize::MAX {
+                        c.pad_world_pos(&c.pads[pi])
+                    } else {
+                        c.pos
+                    };
+                    min_x = min_x.min(p.x);
+                    max_x = max_x.max(p.x);
+                    min_y = min_y.min(p.y);
+                    max_y = max_y.max(p.y);
+                }
+                if min_x <= max_x {
+                    hpwl += (max_x - min_x) as i128 + (max_y - min_y) as i128;
+                }
+            }
+            if hpwl < best_hpwl {
+                best_hpwl = hpwl;
+                best_rot = cand_rot;
+            }
+        }
+        comps.get_mut(name).unwrap().rot_mdeg = best_rot;
+    }
+
+    // 3. Final strict overlap & keepout legalization
+    let _ = legalize(state)?;
+    let mut moved = Vec::new();
+    for (name, old_p) in initial_pos {
+        let new_p = state.components[&name].pos;
+        let d = (((new_p.x - old_p.x) as f64).hypot((new_p.y - old_p.y) as f64)).round() as i64;
+        if d > 10_000 {
+            moved.push((name, d));
+        }
+    }
+    if !moved.is_empty() {
+        state.pours_dirty = true;
+    }
+    Ok(moved)
+}
