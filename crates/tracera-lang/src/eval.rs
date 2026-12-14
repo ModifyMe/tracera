@@ -410,8 +410,53 @@ pub fn eval_script(
         auto_unused_nc_comps: BTreeSet::new(),
         outcome: EvalOutcome::default(),
     };
+    let mut errs: Vec<String> = Vec::new();
+    let mut failed_assigns: Vec<String> = Vec::new();
     for stmt in stmts {
-        ctx.exec_stmt(&stmt)?;
+        let root_call = match &stmt {
+            Stmt::Expr { expr, .. } => {
+                let mut e = expr;
+                while let Expr::Pipe { lhs, .. } = e {
+                    e = lhs;
+                }
+                if let Expr::Call { name, .. } = e {
+                    Some(name.as_str())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if !errs.is_empty()
+            && matches!(
+                root_call,
+                Some("autoroute" | "legalize" | "autoplace" | "stitch_vias" | "route")
+            )
+        {
+            break;
+        }
+        if let Err(e) = ctx.exec_stmt(&stmt) {
+            let is_cascade = e.msg.contains("undefined identifier '")
+                && failed_assigns
+                    .iter()
+                    .any(|n| e.msg.contains(&format!("'{}'", n)));
+            if !is_cascade {
+                errs.push(e.msg);
+            }
+            if let Stmt::Assign { name, .. } = &stmt {
+                failed_assigns.push(name.clone());
+            }
+            if errs.len() >= 8
+                || ctx.state.outline.is_none()
+                || matches!(&stmt, Stmt::Def { .. })
+                || matches!(root_call, Some("board" | "use" | "import"))
+            {
+                break;
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(CoreError::new(errs.join("\n")));
     }
     ctx.finalize_unused_nc();
     // Resolve any pending dirty placement constraints and refresh auto-refdes before exiting
@@ -7383,5 +7428,17 @@ legalize()
             r1_pos
         );
         assert_eq!(st_ap.components["J1"].pos.x, 2_500_000, "edge() connector must stay anchored");
+
+        // 15. Multi-error preflight collection reports independent errors in 1 turn & suppresses cascades
+        let mut st_me = BoardState::new();
+        let me_err = eval_script(
+            &mut st_me,
+            "board(30,20)\nU1=bga(4,4,pitch=0.8)|thermal_vias(grid=(1,1))|at(15,10)\nY1=xtal_3225()|at(5,5)\nJ1=header(1,2)|pins(1=\"CAN_H\",2=\"CAN_L\")|at(25,10)\nR1=res(\"0603\",\"1k\")|near(U1.A1,gap=1.0)\nnet(\"X\",[Y1.XTAL_IN,J1.GND])\nautoroute()\n",
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(me_err.msg.contains("thermal_vias"), "missing err 1: {}", me_err.msg);
+        assert!(me_err.msg.contains("XTAL_IN"), "missing err 2: {}", me_err.msg);
+        assert!(!me_err.msg.contains("undefined identifier 'U1'"), "should suppress cascade: {}", me_err.msg);
     }
 }

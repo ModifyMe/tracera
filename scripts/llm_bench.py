@@ -190,7 +190,7 @@ TASKS = [
             "- 1x4 SWD header (3V3, GND, SWDIO, SWCLK, dnp()) on north or south edge\n"
             "- 3x asymmetric fiducials >= 4.0 mm from board edges + 4x M2.5 mounting holes\n"
             "- Declare BOTH diff_pair(\"USB_DP\", \"USB_DM\", max_skew=1.5, impedance=90) AND diff_pair(\"CAN_H\", \"CAN_L\", max_skew=2.0, impedance=120)\n"
-            "- 8-layer pours: GND on in1, 3V3 on in2, GND on in5, GND on in6 (leaving top, in3, in4, bottom for clean routing)\n"
+            "- 8-layer pours (clearance=0.15 for BGA-friendly anti-pads!): GND on in1, 3V3 on in2, GND on in5, GND on in6 (leaving top, in3, in4, bottom for clean routing)\n"
             "- legalize(), autoroute(), stitch_vias(\"GND\", pitch=5.0). Must pass strictly with ERC=0, DRC=0, UNROUTED=0, DFM_ERR=0!"
         ),
         "min_parts": 18,
@@ -252,7 +252,7 @@ TASKS = [
         "min_parts": 50,
         "min_nets": 24,
         "req_layers": 6,
-        "plugins": ["3d"],
+        "plugins": ["manufacturing", "3d"],
         "exports": ["ibom", "3d-html", "kicad"],
         "render_schematic": True,
     },
@@ -286,7 +286,8 @@ def load_system_prompt(include_advanced_topics: bool = False, std_modules: bool 
             "- use(\"std/i2c_pullups\")  -> R_I2C_SDA (4.7k), R_I2C_SCL (4.7k) + 3V3/I2C_SDA/I2C_SCL\n"
             "- use(\"std/can_bus\")      -> U_CAN (SOIC-8), C_CAN (100nF), R_CAN_TERM (120R), J_CAN (east edge, dnp) + 3V3/GND/CAN_TX/CAN_RX/CAN_H/CAN_L (120-ohm diff_pair)\n"
             "- use(\"std/mosfet_lowside\") -> Q_M1, R_G1, R_PD1, D_FB1 + PWM1/M1_GATE/M1_OUT/VBAT/GND\n"
-            "After `use(...)`, simply connect your MCU/BGA pins using `net_add(...)` (NEVER overwrite module nets with `net(...)`!).\n"
+            "After `use(...)`, simply connect your MCU/BGA pins using `net_add(...)` (NEVER overwrite module nets with `net(...)`, and do NOT re-declare components already created by `use(\"std/...\")`!).\n"
+            "Note: `bga(...)` has NO exposed thermal pad — never apply `| thermal_vias(...)` to `bga(...)` (only `qfn`/`dfn` with `epad=...`).\n"
         )
     return (
         "You are an expert PCB design engineer writing Tracera DSL (`.trc`) code.\n"
@@ -460,7 +461,7 @@ def eval_trc(
             if ln.startswith("[Error]") or ln.startswith("[UNROUTED]")
         ]
         if err_lines:
-            out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:15])
+            out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:25])
 
     # Parse metrics
     m_parts = re.search(r"parts=(\d+)", out)
@@ -679,7 +680,7 @@ def eval_trc_mcp(
                     if ln.startswith("[Error]") or ln.startswith("[UNROUTED]")
                 ]
                 if err_lines:
-                    out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:15])
+                    out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:25])
     m_parts = re.search(r"parts=(\d+)", out)
     m_nets = re.search(r"nets=(\d+)", out)
     m_layers = re.search(r"\((\d+)L\s+", out)
