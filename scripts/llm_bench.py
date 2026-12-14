@@ -172,6 +172,33 @@ TASKS = [
         "exports": ["kicad"],
         "render_schematic": True,
     },
+    {
+        "id": "t7_8l_bga_dual_diffpair_hdi",
+        "tier": "Tier 7 (8L BGA + Dual Diff-Pair + DFM)",
+        "name": "8-Layer 36-Ball BGA USB-C + CAN Compute Module",
+        "prompt": (
+            "Design a complete, fab-ready 8-layer PCB (46 x 34 mm, rules=\"jlcpcb_8l\", layers=8) "
+            "for a compact BGA compute + dual-interface module using JLCPCB Basic Parts and DFM checks:\n"
+            "- USB-C receptacle (usb_c(\"16p_m12\")) on west edge with 2x 5.1k CC1/CC2 pull-downs "
+            "(part(\"basic:res:0603:5.1k\")) to GND and usblc6() ESD on USB_DP/USB_DM\n"
+            "- 3.3V LDO (ams1117()) stepping VBUS -> 3V3 with 10uF 0805 input/output caps (lcsc(\"C15850\"))\n"
+            "- 36-ball BGA SoC: bga(6, 6, pitch=0.8, unused=\"nc\") near center (pads A1..F6 — remember BGA rows are A,B,C,D,E,F and cols 1..6!), "
+            "with outer-ring pins assigned facing their targets for VDD, GND, USB_DP, USB_DM, CAN_TX, CAN_RX, XTAL_IN, XTAL_OUT, NRST, SWDIO, SWCLK\n"
+            "- 3225 crystal (xtal_3225()) + 2x 18pF 0603 load caps (lcsc(\"C1647\"))\n"
+            "- 2x 100nF 0603 decoupling caps near BGA (part(\"basic:cap:0603:100nF\")) + 10k NRST pull-up (part(\"basic:res:0603:10k\"))\n"
+            "- CAN transceiver IC (soic(8, unused=\"nc\")) + local part(\"basic:cap:0603:100nF\") + 120 ohm 0603 termination (lcsc(\"C22787\")) + 1x2 CAN header (dnp()) on east edge\n"
+            "- 1x4 SWD header (3V3, GND, SWDIO, SWCLK, dnp()) on north or south edge\n"
+            "- 3x asymmetric fiducials >= 4.0 mm from board edges + 4x M2.5 mounting holes\n"
+            "- Declare BOTH diff_pair(\"USB_DP\", \"USB_DM\", max_skew=1.5, impedance=90) AND diff_pair(\"CAN_H\", \"CAN_L\", max_skew=2.0, impedance=120)\n"
+            "- 8-layer pours: GND on in1, 3V3 on in2, GND on in5, GND on in6 (leaving top, in3, in4, bottom for clean routing)\n"
+            "- legalize(), autoroute(), stitch_vias(\"GND\", pitch=5.0). Must pass strictly with ERC=0, DRC=0, UNROUTED=0, DFM_ERR=0!"
+        ),
+        "min_parts": 18,
+        "min_nets": 12,
+        "req_layers": 8,
+        "plugins": ["parts", "manufacturing", "3d"],
+        "exports": ["ibom", "3d-html"],
+    },
 ]
 
 
@@ -218,7 +245,7 @@ def strip_think_tags(text: str) -> str:
     return cleaned
 
 
-def extract_trc(text: str) -> str | None:
+def extract_trc(text: str, allow_delta: bool = False) -> str | None:
     text = strip_think_tags(text)
     blocks = re.findall(r"```(?:trc|tracera|python|txt)?\s*\n(.*?)```", text, re.S)
     if blocks:
@@ -226,11 +253,67 @@ def extract_trc(text: str) -> str | None:
         for b in reversed(blocks):
             if "board(" in b:
                 return b.strip()
+        if allow_delta:
+            return blocks[-1].strip()
         return max(blocks, key=len).strip()
     if "board(" in text:
         idx = text.find("board(")
         return text[idx:].strip()
     return None
+
+
+class McpSession:
+    """Persistent `tracera mcp` stdio JSON-RPC 2.0 session for Turn-2+ delta retries."""
+
+    def __init__(self, root_dir: pathlib.Path, plugins: list[str] | None = None):
+        cmd = [str(TRACERA_BIN), "mcp", "--root", str(root_dir)]
+        if plugins:
+            cmd += [
+                "--plugin-dir",
+                str(ROOT / "plugins"),
+                "--allow-plugins",
+                ",".join(plugins),
+                "--offline",
+            ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        self._id = 0
+        self._rpc("initialize", {})
+
+    def _rpc(self, method: str, params: dict) -> dict:
+        self._id += 1
+        req = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            err_tail = self.proc.stderr.read() if self.proc.stderr else ""
+            raise RuntimeError(f"tracera mcp EOF ({err_tail[:200]})")
+        return json.loads(line)
+
+    def call_tool(self, name: str, arguments: dict) -> tuple[str, bool]:
+        resp = self._rpc("tools/call", {"name": name, "arguments": arguments})
+        if "error" in resp:
+            return f"ERR_MCP | {resp['error']}", True
+        res = resp.get("result") or {}
+        content = res.get("content") or []
+        text = content[0].get("text", "") if content else ""
+        return text, bool(res.get("isError", False))
+
+    def close(self):
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
 
 
 def classify_failure(stdout: str, stderr: str) -> list[str]:
@@ -374,24 +457,27 @@ def call_llm(
 
 
 def parse_worker_spec(spec: str) -> dict:
-    """Parse worker spec: name=http://host:port/v1|model|task_ids_csv|vision(0/1)[|think(0/1)]."""
+    """Parse worker spec: name=http://host:port/v1|model|task_ids_csv|vision(0/1)[|think(0/1)[|delta(0/1)]]."""
     if "=" not in spec:
         raise ValueError(
             f"Invalid --worker spec {spec!r}: missing '=' separator"
         )
     name, rest = spec.split("=", 1)
     parts = rest.split("|")
-    if len(parts) not in (4, 5):
+    if len(parts) not in (4, 5, 6):
         raise ValueError(
             f"Invalid --worker spec {spec!r}: expected "
-            "name=http://host:port/v1|model|task_ids_csv|vision(0/1)[|think(0/1)]"
+            "name=http://host:port/v1|model|task_ids_csv|vision(0/1)[|think(0/1)[|delta(0/1)]]"
         )
     url, model, task_csv, vis_s = [p.strip() for p in parts[:4]]
-    think_s = parts[4].strip() if len(parts) == 5 else "0"
+    think_s = parts[4].strip() if len(parts) >= 5 else "0"
+    delta_s = parts[5].strip() if len(parts) == 6 else "0"
     if vis_s not in ("0", "1"):
         raise ValueError(f"Invalid vision flag {vis_s!r} in --worker {name!r} (expected 0 or 1)")
     if think_s not in ("0", "1"):
         raise ValueError(f"Invalid think flag {think_s!r} in --worker {name!r} (expected 0 or 1)")
+    if delta_s not in ("0", "1"):
+        raise ValueError(f"Invalid delta flag {delta_s!r} in --worker {name!r} (expected 0 or 1)")
     t_ids = [x.strip() for x in task_csv.split(",") if x.strip()]
     return {
         "name": name.strip(),
@@ -400,6 +486,7 @@ def parse_worker_spec(spec: str) -> dict:
         "task_ids": t_ids,
         "vision": vis_s == "1",
         "think": think_s == "1",
+        "mcp_delta": delta_s == "1",
     }
 
 
@@ -475,6 +562,62 @@ def post_verify_artifacts(
     return issues
 
 
+def eval_trc_mcp(
+    mcp: McpSession,
+    trc_code: str,
+    work_dir: pathlib.Path,
+    applied_deltas: list[str],
+    render_png: bool = False,
+) -> dict:
+    """Evaluate a full script or Turn-2+ incremental delta against a live MCP session."""
+    trc_path = work_dir / "board.trc"
+    trc_path.write_text(trc_code)
+    is_full = "board(" in trc_code
+    if is_full and applied_deltas:
+        mcp.call_tool("tx", {"action": "reset"})
+        applied_deltas.clear()
+    png_path = work_dir / "preview.png"
+    out_paths = [str(png_path.relative_to(work_dir.parent))] if render_png else []
+    t0 = time.perf_counter()
+    text, is_err = mcp.call_tool("eval", {"code": trc_code, "strict": False, "out": out_paths})
+    dt_ms = (time.perf_counter() - t0) * 1000
+    out = "" if is_err else text.strip()
+    err = text.strip() if is_err else ""
+    if not is_err:
+        applied_deltas.append(trc_code)
+        # Fetch full [Error] list on FAIL_VERIFY via live inspect(lint=true)
+        if not out.startswith("OK |"):
+            ltxt, lerr = mcp.call_tool("inspect", {"lint": True})
+            if not lerr:
+                err_lines = [ln for ln in ltxt.splitlines() if ln.startswith("[Error]")]
+                if err_lines:
+                    out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:15])
+    m_parts = re.search(r"parts=(\d+)", out)
+    m_nets = re.search(r"nets=(\d+)", out)
+    m_layers = re.search(r"\((\d+)L\s+", out)
+    m_erc = re.search(r"ERC=(\d+)", out)
+    m_drc = re.search(r"DRC=(\d+)", out)
+    m_unr = re.search(r"UNROUTED=(\d+)", out)
+    ok_strict = (not is_err) and out.startswith("OK |")
+    rc = 0 if ok_strict else (1 if is_err else 2)
+    cats = [] if ok_strict else classify_failure(out, err)
+    return {
+        "rc": rc,
+        "ok": ok_strict,
+        "eval_ms": round(dt_ms, 1),
+        "stdout": out,
+        "stderr": err,
+        "parts": int(m_parts.group(1)) if m_parts else 0,
+        "nets": int(m_nets.group(1)) if m_nets else 0,
+        "layers": int(m_layers.group(1)) if m_layers else 0,
+        "erc": int(m_erc.group(1)) if m_erc else None,
+        "drc": int(m_drc.group(1)) if m_drc else None,
+        "unrouted": int(m_unr.group(1)) if m_unr else None,
+        "failure_cats": cats,
+        "png_path": str(png_path) if (render_png and png_path.exists()) else None,
+    }
+
+
 def run_task(
     target_name: str,
     base_url: str,
@@ -488,6 +631,7 @@ def run_task(
     think: bool = False,
     timeout: int = 240,
     verify_kicad: bool = False,
+    mcp_delta: bool = False,
 ) -> dict:
     task_dir = out_root / target_name / task["id"]
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -502,108 +646,130 @@ def run_task(
     total_llm_s = 0.0
     prev_trc: str | None = None
     cur_temp = 0.1
+    mcp_sess: McpSession | None = McpSession(task_dir, plugins=task.get("plugins")) if mcp_delta else None
+    applied_deltas: list[str] = []
 
-    for turn in range(1, max_turns + 1):
-        try:
-            res = call_llm(
-                base_url,
-                model,
-                messages,
-                max_tokens=max_tokens,
-                temperature=cur_temp,
-                timeout=timeout,
-                think=think,
-            )
-        except Exception as e:
-            turns.append({"turn": turn, "llm_error": str(e), "failure_cats": ["llm_http_error"]})
-            break
+    try:
+        for turn in range(1, max_turns + 1):
+            try:
+                res = call_llm(
+                    base_url,
+                    model,
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=cur_temp,
+                    timeout=timeout,
+                    think=think,
+                )
+            except Exception as e:
+                turns.append({"turn": turn, "llm_error": str(e), "failure_cats": ["llm_http_error"]})
+                break
 
-        total_prompt_tok += res["prompt_tokens"]
-        total_comp_tok += res["completion_tokens"]
-        total_llm_s += res["latency_s"]
-        cleaned_content = strip_think_tags(res["content"]) if not think else res["content"]
-        messages.append({"role": "assistant", "content": cleaned_content or res["content"]})
+            total_prompt_tok += res["prompt_tokens"]
+            total_comp_tok += res["completion_tokens"]
+            total_llm_s += res["latency_s"]
+            cleaned_content = strip_think_tags(res["content"]) if not think else res["content"]
+            messages.append({"role": "assistant", "content": cleaned_content or res["content"]})
 
-        trc = extract_trc(res["content"])
-        if not trc:
-            # Sometimes reasoning models hit max_tokens inside reasoning_content
-            turns.append({
+            trc = extract_trc(res["content"], allow_delta=(mcp_delta and bool(applied_deltas)))
+            if not trc:
+                # Sometimes reasoning models hit max_tokens inside reasoning_content
+                turns.append({
+                    "turn": turn,
+                    "latency_s": res["latency_s"],
+                    "completion_tokens": res["completion_tokens"],
+                    "finish_reason": res["finish_reason"],
+                    "ok": False,
+                    "failure_cats": ["no_code_block_or_truncated"],
+                    "error": f"No ```trc block found (finish_reason={res['finish_reason']}, content_len={len(res['content'])}, reasoning_len={len(res['reasoning'])})",
+                })
+                messages.append({
+                    "role": "user",
+                    "content": "You did not output a ```trc ... ``` code block (or ran out of tokens). Keep reasoning concise and output the ```trc ... ``` code block now.",
+                })
+                continue
+
+            is_identical = prev_trc is not None and trc.strip() == prev_trc
+            prev_trc = trc.strip()
+            cur_temp = 0.35 if is_identical else 0.1
+
+            turn_dir = task_dir / f"turn_{turn}"
+            turn_dir.mkdir(exist_ok=True)
+            if mcp_sess is not None:
+                ev = eval_trc_mcp(mcp_sess, trc, turn_dir, applied_deltas, render_png=vision)
+                combined_trc = "\n\n".join(applied_deltas) if applied_deltas else trc
+                (turn_dir / "combined.trc").write_text(combined_trc)
+                verify_src_path = turn_dir / "combined.trc"
+            else:
+                ev = eval_trc(trc, turn_dir, render_png=vision, plugins=task.get("plugins"))
+                combined_trc = trc
+                verify_src_path = turn_dir / "board.trc"
+
+            # Also check structural requirements (min_parts, min_nets, req_layers, post-exports/KiCad)
+            req_issues = []
+            if ev["ok"]:
+                if ev["parts"] < task["min_parts"]:
+                    req_issues.append(f"only {ev['parts']} parts (need >= {task['min_parts']})")
+                if ev["nets"] < task["min_nets"]:
+                    req_issues.append(f"only {ev['nets']} nets (need >= {task['min_nets']})")
+                if ev["layers"] < task["req_layers"]:
+                    req_issues.append(f"only {ev['layers']}L (need {task['req_layers']}L)")
+                if not req_issues:
+                    req_issues.extend(
+                        post_verify_artifacts(verify_src_path, task, turn_dir, verify_kicad=verify_kicad)
+                    )
+
+            turn_rec = {
                 "turn": turn,
                 "latency_s": res["latency_s"],
+                "prompt_tokens": res["prompt_tokens"],
                 "completion_tokens": res["completion_tokens"],
                 "finish_reason": res["finish_reason"],
-                "ok": False,
-                "failure_cats": ["no_code_block_or_truncated"],
-                "error": f"No ```trc block found (finish_reason={res['finish_reason']}, content_len={len(res['content'])}, reasoning_len={len(res['reasoning'])})",
-            })
-            messages.append({
-                "role": "user",
-                "content": "You did not output a ```trc ... ``` code block (or ran out of tokens). Keep reasoning concise and output the complete ```trc ... ``` code block now.",
-            })
-            continue
+                **ev,
+                "req_issues": req_issues,
+            }
+            turns.append(turn_rec)
 
-        is_identical = prev_trc is not None and trc.strip() == prev_trc
-        prev_trc = trc.strip()
-        cur_temp = 0.35 if is_identical else 0.1
+            if ev["ok"] and not req_issues:
+                passed_turn = turn
+                (task_dir / "final_pass.trc").write_text(combined_trc)
+                break
 
-        turn_dir = task_dir / f"turn_{turn}"
-        turn_dir.mkdir(exist_ok=True)
-        ev = eval_trc(trc, turn_dir, render_png=vision, plugins=task.get("plugins"))
-
-        # Also check structural requirements (min_parts, min_nets, req_layers, post-exports/KiCad)
-        req_issues = []
-        if ev["ok"]:
-            if ev["parts"] < task["min_parts"]:
-                req_issues.append(f"only {ev['parts']} parts (need >= {task['min_parts']})")
-            if ev["nets"] < task["min_nets"]:
-                req_issues.append(f"only {ev['nets']} nets (need >= {task['min_nets']})")
-            if ev["layers"] < task["req_layers"]:
-                req_issues.append(f"only {ev['layers']}L (need {task['req_layers']}L)")
-            if not req_issues:
-                req_issues.extend(
-                    post_verify_artifacts(turn_dir / "board.trc", task, turn_dir, verify_kicad=verify_kicad)
+            # Build concise actionable feedback for next turn
+            fb_lines = [f"Turn {turn} verification FAILED:"]
+            if is_identical:
+                fb_lines.append("WARNING: Your code was IDENTICAL to the previous turn! You MUST actually modify the failing lines.")
+            if ev["stdout"]:
+                fb_lines.append("STDOUT: " + ev["stdout"][:1800])
+            if ev["stderr"]:
+                fb_lines.append("STDERR: " + ev["stderr"][:1800])
+            if req_issues:
+                fb_lines.append("REQUIREMENT GAPS: " + "; ".join(req_issues))
+            if mcp_delta and applied_deltas:
+                fb_lines.append(
+                    "LIVE MCP SESSION ACTIVE: Your previous board state is persisted! "
+                    "Emit ONLY a concise incremental ```trc ... ``` delta fixing the issues above "
+                    "(e.g., `R1 | unused_nc()`, `X1 | at(10, 22)`, `net_add(\"GND\", [R_LED.2])`, `legalize()`, `autoroute()`), "
+                    "OR emit a full `board(...)` script if you want a clean reset."
                 )
+            else:
+                fb_lines.append("Fix ALL issues above and return the complete updated ```trc ... ``` file.")
+            fb_text = "\n".join(fb_lines)
 
-        turn_rec = {
-            "turn": turn,
-            "latency_s": res["latency_s"],
-            "prompt_tokens": res["prompt_tokens"],
-            "completion_tokens": res["completion_tokens"],
-            "finish_reason": res["finish_reason"],
-            **ev,
-            "req_issues": req_issues,
-        }
-        turns.append(turn_rec)
-
-        if ev["ok"] and not req_issues:
-            passed_turn = turn
-            (task_dir / "final_pass.trc").write_text(trc)
-            break
-
-        # Build concise actionable feedback for next turn
-        fb_lines = [f"Turn {turn} verification FAILED:"]
-        if is_identical:
-            fb_lines.append("WARNING: Your code was IDENTICAL to the previous turn! You MUST actually modify the failing lines.")
-        if ev["stdout"]:
-            fb_lines.append("STDOUT: " + ev["stdout"][:1800])
-        if ev["stderr"]:
-            fb_lines.append("STDERR: " + ev["stderr"][:1800])
-        if req_issues:
-            fb_lines.append("REQUIREMENT GAPS: " + "; ".join(req_issues))
-        fb_lines.append("Fix ALL issues above and return the complete updated ```trc ... ``` file.")
-        fb_text = "\n".join(fb_lines)
-
-        if vision and ev.get("png_path"):
-            b64 = base64.b64encode(pathlib.Path(ev["png_path"]).read_bytes()).decode()
-            messages.append({
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": fb_text},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                ],
-            })
-        else:
-            messages.append({"role": "user", "content": fb_text})
+            if vision and ev.get("png_path"):
+                b64 = base64.b64encode(pathlib.Path(ev["png_path"]).read_bytes()).decode()
+                messages.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": fb_text},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    ],
+                })
+            else:
+                messages.append({"role": "user", "content": fb_text})
+    finally:
+        if mcp_sess is not None:
+            mcp_sess.close()
 
     summary = {
         "target": target_name,
@@ -611,6 +777,7 @@ def run_task(
         "endpoint": base_url,
         "vision": vision,
         "think": think,
+        "mcp_delta": mcp_delta,
         "max_tokens": max_tokens,
         "task_id": task["id"],
         "tier": task["tier"],
@@ -626,9 +793,9 @@ def run_task(
     }
     (task_dir / "result.json").write_text(json.dumps(summary, indent=2))
     status = f"PASS@T{passed_turn}" if passed_turn else "FAIL"
-    mode_tag = "think" if think else "no-think"
+    mode_tag = ("think" if think else "no-think") + ("+d" if mcp_delta else "")
     print(
-        f"[{target_name:24s}|{mode_tag:8s}] {task['id']:24s} -> {status:7s} "
+        f"[{target_name:24s}|{mode_tag:10s}] {task['id']:28s} -> {status:7s} "
         f"({len(turns)} turns, {total_llm_s:5.1f}s, {summary['tok_per_s']:5.1f} tok/s) "
         f"cats={summary['all_failure_cats']}",
         flush=True,
@@ -640,15 +807,21 @@ def format_markdown_summary(all_results: list[dict], max_turns: int) -> str:
     """Build a clean per-model Markdown benchmark summary table."""
     groups: dict[tuple, list[dict]] = {}
     for r in all_results:
-        key = (r["target"], r["model"], bool(r.get("think", False)), bool(r.get("vision", False)))
+        key = (
+            r["target"],
+            r["model"],
+            bool(r.get("think", False)),
+            bool(r.get("vision", False)),
+            bool(r.get("mcp_delta", False)),
+        )
         groups.setdefault(key, []).append(r)
 
     lines = [
         f"| Target | Model | Mode | Pass@1 | Pass@{max_turns} | Avg Turns | Avg Latency | Tok/s | Failure Taxonomy |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for key in sorted(groups.keys(), key=lambda k: (k[1], k[0], k[2])):
-        target, model, think, vision = key
+    for key in sorted(groups.keys(), key=lambda k: (k[1], k[0], k[2], k[4])):
+        target, model, think, vision, mcp_delta = key
         rows = groups[key]
         n = len(rows)
         pass1 = sum(1 for r in rows if r.get("passed_turn") == 1)
@@ -668,6 +841,8 @@ def format_markdown_summary(all_results: list[dict], max_turns: int) -> str:
         mode = "think" if think else "no-think"
         if vision:
             mode += "+vision"
+        if mcp_delta:
+            mode += "+delta"
 
         p1_pct = int(round(100.0 * pass1 / n)) if n else 0
         pk_pct = int(round(100.0 * passk / n)) if n else 0
@@ -714,6 +889,11 @@ def main():
         action="store_true",
         help="Run kicad-cli sch erc + pcb drc --refill-zones --schematic-parity on every passing board",
     )
+    ap.add_argument(
+        "--mcp-delta",
+        action="store_true",
+        help="Enable persistent `tracera mcp` Turn-2+ delta retry mode for all workers",
+    )
     args = ap.parse_args()
 
     task_map = {t["id"]: t for t in TASKS}
@@ -756,6 +936,7 @@ def main():
                     think=think,
                     timeout=args.timeout,
                     verify_kicad=args.verify_kicad,
+                    mcp_delta=(args.mcp_delta or worker["mcp_delta"]),
                 )
             )
         return results

@@ -2361,11 +2361,11 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     let pair_pop_cap = if total_pairs <= 25 {
         MAX_ASTAR_POPS_PER_PAIR
     } else {
-        (MAX_ASTAR_POPS_GLOBAL / total_pairs.min(60)).clamp(10_000, MAX_ASTAR_POPS_PER_PAIR)
+        (MAX_ASTAR_POPS_GLOBAL / total_pairs.min(60)).clamp(20_000, MAX_ASTAR_POPS_PER_PAIR)
     };
     let global_pop_limit = MAX_ASTAR_POPS_GLOBAL
-        .max(total_pairs * 20_000)
-        .min(1_600_000);
+        .max(total_pairs * 25_000)
+        .min(1_800_000);
     let mut global_pops = 0usize;
     let mut scratch = Scratch::new();
     let mut dyn_grid = DynSegGrid::new(board_bb, n_layers);
@@ -2472,8 +2472,11 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
 
         // =========================================================================
         // PHASE 1: Fast strict-legal pass (`negotiate = false`, ZERO `occ` allocation)
+        // Dense boards (>25 pairs) transition to PathFinder earlier so negotiated
+        // congestion gets the bulk of the iteration & pop budget.
         // =========================================================================
-        let phase1_cap = (total_iters + 6).min(max_iters);
+        let phase1_iters = if n_layers >= 4 && total_pairs > 25 { 3 } else { 6 };
+        let phase1_cap = (total_iters + phase1_iters).min(max_iters);
         while total_iters < phase1_cap {
             total_iters += 1;
             cur_tracks.clear();
@@ -2608,7 +2611,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         // Lazily allocates `grid.occ` ONLY when Phase 1 exits with `unrouted > 0`!
         // Guarantee Phase 2+3 has a dedicated pop budget even if Phase 1 saturated `global_pop_limit`.
         // =========================================================================
-        let pf_pop_limit = global_pop_limit.max(global_pops + 400_000).min(2_000_000);
+        let pf_pop_limit = global_pop_limit.max(global_pops + 1_200_000).min(3_200_000);
         if unrouted > 0
             && total_iters < max_iters
             && global_pops < pf_pop_limit
@@ -2899,7 +2902,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
             }
 
-            let p3_pop_limit = pf_pop_limit.max(global_pops + 150_000).min(2_200_000);
+            let p3_pop_limit = pf_pop_limit.max(global_pops + 400_000).min(3_600_000);
             let mut final_unrouted = 0usize;
             for ni in dirty_nets {
                 if global_pops >= p3_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {

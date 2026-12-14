@@ -46,7 +46,7 @@ pub const MAX_VIA_COST: f64 = 1_000.0;
 pub const MAX_SPLIT_PLANE_HEAL_ROUNDS: usize = 3;
 pub const MAX_ASTAR_POPS_PER_PAIR: usize = 30_000;
 pub const MAX_ASTAR_POPS_GLOBAL: usize = 400_000;
-pub const ROUTER_WATCHDOG_MS: u64 = 2_000;
+pub const ROUTER_WATCHDOG_MS: u64 = 8_000;
 
 /// Renderer / DRC / MCP guardrails.
 pub const MIN_PNG_DIM: u32 = 256;
