@@ -250,6 +250,24 @@ impl Val {
     }
 }
 
+/// Auto-size a `thermal_vias` grid (omitted `grid=` or `grid="auto"`) for `comp`'s EPAD: as many
+/// `drill` vias per axis as fit at the `configure_thermal_vias` pitch (`max(1.35 mm, drill +
+/// drill-to-drill)`) while keeping each via ring >= annular + clearance inside the pad edge,
+/// clamped to 1x1..=5x5. Returns `(1, 1)` without an `epad` pad (aliased EPADs keep 1x1).
+#[inline(never)]
+fn auto_thermal_grid(comp: &Component, drill_nm: i64, rules: &DesignRules) -> (usize, usize) {
+    let Some(ep) = comp.pads.iter().find(|p| p.id == "epad") else {
+        return (1, 1);
+    };
+    let od = rules
+        .min_via_od_nm
+        .max(drill_nm + 2 * rules.min_via_annular_nm);
+    let step = 1_350_000_i64.max(drill_nm + rules.min_drill_to_drill_same_nm);
+    let margin = rules.min_via_annular_nm + rules.min_clearance_nm;
+    let fit = |d: i64| ((d - od - 2 * margin).max(0) / step + 1).clamp(1, 5) as usize;
+    (fit(ep.size.1), fit(ep.size.0))
+}
+
 #[inline(never)]
 fn line_err(line: usize, msg: &str) -> CoreError {
     CoreError::new(format!("line {}: {}", line, msg))
@@ -409,6 +427,7 @@ pub fn eval_script(
         in_top_level_stmt: false,
         auto_unused_nc_comps: BTreeSet::new(),
         module_nets: Vec::new(),
+        clusters: Vec::new(),
         outcome: EvalOutcome::default(),
     };
     let mut errs: Vec<String> = Vec::new();
@@ -487,6 +506,8 @@ struct Evaluator<'a> {
     in_top_level_stmt: bool,
     auto_unused_nc_comps: BTreeSet<String>,
     module_nets: Vec<String>,
+    /// Script-local `cluster([...])` groups pulled together by `autoplace()`.
+    clusters: Vec<Vec<String>>,
     outcome: EvalOutcome,
 }
 
@@ -1209,9 +1230,8 @@ impl<'a> Evaluator<'a> {
             | "jst_sh" | "ch340c" | "ams1117" | "part" => self.eval_fp_builtin(name, &pos, &kw, line),
 
             "board" | "board_poly" | "panelize" | "keepout" | "legalize" | "autoplace"
-            | "autoroute" | "stitch_vias" | "label" | "teardrops" | "remove" | "drc" | "erc" => {
-                self.eval_board_builtin(name, &pos, &kw, line)
-            }
+            | "autoroute" | "cluster" | "stitch_vias" | "label" | "teardrops" | "remove"
+            | "drc" | "erc" => self.eval_board_builtin(name, &pos, &kw, line),
 
             "net" | "net_add" | "net_remove" | "diff_pair" | "pour" | "unpour" | "via"
             | "route" | "unroute" => self.eval_net_builtin(name, &pos, &kw, line),
@@ -2044,12 +2064,13 @@ impl<'a> Evaluator<'a> {
                 self.state.pours_dirty = true;
                 Ok(Val::Unit)
             }
-            "legalize" => {
-                reject_unknown_kwargs(kw, &["optimize"], "legalize", line)?;
-                self.require_board("legalize", line)?;
-                let optimize = kw_opt_bool(kw, "optimize", line, false)?;
+            "legalize" | "autoplace" => {
+                let ap = name == "autoplace";
+                reject_unknown_kwargs(kw, if ap { &[] } else { &["optimize"] }, name, line)?;
+                self.require_board(name, line)?;
+                let optimize = ap || kw_opt_bool(kw, "optimize", line, false)?;
                 let moved = if optimize {
-                    optimize_placement(self.state)?
+                    self.guarded_autoplace()?
                 } else {
                     legalize(self.state)?
                 };
@@ -2057,12 +2078,35 @@ impl<'a> Evaluator<'a> {
                 self.outcome.moved = moved;
                 Ok(Val::Unit)
             }
-            "autoplace" => {
-                reject_unknown_kwargs(kw, &[], "autoplace", line)?;
-                self.require_board("autoplace", line)?;
-                let moved = optimize_placement(self.state)?;
-                refresh_auto_refdes(self.state);
-                self.outcome.moved = moved;
+            "cluster" => {
+                reject_unknown_kwargs(kw, &[], "cluster", line)?;
+                let mut members: Vec<String> = Vec::new();
+                let mut ok = self.clusters.len() < 64;
+                for v in pos {
+                    let items: &[Val] = match v {
+                        Val::List(xs) => xs,
+                        other => std::slice::from_ref(other),
+                    };
+                    for it in items {
+                        match it {
+                            Val::CompRef(r) | Val::Str(r)
+                                if self.state.components.contains_key(r) =>
+                            {
+                                if !members.contains(r) {
+                                    members.push(r.clone());
+                                }
+                            }
+                            _ => ok = false,
+                        }
+                    }
+                }
+                if !ok || members.len() < 2 {
+                    return Err(line_err(
+                        line,
+                        "cluster([U1, L1, C3]) needs >= 2 existing components (max 64 clusters)",
+                    ));
+                }
+                self.clusters.push(members);
                 Ok(Val::Unit)
             }
             "autoroute" => {
@@ -2250,6 +2294,36 @@ impl<'a> Evaluator<'a> {
             }
             _ => unreachable!(),
         }
+    }
+
+    /// `autoplace()` / `legalize(optimize=true)`: never ends with more placement DRC errors than
+    /// plain `legalize()` from the same start (on any DRC error, rerun legalize() and keep
+    /// whichever placement is cleaner; ties keep the optimized one).
+    #[inline(never)]
+    fn guarded_autoplace(&mut self) -> Result<Vec<(String, i64)>, CoreError> {
+        let (c0, d0) = (
+            self.state.components.clone(),
+            self.state.placement_dirty.clone(),
+        );
+        let moved = optimize_placement(self.state, &self.clusters)?;
+        let d = self.placement_drc()?;
+        if d > 0 {
+            let opt = std::mem::replace(&mut self.state.components, c0);
+            self.state.placement_dirty = d0;
+            let plain = legalize(self.state)?;
+            if self.placement_drc()? < d {
+                return Ok(plain);
+            }
+            self.state.components = opt;
+        }
+        Ok(moved)
+    }
+
+    /// DRC error count of the current placement (scratch copy, pours untouched).
+    fn placement_drc(&mut self) -> Result<usize, CoreError> {
+        let mut t = self.state.clone();
+        t.pours_dirty = false;
+        Ok(self.hooks.verify(&mut t)?.drc_count())
     }
 
     #[inline(never)]
@@ -4457,19 +4531,23 @@ impl<'a> Evaluator<'a> {
             }
             "thermal_vias" => {
                 reject_unknown_kwargs(kw, &["grid", "drill", "net"], "thermal_vias", line)?;
-                let (rows, cols) = match kw.get("grid") {
-                    Some(Val::Tuple(xs)) if xs.len() == 2 => (
-                        xs[0].as_pos_usize(line, "grid rows")?,
-                        xs[1].as_pos_usize(line, "grid cols")?,
-                    ),
-                    _ => (1, 1),
-                };
                 let drill = mm_to_nm(
                     kw.get("drill")
                         .map(|v| v.as_num(line, "drill"))
                         .transpose()?
                         .unwrap_or(0.3),
                 )?;
+                let (rows, cols) = match kw.get("grid") {
+                    Some(Val::Tuple(xs)) if xs.len() == 2 => (
+                        xs[0].as_pos_usize(line, "grid rows")?,
+                        xs[1].as_pos_usize(line, "grid cols")?,
+                    ),
+                    None => auto_thermal_grid(comp, drill, &self.state.rules),
+                    Some(Val::Str(g)) if g == "auto" => {
+                        auto_thermal_grid(comp, drill, &self.state.rules)
+                    }
+                    _ => (1, 1),
+                };
                 let net = kw
                     .get("net")
                     .map(|v| v.as_str(line, "net"))
@@ -7445,7 +7523,7 @@ legalize()
         let mut st_ap = BoardState::new();
         eval_script(
             &mut st_ap,
-            "board(40,30,rules=\"jlcpcb_4l\",layers=4,copper_oz=0.5)\nJ1=header(1,2)|edge(\"west\",inset=2.5)\nU1=soic(8,unused=\"nc\")|pins(1=\"SIG1\",2=\"GND\")|at(30,15)\nR1=res(\"0603\",\"10k\")|at(35,28)\nnet(\"SIG1\",[J1.1,R1.1])\nnet(\"SIG2\",[R1.2,U1.SIG1])\nnet(\"GND\",[J1.2,U1.GND])\nautoplace()\n",
+            "board(40,30,rules=\"jlcpcb_4l\",layers=4,copper_oz=0.5)\nJ1=header(1,2)|edge(\"west\",inset=2.5)\nU1=soic(8,unused=\"nc\")|pins(1=\"SIG1\",2=\"GND\")|at(30,15)\nR1=res(\"0603\",\"10k\")\nnet(\"SIG1\",[J1.1,R1.1])\nnet(\"SIG2\",[R1.2,U1.SIG1])\nnet(\"GND\",[J1.2,U1.GND])\nautoplace()\n",
             &mut hooks,
         )
         .unwrap();
@@ -7456,6 +7534,17 @@ legalize()
             r1_pos
         );
         assert_eq!(st_ap.components["J1"].pos.x, 2_500_000, "edge() connector must stay anchored");
+        assert_eq!(
+            st_ap.components["U1"].pos,
+            Pt::new(30_000_000, 15_000_000),
+            "at() part must stay put"
+        );
+        assert!(
+            (5_000_000..30_000_000).contains(&r1_pos.x)
+                && (10_000_000..20_000_000).contains(&r1_pos.y),
+            "free R1 must land between J1 and U1, got {:?}",
+            r1_pos
+        );
 
         // 15. Multi-error preflight collection reports independent errors in 1 turn & suppresses cascades
         let mut st_me = BoardState::new();
@@ -7539,5 +7628,127 @@ legalize()
         let mut st8s = BoardState::new();
         eval_script(&mut st8s, "board(50,40,rules=\"jlcpcb_8l\",layers=8,stackup=\"3313\")\n", &mut hooks).unwrap();
         assert_eq!(st8s.outline.as_ref().unwrap().stackup, StackupKind::Jlc08161h3313);
+    }
+
+    #[test]
+    fn test_cluster_dsl_and_thermal_vias_auto_grid() {
+        let mut hooks = NoopHooks;
+        // cluster([...]) pulls listed free parts into a tight bbox during autoplace()
+        let base = "board(40,30)\nJ1=header(1,2)|edge(\"west\",inset=2.5)\nJ2=header(1,2)|edge(\"east\",inset=2.5)\nR1=res(\"0603\",\"1k\")\nR2=res(\"0603\",\"1k\")\nnet(\"A\",[J1.1,R1.1])\nnet(\"B\",[J1.2,R1.2])\nnet(\"C\",[J2.1,R2.1])\nnet(\"D\",[J2.2,R2.2])\n";
+        let span = |src: &str| {
+            let mut st = BoardState::new();
+            eval_script(&mut st, src, &mut NoopHooks).unwrap();
+            let (a, b) = (st.components["R1"].pos, st.components["R2"].pos);
+            (a.x - b.x).abs() + (a.y - b.y).abs()
+        };
+        let plain = span(&format!("{base}autoplace()\n"));
+        let tight = span(&format!("{base}cluster([R1, R2])\nautoplace()\n"));
+        assert!(tight < plain, "cluster span {tight} !< plain {plain}");
+        let mut st = BoardState::new();
+        let e = eval_script(
+            &mut st,
+            &format!("{base}cluster([R1, \"R9\"])\n"),
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(e.msg.contains("existing components"), "{}", e.msg);
+        let mut st = BoardState::new();
+        let e = eval_script(&mut st, &format!("{base}cluster([R1])\n"), &mut hooks).unwrap_err();
+        assert!(e.msg.contains(">= 2"), "{}", e.msg);
+
+        // thermal_vias(): omitted grid / grid="auto" sizes to the EPAD; explicit grid unchanged
+        let tv = |fp: &str, tv: &str| {
+            let mut st = BoardState::new();
+            eval_script(
+                &mut st,
+                &format!("board(30,30)\nU1={fp}|thermal_vias({tv})|at(15,15)\n"),
+                &mut NoopHooks,
+            )
+            .unwrap();
+            let c = st.components["U1"].clone();
+            let ep = c.pads.iter().find(|p| p.id == "epad").unwrap().clone();
+            let m = st.rules.min_via_annular_nm + st.rules.min_clearance_nm;
+            for v in &c.thermal_vias {
+                let r = v.outer_dia_nm / 2 + m;
+                assert!(
+                    (v.local_pos.x - ep.pos.x).abs() + r <= ep.size.0 / 2,
+                    "{fp}: via x too close to epad edge"
+                );
+                assert!(
+                    (v.local_pos.y - ep.pos.y).abs() + r <= ep.size.1 / 2,
+                    "{fp}: via y too close to epad edge"
+                );
+            }
+            c.thermal_vias.len()
+        };
+        let small = "dfn(8,pitch=0.5,body=3.0,epad=1.6,unused=\"nc\")";
+        let mid = "qfn(32,pitch=0.5,body=5.0,epad=3.6,unused=\"nc\")";
+        let big = "qfn(64,pitch=0.5,body=9.0,epad=7.2,unused=\"nc\")";
+        assert_eq!(tv(small, "drill=0.3"), 1);
+        assert_eq!(tv(mid, "drill=0.3"), 4);
+        assert_eq!(tv(mid, "grid=\"auto\", drill=0.3"), 4);
+        assert_eq!(tv(big, ""), 25, "auto grid caps at 5x5");
+        assert_eq!(tv(mid, "grid=(1,1)"), 1);
+    }
+
+    #[test]
+    fn test_autoplace_drc_guard_keeps_plain_legalize_when_cleaner() {
+        // Mock DRC that flags any placement where R1 sits left of x = 15 mm (i.e. the optimized
+        // one pulling R1 toward J1): autoplace() must then keep the plain legalize() placement.
+        struct LeftR1IsDirty;
+        impl EvalHooks for LeftR1IsDirty {
+            fn autoroute(
+                &mut self,
+                _: &mut BoardState,
+                _: RouteConfig,
+            ) -> Result<String, CoreError> {
+                Ok(String::new())
+            }
+            fn materialize_pours(&mut self, _: &mut BoardState) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn stitch_vias(
+                &mut self,
+                _: &mut BoardState,
+                _: tracera_core::StitchConfig,
+            ) -> Result<usize, CoreError> {
+                Ok(0)
+            }
+            fn verify(
+                &mut self,
+                st: &mut BoardState,
+            ) -> Result<tracera_core::VerifyReport, CoreError> {
+                let mut rep = tracera_core::VerifyReport::default();
+                if st.components["R1"].pos.x < 15_000_000 {
+                    rep.drc_errors.push(tracera_core::DrcViolation {
+                        severity: tracera_core::Severity::Error,
+                        kind: tracera_core::ViolationKind::DrcCourtyardOverlap,
+                        layer: None,
+                        pos: None,
+                        message: "mock".into(),
+                        hint: None,
+                        refdes: None,
+                        pad_id: None,
+                        net: None,
+                        plugin_code: None,
+                    });
+                }
+                Ok(rep)
+            }
+        }
+        let src = "board(40,20)\nJ1=header(1,2)|at(4,10)|lock()\nU1=soic(8,unused=\"nc\")|at(34,10)\nR1=res(\"0603\",\"1k\")|at(30,4)\nnet(\"A\",[J1.1,R1.1])\nnet(\"B\",[J1.2,R1.2])\n";
+        // R1's at() only seeds its start; drop the DAG entry so autoplace may move it.
+        let free = |tail: &str, hooks: &mut dyn EvalHooks| {
+            let mut st = BoardState::new();
+            eval_script(&mut st, src, hooks).unwrap();
+            Arc::make_mut(&mut st.placement_dag).remove("R1");
+            eval_script(&mut st, tail, hooks).unwrap();
+            st.components["R1"].pos
+        };
+        let plain = free("legalize()\n", &mut NoopHooks);
+        let opt = free("autoplace()\n", &mut NoopHooks);
+        assert!(opt.x < 15_000_000, "optimizer pulls R1 toward J1: {opt:?}");
+        assert_eq!(free("autoplace()\n", &mut LeftR1IsDirty), plain);
+        assert_eq!(free("legalize(optimize=true)\n", &mut LeftR1IsDirty), plain);
     }
 }

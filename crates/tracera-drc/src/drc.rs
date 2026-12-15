@@ -135,7 +135,7 @@ fn poly_to_poly_dist_nm(a: &[Pt], b: &[Pt]) -> i64 {
     isqrt128(min_d2)
 }
 
-struct NmMm(i64, u32);
+pub(crate) struct NmMm(pub(crate) i64, pub(crate) u32);
 
 impl std::fmt::Display for NmMm {
     #[inline(never)]
@@ -146,7 +146,7 @@ impl std::fmt::Display for NmMm {
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn push_viol_target(
+pub(crate) fn push_viol_target(
     out: &mut Vec<DrcViolation>,
     severity: Severity,
     kind: ViolationKind,
@@ -173,7 +173,7 @@ fn push_viol_target(
 }
 
 #[inline(never)]
-fn push_viol(
+pub(crate) fn push_viol(
     out: &mut Vec<DrcViolation>,
     severity: Severity,
     kind: ViolationKind,
@@ -2512,6 +2512,10 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
 
     // 11. Placement & functional partitioning lints (high-current co-location, USB/XTAL proximity, buck SW hot-loop)
     check_placement_spans(state, rep);
+
+    // 12. Senior-EE power/SI/thermal lints and connector/MLCC DFM lints (Warning-only)
+    crate::drc_ee_opt::run_ee_opt_lints(state, rep);
+    crate::drc_dfm_opt::run_dfm_opt_lints(state, rep);
 }
 
 #[inline(never)]

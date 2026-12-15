@@ -4,6 +4,8 @@
 pub mod circuit_lint;
 pub mod connectivity;
 pub mod drc;
+mod drc_dfm_opt;
+mod drc_ee_opt;
 
 pub use circuit_lint::run_circuit_lint;
 pub use connectivity::{compute_airwires, net_connected_components, net_electrical_path_length_nm};

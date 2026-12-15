@@ -207,6 +207,14 @@ impl DesignRules {
     }
 }
 
+/// Conservative single plated via current rating (mA): ~700 mA per 0.3 mm drill,
+/// scaled linearly with drill diameter. Shared by the router's high-current via
+/// clusters and the `LintViaAmpacity` lint so routed boards never trip their own lint.
+#[inline(never)]
+pub fn via_rating_ma(drill_nm: i64) -> i64 {
+    (700 * drill_nm / 300_000).max(1)
+}
+
 /// IPC-2152 external trace width (nm) using conservative 1 oz / 10°C universal anchor
 /// points, log-log interpolation (I^1.38 extrapolation above 5 A), `oz^-0.65` copper
 /// thickness scaling (accurate within ~4% for 1–2 oz FR-4), and `(10/dT)^0.61`
@@ -461,6 +469,14 @@ mod tests {
     fn test_jlcpcb_tight_min_drill() {
         let r = DesignRules::jlcpcb_2l_tight();
         assert_eq!(r.min_via_drill_nm, 300_000);
+    }
+
+    #[test]
+    fn test_via_rating_ma_scales_with_drill() {
+        assert_eq!(via_rating_ma(300_000), 700);
+        assert_eq!(via_rating_ma(200_000), 466);
+        assert_eq!(via_rating_ma(600_000), 1400);
+        assert_eq!(via_rating_ma(0), 1);
     }
 
     #[test]

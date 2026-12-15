@@ -650,6 +650,208 @@ fn build_single_pour(
     }
 }
 
+/// Collect non-empty `net` pour shapes per active layer.
+fn net_layer_pours(state: &BoardState, net: &str) -> Vec<(Layer, Vec<PourShape>)> {
+    let mut layer_pours: Vec<(Layer, Vec<PourShape>)> = Vec::new();
+    for &layer in state.active_layers() {
+        let shapes: Vec<PourShape> = state
+            .pours
+            .iter()
+            .filter(|p| p.net == net && p.layer == layer && !p.shapes.is_empty())
+            .flat_map(|p| p.shapes.iter().cloned())
+            .collect();
+        if !shapes.is_empty() {
+            layer_pours.push((layer, shapes));
+        }
+    }
+    layer_pours
+}
+
+/// Exact DRC gate for a candidate through-via of `net` at `pt`: outline/cutout edge clearance,
+/// inside `net` pours on `>= 2` layers (full `od/2` inset), keepouts, existing vias (copper +
+/// drill-to-drill), `added` self-clearance, pads + PTH/NPTH drill capsules, tracks, foreign
+/// teardrops, foreign spokes, and manual foreign pours.
+#[inline(never)]
+fn via_site_clear(
+    state: &BoardState,
+    net: &str,
+    pt: Pt,
+    existing_vias: &[Via],
+    added: &[Via],
+    layer_pours: &[(Layer, Vec<PourShape>)],
+) -> bool {
+    let Some(outline) = state.outline.as_ref() else {
+        return false;
+    };
+    let rules = &state.rules;
+    let (drill, od) = state.net_via_spec(net);
+    let net_clr = state.net_clearance(net).max(rules.min_clearance_nm);
+    let base_clr = net_clr.max(rules.min_pth_to_copper_nm) + 100_000;
+    let edge_req = rules.min_copper_to_edge_nm + od / 2 + 50_000;
+    let edge_req2 = (edge_req as i128) * (edge_req as i128);
+    let n_edge = outline.outer.len();
+    let self_via_req = (od + net_clr).max(drill + rules.min_drill_to_drill_same_nm) + 50_000;
+    let self_via_req2 = (self_via_req as i128) * (self_via_req as i128);
+
+    // Board outline + cutout containment and edge clearance
+    let clear_outline = point_in_polygon(pt, &outline.outer)
+        && !outline.cutouts.iter().any(|c| point_in_polygon(pt, c))
+        && (0..n_edge).all(|ei| {
+            let ea = outline.outer[ei];
+            let eb = outline.outer[(ei + 1) % n_edge];
+            point_to_segment_dist_sq(pt, ea, eb) >= edge_req2
+        })
+        && outline.cutouts.iter().all(|cut| {
+            let cn = cut.len();
+            cn < 3
+                || (0..cn).all(|ci| {
+                    point_to_segment_dist_sq(pt, cut[ci], cut[(ci + 1) % cn]) >= edge_req2
+                })
+        });
+    if !clear_outline {
+        return false;
+    }
+
+    // Must sit inside pours on >= 2 layers with full od/2 inset!
+    if layer_pours
+        .iter()
+        .filter(|(_, shapes)| {
+            shapes
+                .iter()
+                .any(|s| point_in_pour_with_inset(pt, s, od / 2))
+        })
+        .count()
+        < 2
+    {
+        return false;
+    }
+
+    // Keepouts (both block_copper and block_vias!)
+    let lc = state.layer_count();
+    let clear_keepouts = state.keepouts.iter().all(|k| {
+        if (!k.block_copper && !k.block_vias) || k.layers.layer_mask(lc) == 0 {
+            return true;
+        }
+        match k.shape {
+            KeepoutShape::Circle { center, radius_nm } => {
+                let req = radius_nm + od / 2 + 50_000;
+                dist_sq128(center, pt) >= (req as i128) * (req as i128)
+            }
+            KeepoutShape::Rect(r) => {
+                let rr = OrientedRoundRect::new(r.center(), r.width(), r.height(), 0, 0);
+                point_to_oriented_roundrect_dist(pt, &rr) >= od / 2 + 50_000
+            }
+        }
+    });
+    if !clear_keepouts {
+        return false;
+    }
+
+    // Existing vias (copper + drill-to-drill + PTH drill wall)
+    let clear_vias = existing_vias.iter().all(|v| {
+        let same = v.net == net;
+        let req_cu = if same {
+            v.outer_dia_nm / 2 + od / 2 + 100_000
+        } else {
+            v.outer_dia_nm / 2 + od / 2 + base_clr.max(state.net_clearance(&v.net))
+        };
+        let req_dr = v.drill_nm / 2
+            + drill / 2
+            + if same {
+                rules.min_drill_to_drill_same_nm
+            } else {
+                rules.min_drill_to_drill_diff_nm
+            }
+            + 50_000;
+        let req = req_cu.max(req_dr);
+        dist_sq128(v.pos, pt) >= (req as i128).pow(2)
+    });
+    // Self-clearance against already-added vias
+    if !clear_vias || !added.iter().all(|v| dist_sq128(v.pos, pt) >= self_via_req2) {
+        return false;
+    }
+
+    // Pads + NPTH/PTH drill capsules
+    let clear_pads = state.components.values().all(|c| {
+        c.pads.iter().all(|p| {
+            let pnet = state.pad_net(&c.refdes, &p.id).unwrap_or("");
+            let same = !pnet.is_empty() && pnet == net;
+            if let Some((p0, p1, dia)) = c.pad_slot_capsule(p) {
+                let is_npth = p.hole_type == HoleType::Npth;
+                let wall_req = if is_npth {
+                    (dia / 2 + od / 2 + rules.min_npth_to_copper_nm + 50_000)
+                        .max(dia / 2 + drill / 2 + rules.min_drill_to_drill_diff_nm + 50_000)
+                } else if same {
+                    dia / 2 + drill / 2 + rules.min_drill_to_drill_same_nm + 50_000
+                } else {
+                    (dia / 2 + od / 2 + rules.min_pth_to_copper_nm + 50_000)
+                        .max(dia / 2 + drill / 2 + rules.min_drill_to_drill_diff_nm + 50_000)
+                };
+                if point_to_segment_dist_sq(pt, p0, p1) < (wall_req as i128) * (wall_req as i128) {
+                    return false;
+                }
+            }
+            if !p.has_copper() {
+                return true;
+            }
+            let rect = c.pad_world_oriented(p);
+            let mask_clr = p
+                .mask_expansion_nm
+                .filter(|&m| m > rules.mask_expansion_nm)
+                .map(|m| m + rules.min_mask_bridge_nm + rules.mask_expansion_nm.max(0) + 100_000)
+                .unwrap_or(0);
+            let pad_clr = if pnet.is_empty() {
+                base_clr
+            } else {
+                base_clr.max(state.net_clearance(pnet))
+            }
+            .max(mask_clr);
+            point_to_oriented_roundrect_dist(pt, &rect) >= od / 2 + pad_clr
+        })
+    });
+    if !clear_pads {
+        return false;
+    }
+
+    // Tracks & foreign teardrops & foreign spokes
+    let clear_tracks = state.tracks.iter().all(|t| {
+        let tclr = base_clr.max(state.net_clearance(&t.net));
+        let req = t.width_nm / 2 + od / 2 + tclr;
+        point_to_segment_dist_sq(pt, t.a, t.b) >= (req as i128).pow(2)
+    });
+    let clear_teardrops = state.teardrops.iter().all(|td| {
+        if td.net == net {
+            return true;
+        }
+        let td_clr = base_clr.max(state.net_clearance(&td.net));
+        seg_to_poly_dist(pt, pt, &td.poly) >= od / 2 + td_clr
+    });
+    let clear_spokes = state.pours.iter().all(|p| {
+        if p.net == net {
+            return true;
+        }
+        let sp_clr = base_clr.max(state.net_clearance(&p.net));
+        p.spokes.iter().all(|sp| {
+            let req = sp.width_nm / 2 + od / 2 + sp_clr;
+            point_to_segment_dist_sq(pt, sp.a, sp.b) >= (req as i128).pow(2)
+        })
+    });
+    // If pours are manually populated without PlaneIntents, we cannot re-punch anti-pads
+    // via materialize_pours(), so protect foreign pours directly.
+    let clear_manual_foreign_pours = !state.plane_intents.is_empty()
+        || state.pours.iter().all(|p| {
+            if p.net == net {
+                return true;
+            }
+            let p_clr = base_clr
+                .max(p.clearance_nm)
+                .max(state.net_clearance(&p.net));
+            let req = od / 2 + p_clr;
+            p.shapes.iter().all(|s| point_clears_pour_shape(pt, s, req))
+        });
+    clear_tracks && clear_teardrops && clear_spokes && clear_manual_foreign_pours
+}
+
 /// Insert a deterministic grid of stitching vias connecting pours of `cfg.net` across any `>= 2` poured layers.
 pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, CoreError> {
     if cfg.pitch_nm <= 0 {
@@ -658,18 +860,7 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
             cfg.net, cfg.pitch_nm
         )));
     }
-    let mut layer_pours: Vec<(Layer, Vec<PourShape>)> = Vec::new();
-    for &layer in state.active_layers() {
-        let shapes: Vec<PourShape> = state
-            .pours
-            .iter()
-            .filter(|p| p.net == cfg.net && p.layer == layer && !p.shapes.is_empty())
-            .flat_map(|p| p.shapes.iter().cloned())
-            .collect();
-        if !shapes.is_empty() {
-            layer_pours.push((layer, shapes));
-        }
-    }
+    let layer_pours = net_layer_pours(state, &cfg.net);
     if layer_pours.len() < 2 {
         return Err(CoreError::new(format!(
             "stitch_vias(\"{}\") requires copper pours on at least 2 layers",
@@ -680,19 +871,10 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
         .outline
         .as_ref()
         .ok_or_else(|| CoreError::new("board() required before stitch_vias"))?;
-    let rules = &state.rules;
     let bb = outline.bbox();
     let (drill, od) = state.net_via_spec(&cfg.net);
-    let net_clr = state.net_clearance(&cfg.net).max(rules.min_clearance_nm);
-    let base_clr = net_clr.max(rules.min_pth_to_copper_nm) + 100_000;
-    let margin = rules.min_copper_to_edge_nm + od / 2 + 200_000;
-
+    let margin = state.rules.min_copper_to_edge_nm + od / 2 + 200_000;
     let existing_vias = state.all_vias();
-    let edge_req = rules.min_copper_to_edge_nm + od / 2 + 50_000;
-    let edge_req2 = (edge_req as i128) * (edge_req as i128);
-    let n_edge = outline.outer.len();
-    let self_via_req = (od + net_clr).max(drill + rules.min_drill_to_drill_same_nm) + 50_000;
-    let self_via_req2 = (self_via_req as i128) * (self_via_req as i128);
 
     let mut added: Vec<Via> = Vec::new();
     let mut y = bb.min_y + margin;
@@ -700,182 +882,14 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
         let mut x = bb.min_x + margin;
         while x <= bb.max_x - margin && added.len() < MAX_STITCH_VIAS {
             let pt = Pt::new(x, y);
-
-            // Board outline + cutout containment and edge clearance
-            let clear_outline = point_in_polygon(pt, &outline.outer)
-                && !outline.cutouts.iter().any(|c| point_in_polygon(pt, c))
-                && (0..n_edge).all(|ei| {
-                    let ea = outline.outer[ei];
-                    let eb = outline.outer[(ei + 1) % n_edge];
-                    point_to_segment_dist_sq(pt, ea, eb) >= edge_req2
-                })
-                && outline.cutouts.iter().all(|cut| {
-                    let cn = cut.len();
-                    cn < 3
-                        || (0..cn).all(|ci| {
-                            point_to_segment_dist_sq(pt, cut[ci], cut[(ci + 1) % cn]) >= edge_req2
-                        })
-                });
-
-            // Must sit inside pours on >= 2 layers with full od/2 inset!
-            let in_pours = clear_outline
-                && layer_pours
-                    .iter()
-                    .filter(|(_, shapes)| {
-                        shapes
-                            .iter()
-                            .any(|s| point_in_pour_with_inset(pt, s, od / 2))
-                    })
-                    .count()
-                    >= 2;
-
-            if in_pours {
-                // Keepouts (both block_copper and block_vias!)
-                let lc = state.layer_count();
-                let clear_keepouts = state.keepouts.iter().all(|k| {
-                    if (!k.block_copper && !k.block_vias) || k.layers.layer_mask(lc) == 0 {
-                        return true;
-                    }
-                    match k.shape {
-                        KeepoutShape::Circle { center, radius_nm } => {
-                            let req = radius_nm + od / 2 + 50_000;
-                            dist_sq128(center, pt) >= (req as i128) * (req as i128)
-                        }
-                        KeepoutShape::Rect(r) => {
-                            let rr = OrientedRoundRect::new(r.center(), r.width(), r.height(), 0, 0);
-                            point_to_oriented_roundrect_dist(pt, &rr) >= od / 2 + 50_000
-                        }
-                    }
-                });
-
-                // Existing vias (copper + drill-to-drill + PTH drill wall)
-                let clear_vias = existing_vias.iter().all(|v| {
-                    let same = v.net == cfg.net;
-                    let req_cu = if same {
-                        v.outer_dia_nm / 2 + od / 2 + 100_000
-                    } else {
-                        v.outer_dia_nm / 2 + od / 2 + base_clr.max(state.net_clearance(&v.net))
-                    };
-                    let req_dr = v.drill_nm / 2
-                        + drill / 2
-                        + if same {
-                            rules.min_drill_to_drill_same_nm
-                        } else {
-                            rules.min_drill_to_drill_diff_nm
-                        }
-                        + 50_000;
-                    let req = req_cu.max(req_dr);
-                    dist_sq128(v.pos, pt) >= (req as i128).pow(2)
-                });
-
-                // Self-clearance against already-added stitch vias
-                let clear_added = added
-                    .iter()
-                    .all(|v| dist_sq128(v.pos, pt) >= self_via_req2);
-
-                // Pads + NPTH/PTH drill capsules
-                let clear_pads = state.components.values().all(|c| {
-                    c.pads.iter().all(|p| {
-                        let pnet = state.pad_net(&c.refdes, &p.id).unwrap_or("");
-                        let same = !pnet.is_empty() && pnet == cfg.net;
-                        if let Some((p0, p1, dia)) = c.pad_slot_capsule(p) {
-                            let is_npth = p.hole_type == HoleType::Npth;
-                            let wall_req = if is_npth {
-                                (dia / 2 + od / 2 + rules.min_npth_to_copper_nm + 50_000).max(
-                                    dia / 2 + drill / 2 + rules.min_drill_to_drill_diff_nm + 50_000,
-                                )
-                            } else if same {
-                                dia / 2 + drill / 2 + rules.min_drill_to_drill_same_nm + 50_000
-                            } else {
-                                (dia / 2 + od / 2 + rules.min_pth_to_copper_nm + 50_000).max(
-                                    dia / 2 + drill / 2 + rules.min_drill_to_drill_diff_nm + 50_000,
-                                )
-                            };
-                            if point_to_segment_dist_sq(pt, p0, p1)
-                                < (wall_req as i128) * (wall_req as i128)
-                            {
-                                return false;
-                            }
-                        }
-                        if !p.has_copper() {
-                            return true;
-                        }
-                        let rect = c.pad_world_oriented(p);
-                        let mask_clr = p
-                            .mask_expansion_nm
-                            .filter(|&m| m > rules.mask_expansion_nm)
-                            .map(|m| {
-                                m + rules.min_mask_bridge_nm
-                                    + rules.mask_expansion_nm.max(0)
-                                    + 100_000
-                            })
-                            .unwrap_or(0);
-                        let pad_clr = if pnet.is_empty() {
-                            base_clr
-                        } else {
-                            base_clr.max(state.net_clearance(pnet))
-                        }
-                        .max(mask_clr);
-                        point_to_oriented_roundrect_dist(pt, &rect) >= od / 2 + pad_clr
-                    })
-                });
-
-                // Tracks & foreign teardrops
-                let clear_tracks = state.tracks.iter().all(|t| {
-                    let tclr = base_clr.max(state.net_clearance(&t.net));
-                    let req = t.width_nm / 2 + od / 2 + tclr;
-                    point_to_segment_dist_sq(pt, t.a, t.b) >= (req as i128).pow(2)
-                });
-                let clear_teardrops = state.teardrops.iter().all(|td| {
-                    if td.net == cfg.net {
-                        return true;
-                    }
-                    let td_clr = base_clr.max(state.net_clearance(&td.net));
-                    seg_to_poly_dist(pt, pt, &td.poly) >= od / 2 + td_clr
-                });
-                let clear_spokes = state.pours.iter().all(|p| {
-                    if p.net == cfg.net {
-                        return true;
-                    }
-                    let sp_clr = base_clr.max(state.net_clearance(&p.net));
-                    p.spokes.iter().all(|sp| {
-                        let req = sp.width_nm / 2 + od / 2 + sp_clr;
-                        point_to_segment_dist_sq(pt, sp.a, sp.b) >= (req as i128).pow(2)
-                    })
-                });
-                // If pours are manually populated without PlaneIntents, we cannot re-punch anti-pads
-                // via materialize_pours(), so protect foreign pours directly.
-                let clear_manual_foreign_pours = !state.plane_intents.is_empty()
-                    || state.pours.iter().all(|p| {
-                        if p.net == cfg.net {
-                            return true;
-                        }
-                        let p_clr = base_clr
-                            .max(p.clearance_nm)
-                            .max(state.net_clearance(&p.net));
-                        let req = od / 2 + p_clr;
-                        p.shapes
-                            .iter()
-                            .all(|s| point_clears_pour_shape(pt, s, req))
-                    });
-
-                if clear_keepouts
-                    && clear_vias
-                    && clear_added
-                    && clear_pads
-                    && clear_tracks
-                    && clear_teardrops
-                    && clear_spokes
-                    && clear_manual_foreign_pours
-                {
-                    added.push(Via::through(
-                        pt,
-                        drill,
-                        od,
-                        cfg.net.clone(),
-                        CopperOrigin::Stitch,
-                    ));
-                }
+            if via_site_clear(state, &cfg.net, pt, &existing_vias, &added, &layer_pours) {
+                added.push(Via::through(
+                    pt,
+                    drill,
+                    od,
+                    cfg.net.clone(),
+                    CopperOrigin::Stitch,
+                ));
             }
             x += cfg.pitch_nm;
         }
@@ -889,6 +903,92 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
         if !state.plane_intents.is_empty() {
             materialize_pours(state)?;
         }
+    }
+    Ok(count)
+}
+
+/// Octilinear ring of 8 points at radius `>= r` around `c` (axis first, then diagonals).
+pub(crate) fn ring8(c: Pt, r: i64) -> [Pt; 8] {
+    let d = (r * 7072) / 10_000;
+    [
+        (r, 0),
+        (0, r),
+        (-r, 0),
+        (0, -r),
+        (d, d),
+        (-d, d),
+        (-d, -d),
+        (d, -d),
+    ]
+    .map(|(dx, dy)| Pt::new(c.x + dx, c.y + dy))
+}
+
+/// GND-named poured net (pours on `>= 2` layers) for a return via beside the signal via at
+/// `at`: exact `GND` first, then a pour whose outline contains `at`, then the first in order.
+#[inline(never)]
+pub(crate) fn gnd_return_net(state: &BoardState, at: Pt) -> Option<&str> {
+    let lay = |n: &str| {
+        state
+            .pours
+            .iter()
+            .filter(|p| p.net == n && !p.shapes.is_empty())
+            .fold(0u8, |m, p| m | (1u8 << p.layer.idx()))
+    };
+    state
+        .pours
+        .iter()
+        .filter(|p| p.net.contains("GND") && lay(&p.net).count_ones() >= 2)
+        .min_by_key(|p| {
+            2 * (p.net != "GND") as u8
+                + !p.shapes.iter().any(|s| point_in_polygon(at, &s.outer)) as u8
+        })
+        .map(|p| p.net.as_str())
+}
+
+/// Place ONE DRC-clear return via (net per `gnd_return_net`) within `1.5 mm` of each signal
+/// via `(pos, outer_dia)` (it must sit inside that pour on `>= 2` layers so it truly connects).
+/// Skips signal vias that already have such a via within `1.5 mm`. Re-materializes pours when
+/// anything was added. Returns the number added.
+#[inline(never)]
+pub(crate) fn add_gnd_return_vias(
+    state: &mut BoardState,
+    sig_vias: &[(Pt, i64)],
+) -> Result<usize, CoreError> {
+    const RET_R: i64 = 1_500_000;
+    let existing_vias = state.all_vias();
+    let mut added: Vec<Via> = Vec::new();
+    for &(sp, sig_od) in sig_vias {
+        let Some(gnd) = gnd_return_net(state, sp) else {
+            continue;
+        };
+        let near = |v: &Via| v.net == gnd && dist_sq128(v.pos, sp) <= (RET_R as i128).pow(2);
+        if existing_vias.iter().any(near) || added.iter().any(near) {
+            continue;
+        }
+        let layer_pours = net_layer_pours(state, gnd);
+        let (drill, od) = state.net_via_spec(gnd);
+        let mut r = (sig_od + od) / 2 + state.rules.min_clearance_nm;
+        'ring: while r <= RET_R {
+            for pt in ring8(sp, r) {
+                if via_site_clear(state, gnd, pt, &existing_vias, &added, &layer_pours) {
+                    added.push(Via::through(
+                        pt,
+                        drill,
+                        od,
+                        gnd.to_string(),
+                        CopperOrigin::Stitch,
+                    ));
+                    break 'ring;
+                }
+            }
+            r += 100_000;
+        }
+    }
+    let count = added.len();
+    if count > 0 {
+        Arc::make_mut(&mut state.vias).extend(added);
+        state.pours_dirty = true;
+        materialize_pours(state)?;
     }
     Ok(count)
 }
@@ -1048,5 +1148,41 @@ mod tests {
                 v.outer_dia_nm / 2 + 650_000
             );
         }
+    }
+
+    #[test]
+    fn test_gnd_return_net_prefers_exact_gnd_then_containing_pour() {
+        let sq = |x0: i64, x1: i64| PourShape {
+            outer: vec![
+                Pt::new(x0, 0),
+                Pt::new(x1, 0),
+                Pt::new(x1, 10_000_000),
+                Pt::new(x0, 10_000_000),
+            ],
+            holes: vec![],
+        };
+        let pour = |net: &str, layer: Layer, x0: i64, x1: i64| CopperPour {
+            net: net.into(),
+            layer,
+            clearance_nm: 200_000,
+            shapes: vec![sq(x0, x1)],
+            spokes: vec![],
+        };
+        let mut st = BoardState::new();
+        let both = |n: &str, x0, x1| [pour(n, Layer::Top, x0, x1), pour(n, Layer::Bottom, x0, x1)];
+        // AGND (left) and PGND (right) both two-layer; single-layer GND_ISO is ineligible
+        let mut v: Vec<CopperPour> = both("AGND", 0, 5_000_000).into();
+        v.extend(both("PGND", 5_000_000, 10_000_000));
+        v.push(pour("GND_ISO", Layer::Top, 0, 10_000_000));
+        st.pours = Arc::new(v.clone());
+        let right = Pt::new(8_000_000, 5_000_000);
+        assert_eq!(gnd_return_net(&st, right), Some("PGND"));
+        let left = Pt::new(1_000_000, 5_000_000);
+        assert_eq!(gnd_return_net(&st, left), Some("AGND"));
+        let off = Pt::new(20_000_000, 0);
+        assert_eq!(gnd_return_net(&st, off), Some("AGND"));
+        v.extend(both("GND", 0, 1_000_000));
+        st.pours = Arc::new(v);
+        assert_eq!(gnd_return_net(&st, right), Some("GND"));
     }
 }

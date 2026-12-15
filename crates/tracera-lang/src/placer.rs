@@ -448,7 +448,7 @@ fn clamp_comp_to_board(
 #[inline(never)]
 fn keepout_push(
     k: &tracera_core::Keepout,
-    ci: &Component,
+    ci_pos: Pt,
     bi: RectNm,
     board_bbox: RectNm,
     locked_edge: Option<CardinalDir>,
@@ -479,9 +479,9 @@ fn keepout_push(
     };
     let (sx, sy) = if push_x {
         let near_edge = (kcenter.x - bcenter.x).abs() * 4 >= board_bbox.width();
-        let dir = if ci.pos.x == kcenter.x || near_edge {
+        let dir = if ci_pos.x == kcenter.x || near_edge {
             if bcenter.x >= kcenter.x { 1 } else { -1 }
-        } else if ci.pos.x < kcenter.x {
+        } else if ci_pos.x < kcenter.x {
             -1
         } else {
             1
@@ -489,9 +489,9 @@ fn keepout_push(
         (dir * (ox + 100_000), 0)
     } else {
         let near_edge = (kcenter.y - bcenter.y).abs() * 4 >= board_bbox.height();
-        let dir = if ci.pos.y == kcenter.y || near_edge {
+        let dir = if ci_pos.y == kcenter.y || near_edge {
             if bcenter.y >= kcenter.y { 1 } else { -1 }
-        } else if ci.pos.y < kcenter.y {
+        } else if ci_pos.y < kcenter.y {
             -1
         } else {
             1
@@ -504,6 +504,13 @@ fn keepout_push(
 /// Damped iterative courtyard/keepout/outline legalizer (§5.2).
 /// Returns `(refdes, displacement_nm)` for every component moved > 10 um.
 pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError> {
+    legalize_impl(state, &[])
+}
+
+/// legalize() core; `pin[i]` additionally pins the i-th (sorted) component in place
+/// (autoplace pins explicit placements in its first pass, follower-carrying roots in its last).
+#[inline(never)]
+fn legalize_impl(state: &mut BoardState, pin: &[bool]) -> Result<Vec<(String, i64)>, CoreError> {
     // 1. Resolve any dirty placement DAG subtrees first
     resolve_placement(state, false)?;
 
@@ -522,10 +529,9 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
     let mut pinned: Vec<bool> = vec![false; n_comps];
     let mut edge_lock: Vec<Option<CardinalDir>> = vec![None; n_comps];
     let mut initial_pos: Vec<Pt> = Vec::with_capacity(n_comps);
-    let mut hv_extra: Vec<i64> = vec![0; n_comps];
     for (i, (name, comp)) in state.components.iter().enumerate() {
         initial_pos.push(comp.pos);
-        if comp.locked || state.has_locked_route(name) {
+        if comp.locked || pin.get(i) == Some(&true) || state.has_locked_route(name) {
             pinned[i] = true;
         }
         if let Some(c) = state.placement_dag.get(name) {
@@ -534,39 +540,10 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
     }
     // High-voltage clearance awareness: components carrying nets with clearance >= 0.50 mm
     // (e.g. 120V/250V IPC-2221) get extra pairwise separation so legalize() honors HV spacing.
-    for net in state.nets.values() {
-        let clr = state.net_clearance(&net.name);
-        if clr >= 500_000 {
-            let extra = (clr - 400_000).max(0);
-            for pr in &net.pads {
-                if let Ok(idx) = names.binary_search(&pr.refdes) {
-                    if extra > hv_extra[idx] {
-                        hv_extra[idx] = extra;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut keepouts: Vec<Keepout> = state.keepouts.as_ref().clone();
+    let hv_extra = hv_extras(state, &names);
     // Treat milled board cutouts as all-layer placement keepouts so legalize() never shoves
     // components across HV isolation slots or mechanical cutouts.
-    for cut in &outline.cutouts {
-        if let Some(first) = cut.first() {
-            let mut bb = RectNm::new(first.x, first.y, first.x, first.y);
-            for &p in cut.iter().skip(1) {
-                bb = bb.union(&RectNm::new(p.x, p.y, p.x, p.y));
-            }
-            keepouts.push(Keepout {
-                label: "cutout".into(),
-                shape: KeepoutShape::Rect(bb.expand(edge_margin)),
-                layers: KeepoutLayers::Both,
-                block_copper: true,
-                block_vias: true,
-                block_components: true,
-            });
-        }
-    }
+    let keepouts = placement_keepouts(state, &outline, edge_margin);
     let comps = Arc::make_mut(&mut state.components);
 
     // 2. Damped projection loop (damping = 0.6, max MAX_LEGALIZE_ITERS iterations)
@@ -652,7 +629,7 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                 if !keepout_applies_to_comp(k, ci) {
                     continue;
                 }
-                if let Some((sx, sy, ov)) = keepout_push(k, ci, bi, board_bbox, elock) {
+                if let Some((sx, sy, ov)) = keepout_push(k, ci.pos, bi, board_bbox, elock) {
                     max_overlap = max_overlap.max(ov);
                     deltas[i].0 += sx;
                     deltas[i].1 += sy;
@@ -782,7 +759,7 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                         if !keepout_applies_to_comp(k, ci) {
                             continue;
                         }
-                        if let Some((sx, sy, ov)) = keepout_push(k, ci, bi, board_bbox, elock) {
+                        if let Some((sx, sy, ov)) = keepout_push(k, ci.pos, bi, board_bbox, elock) {
                             max_ov = max_ov.max(ov);
                             kdx += sx;
                             kdy += sy;
@@ -810,8 +787,14 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
 
     // Clear dirty flags & report displacements > 10 um
     Arc::make_mut(&mut state.placement_dirty).clear();
+    Ok(moved_since(state, names, initial_pos))
+}
+
+/// `(refdes, displacement_nm)` for every component moved > 10 um from `initial` (marks pours dirty).
+#[inline(never)]
+fn moved_since(state: &mut BoardState, names: Vec<String>, initial: Vec<Pt>) -> Vec<(String, i64)> {
     let mut moved = Vec::new();
-    for (name, old_p) in names.into_iter().zip(initial_pos) {
+    for (name, old_p) in names.into_iter().zip(initial) {
         let new_p = state.components[&name].pos;
         let d = (((new_p.x - old_p.x) as f64).hypot((new_p.y - old_p.y) as f64)).round() as i64;
         if d > 10_000 {
@@ -821,14 +804,374 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
     if !moved.is_empty() {
         state.pours_dirty = true;
     }
-    Ok(moved)
+    moved
 }
 
-/// Topology-aware force-directed placement + discrete 90° HPWL rotation optimization,
-/// followed by full overlap/keepout legalization. Honors `locked`, `edge(...)`, `at("center")`,
-/// single-pad mechanical/fiducial parts, and keepouts.
+/// Weighted-HPWL weight of a signal net: x4 high-current (`current_ma >= 1500` or explicit
+/// `width >= 0.8 mm`), x3 switching/clock/USB (`USB*`, `XTAL*`, `SW`, `PH`, `LX` incl. `SW1`,
+/// `SW_BUCK`, `BUCK_SW`; never `SWDIO`/`SWCLK`/`PHY_*`), x1 otherwise.
 #[inline(never)]
-pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError> {
+pub(crate) fn net_weight(net: &tracera_core::Net) -> i64 {
+    if net.class.current_ma.is_some_and(|c| c >= 1_500)
+        || net.class.width_nm.is_some_and(|w| w >= 800_000)
+    {
+        return 4;
+    }
+    let b = net.name.as_bytes();
+    let pre = |t: &[u8]| b.len() >= t.len() && b[..t.len()].eq_ignore_ascii_case(t);
+    if pre(b"USB") || pre(b"XTAL") {
+        return 3;
+    }
+    for t in [b"SW", b"PH", b"LX"] {
+        let head = pre(t) && b.get(2).is_none_or(|&c| c == b'_' || c.is_ascii_digit());
+        let n = b.len();
+        let suf = n > 3 && b[n - 2..].eq_ignore_ascii_case(t) && b[n - 3] == b'_';
+        if head || suf {
+            return 3;
+        }
+    }
+    1
+}
+
+/// `cluster([...])` pseudo-net weight (tight bounding box of member centers).
+const CLUSTER_W: i64 = 4;
+/// Minimum courtyard-to-courtyard gap kept by annealing moves (matches legalize() breathing room).
+const AP_GAP: i64 = 100_000;
+/// Board-edge courtyard margin for annealing moves (matches legalize()).
+const AP_EDGE: i64 = 250_000;
+
+/// Flat CSR weighted-HPWL net model: signal nets with 2..=8 pads (poured plane nets excluded)
+/// plus `cluster([...])` pseudo-nets over component centers. Pad positions are `pos[ci] + off`.
+struct NetModel {
+    pads: Vec<(usize, usize)>,
+    off: Vec<Pt>,
+    spans: Vec<(usize, usize, i64)>,
+    cn_start: Vec<usize>,
+    cn: Vec<usize>,
+}
+
+impl NetModel {
+    #[inline(never)]
+    fn build(state: &BoardState, names: &[String], clusters: &[Vec<String>]) -> NetModel {
+        let idx = |r: &str| names.binary_search_by(|s| s.as_str().cmp(r)).ok();
+        let mut m = NetModel {
+            pads: Vec::new(),
+            off: Vec::new(),
+            spans: Vec::new(),
+            cn_start: Vec::new(),
+            cn: Vec::new(),
+        };
+        for n in state.nets.values() {
+            if !(2..=8).contains(&n.pads.len()) {
+                continue;
+            }
+            let start = m.pads.len();
+            for pr in &n.pads {
+                if let Some(ci) = idx(&pr.refdes) {
+                    let c = &state.components[&names[ci]];
+                    let pi = c
+                        .pads
+                        .iter()
+                        .position(|pd| pd.id == pr.pad_id)
+                        .unwrap_or(usize::MAX);
+                    m.pads.push((ci, pi));
+                }
+            }
+            m.push_span(start, net_weight(n));
+        }
+        for cl in clusters {
+            let start = m.pads.len();
+            for r in cl {
+                if let Some(ci) = idx(r) {
+                    m.pads.push((ci, usize::MAX));
+                }
+            }
+            m.push_span(start, CLUSTER_W);
+        }
+        m.off = vec![Pt::new(0, 0); m.pads.len()];
+        for k in 0..m.pads.len() {
+            m.refresh_one(k, &state.components[&names[m.pads[k].0]]);
+        }
+        // Component -> net CSR adjacency
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (k, &(s, l, _)) in m.spans.iter().enumerate() {
+            for &(ci, _) in &m.pads[s..s + l] {
+                pairs.push((ci, k));
+            }
+        }
+        tracera_core::compact_sort(&mut pairs);
+        pairs.dedup();
+        m.cn_start = vec![0; names.len() + 1];
+        for &(ci, _) in &pairs {
+            m.cn_start[ci + 1] += 1;
+        }
+        for i in 0..names.len() {
+            m.cn_start[i + 1] += m.cn_start[i];
+        }
+        m.cn = pairs.into_iter().map(|(_, k)| k).collect();
+        m
+    }
+
+    fn push_span(&mut self, start: usize, w: i64) {
+        let len = self.pads.len() - start;
+        if len >= 2 {
+            self.spans.push((start, len, w));
+        } else {
+            self.pads.truncate(start);
+        }
+    }
+
+    fn refresh_one(&mut self, k: usize, c: &Component) {
+        let pi = self.pads[k].1;
+        self.off[k] = if pi < c.pads.len() {
+            c.pad_world_pos(&c.pads[pi]).sub(c.pos)
+        } else {
+            Pt::new(0, 0)
+        };
+    }
+
+    /// Re-derive pad offsets of component `ci` after a rotation change.
+    fn refresh_comp(&mut self, ci: usize, c: &Component) {
+        for t in self.cn_start[ci]..self.cn_start[ci + 1] {
+            let (s, l, _) = self.spans[self.cn[t]];
+            for k in s..s + l {
+                if self.pads[k].0 == ci {
+                    self.refresh_one(k, c);
+                }
+            }
+        }
+    }
+
+    fn nets_of(&self, ci: usize) -> &[usize] {
+        &self.cn[self.cn_start[ci]..self.cn_start[ci + 1]]
+    }
+
+    fn net_cost(&self, k: usize, pos: &[Pt]) -> i64 {
+        let (s, l, w) = self.spans[k];
+        let (mut x0, mut x1, mut y0, mut y1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
+        for t in s..s + l {
+            let p = pos[self.pads[t].0].add(self.off[t]);
+            x0 = x0.min(p.x);
+            x1 = x1.max(p.x);
+            y0 = y0.min(p.y);
+            y1 = y1.max(p.y);
+        }
+        // i64 is exact: <= 2 x 1e9 nm span x weight 4 per net, ~1e13 summed over all nets.
+        (x1 - x0 + y1 - y0) * w
+    }
+
+    fn total(&self, pos: &[Pt]) -> i64 {
+        (0..self.spans.len()).map(|k| self.net_cost(k, pos)).sum()
+    }
+}
+
+/// Weighted HPWL (nm x weight) of the current placement, including `cluster` pseudo-nets.
+#[cfg(test)]
+pub(crate) fn weighted_hpwl(state: &BoardState, clusters: &[Vec<String>]) -> i64 {
+    let names: Vec<String> = state.components.keys().cloned().collect();
+    let pos: Vec<Pt> = state.components.values().map(|c| c.pos).collect();
+    NetModel::build(state, &names, clusters).total(&pos)
+}
+
+/// Deterministic SplitMix64 PRNG (fixed seed mixed with an FNV-1a hash of all refdes).
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    /// Uniform in `[-r, r]`, snapped to a 50 um grid.
+    fn step(&mut self, r: i64) -> i64 {
+        let v = (self.next() % (2 * r as u64 + 1)) as i64 - r;
+        (v / 50_000) * 50_000
+    }
+}
+
+/// Legality context for annealing moves: board bounds (+ polygon), courtyard gaps, keepouts.
+struct ApCtx<'a> {
+    rel: Vec<RectNm>,
+    grp: Vec<usize>,
+    mask: Vec<u8>,
+    hv: Vec<i64>,
+    keeps: &'a [Keepout],
+    bounds: RectNm,
+    poly: &'a [Pt],
+    /// Courtyard margin to the outline: max(0.25 mm, copper-to-edge rule).
+    edge: i64,
+}
+
+/// True when closed rect `r` lies inside polygon `poly`: its center is inside and no polygon
+/// edge enters the open rect (separating-axis test; catches concave notches and slots that
+/// cross a courtyard whose four corners are all inside).
+fn rect_in_poly(r: RectNm, poly: &[Pt]) -> bool {
+    if !tracera_core::point_in_polygon(r.center(), poly) {
+        return false;
+    }
+    let cs = [
+        Pt::new(r.min_x, r.min_y),
+        Pt::new(r.max_x, r.min_y),
+        Pt::new(r.max_x, r.max_y),
+        Pt::new(r.min_x, r.max_y),
+    ];
+    (0..poly.len()).all(|k| {
+        let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+        if a.x.max(b.x) <= r.min_x
+            || a.x.min(b.x) >= r.max_x
+            || a.y.max(b.y) <= r.min_y
+            || a.y.min(b.y) >= r.max_y
+        {
+            return true;
+        }
+        let (mut lo, mut hi) = (false, false);
+        for p in cs {
+            let c = (b.x - a.x) as i128 * (p.y - a.y) as i128
+                - (b.y - a.y) as i128 * (p.x - a.x) as i128;
+            lo |= c < 0;
+            hi |= c > 0;
+        }
+        !(lo && hi)
+    })
+}
+
+impl ApCtx<'_> {
+    #[inline(never)]
+    fn legal(&self, i: usize, pos: &[Pt], c: &Component) -> bool {
+        let b = shifted(self.rel[i], pos[i]);
+        let e = b.expand(self.edge);
+        let bd = self.bounds;
+        if e.min_x < bd.min_x || e.min_y < bd.min_y || e.max_x > bd.max_x || e.max_y > bd.max_y {
+            return false;
+        }
+        if self.poly.len() >= 3 && !rect_in_poly(e, self.poly) {
+            return false;
+        }
+        for (j, (&r, &p)) in self.rel.iter().zip(pos).enumerate() {
+            if j == i || self.grp[j] == self.grp[i] || self.mask[i] & self.mask[j] == 0 {
+                continue;
+            }
+            let o = shifted(r, p);
+            let g = AP_GAP + self.hv[i].max(self.hv[j]);
+            if b.max_x.min(o.max_x) - b.min_x.max(o.min_x) + g > 0
+                && b.max_y.min(o.max_y) - b.min_y.max(o.min_y) + g > 0
+            {
+                return false;
+            }
+        }
+        self.keeps.iter().all(|k| {
+            !keepout_applies_to_comp(k, c) || keepout_push(k, pos[i], b, bd, None).is_none()
+        })
+    }
+}
+
+/// HV extra pairwise separation per component (nets with clearance >= 0.50 mm).
+#[inline(never)]
+fn hv_extras(state: &BoardState, names: &[String]) -> Vec<i64> {
+    let mut hv = vec![0_i64; names.len()];
+    for net in state.nets.values() {
+        let clr = state.net_clearance(&net.name);
+        if clr >= 500_000 {
+            let extra = (clr - 400_000).max(0);
+            for pr in &net.pads {
+                if let Ok(idx) = names.binary_search(&pr.refdes) {
+                    hv[idx] = hv[idx].max(extra);
+                }
+            }
+        }
+    }
+    hv
+}
+
+/// Board keepouts + milled cutouts (expanded by `margin`) as all-layer component keepouts.
+#[inline(never)]
+fn placement_keepouts(
+    state: &BoardState,
+    outline: &tracera_core::BoardOutline,
+    margin: i64,
+) -> Vec<Keepout> {
+    let mut keepouts: Vec<Keepout> = state.keepouts.as_ref().clone();
+    for cut in &outline.cutouts {
+        if let Some(first) = cut.first() {
+            let mut bb = RectNm::new(first.x, first.y, first.x, first.y);
+            for &p in cut.iter().skip(1) {
+                bb = bb.union(&RectNm::new(p.x, p.y, p.x, p.y));
+            }
+            keepouts.push(Keepout {
+                label: "cutout".into(),
+                shape: KeepoutShape::Rect(bb.expand(margin)),
+                layers: KeepoutLayers::Both,
+                block_copper: true,
+                block_vias: true,
+                block_components: true,
+            });
+        }
+    }
+    keepouts
+}
+
+/// Courtyard bbox of `c` relative to its own center.
+#[inline(never)]
+fn rel_box(c: &Component) -> RectNm {
+    let b = c.world_courtyard_bbox();
+    RectNm::new(
+        b.min_x - c.pos.x,
+        b.min_y - c.pos.y,
+        b.max_x - c.pos.x,
+        b.max_y - c.pos.y,
+    )
+}
+
+/// Relative box `r` translated to center `p`.
+fn shifted(r: RectNm, p: Pt) -> RectNm {
+    RectNm::new(r.min_x + p.x, r.min_y + p.y, r.max_x + p.x, r.max_y + p.y)
+}
+
+/// Clamp a center so the relative courtyard `r` stays `m` inside `bb` (centered if oversized).
+fn clamp_rel(p: &mut Pt, r: RectNm, bb: RectNm, m: i64) {
+    let (lx, hx) = (bb.min_x + m - r.min_x, bb.max_x - m - r.max_x);
+    let (ly, hy) = (bb.min_y + m - r.min_y, bb.max_y - m - r.max_y);
+    p.x = if lx > hx {
+        (lx + hx) / 2
+    } else {
+        p.x.clamp(lx, hx)
+    };
+    p.y = if ly > hy {
+        (ly + hy) / 2
+    } else {
+        p.y.clamp(ly, hy)
+    };
+}
+
+/// Mark every free group root that drags `near()`/`beside()` followers dirty so the next
+/// `resolve_placement` re-attaches the followers to the root's new position/rotation.
+fn mark_roots_dirty(state: &mut BoardState, names: &[String], root: &[usize]) {
+    let d = Arc::make_mut(&mut state.placement_dirty);
+    for (i, &r) in root.iter().enumerate() {
+        if r != usize::MAX && r != i {
+            d.insert(names[r].clone());
+        }
+    }
+}
+
+/// Weighted-HPWL placement optimizer behind `autoplace()` / `legalize(optimize=true)`:
+/// damped force-directed relaxation (x4 high-current, x3 USB/XTAL/SW nets, `cluster` pulls),
+/// legalization, deterministic simulated annealing (fixed-seed SplitMix64, integer acceptance
+/// `T/(T+dE)`, displacement + swap moves, ~400 iterations per free part, every move legal:
+/// inside outline, >= 0.1 mm courtyard gap, keepouts/cutouts), discrete 90 deg rotation
+/// optimization, then final legalization. Parts with `locked`, locked routes, `at(...)`,
+/// `edge(...)`, `align(...)`, single-pad parts and edge-overhang connectors never move;
+/// `near()`/`beside()` followers move rigidly with a free target (else stay put).
+#[inline(never)]
+pub fn optimize_placement(
+    state: &mut BoardState,
+    clusters: &[Vec<String>],
+) -> Result<Vec<(String, i64)>, CoreError> {
     resolve_placement(state, false)?;
     let outline = state
         .outline
@@ -836,270 +1179,691 @@ pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, 
         .ok_or_else(|| CoreError::new("board(...) must be declared before autoplace()"))?
         .clone();
     let board_bbox = outline.bbox();
-    let edge_margin = 500_000_i64; // 0.50 mm margin during force relaxation
-
     let names: Vec<String> = state.components.keys().cloned().collect();
     let initial_pos: Vec<Pt> = state.components.values().map(|c| c.pos).collect();
     if names.len() <= 1 {
         return legalize(state);
     }
+    let n = names.len();
+    let idx_of = |r: &str| names.binary_search_by(|s| s.as_str().cmp(r)).ok();
 
-    let n_comps = names.len();
-    let find_idx = |r: &str| -> usize { names.iter().position(|s| s == r).unwrap_or(usize::MAX) };
-
-    // Identify anchored components (edge connectors, locked parts, fiducials/holes, center MCU,
-    // and the primary >=20-pad IC anchor so peripherals orbit cleanly around it).
-    let mut anchored = vec![false; n_comps];
-    let mut edge_lock: Vec<Option<CardinalDir>> = vec![None; n_comps];
-    let mut primary_ic: (usize, usize) = (0, usize::MAX);
+    // 1. Classify: kind 0 = unconstrained, 1 = near()/beside() follower, 2 = other explicit placement.
+    let mut kind = vec![0_u8; n];
+    let mut parent = vec![usize::MAX; n];
+    let mut base_free = vec![false; n];
     for (i, name) in names.iter().enumerate() {
         let c = &state.components[name];
-        if c.locked || state.has_locked_route(name) || c.pads.len() <= 1 || c.allow_edge_overhang {
-            anchored[i] = true;
-        }
+        base_free[i] = !c.locked
+            && c.pads.len() > 1
+            && !c.allow_edge_overhang
+            && !state.has_locked_route(name);
         if let Some(pc) = state.placement_dag.get(name) {
-            if let Some(dir) = pc.locks_edge_axis() {
-                edge_lock[i] = Some(dir);
-                anchored[i] = true;
-            }
-            if matches!(pc, PlacementConstraint::Center) {
-                anchored[i] = true;
+            kind[i] = 2;
+            if let PlacementConstraint::Near { target_ref, .. }
+            | PlacementConstraint::Beside { target_ref, .. } = pc
+            {
+                if let Some(t) = idx_of(target_ref) {
+                    kind[i] = 1;
+                    parent[i] = t;
+                }
             }
         }
+    }
+    let mut root = vec![usize::MAX; n];
+    for (i, r) in root.iter_mut().enumerate() {
+        let mut cur = i;
+        let mut steps = 0;
+        while kind[cur] == 1 && steps <= n {
+            cur = parent[cur];
+            steps += 1;
+        }
+        if kind[cur] == 0 && base_free[cur] {
+            *r = cur;
+        }
+    }
+    // Pin groups that hold an immovable follower or are referenced by a non-rigid dependent (align).
+    let mut bad = vec![false; n];
+    for i in 0..n {
+        if root[i] != usize::MAX && !base_free[i] {
+            bad[root[i]] = true;
+        }
+    }
+    for (k, pc) in state.placement_dag.iter() {
+        if idx_of(k).is_some_and(|i| kind[i] == 1) {
+            continue;
+        }
+        for d in pc.dependencies() {
+            if let Some(j) = idx_of(d) {
+                if root[j] != usize::MAX {
+                    bad[root[j]] = true;
+                }
+            }
+        }
+    }
+    for r in root.iter_mut() {
+        if *r != usize::MAX && bad[*r] {
+            *r = usize::MAX;
+        }
+    }
+    let mut pin: Vec<bool> = kind.iter().map(|&k| k != 0).collect();
+    let roots: Vec<usize> = (0..n).filter(|&i| root[i] == i).collect();
+
+    let keeps = placement_keepouts(state, &outline, AP_EDGE);
+    let mut primary_ic: (usize, usize) = (0, usize::MAX);
+    let mut rel: Vec<RectNm> = Vec::with_capacity(n);
+    let mut mask: Vec<u8> = Vec::with_capacity(n);
+    for (i, c) in state.components.values().enumerate() {
+        rel.push(rel_box(c));
+        mask.push(if c.occupies_both_sides() {
+            3
+        } else if c.is_bottom() {
+            2
+        } else {
+            1
+        });
         if c.pads.len() >= 20 && c.pads.len() > primary_ic.0 {
             primary_ic = (c.pads.len(), i);
         }
     }
-    if primary_ic.1 != usize::MAX {
-        anchored[primary_ic.1] = true;
-    }
 
-    // Flat CSR storage for signal nets (2..=8 pads) — avoids nested Vec<Vec<...>> monomorphizations!
-    let mut net_pads_flat: Vec<(usize, usize)> = Vec::new();
-    let mut net_spans: Vec<(usize, usize)> = Vec::new();
-    for n in state.nets.values() {
-        if !(2..=8).contains(&n.pads.len()) {
-            continue;
-        }
-        let start = net_pads_flat.len();
-        for pr in &n.pads {
-            let ci = find_idx(&pr.refdes);
-            if ci == usize::MAX {
-                continue;
-            }
-            let pi = state.components[&names[ci]]
-                .pads
-                .iter()
-                .position(|pd| pd.id == pr.pad_id)
-                .unwrap_or(usize::MAX);
-            net_pads_flat.push((ci, pi));
-        }
-        let len = net_pads_flat.len() - start;
-        if len >= 2 {
-            net_spans.push((start, len));
+    // 2. Damped force-directed relaxation over free group roots (20 deterministic iterations).
+    let mut pos: Vec<Pt> = initial_pos.clone();
+    let mut model = NetModel::build(state, &names, clusters);
+    if roots.contains(&primary_ic.1) {
+        let pi = primary_ic.1;
+        let mut p = pos[pi];
+        clamp_rel(&mut p, rel[pi], board_bbox, 0);
+        if p != pos[pi] {
+            pos[pi] = board_bbox.center();
         }
     }
-
-    let mut parent_anchor: Vec<usize> = vec![usize::MAX; n_comps];
-    for (k, pc) in state.placement_dag.iter() {
-        let target_ref = match pc {
-            PlacementConstraint::Near { target_ref, .. }
-            | PlacementConstraint::Beside { target_ref, .. } => target_ref.as_str(),
-            _ => continue,
-        };
-        let ci = find_idx(k);
-        let pi = find_idx(target_ref);
-        if ci != usize::MAX && pi != usize::MAX {
-            parent_anchor[ci] = pi;
-        }
-    }
-
-    let keepouts = state.keepouts.clone();
-    let comps = Arc::make_mut(&mut state.components);
-
-    // 1. Damped force-directed connectivity relaxation (20 deterministic iterations)
-    let mut tx_buf: Vec<i128> = vec![0; n_comps];
-    let mut ty_buf: Vec<i128> = vec![0; n_comps];
-    let mut tw_buf: Vec<i128> = vec![0; n_comps];
-    for _iter in 0..20 {
-        tx_buf.fill(0);
-        ty_buf.fill(0);
-        tw_buf.fill(0);
-        for &(start, len) in &net_spans {
-            let slice = &net_pads_flat[start..start + len];
-            let mut sum_x = 0_i128;
-            let mut sum_y = 0_i128;
-            for &(ci, pi) in slice {
-                let c = &comps[&names[ci]];
-                let p = if pi != usize::MAX {
-                    c.pad_world_pos(&c.pads[pi])
-                } else {
-                    c.pos
-                };
-                sum_x += p.x as i128;
-                sum_y += p.y as i128;
-            }
-            let w: i128 = if len == 2 { 6 } else { 3 };
-            let denom = (len - 1) as i128;
-            for &(ci, pi) in slice {
-                if anchored[ci] {
-                    continue;
+    let anchored: Vec<bool> = (0..n)
+        .map(|i| root[i] != i || i == primary_ic.1 || model.nets_of(i).is_empty())
+        .collect();
+    if anchored.iter().any(|a| !a) {
+        // i64 force accumulators: <= 64 pads x 1e9 nm x weight 24 x nets/part stays < 1e15.
+        let mut tx: Vec<i64> = vec![0; n];
+        let mut ty: Vec<i64> = vec![0; n];
+        let mut tw: Vec<i64> = vec![0; n];
+        for _iter in 0..20 {
+            tx.fill(0);
+            ty.fill(0);
+            tw.fill(0);
+            for &(s, l, w) in &model.spans {
+                let (mut sx, mut sy) = (0_i64, 0_i64);
+                for t in s..s + l {
+                    let p = pos[model.pads[t].0].add(model.off[t]);
+                    sx += p.x;
+                    sy += p.y;
                 }
-                let c = &comps[&names[ci]];
-                let p = if pi != usize::MAX {
-                    c.pad_world_pos(&c.pads[pi])
-                } else {
-                    c.pos
-                };
-                let other_cx = (sum_x - p.x as i128) / denom;
-                let other_cy = (sum_y - p.y as i128) / denom;
-                tx_buf[ci] += w * (other_cx - (p.x - c.pos.x) as i128);
-                ty_buf[ci] += w * (other_cy - (p.y - c.pos.y) as i128);
-                tw_buf[ci] += w;
-            }
-        }
-        for (ci, &pi) in parent_anchor.iter().enumerate() {
-            if anchored[ci] || pi == usize::MAX {
-                continue;
-            }
-            let pc = &comps[&names[pi]];
-            tx_buf[ci] += 5 * pc.pos.x as i128;
-            ty_buf[ci] += 5 * pc.pos.y as i128;
-            tw_buf[ci] += 5;
-        }
-        for (ci, name) in names.iter().enumerate() {
-            if anchored[ci] || tw_buf[ci] == 0 {
-                continue;
-            }
-            let comp = comps.get_mut(name).unwrap();
-            let gx = (tx_buf[ci] / tw_buf[ci]) as i64;
-            let gy = (ty_buf[ci] / tw_buf[ci]) as i64;
-            comp.pos.x += (gx - comp.pos.x) / 4;
-            comp.pos.y += (gy - comp.pos.y) / 4;
-            clamp_comp_to_board(comp, edge_lock[ci], board_bbox, edge_margin);
-        }
-        // Mild courtyard repulsion each iteration so connected parts fan out cleanly
-        for i in 0..n_comps {
-            for j in (i + 1)..n_comps {
-                let (pi, pj) = (anchored[i], anchored[j]);
-                if pi && pj {
-                    continue;
-                }
-                let (ni, nj) = (&names[i], &names[j]);
-                let (ox, oy, ci_pos, cj_pos) = {
-                    let (ci, cj) = (&comps[ni], &comps[nj]);
-                    if !layers_collide(ci, cj) {
+                let wt = if l == 2 { 6 } else { 3 } * w;
+                let den = (l - 1) as i64;
+                for t in s..s + l {
+                    let ci = model.pads[t].0;
+                    if anchored[ci] {
                         continue;
                     }
-                    let bi = ci.world_courtyard_bbox().expand(250_000);
-                    let bj = cj.world_courtyard_bbox().expand(250_000);
+                    let o = model.off[t];
+                    let p = pos[ci].add(o);
+                    tx[ci] += wt * ((sx - p.x) / den - o.x);
+                    ty[ci] += wt * ((sy - p.y) / den - o.y);
+                    tw[ci] += wt;
+                }
+            }
+            for ci in 0..n {
+                if anchored[ci] || tw[ci] == 0 {
+                    continue;
+                }
+                let (gx, gy) = ((tx[ci] / tw[ci]) as i64, (ty[ci] / tw[ci]) as i64);
+                pos[ci].x += (gx - pos[ci].x) / 4;
+                pos[ci].y += (gy - pos[ci].y) / 4;
+                clamp_rel(&mut pos[ci], rel[ci], board_bbox, 500_000);
+            }
+            // Mild courtyard repulsion so connected parts fan out cleanly
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let (ai, aj) = (anchored[i], anchored[j]);
+                    if (ai && aj) || mask[i] & mask[j] == 0 {
+                        continue;
+                    }
+                    let bi = shifted(rel[i], pos[i]).expand(250_000);
+                    let bj = shifted(rel[j], pos[j]).expand(250_000);
                     let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x);
                     let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y);
                     if ox <= 0 || oy <= 0 {
                         continue;
                     }
-                    (ox, oy, ci.pos, cj.pos)
-                };
-                let (sx, sy) = if ox <= oy {
-                    (if ci_pos.x <= cj_pos.x { -(ox / 2) } else { ox / 2 }, 0)
-                } else {
-                    (0, if ci_pos.y <= cj_pos.y { -(oy / 2) } else { oy / 2 })
-                };
-                if !pi {
-                    let c = comps.get_mut(ni).unwrap();
-                    c.pos.x += if pj { sx } else { sx / 2 };
-                    c.pos.y += if pj { sy } else { sy / 2 };
-                    clamp_comp_to_board(c, edge_lock[i], board_bbox, edge_margin);
-                }
-                if !pj {
-                    let c = comps.get_mut(nj).unwrap();
-                    c.pos.x -= if pi { sx } else { sx / 2 };
-                    c.pos.y -= if pi { sy } else { sy / 2 };
-                    clamp_comp_to_board(c, edge_lock[j], board_bbox, edge_margin);
-                }
-            }
-        }
-        for (i, name) in names.iter().enumerate() {
-            if anchored[i] {
-                continue;
-            }
-            let (kdx, kdy) = {
-                let ci = &comps[name];
-                let bi = ci.world_courtyard_bbox();
-                let (mut dx, mut dy) = (0_i64, 0_i64);
-                for k in keepouts.iter() {
-                    if keepout_applies_to_comp(k, ci) {
-                        if let Some((sx, sy, _)) = keepout_push(k, ci, bi, board_bbox, None) {
-                            dx += sx / 2;
-                            dy += sy / 2;
-                        }
+                    let (sx, sy) = if ox <= oy {
+                        (
+                            if pos[i].x <= pos[j].x {
+                                -(ox / 2)
+                            } else {
+                                ox / 2
+                            },
+                            0,
+                        )
+                    } else {
+                        (
+                            0,
+                            if pos[i].y <= pos[j].y {
+                                -(oy / 2)
+                            } else {
+                                oy / 2
+                            },
+                        )
+                    };
+                    if !ai {
+                        pos[i].x += if aj { sx } else { sx / 2 };
+                        pos[i].y += if aj { sy } else { sy / 2 };
+                        clamp_rel(&mut pos[i], rel[i], board_bbox, 500_000);
+                    }
+                    if !aj {
+                        pos[j].x -= if ai { sx } else { sx / 2 };
+                        pos[j].y -= if ai { sy } else { sy / 2 };
+                        clamp_rel(&mut pos[j], rel[j], board_bbox, 500_000);
                     }
                 }
-                (dx, dy)
-            };
-            if kdx != 0 || kdy != 0 {
-                let c = comps.get_mut(name).unwrap();
-                c.pos.x += kdx;
-                c.pos.y += kdy;
-                clamp_comp_to_board(c, edge_lock[i], board_bbox, edge_margin);
             }
         }
     }
+    for (i, c) in Arc::make_mut(&mut state.components)
+        .values_mut()
+        .enumerate()
+    {
+        if root[i] == i {
+            c.pos = pos[i];
+        }
+    }
+    mark_roots_dirty(state, &names, &root);
+    legalize_impl(state, &pin)?;
+    // Re-attach followers to their (possibly shoved) roots so groups start rigidly consistent.
+    mark_roots_dirty(state, &names, &root);
+    resolve_placement(state, false)?;
 
-    // 2. Discrete 90° rotation optimization (strictly minimizes HPWL on signal nets)
-    for (ci, name) in names.iter().enumerate() {
-        if anchored[ci] {
+    // 3. Deterministic simulated annealing on weighted HPWL with strictly legal moves.
+    for (i, c) in state.components.values().enumerate() {
+        pos[i] = c.pos;
+        rel[i] = rel_box(c);
+    }
+    model = NetModel::build(state, &names, clusters);
+    // Group members CSR (free root -> members incl. rigid near()/beside() followers)
+    let mut mem: Vec<(usize, usize)> = (0..n)
+        .filter(|&i| root[i] != usize::MAX)
+        .map(|i| (root[i], i))
+        .collect();
+    tracera_core::compact_sort(&mut mem);
+    let mut mem_start = vec![0_usize; n + 1];
+    for &(r, _) in &mem {
+        mem_start[r + 1] += 1;
+    }
+    for i in 0..n {
+        mem_start[i + 1] += mem_start[i];
+    }
+    let mut ctx = ApCtx {
+        rel,
+        grp: (0..n)
+            .map(|i| {
+                if root[i] == usize::MAX {
+                    usize::MAX - 1 - i
+                } else {
+                    root[i]
+                }
+            })
+            .collect(),
+        mask,
+        hv: hv_extras(state, &names),
+        keeps: &keeps,
+        bounds: board_bbox,
+        // Full outline polygon (incl. corner_radius arcs) so concave notches are never crossed.
+        poly: &outline.outer,
+        edge: AP_EDGE.max(state.rules.min_copper_to_edge_nm),
+    };
+    // Parts left illegal by legalize() (rounded corner, notch, circular keepout): any legal move
+    // of them is accepted, and the best state ranks (illegal count, cost).
+    let cref: Vec<&Component> = state.components.values().collect();
+    let mut bad: Vec<bool> = (0..n).map(|i| !ctx.legal(i, &pos, cref[i])).collect();
+    let mut nbad = bad.iter().filter(|&&b| b).count();
+    let netless = |g: usize| model.nets_of(g).is_empty();
+    // Roots on >= 1 weighted net anneal; net-less roots only move while illegal (no random walk).
+    let sa: Vec<usize> = roots
+        .iter()
+        .copied()
+        .filter(|&r| !netless(r) || bad[r])
+        .collect();
+    if !sa.is_empty() {
+        let mut seed = 0xCBF2_9CE4_8422_2325_u64;
+        for b in names.iter().flat_map(|s| s.bytes()) {
+            seed = (seed ^ b as u64).wrapping_mul(0x0100_0000_01B3);
+        }
+        let mut rng = SplitMix(seed ^ 0x7472_6163_6572_6121);
+        let iters = (sa.len() * 1000).clamp(1000, 60_000);
+        let span = (board_bbox.width().max(board_bbox.height()) / 2).max(1_000_000);
+        let mut cost = model.total(&pos);
+        let t0 = (cost / model.spans.len().max(1) as i64 / 16).max(100_000);
+        let mut best = (nbad, cost);
+        let mut best_pos = pos.clone();
+        let mut stamp = vec![0_usize; model.spans.len()];
+        let mut touched: Vec<usize> = Vec::new();
+        let mut moved: Vec<(usize, Pt)> = Vec::new();
+        for it in 0..iters {
+            let rem = (iters - it) as i64;
+            let temp = t0 * rem / iters as i64 * rem / iters as i64;
+            let rad = (span * rem / iters as i64).max(500_000);
+            moved.clear();
+            let a = sa[rng.below(sa.len())];
+            let (da, b) = if sa.len() >= 2 && rng.below(4) == 0 {
+                let b = sa[rng.below(sa.len())];
+                (pos[b].sub(pos[a]), b)
+            } else {
+                (Pt::new(rng.step(rad), rng.step(rad)), usize::MAX)
+            };
+            if da == Pt::new(0, 0) || a == b {
+                continue;
+            }
+            for (g, d) in [(a, da), (b, Pt::new(-da.x, -da.y))] {
+                if g != usize::MAX {
+                    for &(_, m) in &mem[mem_start[g]..mem_start[g + 1]] {
+                        moved.push((m, d));
+                    }
+                }
+            }
+            touched.clear();
+            for &(m, _) in &moved {
+                for &k in model.nets_of(m) {
+                    if stamp[k] != it + 1 {
+                        stamp[k] = it + 1;
+                        touched.push(k);
+                    }
+                }
+            }
+            let old: i64 = touched.iter().map(|&k| model.net_cost(k, &pos)).sum();
+            for &(m, d) in &moved {
+                pos[m] = pos[m].add(d);
+            }
+            let ok = moved.iter().all(|&(m, _)| ctx.legal(m, &pos, cref[m]));
+            let delta = if ok {
+                touched
+                    .iter()
+                    .map(|&k| model.net_cost(k, &pos))
+                    .sum::<i64>()
+                    - old
+            } else {
+                0
+            };
+            let fix = moved.iter().any(|&(m, _)| bad[m]);
+            let accept = ok
+                && (fix || !(netless(a) || b != usize::MAX && netless(b)))
+                && (fix
+                    || delta <= 0
+                    || (temp > 0 && rng.next() % ((temp + delta) as u64) < (temp as u64)));
+            if accept {
+                cost += delta;
+                for &(m, _) in &moved {
+                    nbad -= bad[m] as usize;
+                    bad[m] = false;
+                }
+                if (nbad, cost) < best {
+                    best = (nbad, cost);
+                    best_pos.copy_from_slice(&pos);
+                }
+            } else {
+                for &(m, d) in &moved {
+                    pos[m] = pos[m].sub(d);
+                }
+            }
+        }
+        pos = best_pos;
+    }
+
+    // 4. Discrete 90 deg rotation optimization (strict weighted-HPWL decrease, legal only).
+    let comps = Arc::make_mut(&mut state.components);
+    for (i, c) in comps.values_mut().enumerate() {
+        if root[i] != usize::MAX {
+            c.pos = pos[i];
+        }
+    }
+    for &r in &roots {
+        if mem_start[r + 1] - mem_start[r] != 1 {
             continue;
         }
-        let orig_rot = comps[name].rot_mdeg;
-        let mut best_rot = orig_rot;
-        let mut best_hpwl = i128::MAX;
-        for cand_rot in [orig_rot, 0, 90_000, 180_000, 270_000] {
-            comps.get_mut(name).unwrap().rot_mdeg = cand_rot;
-            let mut hpwl = 0_i128;
-            for &(start, len) in &net_spans {
-                let slice = &net_pads_flat[start..start + len];
-                if !slice.iter().any(|&(r, _)| r == ci) {
+        let Some(c) = comps.get_mut(&names[r]) else {
+            continue;
+        };
+        // A part still illegal after annealing (no room at its rotation) is re-inserted at the
+        // best legal grid position over all four rotations (ties -> nearest).
+        let (orig, p0) = (c.rot_mdeg, pos[r]);
+        let bad0 = !ctx.legal(r, &pos, c);
+        let step = (board_bbox.width().max(board_bbox.height()) / 160).max(200_000);
+        let (nx, ny) = if bad0 {
+            (board_bbox.width() / step, board_bbox.height() / step)
+        } else {
+            (0, 0)
+        };
+        let mut best = (i64::MAX, 0_i64, orig, p0);
+        for cand in [orig, 0, 90_000, 180_000, 270_000] {
+            if cand == orig && best.0 != i64::MAX {
+                continue;
+            }
+            c.rot_mdeg = cand;
+            model.refresh_comp(r, c);
+            ctx.rel[r] = rel_box(c);
+            for g in 0..(nx + 1) * (ny + 1) {
+                pos[r] = if bad0 {
+                    Pt::new(
+                        board_bbox.min_x + g % (nx + 1) * step,
+                        board_bbox.min_y + g / (nx + 1) * step,
+                    )
+                } else {
+                    p0
+                };
+                if (cand != orig || bad0) && !ctx.legal(r, &pos, c) {
                     continue;
                 }
-                let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
-                let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
-                for &(r, pi) in slice {
-                    let c = &comps[&names[r]];
-                    let p = if pi != usize::MAX {
-                        c.pad_world_pos(&c.pads[pi])
-                    } else {
-                        c.pos
-                    };
-                    min_x = min_x.min(p.x);
-                    max_x = max_x.max(p.x);
-                    min_y = min_y.min(p.y);
-                    max_y = max_y.max(p.y);
+                let h: i64 = model
+                    .nets_of(r)
+                    .iter()
+                    .map(|&k| model.net_cost(k, &pos))
+                    .sum();
+                let d = (pos[r].x - p0.x).abs() + (pos[r].y - p0.y).abs();
+                if (h, d) < (best.0, best.1) {
+                    best = (h, d, cand, pos[r]);
                 }
-                if min_x <= max_x {
-                    hpwl += (max_x - min_x) as i128 + (max_y - min_y) as i128;
-                }
-            }
-            if hpwl < best_hpwl {
-                best_hpwl = hpwl;
-                best_rot = cand_rot;
             }
         }
-        comps.get_mut(name).unwrap().rot_mdeg = best_rot;
+        (c.rot_mdeg, pos[r], c.pos) = (best.2, best.3, best.3);
+        model.refresh_comp(r, c);
+        ctx.rel[r] = rel_box(c);
     }
 
-    // 3. Final strict overlap & keepout legalization
-    let _ = legalize(state)?;
-    let mut moved = Vec::new();
-    for (name, old_p) in names.into_iter().zip(initial_pos) {
-        let new_p = state.components[&name].pos;
-        let d = (((new_p.x - old_p.x) as f64).hypot((new_p.y - old_p.y) as f64)).round() as i64;
-        if d > 10_000 {
-            moved.push((name, d));
+    // 5. Re-attach followers + final strict overlap & keepout legalization. Only follower-carrying
+    // group roots stay pinned (near()/beside() offsets exact); explicit parts are unpinned so any
+    // conflicts among them resolve exactly like plain legalize() (annealed parts already clear them).
+    for (i, p) in pin.iter_mut().enumerate() {
+        *p = roots.contains(&i) && mem_start[i + 1] - mem_start[i] > 1;
+    }
+    mark_roots_dirty(state, &names, &root);
+    legalize_impl(state, &pin)?;
+    Ok(moved_since(state, names, initial_pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::eval_script;
+    use tracera_core::{Net, NetClass, NoopHooks};
+
+    const SRC: &str = "board(40,30)\nU1=soic(8,unused=\"nc\")|at(20,15)\nJ1=header(1,4)|edge(\"west\",inset=2.5)\nR1=res(\"0603\",\"10k\")|at(36,27)\nR2=res(\"0603\",\"10k\")|at(4,27)\nC1=cap(\"0603\",\"100n\")|at(36,3)\nL1=ind(\"0805\",\"4u7\")|at(5,4)\nR3=res(\"0603\",\"1k\")|at(30,24)|lock()\nC2=cap(\"0603\",\"1u\")|near(U1.8,gap=1.0)\nnet(\"SIG1\",[J1.1,R1.1])\nnet(\"SIG2\",[R1.2,U1.1])\nnet(\"SW\",[U1.2,L1.1])\nnet(\"VOUT\",[L1.2,C1.1,J1.2])\nnet(\"FB\",[R2.1,U1.3])\nnet(\"FB2\",[R2.2,J1.3,R3.1])\nnet(\"V3\",[U1.8,C2.1])\nC9=cap(\"0603\",\"1u\")|at(25,4)\n";
+    const FREE: [&str; 5] = ["R1", "R2", "C1", "L1", "C9"];
+
+    /// Board where R1/R2/C1/L1 are free (DAG entry dropped, scattered start positions).
+    fn board() -> BoardState {
+        let mut st = BoardState::new();
+        eval_script(&mut st, SRC, &mut NoopHooks).unwrap();
+        for r in FREE {
+            Arc::make_mut(&mut st.placement_dag).remove(r);
+        }
+        st
+    }
+
+    fn pos_of(st: &BoardState) -> Vec<(Pt, i32)> {
+        st.components
+            .values()
+            .map(|c| (c.pos, c.rot_mdeg))
+            .collect()
+    }
+
+    #[test]
+    fn net_weight_classes() {
+        let mk = |name: &str, cur: Option<i64>, w: Option<i64>| Net {
+            name: name.into(),
+            pads: vec![],
+            class: NetClass {
+                current_ma: cur,
+                width_nm: w,
+                ..NetClass::default()
+            },
+            power_source: false,
+        };
+        assert_eq!(net_weight(&mk("VIN", Some(2_000), None)), 4);
+        assert_eq!(net_weight(&mk("VIN", None, Some(800_000))), 4);
+        assert_eq!(net_weight(&mk("VIN", Some(1_000), Some(500_000))), 1);
+        for n in ["USB_DP", "XTAL_IN", "SW", "sw1", "LX_BUCK", "BUCK_SW", "PH"] {
+            assert_eq!(net_weight(&mk(n, None, None)), 3, "{n}");
+        }
+        for n in ["SWDIO", "SWCLK", "PHY_RX", "LXA", "SIG"] {
+            assert_eq!(net_weight(&mk(n, None, None)), 1, "{n}");
         }
     }
-    if !moved.is_empty() {
-        state.pours_dirty = true;
+
+    #[test]
+    fn autoplace_anneal_drops_weighted_hpwl_deterministically() {
+        let mut a = board();
+        let before = weighted_hpwl(&a, &[]);
+        let pinned: Vec<(String, Pt, i32)> = ["U1", "J1", "R3", "C2", "C9"]
+            .iter()
+            .map(|r| {
+                (
+                    r.to_string(),
+                    a.components[*r].pos,
+                    a.components[*r].rot_mdeg,
+                )
+            })
+            .collect();
+        optimize_placement(&mut a, &[]).unwrap();
+        let after = weighted_hpwl(&a, &[]);
+        assert!(
+            after < before,
+            "weighted HPWL must drop: {before} -> {after}"
+        );
+        eprintln!("weighted HPWL before={before} after={after}");
+        // locked / at() / edge() / near(pinned target) parts and net-less free C9 never move
+        for (r, p, rot) in &pinned {
+            assert_eq!(
+                (a.components[r].pos, a.components[r].rot_mdeg),
+                (*p, *rot),
+                "{r} moved"
+            );
+        }
+        // Zero courtyard overlaps & every part inside the board
+        let bb = a.outline.as_ref().unwrap().bbox();
+        let cs: Vec<&Component> = a.components.values().collect();
+        for (i, ci) in cs.iter().enumerate() {
+            let bi = ci.world_courtyard_bbox();
+            assert!(
+                bi.min_x >= bb.min_x
+                    && bi.max_x <= bb.max_x
+                    && bi.min_y >= bb.min_y
+                    && bi.max_y <= bb.max_y
+            );
+            for cj in &cs[i + 1..] {
+                if layers_collide(ci, cj) {
+                    assert!(
+                        !bi.strictly_overlaps(&cj.world_courtyard_bbox()),
+                        "{} x {}",
+                        ci.refdes,
+                        cj.refdes
+                    );
+                }
+            }
+        }
+        // Two runs are bit-identical
+        let mut b = board();
+        optimize_placement(&mut b, &[]).unwrap();
+        assert_eq!(pos_of(&a), pos_of(&b));
     }
-    Ok(moved)
+
+    #[test]
+    fn autoplace_moves_free_target_with_near_follower_rigidly() {
+        let src = "board(40,30)\nJ1=header(1,2)|edge(\"west\",inset=2.5)\nU1=soic(8,unused=\"nc\")|at(34,25)\nC1=cap(\"0603\",\"1u\")|near(U1.8,gap=1.0)\nnet(\"A\",[J1.1,U1.1])\nnet(\"B\",[J1.2,U1.2])\nnet(\"V\",[U1.8,C1.1])\n";
+        let mut st = BoardState::new();
+        eval_script(&mut st, src, &mut NoopHooks).unwrap();
+        Arc::make_mut(&mut st.placement_dag).remove("U1");
+        let (u0, c0) = (st.components["U1"].pos, st.components["C1"].pos);
+        let before = weighted_hpwl(&st, &[]);
+        optimize_placement(&mut st, &[]).unwrap();
+        let (u1, c1) = (st.components["U1"].pos, st.components["C1"].pos);
+        assert!(weighted_hpwl(&st, &[]) < before);
+        assert_ne!(u0, u1, "free U1 should move toward J1");
+        if st.components["U1"].rot_mdeg == 0 {
+            assert_eq!(
+                c1.sub(u1),
+                c0.sub(u0),
+                "near() follower must keep its offset"
+            );
+        }
+    }
+
+    #[test]
+    fn autoplace_crowded_followers_stay_attached_and_legal() {
+        let mut src = String::from("board(30,24)\nJ1=header(1,4)|edge(\"west\",inset=2.5)\nU1=soic(8,unused=\"nc\")|at(20,12)\nC1=cap(\"0603\",\"1u\")|near(U1.8,gap=0.6)\nC2=cap(\"0603\",\"1u\")|near(U1.4,gap=0.6)\nC3=cap(\"0603\",\"1u\")|near(U1.5,gap=0.6)\nnet(\"V\",[U1.8,C1.1,J1.4])\nnet(\"G\",[U1.4,C2.1,C3.2])\n");
+        for i in 1..=8 {
+            src.push_str(&format!("R{i}=res(\"0603\",\"1k\")\nnet(\"S{i}\",[R{i}.1,U1.{}])\nnet(\"T{i}\",[R{i}.2,J1.{}])\n", (i % 3) + 1, (i % 3) + 1));
+        }
+        let mut st = BoardState::new();
+        eval_script(&mut st, &src, &mut NoopHooks).unwrap();
+        Arc::make_mut(&mut st.placement_dag).remove("U1");
+        optimize_placement(&mut st, &[]).unwrap();
+        let after = pos_of(&st);
+        resolve_placement(&mut st, true).unwrap();
+        assert_eq!(
+            pos_of(&st),
+            after,
+            "near() followers must stay exactly attached"
+        );
+        let cs: Vec<&Component> = st.components.values().collect();
+        for (i, ci) in cs.iter().enumerate() {
+            for cj in &cs[i + 1..] {
+                if layers_collide(ci, cj) {
+                    let o = ci.world_courtyard_bbox();
+                    assert!(
+                        !o.strictly_overlaps(&cj.world_courtyard_bbox()),
+                        "{} x {}",
+                        ci.refdes,
+                        cj.refdes
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cluster_tightens_member_bbox() {
+        let span = |st: &BoardState| {
+            let (a, b) = (st.components["R1"].pos, st.components["R2"].pos);
+            (a.x - b.x).abs() + (a.y - b.y).abs()
+        };
+        let mut plain = board();
+        optimize_placement(&mut plain, &[]).unwrap();
+        let cl = vec![vec!["R1".to_string(), "R2".to_string()]];
+        let mut clustered = board();
+        let before = weighted_hpwl(&clustered, &cl);
+        optimize_placement(&mut clustered, &cl).unwrap();
+        assert!(weighted_hpwl(&clustered, &cl) < before);
+        assert!(
+            span(&clustered) < span(&plain),
+            "cluster: {} vs plain {}",
+            span(&clustered),
+            span(&plain)
+        );
+    }
+
+    fn run(src: &str) -> BoardState {
+        let mut st = BoardState::new();
+        eval_script(&mut st, src, &mut NoopHooks).unwrap();
+        st
+    }
+
+    fn overlaps(st: &BoardState) -> usize {
+        let cs: Vec<&Component> = st.components.values().collect();
+        let mut n = 0;
+        for (i, a) in cs.iter().enumerate() {
+            for b in &cs[i + 1..] {
+                let bb = b.world_courtyard_bbox();
+                n += (layers_collide(a, b) && a.world_courtyard_bbox().strictly_overlaps(&bb))
+                    as usize;
+            }
+        }
+        n
+    }
+
+    /// Parts whose courtyard leaves the outline polygon (notches, rounded corners).
+    fn outside(st: &BoardState) -> Vec<String> {
+        let poly = &st.outline.as_ref().unwrap().outer;
+        st.components
+            .values()
+            .filter(|c| !rect_in_poly(c.world_courtyard_bbox(), poly))
+            .map(|c| c.refdes.clone())
+            .collect()
+    }
+
+    #[test]
+    fn rect_in_poly_rejects_crossing_slots_and_notches() {
+        let u = [
+            (0, 0),
+            (30, 0),
+            (30, 20),
+            (18, 20),
+            (18, 8),
+            (12, 8),
+            (12, 20),
+            (0, 20),
+        ]
+        .map(|(x, y)| Pt::new(x * 1_000_000, y * 1_000_000));
+        let r = |a: i64, b: i64, c: i64, d: i64| {
+            RectNm::new(a * 1_000_000, b * 1_000_000, c * 1_000_000, d * 1_000_000)
+        };
+        assert!(rect_in_poly(r(2, 2, 10, 6), &u));
+        assert!(
+            rect_in_poly(r(0, 0, 30, 8), &u),
+            "touching the boundary is inside"
+        );
+        // all four corners inside the two arms, but the slot crosses the courtyard
+        assert!(!rect_in_poly(r(5, 10, 25, 15), &u));
+        assert!(!rect_in_poly(r(13, 10, 17, 15), &u), "inside the slot");
+        assert!(!rect_in_poly(r(10, 5, 20, 12), &u), "notch vertices inside");
+    }
+
+    #[test]
+    fn autoplace_keeps_courtyards_inside_concave_and_rounded_outlines() {
+        // Repro: base DRC 0, old autoplace dragged U1 across the notch ("U1.9 outside outline").
+        let mut notch = String::from("board_poly([(0,0),(50,0),(50,40),(28,40),(28,10),(22,10),(22,40),(0,40)])\nJ1=header(4,1)|at(8,25)|lock()\nJ2=header(4,1)|at(42,25)|lock()\nU1=lqfp(32,pitch=0.8,body=7.0,unused=\"nc\")\n");
+        for k in 1..=4 {
+            notch.push_str(&format!(
+                "net(\"A{k}\",[J1.{k},U1.{k}])\nnet(\"B{k}\",[J2.{k},U1.{}])\n",
+                k + 16
+            ));
+        }
+        // Unplaced parts start in the rounded corner where legalize() (bbox clamp) leaves them
+        // illegal; annealing / re-insertion must escape that state (net-less C1 included).
+        let round = "board(20,15)|corner_radius(r=4)\nJ1=header(1,2)|at(10,7.5)|lock()\nR1=res(\"0603\",\"1k\")\nC1=cap(\"0805\",\"1u\")\nnet(\"A\",[J1.1,R1.1])\n";
+        assert!(!outside(&run(&format!("{round}legalize()\n"))).is_empty());
+        for src in [notch.as_str(), round] {
+            let st = run(&format!("{src}autoplace()\n"));
+            assert_eq!(outside(&st), Vec::<String>::new(), "{src}");
+            assert_eq!(overlaps(&st), 0, "{src}");
+        }
+    }
+
+    #[test]
+    fn autoplace_never_worse_than_legalize_for_conflicting_explicit_parts() {
+        // Two edge() headers on the same spot, and two near() caps on the same pad: plain
+        // legalize() separates them, so autoplace() (which no longer pins them) must too.
+        let a = "board(30,20)\nJ1=header(1,3)|edge(\"west\",inset=2.5)\nJ2=header(1,3)|edge(\"west\",inset=2.5)\nR1=res(\"0603\",\"1k\")\nR2=res(\"0603\",\"1k\")\nnet(\"A\",[J1.1,R1.1])\nnet(\"B\",[J2.1,R2.1])\nnet(\"C\",[R1.2,R2.2])\n";
+        let b = "board(30,20)\nU1=soic(8,unused=\"nc\")|at(15,10)\nC1=cap(\"0603\",\"100n\")|near(U1.8,gap=0.8)\nC2=cap(\"0603\",\"100n\")|near(U1.8,gap=0.8)\nR1=res(\"0603\",\"1k\")\nnet(\"V\",[U1.8,C1.1,C2.1])\nnet(\"G\",[U1.4,C1.2,C2.2,R1.1])\nnet(\"S\",[U1.1,R1.2])\n";
+        for src in [a, b] {
+            let lg = run(&format!("{src}legalize()\n"));
+            let ap = run(&format!("{src}autoplace()\n"));
+            assert!(overlaps(&ap) <= overlaps(&lg), "{src}");
+            assert_eq!(overlaps(&ap), 0, "{src}");
+        }
+        let ap = run(&format!("{a}autoplace()\n"));
+        assert_eq!(ap.components["J1"].pos.x, 2_500_000, "edge() axis kept");
+        assert_eq!(ap.components["J2"].pos.x, 2_500_000, "edge() axis kept");
+        let ap = run(&format!("{b}autoplace()\n"));
+        assert_eq!(
+            ap.components["U1"].pos,
+            Pt::new(15_000_000, 10_000_000),
+            "at() kept"
+        );
+    }
 }
