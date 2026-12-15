@@ -396,7 +396,7 @@ fn row_inside_mask(poly: &[Pt], py: i64, ox: i64, step: i64, row: &mut [bool], t
             }
         }
     }
-    ts.sort_unstable();
+    tracera_core::compact_sort(ts);
     let mut k = 0usize;
     for (x, cell) in row.iter_mut().enumerate() {
         let px = ox + (x as i64) * step;

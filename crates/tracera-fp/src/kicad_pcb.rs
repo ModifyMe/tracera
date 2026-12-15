@@ -2476,7 +2476,7 @@ fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<(RectNm, Vec<RectNm
     }
     let cx = (core.min_x + core.max_x) / 2;
     let mut ys: Vec<i64> = segs.iter().flat_map(|&(a, b)| [a.y, b.y]).collect();
-    ys.sort_unstable();
+    tracera_core::compact_sort(&mut ys);
     ys.dedup();
     // Union over loops of each loop's even-odd x-intervals inside band `i`.
     let spans = |i: usize| -> Vec<[i64; 2]> {
@@ -2489,10 +2489,10 @@ fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<(RectNm, Vec<RectNm
                 .filter(|&(a, b)| a.x == b.x && 2 * a.y.min(b.y) < m2 && m2 < 2 * a.y.max(b.y))
                 .map(|(a, _)| a.x)
                 .collect();
-            xs.sort_unstable();
+            tracera_core::compact_sort(&mut xs);
             iv.extend(xs.chunks(2).filter(|c| c.len() == 2 && c[0] < c[1]).map(|c| [c[0], c[1]]));
         }
-        iv.sort_unstable();
+        tracera_core::compact_sort(&mut iv);
         let mut out: Vec<[i64; 2]> = Vec::new();
         for [a, b] in iv {
             match out.last_mut() {
