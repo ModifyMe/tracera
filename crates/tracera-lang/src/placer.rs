@@ -456,7 +456,7 @@ fn keepout_push(
     let kb = k.shape.bbox();
     let ox = bi.max_x.min(kb.max_x) - bi.min_x.max(kb.min_x);
     let oy = bi.max_y.min(kb.max_y) - bi.min_y.max(kb.min_y);
-    if ox <= 0 || oy <= 0 {
+    if ox <= 1_000 || oy <= 1_000 {
         return None;
     }
     if let KeepoutShape::Circle { center, radius_nm } = k.shape {

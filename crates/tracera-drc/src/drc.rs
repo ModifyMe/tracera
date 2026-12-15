@@ -1638,7 +1638,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 continue;
             }
             let hit = match k.shape {
-                KeepoutShape::Rect(r) => ba.strictly_overlaps(&r),
+                // 1 µm slack: oriented-bbox rounding (+2 nm) must not flag a part against the
+                // keep-out pieces of its own stepped courtyard that merely share an edge.
+                KeepoutShape::Rect(r) => ba.strictly_overlaps(&r.expand(-1_000)),
                 KeepoutShape::Circle { center, radius_nm } => {
                     let cx = center.x.clamp(ba.min_x, ba.max_x);
                     let cy = center.y.clamp(ba.min_y, ba.max_y);

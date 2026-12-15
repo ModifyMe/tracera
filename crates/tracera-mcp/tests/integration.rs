@@ -438,4 +438,56 @@ fn test_kicad_esp32_t_courtyard_roundtrip_has_no_false_courtyard_overlaps() {
             .collect();
         assert!(cy.is_empty(), "{}: false courtyard overlaps: {:?}", tag, cy);
     }
+
+    // The 48 mm antenna wings are kept as two top-side component keep-outs (not dropped): a part
+    // placed in a wing is still flagged, before and after decompile -> eval.
+    let wings: Vec<_> = st.keepouts.iter().filter(|k| k.label.starts_with("U1_crtyd")).collect();
+    assert_eq!(wings.len(), 2, "{:?}", st.keepouts);
+    assert!(wings.iter().all(|k| k.block_components && !k.block_copper && !k.block_vias));
+    let pcb_w = pcb.replacen(
+        "  (footprint \"RF_Module",
+        &(cap("C3", "F", 152.0, 125.0, "", "", "") + "  (footprint \"RF_Module"),
+        1,
+    );
+    let st_w = tracera_fp::parse_kicad_pcb(&pcb_w, &rules).unwrap();
+    let mut st_wrt = BoardState::new();
+    tracera_lang::eval_script(&mut st_wrt, &tracera_fp::decompile_board_to_trc(&st_w), &mut NoopHooks)
+        .unwrap();
+    for (tag, s) in [("import", &st_w), ("roundtrip", &st_wrt)] {
+        let cy: Vec<_> = tracera_drc::verify_board(s)
+            .drc_errors
+            .into_iter()
+            .filter(|v| v.kind == ViolationKind::DrcCourtyardOverlap)
+            .map(|v| v.message)
+            .collect();
+        assert!(cy.len() == 1 && cy[0].contains("C3") && cy[0].contains("keepout"), "{}: {:?}", tag, cy);
+    }
+
+    // Via-size exemption edges: drill 0 (malformed) and non-SMD parts still claim both sides.
+    let mut u = st.components["U1"].clone();
+    for p in u.pads.iter_mut().filter(|p| p.hole_type == tracera_core::HoleType::Pth) {
+        p.drill_nm = 0;
+    }
+    assert!(u.occupies_both_sides(), "drill 0 must not count as a via");
+    let mut u = st.components["U1"].clone();
+    u.mount_type = tracera_core::MountType::Mech;
+    assert!(u.occupies_both_sides(), "only SMD parts get the via-size exemption");
+}
+
+/// Review regression: fine-pitch neck fanout is a fallback, so a QFN board that already routes with
+/// legacy escapes must not grow neck-driven vias inside neighbouring pads.
+#[test]
+fn test_qfn_board_keeps_legacy_escapes_without_via_in_pad() {
+    let src = include_str!("../../../exercises/ex04_qfn24_mcu_mini.trc");
+    let mut s = Session::new(None);
+    let r = s.eval(src, true, &[], RenderView::Both).unwrap();
+    assert_eq!(r.report.drc_count() + r.report.unrouted_count(), 0);
+    let vip: Vec<_> = r
+        .report
+        .lint_warnings
+        .iter()
+        .filter(|v| v.kind == tracera_core::ViolationKind::LintViaInPad)
+        .map(|v| v.message.clone())
+        .collect();
+    assert!(vip.is_empty(), "{:?}", vip);
 }

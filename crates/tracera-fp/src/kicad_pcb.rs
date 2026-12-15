@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tracera_core::{
-    cross128, deg_to_mdeg, dist_sq128, fmt_nm_mm, isqrt128, mm_to_nm, norm_mdeg, point_in_polygon,
+    cross128, deg_to_mdeg, dist_sq128, fmt_nm_mm, isqrt128, local_to_board, mm_to_nm, norm_mdeg, point_in_polygon,
     polygon_area_2x, polygon_bbox, rect_with_corner_radius_poly, rotate_pt, validate_model3d_path,
     BoardOutline, BoardState, Component, CopperOrigin, CopperPour, CoreError, DesignRules,
     HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer, Model3dRef, MountType, Net, NetClass,
@@ -390,6 +390,7 @@ pub fn parse_kicad_pcb_with_options(
                     &mut placement_dag,
                     &mut nets_map,
                     &mut labels,
+                    &mut keepouts,
                 )?;
             }
             "segment" => {
@@ -992,6 +993,7 @@ fn parse_pcb_footprint(
     placement_dag: &mut BTreeMap<String, PlacementConstraint>,
     nets_map: &mut BTreeMap<String, Net>,
     labels: &mut Vec<SilkLabel>,
+    keepouts: &mut Vec<Keepout>,
 ) -> Result<(), CoreError> {
     let fp_name = sub
         .get(1)
@@ -1507,8 +1509,27 @@ fn parse_pcb_footprint(
         (Some(p), Some(b)) => Some(p.union(&b)),
         (p, b) => p.or(b),
     };
-    let courtyard = core
-        .and_then(|c| core_courtyard(&crtyd_segs, c))
+    // Orthogonal placements only: the leftover outline pieces become exact world-space
+    // component keep-outs (a rotated piece's bbox would overlap the part itself).
+    let core_cy = core
+        .filter(|_| frot.rem_euclid(90_000) == 0)
+        .and_then(|c| core_courtyard(&crtyd_segs, c));
+    if let Some((_, rest)) = &core_cy {
+        for (k, r) in rest.iter().enumerate() {
+            let a = local_to_board(Pt::new(r.min_x, r.min_y), comp_pos, frot, is_bottom);
+            let b = local_to_board(Pt::new(r.max_x, r.max_y), comp_pos, frot, is_bottom);
+            keepouts.push(Keepout {
+                label: format!("{}_crtyd{}", refdes, k + 1),
+                shape: KeepoutShape::Rect(RectNm::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))),
+                layers: if is_bottom { KeepoutLayers::Bottom } else { KeepoutLayers::Top },
+                block_copper: false,
+                block_vias: false,
+                block_components: true,
+            });
+        }
+    }
+    let courtyard = core_cy
+        .map(|(r, _)| r)
         .or_else(|| pts_bbox(&crtyd_pts))
         .or_else(|| pad_bb.map(|b| b.expand(CRTYD_MARGIN)))
         .unwrap_or(RectNm::new(-250_000, -250_000, 250_000, 250_000));
@@ -2434,9 +2455,13 @@ fn push_rect_segs(segs: &mut Vec<(Pt, Pt)>, r: RectNm) {
 /// Rectilinear but non-rectangular courtyard outlines (e.g. the ESP32-S3-WROOM-1 "T" whose
 /// antenna keep-out wings are 48 mm wide vs a 19.5 mm module) must not collapse to their bbox,
 /// which would swallow every neighbour beside the module. Returns the maximal inscribed
-/// rectangle around `core` (pads ∪ fab body); `None` = plain rectangle / non-rectilinear.
+/// rectangle around `core` (pads ∪ fab body, + half the IPC margin so stepped SOT/SOIC
+/// courtyards keep their body tabs via the bbox fallback) plus the remaining outline pieces
+/// (merged per band) that the caller keeps as component keep-outs, so no area is lost.
+/// `None` = plain rectangle / non-rectilinear / core does not fit.
 #[inline(never)]
-fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<RectNm> {
+fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<(RectNm, Vec<RectNm>)> {
+    let core = core.expand(CRTYD_MARGIN / 2);
     let bb = pts_bbox(&segs.iter().flat_map(|&(a, b)| [a, b]).collect::<Vec<_>>())?;
     let on_bb = |a: Pt, b: Pt| {
         (a.x == b.x && (a.x == bb.min_x || a.x == bb.max_x))
@@ -2449,8 +2474,8 @@ fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<RectNm> {
     let mut ys: Vec<i64> = segs.iter().flat_map(|&(a, b)| [a.y, b.y]).collect();
     ys.sort_unstable();
     ys.dedup();
-    // Polygon x-interval containing `cx` inside band `i` (even-odd over vertical edges).
-    let span = |i: usize| -> Option<(i64, i64)> {
+    // Polygon x-intervals inside band `i` (even-odd over vertical edges).
+    let spans = |i: usize| -> Vec<[i64; 2]> {
         let m2 = ys[i] + ys[i + 1];
         let mut xs: Vec<i64> = segs
             .iter()
@@ -2458,8 +2483,10 @@ fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<RectNm> {
             .map(|&(a, _)| a.x)
             .collect();
         xs.sort_unstable();
-        xs.as_chunks::<2>().0.iter().find(|c| c[0] <= cx && cx <= c[1]).map(|c| (c[0], c[1]))
+        xs.chunks(2).filter(|c| c.len() == 2 && c[0] < c[1]).map(|c| [c[0], c[1]]).collect()
     };
+    // The interval containing `cx`.
+    let span = |i: usize| spans(i).into_iter().find(|c| c[0] <= cx && cx <= c[1]).map(|c| (c[0], c[1]));
     let nb = ys.len().checked_sub(1)?;
     let hit: Vec<usize> = (0..nb).filter(|&i| ys[i + 1] > core.min_y && ys[i] < core.max_y).collect();
     let (mut lo, mut hi) = (*hit.first()?, *hit.last()?);
@@ -2477,8 +2504,25 @@ fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<RectNm> {
         hi += 1;
     }
     let r = RectNm::new(x0, ys[lo], x1, ys[hi + 1]);
-    (r.min_x <= core.min_x && r.max_x >= core.max_x && r.min_y <= core.min_y && r.max_y >= core.max_y)
-        .then_some(r)
+    if !(r.min_x <= core.min_x && r.max_x >= core.max_x && r.min_y <= core.min_y && r.max_y >= core.max_y) {
+        return None;
+    }
+    let mut rest: Vec<RectNm> = Vec::new();
+    for i in 0..nb {
+        for [a, b] in spans(i) {
+            let pieces = if (lo..=hi).contains(&i) { [[a, b.min(x0)], [a.max(x1), b]] } else { [[a, b], [0, 0]] };
+            for [p, q] in pieces {
+                if p >= q {
+                    continue;
+                }
+                match rest.iter_mut().find(|k| k.min_x == p && k.max_x == q && k.max_y == ys[i]) {
+                    Some(k) => k.max_y = ys[i + 1],
+                    None => rest.push(RectNm::new(p, ys[i], q, ys[i + 1])),
+                }
+            }
+        }
+    }
+    Some((r, rest))
 }
 
 fn pts_bbox(pts: &[Pt]) -> Option<RectNm> {
@@ -2598,6 +2642,50 @@ fn stitch_closed_loops(segs: &[(PtMm, PtMm)]) -> Vec<Vec<PtMm>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stepped KiCad SOT-23-5 courtyard (pad band ±1.5 + body tabs ±1.7): the body tabs are real
+    /// courtyard, so the inscribed-rect path must not trim them (review regression).
+    #[test]
+    fn test_stepped_sot23_courtyard_keeps_body_tabs() {
+        let mut crtyd = String::new();
+        let pts = [
+            (-1.13, -1.7), (1.13, -1.7), (1.13, -1.5), (2.05, -1.5), (2.05, 1.5), (1.13, 1.5),
+            (1.13, 1.7), (-1.13, 1.7), (-1.13, 1.5), (-2.05, 1.5), (-2.05, -1.5), (-1.13, -1.5),
+        ];
+        for i in 0..pts.len() {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            crtyd.push_str(&format!(
+                "(fp_line (start {} {}) (end {} {}) (stroke (width 0.05) (type solid)) (layer \"F.CrtYd\"))\n",
+                a.0, a.1, b.0, b.1
+            ));
+        }
+        let mut pads = String::new();
+        for (i, (x, y)) in [(-1.1375, -0.95), (-1.1375, 0.0), (-1.1375, 0.95), (1.1375, 0.95), (1.1375, -0.95)]
+            .iter()
+            .enumerate()
+        {
+            pads.push_str(&format!(
+                "(pad \"{}\" smd roundrect (at {} {}) (size 1.325 0.6) (roundrect_rratio 0.25) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))\n",
+                i + 1, x, y
+            ));
+        }
+        let pcb = format!(
+            r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+  (footprint "Package_TO_SOT_SMD:SOT-23-5" (layer "F.Cu") (at 110 110)
+    (property "Reference" "U2" (at 0 -2.4) (layer "F.SilkS"))
+    (attr smd)
+    (fp_line (start -0.8 -1.45) (end 0.8 -1.45) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+    (fp_line (start 0.8 -1.45) (end 0.8 1.45) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+    (fp_line (start 0.8 1.45) (end -0.8 1.45) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+    (fp_line (start -0.8 1.45) (end -0.8 -1.45) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+{crtyd}{pads}  )
+)"#
+        );
+        let st = parse_kicad_pcb(&pcb, &DesignRules::jlcpcb_2l()).unwrap();
+        assert_eq!(st.components["U2"].courtyard, RectNm::new(-2_050_000, -1_700_000, 2_050_000, 1_700_000));
+        assert!(st.keepouts.is_empty(), "no leftover keep-outs for a bbox courtyard");
+    }
 
     #[test]
     fn test_parse_external_kicad8_board_arcs_cutout_bottom_and_zones() {
