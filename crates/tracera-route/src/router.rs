@@ -3031,7 +3031,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         // Lazily allocates `grid.occ` ONLY when Phase 1 exits with `unrouted > 0`!
         // Guarantee Phase 2+3 has a dedicated pop budget even if Phase 1 saturated `global_pop_limit`.
         // =========================================================================
-        let pf_pop_limit = global_pop_limit.max(global_pops + 1_200_000).min(3_200_000);
+        let pf_pop_limit = global_pop_limit.max(global_pops + 1_600_000).min(4_800_000);
         if unrouted > 0
             && total_iters < max_iters
             && global_pops < pf_pop_limit
@@ -3326,7 +3326,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
             }
 
-            let p3_pop_limit = pf_pop_limit.max(global_pops + 400_000).min(3_600_000);
+            let p3_pop_limit = pf_pop_limit.max(global_pops + 500_000).min(5_400_000);
             let mut final_unrouted = 0usize;
             for ni in dirty_nets {
                 if global_pops >= p3_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {

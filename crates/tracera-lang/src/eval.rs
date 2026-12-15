@@ -4117,6 +4117,10 @@ impl<'a> Evaluator<'a> {
                 self.state.pours_dirty = true;
                 Ok(())
             }
+            "fiducial" => Err(CoreError::new(format!(
+                "line {}: fiducial() is a standalone component constructor, not a board pipe — write FID1 = fiducial() | at(5, 5)",
+                line
+            ))),
             other => Err(CoreError::new(format!(
                 "line {}: unknown board pipe operator '{}'",
                 line, other
@@ -7488,5 +7492,33 @@ legalize()
         let gnd_pads = &st_mn.nets["GND"].pads;
         assert!(gnd_pads.contains(&PadRef::new("R_M", "2")), "module pad must be preserved: {:?}", gnd_pads);
         assert!(gnd_pads.contains(&PadRef::new("R1", "2")), "top-level pad must be merged: {:?}", gnd_pads);
+
+        // 17. HV-aware legalize() separates 250V components & keeps parts clear of milled cutouts;
+        //     board() | fiducial() gives an actionable hint!
+        let mut st_hv = BoardState::new();
+        let fid_err = eval_script(&mut st_hv, "board(30,20) | fiducial()\n", &mut hooks).unwrap_err();
+        assert!(fid_err.msg.contains("standalone component constructor"), "fid_err={}", fid_err.msg);
+        eval_script(
+            &mut st_hv,
+            "board(40,30) | cutout(w=2.0, h=14.0, at=(20, 15))\n\
+             R1 = res(\"1206\", \"10R\") | at(10, 15)\n\
+             R2 = res(\"1206\", \"1M\") | at(13.5, 15)\n\
+             R3 = res(\"0603\", \"10k\") | at(20, 15)\n\
+             net(\"HV_L\", [R1.1, R2.1]) | class(voltage=250, clearance=1.25)\n\
+             net(\"HV_N\", [R1.2, R2.2]) | class(voltage=250, clearance=1.25)\n\
+             legalize()\n",
+            &mut hooks,
+        )
+        .unwrap();
+        let b1 = st_hv.components["R1"].world_courtyard_bbox();
+        let b2 = st_hv.components["R2"].world_courtyard_bbox();
+        let hv_gap = (b2.min_x - b1.max_x).max(b1.min_x - b2.max_x).max(b2.min_y - b1.max_y).max(b1.min_y - b2.max_y);
+        assert!(hv_gap >= 800_000, "HV legalize() must add >=0.8mm extra courtyard separation for 250V parts, got {}", hv_gap);
+        let b3 = st_hv.components["R3"].world_courtyard_bbox();
+        assert!(
+            b3.max_x <= 18_800_000 || b3.min_x >= 21_200_000 || b3.max_y <= 7_800_000 || b3.min_y >= 22_200_000,
+            "legalize() must push R3 clear of cutout [19..21]x[8..22], got {:?}",
+            b3
+        );
     }
 }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tracera_core::{
-    BoardState, CardinalDir, Component, CoreError, KeepoutShape, Layer,
+    BoardState, CardinalDir, Component, CoreError, Keepout, KeepoutLayers, KeepoutShape, Layer,
     PlacementConstraint, Pt, RectNm, MAX_LEGALIZE_ITERS,
 };
 
@@ -522,6 +522,7 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
     let mut pinned: Vec<bool> = vec![false; n_comps];
     let mut edge_lock: Vec<Option<CardinalDir>> = vec![None; n_comps];
     let mut initial_pos: Vec<Pt> = Vec::with_capacity(n_comps);
+    let mut hv_extra: Vec<i64> = vec![0; n_comps];
     for (i, (name, comp)) in state.components.iter().enumerate() {
         initial_pos.push(comp.pos);
         if comp.locked || state.has_locked_route(name) {
@@ -531,8 +532,41 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
             edge_lock[i] = c.locks_edge_axis();
         }
     }
+    // High-voltage clearance awareness: components carrying nets with clearance >= 0.50 mm
+    // (e.g. 120V/250V IPC-2221) get extra pairwise separation so legalize() honors HV spacing.
+    for net in state.nets.values() {
+        let clr = state.net_clearance(&net.name);
+        if clr >= 500_000 {
+            let extra = (clr - 400_000).max(0);
+            for pr in &net.pads {
+                if let Ok(idx) = names.binary_search(&pr.refdes) {
+                    if extra > hv_extra[idx] {
+                        hv_extra[idx] = extra;
+                    }
+                }
+            }
+        }
+    }
 
-    let keepouts = state.keepouts.clone();
+    let mut keepouts: Vec<Keepout> = state.keepouts.as_ref().clone();
+    // Treat milled board cutouts as all-layer placement keepouts so legalize() never shoves
+    // components across HV isolation slots or mechanical cutouts.
+    for cut in &outline.cutouts {
+        if let Some(first) = cut.first() {
+            let mut bb = RectNm::new(first.x, first.y, first.x, first.y);
+            for &p in cut.iter().skip(1) {
+                bb = bb.union(&RectNm::new(p.x, p.y, p.x, p.y));
+            }
+            keepouts.push(Keepout {
+                label: "cutout".into(),
+                shape: KeepoutShape::Rect(bb.expand(edge_margin)),
+                layers: KeepoutLayers::Both,
+                block_copper: true,
+                block_vias: true,
+                block_components: true,
+            });
+        }
+    }
     let comps = Arc::make_mut(&mut state.components);
 
     // 2. Damped projection loop (damping = 0.6, max MAX_LEGALIZE_ITERS iterations)
@@ -552,10 +586,11 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                 if !layers_collide(ci, cj) {
                     continue;
                 }
+                let pair_hv = hv_extra[i].max(hv_extra[j]);
                 let bi = ci.world_courtyard_bbox();
                 let bj = cj.world_courtyard_bbox();
-                let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x);
-                let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y);
+                let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x) + pair_hv;
+                let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y) + pair_hv;
                 if ox <= 0 || oy <= 0 {
                     continue;
                 }
@@ -674,10 +709,11 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                         if !layers_collide(ci, cj) {
                             continue;
                         }
+                        let pair_hv = hv_extra[i].max(hv_extra[j]);
                         let bi = ci.world_courtyard_bbox();
                         let bj = cj.world_courtyard_bbox();
-                        let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x);
-                        let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y);
+                        let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x) + pair_hv;
+                        let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y) + pair_hv;
                         if ox <= 0 || oy <= 0 {
                             continue;
                         }
