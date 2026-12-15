@@ -789,8 +789,19 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             if pad.has_copper() {
                 let rect = comp.pad_world_oriented(pad);
                 let bbox = rect.bbox();
+                // Match kicad.rs & router.rs optical fiducial contrast-ring clearance (pad.mask_expansion_nm)
+                let mask_clr = pad
+                    .mask_expansion_nm
+                    .filter(|&m| m > rules.mask_expansion_nm)
+                    .map(|m| m + rules.min_mask_bridge_nm + 50_000)
+                    .unwrap_or(0);
                 for &layer in state.active_layers() {
                     if pad.occupies_layer(layer, comp.side) {
+                        let pad_clr = if layer.is_outer() {
+                            clr.max(mask_clr)
+                        } else {
+                            clr
+                        };
                         push_copper(
                             &mut items,
                             layer,
@@ -800,7 +811,7 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                             CopperGeom::Pad(rect),
                             true,
                             comp.allow_edge_overhang,
-                            clr,
+                            pad_clr,
                             drill_idx,
                         );
                     }
@@ -4854,6 +4865,34 @@ mod tests {
             }),
             "overhanging connector with pads outside board must emit DrcEdgeClearance: {:?}",
             rep4.drc_errors
+        );
+
+        // 5. Fiducial contrast-ring clearance parity with KiCad 8/9: a via crowding a fiducial's
+        //    expanded mask ring (0.65 mm clearance) MUST emit DrcClearance in Tracera DRC!
+        let mut st_fid = BoardState::new();
+        st_fid.rules = Arc::new(DesignRules::jlcpcb_8l());
+        let mut out_fid = BoardOutline::rect(30_000_000, 30_000_000, 1_600_000, 1);
+        out_fid.layer_count = 8;
+        st_fid.outline = Some(Arc::new(out_fid));
+        let mut fid_pad = make_smd_pad("1", Pt::new(0, 0), 1_000_000, 1_000_000);
+        fid_pad.shape = PadShape::Circle;
+        fid_pad.mask_expansion_nm = Some(500_000);
+        fid_pad.pin_type = PinType::Nc;
+        let mut fid = make_comp("FID1", Pt::new(6_680_000, 5_000_000), vec![fid_pad]);
+        fid.nc_pads.insert("1".into());
+        Arc::make_mut(&mut st_fid.components).insert("FID1".into(), fid);
+        let mut mv = Via::through(Pt::new(6_000_000, 6_000_000), 100_000, 200_000, "GND".into(), CopperOrigin::Manual(None));
+        mv.kind = ViaKind::Micro;
+        mv.start_layer = Layer::Top;
+        mv.end_layer = Layer::In1;
+        Arc::make_mut(&mut st_fid.vias).push(mv);
+        let rep_fid = verify_board(&st_fid);
+        assert!(
+            rep_fid.drc_errors.iter().any(|e| {
+                e.kind == ViolationKind::DrcClearance && e.message.contains("FID1.1")
+            }),
+            "via crowding fiducial contrast ring (0.609mm < 0.650mm) must fail Tracera DRC for KiCad parity: {:?}",
+            rep_fid.drc_errors
         );
     }
 }

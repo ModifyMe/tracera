@@ -309,11 +309,13 @@ TASKS = [
             "  * 2512 surge/current-limit resistor + 1206 HV bleed resistor + 2x `diode_pkg(\"SOD-123\")` HV rectifier diodes (already pre-aliased A/K — no pins() needed!) + 1206 HV filter cap + HV_BUS & HV_RTN nets (`class(voltage=250, clearance=1.2)`)\n"
             "  * Primary-side optocoupler driver resistor (1206, 47k) feeding the primary optocoupler LED\n"
             "- ISOLATION BARRIER (bridging across x = 23mm, clear of the cutout at y=12..34, e.g. at y=6 and y=40!):\n"
-            "  * 2x wide-body skip-pin optocouplers `U_ISO` & `U_ISO2`: use `dip(6, unused=\"nc\")` (`7.62mm` barrier spacing!) with `pins(1=\"HV_A\", 3=\"HV_RTN\", 4=\"SEC_GND\", 6=\"SEC_OUT\")` — skipping pins 2 & 5 gives 3.48mm same-side HV pad clearance >> 1.25mm! (NEVER use narrow `soic(4)` or adjacent pins 1-2 on 250V nets!)\n"
+            "  * 2x wide-body HV isolation optocouplers `U_ISO` & `U_ISO2`: use `header(2, 2, pitch=5.08) | value(\"OPTO_HV\")` "
+            "(2x2 5.08mm-pitch THT optocoupler footprint — gives 3.48mm pad-to-pad clearance >> 1.25mm on ALL pin pairs with zero unused NC pins!; "
+            "assign `pins(1=\"HV_A\", 3=\"HV_RTN\", 2=\"SEC_OUT\", 4=\"SEC_GND\")` so west pads face Primary and east pads face Secondary!)\n"
             "- SECONDARY LOW-VOLTAGE ZONE (x = 28..64 mm ONLY — name Secondary ground `\"GND\"` and 5V USB rail `\"VBUS\"` to match std modules & thermal_vias! NEVER pour into x < 26 mm!):\n"
             "  * CRITICAL: Use BOUNDED split pours on the Secondary side ONLY: `pour(\"GND\", layer=\"in1\", rect=(26.5, 0.5, 67.5, 45.5))` "
             "and `pour(\"3V3\", layer=\"in2\", rect=(26.5, 0.5, 67.5, 45.5))` so NO copper plane crosses the HV barrier!\n"
-            "  * Dual rails: 5V USB-C input (`use(\"std/usbc_5v\")`, move `J_USB | edge(\"south\", inset=0.0) | at(44, 0)` or `edge(\"south\")`) "
+            "  * Dual rails: 5V USB-C input (`use(\"std/usbc_5v\")`, move `J_USB | edge(\"south\", inset=0.0)` and `J_USB | at(44, 0)` or `edge(\"east\")`) "
             "+ `part(\"lcsc:C6186\")` (AMS1117-3.3 LDO, VIN on `VBUS`, VOUT on `3V3`, GND on `GND`) + 10uF in/out caps + 4x `part(\"lcsc:C14663\")` (100nF 0603) + 4x `part(\"lcsc:C25804\")` (10k 0603) + `part(\"basic:res:0603:1k\")` + `part(\"basic:cap:0603:100nF\")`\n"
             "  * Main MCU: qfn(32, pitch=0.5, body=5.0, epad=3.4, unused=\"nc\") with thermal_vias(grid=(2,2)) at (46, 23) + 3225 crystal (`use(\"std/xtal_3225\")`) + NRST 10k/100nF\n"
             "  * Industrial CAN interface (`use(\"std/can_bus\")` on east edge) + 2x low-side MOSFET relay/load outputs using `part(\"lcsc:C20917\")` (AO3400A SOT-23-3) with gate 100R, 10k pulldown, flyback diode (`diode_pkg(\"SOD-123\")`), and 1x4 load header (`dnp()`)\n"
@@ -533,7 +535,7 @@ def eval_trc(
             if ln.startswith("[Error]") or ln.startswith("[UNROUTED]")
         ]
         if err_lines:
-            out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:25])
+            out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:40])
 
     # Parse metrics
     m_parts = re.search(r"parts=(\d+)", out)
@@ -706,7 +708,12 @@ def post_verify_artifacts(
                 capture_output=True, text=True, timeout=45,
             )
             if pe.returncode != 0:
-                issues.append(f"kicad-cli sch erc failed (rc={pe.returncode})")
+                erc_snip = ""
+                if (exp_dir / "erc.rpt").exists():
+                    erc_lines = [ln.strip() for ln in (exp_dir / "erc.rpt").read_text().splitlines() if ln.strip().startswith("[") or "@(" in ln][:6]
+                    if erc_lines:
+                        erc_snip = ": " + " | ".join(erc_lines)
+                issues.append(f"kicad-cli sch erc failed (rc={pe.returncode}){erc_snip}")
         if kpcb.exists():
             # KiCad 8.0.x supports --refill-zones; KiCad 9.0.x uses pcbnew ZONE_FILLER
             help_out = subprocess.run(["kicad-cli", "pcb", "drc", "--help"], capture_output=True, text=True).stdout
@@ -725,7 +732,12 @@ def post_verify_artifacts(
             drc_cmd += ["--schematic-parity", "--exit-code-violations", "--severity-error", "-o", str(exp_dir / "drc.rpt"), str(kpcb)]
             pd = subprocess.run(drc_cmd, capture_output=True, text=True, timeout=45)
             if pd.returncode != 0:
-                issues.append(f"kicad-cli pcb drc failed (rc={pd.returncode})")
+                drc_snip = ""
+                if (exp_dir / "drc.rpt").exists():
+                    drc_lines = [ln.strip() for ln in (exp_dir / "drc.rpt").read_text().splitlines() if ln.strip().startswith("[") or "@(" in ln][:6]
+                    if drc_lines:
+                        drc_snip = ": " + " | ".join(drc_lines)
+                issues.append(f"kicad-cli pcb drc failed (rc={pd.returncode}){drc_snip}")
     return issues
 
 
@@ -761,7 +773,7 @@ def eval_trc_mcp(
                     if ln.startswith("[Error]") or ln.startswith("[UNROUTED]")
                 ]
                 if err_lines:
-                    out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:25])
+                    out = out + "\nALL ERRORS (" + str(len(err_lines)) + "):\n" + "\n".join(err_lines[:40])
     m_parts = re.search(r"parts=(\d+)", out)
     m_nets = re.search(r"nets=(\d+)", out)
     m_layers = re.search(r"\((\d+)L\s+", out)

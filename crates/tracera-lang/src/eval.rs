@@ -5215,16 +5215,27 @@ fn resolve_board_stackup_and_rules(
             )));
         }
     }
-    let stackup_kw = kw
-        .get("stackup")
-        .map(|v| parse_stackup_kind(v.as_str(line, "stackup")?, line))
-        .transpose()?;
     let rules_lc: Option<u8> = match rules_kw {
         Some("jlcpcb_4l") | Some("jlcpcb_4l_3313") => Some(4),
         Some("jlcpcb_6l") | Some("jlcpcb_6l_3313") | Some("jlcpcb_6l_2116") => Some(6),
         Some("jlcpcb_8l") | Some("jlcpcb_8l_3313") => Some(8),
         _ => None,
     };
+    let target_lc = layers_kw.map(|l| l as u8).or(rules_lc);
+    let stackup_kw = kw
+        .get("stackup")
+        .map(|v| {
+            let s = v.as_str(line, "stackup")?;
+            // Resolve prepreg glass-weave shorthands ("3313", "2116") for explicit 6L/8L boards
+            let resolved = match (s.to_ascii_lowercase().as_str(), target_lc) {
+                ("3313", Some(6)) => "6l_3313",
+                ("2116", Some(6)) => "6l_2116",
+                ("3313", Some(8)) => "8l_3313",
+                _ => s,
+            };
+            parse_stackup_kind(resolved, line)
+        })
+        .transpose()?;
     let stackup_lc: Option<u8> = stackup_kw.map(|sk| sk.layer_count());
 
     if let (Some(rlc), Some(slc)) = (rules_lc, stackup_lc) {
@@ -7520,5 +7531,13 @@ legalize()
             "legalize() must push R3 clear of cutout [19..21]x[8..22], got {:?}",
             b3
         );
+
+        // 18. Prepreg shorthand stackup="3313" resolves cleanly for 6L/8L boards!
+        let mut st6s = BoardState::new();
+        eval_script(&mut st6s, "board(50,40,rules=\"jlcpcb_6l\",layers=6,stackup=\"3313\")\n", &mut hooks).unwrap();
+        assert_eq!(st6s.outline.as_ref().unwrap().stackup, StackupKind::Jlc06161h3313);
+        let mut st8s = BoardState::new();
+        eval_script(&mut st8s, "board(50,40,rules=\"jlcpcb_8l\",layers=8,stackup=\"3313\")\n", &mut hooks).unwrap();
+        assert_eq!(st8s.outline.as_ref().unwrap().stackup, StackupKind::Jlc08161h3313);
     }
 }
