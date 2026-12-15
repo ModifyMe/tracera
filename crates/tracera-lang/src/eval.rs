@@ -2110,7 +2110,12 @@ impl<'a> Evaluator<'a> {
                 Ok(Val::Unit)
             }
             "autoroute" => {
-                reject_unknown_kwargs(kw, &["ripup", "via_cost", "grid", "nets"], "autoroute", line)?;
+                reject_unknown_kwargs(
+                    kw,
+                    &["ripup", "via_cost", "grid", "nets", "timeout_ms"],
+                    "autoroute",
+                    line,
+                )?;
                 self.require_board("autoroute", line)?;
                 if !self.state.placement_dirty.is_empty() {
                     resolve_placement(self.state, false)?;
@@ -2147,6 +2152,13 @@ impl<'a> Evaluator<'a> {
                 } else {
                     None
                 };
+                let timeout_ms = kw
+                    .get("timeout_ms")
+                    .map(|v| v.as_int(line, "timeout_ms"))
+                    .transpose()?;
+                if timeout_ms.is_some_and(|t| !(1_000..=600_000).contains(&t)) {
+                    return Err(line_err(line, "autoroute timeout_ms must be 1000..=600000"));
+                }
                 let summary = self.hooks.autoroute(
                     self.state,
                     RouteConfig {
@@ -2154,6 +2166,7 @@ impl<'a> Evaluator<'a> {
                         via_cost,
                         grid_nm,
                         nets,
+                        timeout_ms: timeout_ms.map(|t| t as u64),
                     },
                 )?;
                 refresh_auto_refdes(self.state);

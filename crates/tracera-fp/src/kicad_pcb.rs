@@ -999,6 +999,7 @@ fn parse_pcb_footprint(
         .unwrap_or("Unknown")
         .rsplit(':')
         .next()
+        .filter(|n| !n.is_empty())
         .unwrap_or("Unknown")
         .to_string();
 
@@ -1103,7 +1104,10 @@ fn parse_pcb_footprint(
     let mut npth_seq = 1usize;
 
     let mut silk: Vec<SilkPrimitive> = Vec::new();
-    let mut crtyd_pts: Vec<Pt> = Vec::new();
+    // Only the footprint's OWN courtyard layer counts (KiCad mirrors F.CrtYd -> B.CrtYd on flip);
+    // silk, Cmts.User/Dwgs.User keep-out art and opposite-side courtyards never inflate it.
+    let own_crtyd = if is_bottom { "B.CrtYd" } else { "F.CrtYd" };
+    let mut crtyd_segs: Vec<(Pt, Pt)> = Vec::new();
     let mut body_pts: Vec<Pt> = Vec::new();
     let mut model3d: Option<Model3dRef> = None;
 
@@ -1334,10 +1338,7 @@ fn parse_pcb_footprint(
                             let w = parse_stroke_w(node).max(SILK_W);
                             silk.push(SilkPrimitive::Line { a, b, width_nm: w });
                         }
-                        "F.CrtYd" | "B.CrtYd" => {
-                            crtyd_pts.push(a);
-                            crtyd_pts.push(b);
-                        }
+                        _ if l == own_crtyd => crtyd_segs.push((a, b)),
                         "F.Fab" | "B.Fab" => {
                             body_pts.push(a);
                             body_pts.push(b);
@@ -1373,10 +1374,7 @@ fn parse_pcb_footprint(
                                 silk.push(SilkPrimitive::Line { a, b, width_nm: w });
                             }
                         }
-                        "F.CrtYd" | "B.CrtYd" => {
-                            crtyd_pts.push(Pt::new(r.min_x, r.min_y));
-                            crtyd_pts.push(Pt::new(r.max_x, r.max_y));
-                        }
+                        _ if l == own_crtyd => push_rect_segs(&mut crtyd_segs, r),
                         "F.Fab" | "B.Fab" => {
                             body_pts.push(Pt::new(r.min_x, r.min_y));
                             body_pts.push(Pt::new(r.max_x, r.max_y));
@@ -1396,6 +1394,9 @@ fn parse_pcb_footprint(
                     let center = to_local_pt(cx, cy)?;
                     let end_p = to_local_pt(ex, ey)?;
                     let r = tracera_core::isqrt128(dist_sq128(center, end_p));
+                    if l == own_crtyd && r > 0 {
+                        push_rect_segs(&mut crtyd_segs, RectNm::from_center_size(center, 2 * r, 2 * r));
+                    }
                     if matches!(l, "F.SilkS" | "B.SilkS" | "F.Silkscreen" | "B.Silkscreen") && r > 0
                     {
                         let filled = find_child(node, "fill")
@@ -1414,6 +1415,23 @@ fn parse_pcb_footprint(
                             width_nm: w,
                             filled,
                         });
+                    }
+                }
+            }
+            "fp_poly" => {
+                let l = find_child(node, "layer")
+                    .and_then(|v| v.get(1))
+                    .and_then(|e| e.as_atom())
+                    .unwrap_or("");
+                if l == own_crtyd {
+                    if let Some(pts_node) = find_child(node, "pts") {
+                        let mut poly = Vec::new();
+                        for (x, y) in parse_pts_mm(pts_node) {
+                            poly.push(to_local_pt(x, y)?);
+                        }
+                        for i in 0..poly.len() {
+                            crtyd_segs.push((poly[i], poly[(i + 1) % poly.len()]));
+                        }
                     }
                 }
             }
@@ -1483,12 +1501,18 @@ fn parse_pcb_footprint(
             None => bb,
         });
     }
-    let courtyard = pts_bbox(&crtyd_pts)
+    let body_bb = pts_bbox(&body_pts);
+    let crtyd_pts: Vec<Pt> = crtyd_segs.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let core = match (pad_bb, body_bb) {
+        (Some(p), Some(b)) => Some(p.union(&b)),
+        (p, b) => p.or(b),
+    };
+    let courtyard = core
+        .and_then(|c| core_courtyard(&crtyd_segs, c))
+        .or_else(|| pts_bbox(&crtyd_pts))
         .or_else(|| pad_bb.map(|b| b.expand(CRTYD_MARGIN)))
         .unwrap_or(RectNm::new(-250_000, -250_000, 250_000, 250_000));
-    let body = pts_bbox(&body_pts)
-        .or(pad_bb)
-        .unwrap_or(courtyard);
+    let body = body_bb.or(pad_bb).unwrap_or(courtyard);
 
     let mount_type = if pads.iter().all(|p| p.hole_type == HoleType::Npth)
         || fp_name.to_ascii_lowercase().contains("fiducial")
@@ -2393,6 +2417,68 @@ fn is_text_hidden(node: &[SExpr]) -> bool {
         }
     }
     node.iter().any(|e| e.as_atom() == Some("hide"))
+}
+
+fn push_rect_segs(segs: &mut Vec<(Pt, Pt)>, r: RectNm) {
+    let c = [
+        Pt::new(r.min_x, r.min_y),
+        Pt::new(r.max_x, r.min_y),
+        Pt::new(r.max_x, r.max_y),
+        Pt::new(r.min_x, r.max_y),
+    ];
+    for i in 0..4 {
+        segs.push((c[i], c[(i + 1) % 4]));
+    }
+}
+
+/// Rectilinear but non-rectangular courtyard outlines (e.g. the ESP32-S3-WROOM-1 "T" whose
+/// antenna keep-out wings are 48 mm wide vs a 19.5 mm module) must not collapse to their bbox,
+/// which would swallow every neighbour beside the module. Returns the maximal inscribed
+/// rectangle around `core` (pads ∪ fab body); `None` = plain rectangle / non-rectilinear.
+#[inline(never)]
+fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<RectNm> {
+    let bb = pts_bbox(&segs.iter().flat_map(|&(a, b)| [a, b]).collect::<Vec<_>>())?;
+    let on_bb = |a: Pt, b: Pt| {
+        (a.x == b.x && (a.x == bb.min_x || a.x == bb.max_x))
+            || (a.y == b.y && (a.y == bb.min_y || a.y == bb.max_y))
+    };
+    if segs.iter().any(|&(a, b)| a.x != b.x && a.y != b.y) || segs.iter().all(|&(a, b)| on_bb(a, b)) {
+        return None;
+    }
+    let cx = (core.min_x + core.max_x) / 2;
+    let mut ys: Vec<i64> = segs.iter().flat_map(|&(a, b)| [a.y, b.y]).collect();
+    ys.sort_unstable();
+    ys.dedup();
+    // Polygon x-interval containing `cx` inside band `i` (even-odd over vertical edges).
+    let span = |i: usize| -> Option<(i64, i64)> {
+        let m2 = ys[i] + ys[i + 1];
+        let mut xs: Vec<i64> = segs
+            .iter()
+            .filter(|&&(a, b)| a.x == b.x && 2 * a.y.min(b.y) < m2 && m2 < 2 * a.y.max(b.y))
+            .map(|&(a, _)| a.x)
+            .collect();
+        xs.sort_unstable();
+        xs.as_chunks::<2>().0.iter().find(|c| c[0] <= cx && cx <= c[1]).map(|c| (c[0], c[1]))
+    };
+    let nb = ys.len().checked_sub(1)?;
+    let hit: Vec<usize> = (0..nb).filter(|&i| ys[i + 1] > core.min_y && ys[i] < core.max_y).collect();
+    let (mut lo, mut hi) = (*hit.first()?, *hit.last()?);
+    let (mut x0, mut x1) = (i64::MIN, i64::MAX);
+    for i in lo..=hi {
+        let (a, b) = span(i)?;
+        x0 = x0.max(a);
+        x1 = x1.min(b);
+    }
+    let fits = |i: usize| span(i).is_some_and(|(a, b)| a <= x0 && x1 <= b);
+    while lo > 0 && fits(lo - 1) {
+        lo -= 1;
+    }
+    while hi + 1 < nb && fits(hi + 1) {
+        hi += 1;
+    }
+    let r = RectNm::new(x0, ys[lo], x1, ys[hi + 1]);
+    (r.min_x <= core.min_x && r.max_x >= core.max_x && r.min_y <= core.min_y && r.max_y >= core.max_y)
+        .then_some(r)
 }
 
 fn pts_bbox(pts: &[Pt]) -> Option<RectNm> {

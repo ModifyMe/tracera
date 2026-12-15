@@ -807,9 +807,17 @@ impl Component {
             .collect()
     }
 
-    /// True if any pad is THT (occupies both top & bottom courtyards).
+    /// True if any pad is THT (occupies both top & bottom courtyards). Via-sized round plated
+    /// holes (≤ 0.4 mm drill: thermal / stitching vias in an SMD module's EPAD) never protrude
+    /// through the board, so they do not claim the opposite side.
     pub fn occupies_both_sides(&self) -> bool {
-        self.mount_type == MountType::Tht || self.pads.iter().any(|p| p.is_tht())
+        self.mount_type == MountType::Tht
+            || self.pads.iter().any(|p| {
+                p.is_tht()
+                    && !(p.hole_type == HoleType::Pth
+                        && p.slot_nm.is_none()
+                        && p.drill_nm <= 400_000)
+            })
     }
 }
 

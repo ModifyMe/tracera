@@ -1660,8 +1660,15 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         }
     }
 
-    // 9. Fine-pitch solder mask bridge check (within each component)
+    // 9. Fine-pitch solder mask bridge check (within each component). Same-net pad pairs (USB-C A1/B12
+    // GND, split thermal pads, `1`/`1_2`) may legally share one gang mask opening (dam = 0), so they are
+    // skipped; different-net and unassigned pairs are still checked. Nets resolved once per pad.
     for comp in &comps {
+        let pad_nets: Vec<Option<&str>> = comp
+            .pads
+            .iter()
+            .map(|p| state.pad_net(&comp.refdes, &p.id))
+            .collect();
         for i in 0..comp.pads.len() {
             let pa = &comp.pads[i];
             if !pa.has_copper() || pa.hole_type != HoleType::None {
@@ -1672,6 +1679,9 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             for j in (i + 1)..comp.pads.len() {
                 let pb = &comp.pads[j];
                 if !pb.has_copper() || pb.hole_type != HoleType::None {
+                    continue;
+                }
+                if pad_nets[i].is_some() && pad_nets[i] == pad_nets[j] {
                     continue;
                 }
                 let rb = comp.pad_world_oriented(pb);
@@ -3223,6 +3233,59 @@ mod tests {
                 hv_first
             );
         }
+    }
+
+    #[test]
+    fn test_mask_bridge_skips_same_net_gang_openings() {
+        // Three pads 0.2 mm apart (copper gap 0.0 mm after mask expansion -> dam < min):
+        // 1/1_2 on GND (legal gang opening), 2 on VBUS vs 3 on CC1 (different nets), 4 unassigned.
+        let mut st = base_board(40, 40);
+        let u1 = make_comp(
+            "J1",
+            Pt::new(20 * NM_PER_MM, 20 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, 0), 300_000, 1_000_000),
+                make_smd_pad("1_2", Pt::new(300_000, 0), 300_000, 1_000_000),
+                make_smd_pad("2", Pt::new(1_300_000, 0), 300_000, 1_000_000),
+                make_smd_pad("3", Pt::new(1_700_000, 0), 300_000, 1_000_000),
+                make_smd_pad("4", Pt::new(2_100_000, 0), 300_000, 1_000_000),
+            ],
+        );
+        Arc::make_mut(&mut st.components).insert("J1".into(), u1);
+        for (name, pads) in [("GND", vec!["1", "1_2"]), ("VBUS", vec!["2"]), ("CC1", vec!["3"])] {
+            Arc::make_mut(&mut st.nets).insert(
+                name.into(),
+                Net {
+                    name: name.into(),
+                    pads: pads.into_iter().map(|p| PadRef::new("J1", p)).collect(),
+                    class: NetClass::default(),
+                    power_source: false,
+                },
+            );
+        }
+        let rep = verify_board(&st);
+        let bridges: Vec<&str> = rep
+            .drc_errors
+            .iter()
+            .filter(|e| e.kind == ViolationKind::DrcMaskBridge)
+            .map(|e| e.message.as_str())
+            .collect();
+        assert!(
+            !bridges.iter().any(|m| m.contains("J1.1 and J1.1_2")),
+            "same-net gang opening must not be a mask bridge: {:?}",
+            bridges
+        );
+        assert!(
+            bridges.iter().any(|m| m.contains("J1.2 and J1.3")),
+            "different-net pair below the min dam must still fail: {:?}",
+            bridges
+        );
+        assert!(
+            bridges.iter().any(|m| m.contains("J1.3 and J1.4")),
+            "net vs unassigned pair below the min dam must still fail: {:?}",
+            bridges
+        );
+        assert_eq!(bridges.len(), 2, "{:?}", bridges);
     }
 
     #[test]
