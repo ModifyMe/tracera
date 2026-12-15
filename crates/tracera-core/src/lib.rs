@@ -43,24 +43,51 @@ pub fn compact_sort<T: Ord>(s: &mut [T]) {
     compact_sort_by_dyn(s, &mut Ord::cmp);
 }
 
+/// Type-erased front end: the merge sort runs once, non-generically, on an index permutation
+/// (same data-oblivious algorithm => the exact same comparison sequence and result as sorting the
+/// elements directly), then each `T` only instantiates the tiny cycle-walking `apply_perm`.
 #[inline(never)]
 fn compact_sort_by_dyn<T>(s: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> std::cmp::Ordering) {
     let n = s.len();
     if n <= 1 {
         return;
     }
+    let mut idx: Vec<usize> = (0..n).collect();
+    sort_idx(&mut idx, &mut |a: &usize, b: &usize| cmp(&s[*a], &s[*b]));
+    apply_perm(s, &idx);
+}
+
+/// `s[i] <- old s[idx[i]]`, in place, one swap per cycle element.
+fn apply_perm<T>(s: &mut [T], idx: &[usize]) {
+    let mut done = vec![false; idx.len()];
+    for start in 0..idx.len() {
+        let mut cur = start;
+        while !done[cur] {
+            done[cur] = true;
+            let nxt = idx[cur];
+            if nxt == start {
+                break;
+            }
+            s.swap(cur, nxt);
+            cur = nxt;
+        }
+    }
+}
+
+type IdxCmp<'a> = dyn FnMut(&usize, &usize) -> std::cmp::Ordering + 'a;
+
+fn sort_idx(s: &mut [usize], cmp: &mut IdxCmp<'_>) {
+    let n = s.len();
+    if n <= 1 {
+        return;
+    }
     let mid = n / 2;
-    compact_sort_by_dyn(&mut s[..mid], cmp);
-    compact_sort_by_dyn(&mut s[mid..], cmp);
+    sort_idx(&mut s[..mid], cmp);
+    sort_idx(&mut s[mid..], cmp);
     merge_in_place(s, mid, cmp);
 }
 
-#[inline(never)]
-fn merge_in_place<T>(
-    s: &mut [T],
-    mid: usize,
-    cmp: &mut dyn FnMut(&T, &T) -> std::cmp::Ordering,
-) {
+fn merge_in_place(s: &mut [usize], mid: usize, cmp: &mut IdxCmp<'_>) {
     use std::cmp::Ordering;
     let n = s.len();
     if mid == 0 || mid == n || cmp(&s[mid - 1], &s[mid]) != Ordering::Greater {
