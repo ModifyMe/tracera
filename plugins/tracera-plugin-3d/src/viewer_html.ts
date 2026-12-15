@@ -1354,7 +1354,13 @@ html, body {
     if (viasBtn) viasBtn.classList.toggle("active", showVias);
 
     for (let i = 0; i < layerChipEls.length; i++) {
-      layerChipEls[i].el.classList.toggle("active", layerChipEls[i].val === layerVal);
+      const isAct = layerChipEls[i].val === layerVal;
+      layerChipEls[i].el.classList.toggle("active", isAct);
+      if (isAct && layerChipEls[i].el.scrollIntoView) {
+        try {
+          layerChipEls[i].el.scrollIntoView({ block: "nearest", inline: "nearest" });
+        } catch (_) {}
+      }
     }
     requestRender();
   }
@@ -1631,6 +1637,13 @@ html, body {
         gl.vertexAttribPointer(aNormLoc, 3, gl.FLOAT, false, 0, 0);
       }
 
+      if (d.group === "pour") {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.5, 1.5);
+      } else {
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
+
       if (d.nonIndexed) {
         gl.drawArrays(gl.TRIANGLES, 0, d.drawCount);
       } else {
@@ -1638,6 +1651,7 @@ html, body {
         gl.drawElements(gl.TRIANGLES, d.drawCount, d.indexType, 0);
       }
     }
+    gl.disable(gl.POLYGON_OFFSET_FILL);
   }
 
   function drawWireframe() {

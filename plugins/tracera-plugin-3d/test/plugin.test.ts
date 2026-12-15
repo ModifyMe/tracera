@@ -6,8 +6,18 @@ import {
   exportGltfDetailed,
   PBR_MATERIALS,
 } from "../src/gltf_detailed.ts";
+import { earcutPolygon } from "../src/earcut.ts";
 import { handleRpcRequest, PLUGIN_MANIFEST } from "../src/index.ts";
-import { BoardIrV1, ComponentIr, NM_PER_MM, PadIr } from "../src/ir.ts";
+import {
+  BoardIrV1,
+  ComponentIr,
+  joinHolesIntoOuter,
+  NM_PER_MM,
+  PadIr,
+  polygonArea2x,
+  Pt2,
+  regularPolygonCcw,
+} from "../src/ir.ts";
 import { exportStepDetailed } from "../src/step_detailed.ts";
 import {
   escapeHtml,
@@ -1751,5 +1761,55 @@ describe("tracera-plugin-3d", () => {
     const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
     expect(scripts.length).toBe(1);
     expect(() => new Function(scripts[0][1])).not.toThrow();
+  });
+
+  test("earcutPolygon triangulates dense multi-hole and self-touching KiCad keyhole-bridged pours with exact 1.0000 area parity and zero inverted triangles", () => {
+    const outer: Pt2[] = [
+      [0, 0],
+      [mm(40), 0],
+      [mm(40), mm(40)],
+      [0, mm(40)],
+    ];
+    // 6x6 grid of 36 circular antipad holes (20-gon each -> 720 hole vertices)
+    const holes: Pt2[][] = [];
+    for (let r = 0; r < 6; r++) {
+      for (let c = 0; c < 6; c++) {
+        holes.push(regularPolygonCcw(mm(5 + c * 6), mm(5 + r * 6), mm(0.8), 20));
+      }
+    }
+    const trueArea =
+      Math.abs(Number(polygonArea2x(outer))) / 2 -
+      holes.reduce((acc, h) => acc + Math.abs(Number(polygonArea2x(h))) / 2, 0);
+
+    // Case A: Explicit holes array (Tracera native pours)
+    const resExplicit = earcutPolygon(outer, holes);
+    let areaExplicit = 0;
+    let negExplicit = 0;
+    for (let k = 0; k < resExplicit.indices.length; k += 3) {
+      const a = resExplicit.vertices[resExplicit.indices[k]];
+      const b = resExplicit.vertices[resExplicit.indices[k + 1]];
+      const c = resExplicit.vertices[resExplicit.indices[k + 2]];
+      const cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+      if (cross < 0) negExplicit++;
+      areaExplicit += cross / 2;
+    }
+    expect(negExplicit).toBe(0);
+    expect(Math.abs(areaExplicit / trueArea - 1)).toBeLessThan(1e-6);
+
+    // Case B: Self-touching keyhole-bridged single polygon (KiCad filled_polygon format)
+    const keyholePoly = joinHolesIntoOuter(outer, holes);
+    const resKeyhole = earcutPolygon(keyholePoly, []);
+    let areaKeyhole = 0;
+    let negKeyhole = 0;
+    for (let k = 0; k < resKeyhole.indices.length; k += 3) {
+      const a = resKeyhole.vertices[resKeyhole.indices[k]];
+      const b = resKeyhole.vertices[resKeyhole.indices[k + 1]];
+      const c = resKeyhole.vertices[resKeyhole.indices[k + 2]];
+      const cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+      if (cross < 0) negKeyhole++;
+      areaKeyhole += cross / 2;
+    }
+    expect(negKeyhole).toBe(0);
+    expect(Math.abs(areaKeyhole / trueArea - 1)).toBeLessThan(1e-6);
   });
 });
