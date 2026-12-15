@@ -929,7 +929,12 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                     let _ = write!(extra, " (clearance {})", fmt_nm_mm(pad_clr, 4));
                 }
             }
-            if !pad.thermal_relief && pad.has_copper() {
+            let is_fine_or_bga_smd = pad.hole_type == HoleType::None
+                && (pad.fine_pitch
+                    || (pad.shape == PadShape::Circle
+                        && pad.size.0 == pad.size.1
+                        && pad.size.0 <= 500_000));
+            if (!pad.thermal_relief || is_fine_or_bga_smd) && pad.has_copper() {
                 let _ = write!(extra, " (zone_connect 2)");
             }
             if let Some(net_name) = state.pad_net(&comp.refdes, &pad.id) {
@@ -1613,5 +1618,62 @@ mod tests {
         let pro_u = export_kicad_pro(&st);
         assert!(pro_u.contains("\"allow_microvias\": true"));
         assert!(pro_u.contains("\"min_via_annular_width\": 0.0500"));
+
+        // 0.8mm BGA circular ball pads (even when fine_pitch=false) emit solid (zone_connect 2)
+        // to prevent KiCad 9 [starved_thermal] errors when an outer copper pour surrounds a 0.36mm BGA ball.
+        let mut bga_pad = tracera_core::Pad {
+            id: "A1".into(),
+            pos: Pt::new(0, 0),
+            size: (360_000, 360_000),
+            shape: PadShape::Circle,
+            hole_type: HoleType::None,
+            drill_nm: 0,
+            slot_nm: None,
+            rot_mdeg: 0,
+            pin_type: tracera_core::PinType::Passive,
+            mask_expansion_nm: None,
+            paste_apertures: vec![],
+            fine_pitch: false,
+            thermal_relief: true,
+        };
+        let mut comp = tracera_core::Component {
+            refdes: "U1".into(),
+            footprint_name: "BGA-64".into(),
+            value: "SoC".into(),
+            mpn: None,
+            lcsc: None,
+            dnp: false,
+            pos: Pt::new(15_000_000, 15_000_000),
+            rot_mdeg: 0,
+            side: Layer::Top,
+            mount_type: tracera_core::MountType::Smd,
+            pads: vec![bga_pad.clone()],
+            pin_aliases: std::collections::BTreeMap::new(),
+            nc_pads: std::collections::BTreeSet::new(),
+            body: tracera_core::RectNm::new(-2_000_000, -2_000_000, 2_000_000, 2_000_000),
+            courtyard: tracera_core::RectNm::new(-2_250_000, -2_250_000, 2_250_000, 2_250_000),
+            silk: vec![],
+            thermal_vias: vec![],
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            sch_group: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+        };
+        bga_pad.id = "A2".into();
+        bga_pad.fine_pitch = false;
+        bga_pad.size = (800_000, 800_000);
+        comp.pads.push(bga_pad);
+        Arc::make_mut(&mut st.components).insert("U1".into(), comp);
+        let pcb_txt = export_kicad_pcb(&st).unwrap();
+        let line_a1 = pcb_txt.lines().find(|l| l.contains("(pad \"A1\"")).unwrap();
+        let line_a2 = pcb_txt.lines().find(|l| l.contains("(pad \"A2\"")).unwrap();
+        assert!(line_a1.contains("(zone_connect 2)"), "BGA ball A1 must emit zone_connect 2: {}", line_a1);
+        assert!(!line_a2.contains("(zone_connect 2)"), "non-fine-pitch pad A2 should keep thermal relief: {}", line_a2);
     }
 }

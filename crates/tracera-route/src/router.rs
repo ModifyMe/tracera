@@ -942,6 +942,7 @@ fn route_single_net(
                     global_pops,
                     negotiate,
                     p_fac,
+                    pass >= 2,
                 ) {
                     Some((segs, maybe_via)) => {
                         out_tracks.extend(merge_collinear_segments(segs));
@@ -971,7 +972,7 @@ fn route_single_net(
             if !any_deferred {
                 break;
             }
-            if !any_progress && !is_last_pass {
+            if !any_progress && pass >= 2 && !is_last_pass {
                 // Remaining deferred pads cannot make further progress via sibling sharing; count once.
                 for (ti, term) in terms.iter().enumerate() {
                     if !routed_flag[ti] {
@@ -1014,8 +1015,8 @@ fn route_single_net(
         );
         if route_res.is_err()
             && grid.n_layers >= 4
-            && (target.fine_pitch
-                || (net_pads_done.len() == 1 && net_pads_done[0].fine_pitch))
+            && (is_bga_or_fine(&target)
+                || (net_pads_done.len() == 1 && is_bga_or_fine(&net_pads_done[0])))
         {
             if let Some(res) = try_dogbone_signal_escape(
                 grid,
@@ -1928,6 +1929,18 @@ fn route_coupled_diff_pair(
 
 /// Off-grid 45-deg BGA dogbone signal escape fallback for inner-ring `0.8 mm` BGA signal balls
 /// on 4L+ boards when `0.125 mm` grid has zero legal via pockets inside the ball array.
+#[inline]
+fn is_bga_ball_term(t: &PadTerminal) -> bool {
+    t.layer_mask.count_ones() == 1
+        && t.pad_w == t.pad_h
+        && (220_000..=500_000).contains(&t.pad_w)
+}
+
+#[inline]
+fn is_bga_or_fine(t: &PadTerminal) -> bool {
+    t.fine_pitch || is_bga_ball_term(t)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_dogbone_signal_escape(
@@ -1960,12 +1973,12 @@ fn try_dogbone_signal_escape(
 
     for pass in 0..2 {
         let term = if pass == 0 {
-            if !target.fine_pitch {
+            if !is_bga_or_fine(target) {
                 continue;
             }
             *target
         } else {
-            if eff_sources.len() != 1 || !eff_sources[0].fine_pitch {
+            if eff_sources.len() != 1 || !is_bga_or_fine(&eff_sources[0]) {
                 continue;
             }
             eff_sources[0]
@@ -4206,6 +4219,7 @@ fn try_dogbone_plane_via(
     same_net_vias: &[Via],
     scratch: &mut Scratch,
     negotiate: bool,
+    allow_pofv: bool,
 ) -> Option<(Vec<TrackSegment>, Option<Via>)> {
     let via_in_bounds = |p: Pt| -> bool {
         let Some(b) = plane_bounds else {
@@ -4292,11 +4306,11 @@ fn try_dogbone_plane_via(
             }
         }
     }
-    // 6L/8L HDI BGA fallback: IPC-4761 Type VII POFV via-in-pad (filled & capped) when all
-    // surrounding dogbone pockets are occupied by adjacent-net vias (e.g. boxed-in 8x8/10x10 BGA power ball).
-    if term.fine_pitch
+    // 6L/8L HDI BGA fallback (only after sibling-ball bridging passes fail): IPC-4761 Type VII
+    // POFV via-in-pad (filled & capped) when all surrounding dogbone pockets are occupied.
+    if allow_pofv
+        && is_bga_ball_term(term)
         && grid.n_layers >= 6
-        && term.pad_w == term.pad_h
         && term.pad_w >= 300_000
         && via_in_bounds(term.pos)
         && ctx.via_is_clear_mode(
@@ -4335,6 +4349,7 @@ fn route_plane_via_drop(
     global_pops: &mut usize,
     negotiate: bool,
     p_fac: u32,
+    allow_pofv: bool,
 ) -> Option<(Vec<TrackSegment>, Option<Via>)> {
     let li_esc = escape_layer.idx();
     let stub_w = if term.fine_pitch { ctx.neck_w } else { ctx.full_w };
@@ -4469,6 +4484,7 @@ fn route_plane_via_drop(
             same_net_vias,
             scratch,
             negotiate,
+            allow_pofv,
         );
     }
 
@@ -4573,6 +4589,7 @@ fn route_plane_via_drop(
             same_net_vias,
             scratch,
             negotiate,
+            allow_pofv,
         );
     };
     let mut grid_pts = Vec::new();
@@ -7898,8 +7915,8 @@ mod tests {
             for c in 0..10usize {
                 let x = (c as i64 * 800_000) - 3_600_000;
                 let y = 3_600_000 - (r as i64 * 800_000);
-                let mut p = make_smd_pad(&format!("{}{}", rname, c + 1), Pt::new(x, y), 360_000, 360_000);
-                p.fine_pitch = true;
+                let p = make_smd_pad(&format!("{}{}", rname, c + 1), Pt::new(x, y), 360_000, 360_000);
+                // Real 0.8mm BGA pads have fine_pitch=false (parametric.rs); POFV & dogbone MUST still activate!
                 bga_pads.push(p);
             }
         }
