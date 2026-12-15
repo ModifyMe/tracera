@@ -45,22 +45,32 @@ pub fn compact_sort<T: Ord>(s: &mut [T]) {
 
 /// Type-erased front end: the merge sort runs once, non-generically, on an index permutation
 /// (same data-oblivious algorithm => the exact same comparison sequence and result as sorting the
-/// elements directly), then each `T` only instantiates the tiny cycle-walking `apply_perm`.
+/// elements directly) and is applied in place by the shared `sort_perm`; each `T` only adds a
+/// compare and a swap closure.
 #[inline(never)]
 fn compact_sort_by_dyn<T>(s: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> std::cmp::Ordering) {
-    let n = s.len();
-    if n <= 1 {
+    if s.len() <= 1 {
         return;
     }
-    let mut idx: Vec<usize> = (0..n).collect();
-    sort_idx(&mut idx, &mut |a: &usize, b: &usize| cmp(&s[*a], &s[*b]));
-    apply_perm(s, &idx);
+    let n = s.len();
+    let p = s.as_mut_ptr();
+    // SAFETY: `sort_perm` calls `cmp` only during the index sort and `swap` only afterwards
+    // (never interleaved), always with indices `< n`, so no shared and mutable access overlap.
+    sort_perm(
+        n,
+        &mut |a: &usize, b: &usize| unsafe { cmp(&*p.add(*a), &*p.add(*b)) },
+        &mut |a, b| unsafe { std::ptr::swap(p.add(a), p.add(b)) },
+    );
 }
 
-/// `s[i] <- old s[idx[i]]`, in place, one swap per cycle element.
-fn apply_perm<T>(s: &mut [T], idx: &[usize]) {
-    let mut done = vec![false; idx.len()];
-    for start in 0..idx.len() {
+/// Sort `0..n` by `cmp`, then apply that permutation in place through `swap` (`s[i] <- old
+/// s[idx[i]]`, one swap per cycle element). Non-generic: every `T` only adds two tiny closures.
+#[inline(never)]
+fn sort_perm(n: usize, cmp: &mut IdxCmp<'_>, swap: &mut dyn FnMut(usize, usize)) {
+    let mut idx: Vec<usize> = (0..n).collect();
+    sort_idx(&mut idx, cmp);
+    let mut done = vec![false; n];
+    for start in 0..n {
         let mut cur = start;
         while !done[cur] {
             done[cur] = true;
@@ -68,7 +78,7 @@ fn apply_perm<T>(s: &mut [T], idx: &[usize]) {
             if nxt == start {
                 break;
             }
-            s.swap(cur, nxt);
+            swap(cur, nxt);
             cur = nxt;
         }
     }
