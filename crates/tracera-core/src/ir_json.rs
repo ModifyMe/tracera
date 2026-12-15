@@ -351,6 +351,15 @@ fn write_component(w: &mut Jw, c: &Component, pad_to_net: &[((&str, &str), &str)
         None => w.raw("null"),
     }
     w.kv_rect(true, "courtyard", c.courtyard);
+    if !c.courtyard_extra.is_empty() {
+        w.key(true, "courtyard_extra");
+        w.raw("[");
+        for (i, r) in c.courtyard_extra.iter().enumerate() {
+            w.sep(i);
+            w.rect(*r);
+        }
+        w.raw("]");
+    }
     w.kv_rect(true, "body", c.body);
 
     w.key(true, "pads");
@@ -1281,6 +1290,16 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         ),
         Some(v) => parse_rect(v, "courtyard")?,
     };
+    let mut courtyard_extra = Vec::new();
+    if let Some(v) = obj.get("courtyard_extra").filter(|v| !matches!(v, Json::Null)) {
+        let arr = req_arr(v, "'courtyard_extra' must be an array")?;
+        if arr.len() > 64 {
+            return Err(CoreError::new("'courtyard_extra' exceeds 64 rects"));
+        }
+        for r in arr {
+            courtyard_extra.push(parse_rect(r, "courtyard_extra")?);
+        }
+    }
 
     let mut pin_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(pa_val) = obj.get("pin_aliases") {
@@ -1467,6 +1486,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         pin_aliases,
         nc_pads,
         silk,
+        courtyard_extra,
         thermal_vias,
     })
 }
@@ -1642,6 +1662,7 @@ mod tests {
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
             silk: vec![],
+            courtyard_extra: Vec::new(),
             thermal_vias: vec![LocalThermalVia {
                 local_pos: Pt::new(0, 0),
                 drill_nm: 200_000,

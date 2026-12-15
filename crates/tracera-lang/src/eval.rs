@@ -1789,7 +1789,17 @@ impl<'a> Evaluator<'a> {
             }
         }
         if let Some(cv) = kw.get("courtyard").or_else(|| kw.get("crtyd")) {
-            comp.courtyard = parse_rect_mm(cv, line, "courtyard")?;
+            // `[(main), (extra), ...]` = stepped / "T" courtyard: main rect + extra pieces.
+            match cv {
+                Val::List(xs) if !xs.is_empty() && xs.len() <= 64 => {
+                    comp.courtyard = parse_rect_mm(&xs[0], line, "courtyard")?;
+                    comp.courtyard_extra = xs[1..]
+                        .iter()
+                        .map(|x| parse_rect_mm(x, line, "courtyard"))
+                        .collect::<Result<_, _>>()?;
+                }
+                _ => comp.courtyard = parse_rect_mm(cv, line, "courtyard")?,
+            }
         }
         if let Some(mv) = kw.get("mount") {
             comp.mount_type = match mv.as_str(line, "mount")? {

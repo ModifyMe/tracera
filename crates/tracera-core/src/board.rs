@@ -642,6 +642,9 @@ pub struct Component {
     pub model3d: Option<Model3dRef>,
     /// Local courtyard rectangle (IPC nominal +0.25 mm).
     pub courtyard: RectNm,
+    /// Extra local courtyard pieces of a stepped / "T" outline (e.g. the ESP32 antenna keep-out
+    /// wings); they move & rotate with the part. Empty for ordinary single-rect courtyards.
+    pub courtyard_extra: Vec<RectNm>,
     /// Local body rectangle (for silkscreen/SVG rendering).
     pub body: RectNm,
     pub pads: Vec<Pad>,
@@ -744,16 +747,39 @@ impl Component {
         }
     }
 
+    fn world_courtyard_piece(&self, r: RectNm) -> OrientedRoundRect {
+        let center = local_to_board(r.center(), self.pos, self.rot_mdeg, self.is_bottom());
+        OrientedRoundRect::new(center, r.width(), r.height(), 0, self.rot_mdeg)
+    }
+
     pub fn world_courtyard_oriented(&self) -> OrientedRoundRect {
-        let c_local = self.courtyard.center();
-        let center = local_to_board(c_local, self.pos, self.rot_mdeg, self.is_bottom());
-        OrientedRoundRect::new(
-            center,
-            self.courtyard.width(),
-            self.courtyard.height(),
-            0,
-            self.rot_mdeg,
-        )
+        self.world_courtyard_piece(self.courtyard)
+    }
+
+    /// Every courtyard piece (main rect first, then `courtyard_extra`) as oriented world rects.
+    pub fn world_courtyard_pieces(&self) -> Vec<OrientedRoundRect> {
+        std::iter::once(self.courtyard)
+            .chain(self.courtyard_extra.iter().copied())
+            .map(|r| self.world_courtyard_piece(r))
+            .collect()
+    }
+
+    /// Largest world-AABB overlap `(ox, oy)` (each `+ pad`) over all courtyard piece pairs, or
+    /// `None` if no pair overlaps. Identical to the single-bbox test for single-rect courtyards.
+    pub fn courtyard_overlap(&self, other: &Component, pad: i64) -> Option<(i64, i64)> {
+        let mut best: Option<(i64, i64)> = None;
+        for a in self.world_courtyard_pieces() {
+            let a = a.bbox();
+            for b in other.world_courtyard_pieces() {
+                let b = b.bbox();
+                let ox = a.max_x.min(b.max_x) - a.min_x.max(b.min_x) + pad;
+                let oy = a.max_y.min(b.max_y) - a.min_y.max(b.min_y) + pad;
+                if ox > 0 && oy > 0 && best.is_none_or(|(bx, by)| ox.min(oy) > bx.min(by)) {
+                    best = Some((ox, oy));
+                }
+            }
+        }
+        best
     }
 
     pub fn world_courtyard_bbox(&self) -> RectNm {

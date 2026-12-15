@@ -8,7 +8,7 @@ use std::fmt::Write;
 
 use tracera_core::{
     fmt_nm_mm, norm_mdeg, polygon_bbox, BoardState, Component, DesignRules, HoleType,
-    KeepoutLayers, KeepoutShape, Layer, MountType, Pad, PadShape, Pt, StackupKind, ViaKind,
+    KeepoutLayers, KeepoutShape, Layer, MountType, Pad, PadShape, Pt, RectNm, StackupKind, ViaKind,
     MAX_OUTLINE_VERTS,
 };
 
@@ -769,13 +769,18 @@ fn emit_component_ctor(
             fmt_mm(comp.body.max_x),
             fmt_mm(comp.body.max_y),
         ),
-        format!(
-            "courtyard=({}, {}, {}, {})",
-            fmt_mm(comp.courtyard.min_x),
-            fmt_mm(comp.courtyard.min_y),
-            fmt_mm(comp.courtyard.max_x),
-            fmt_mm(comp.courtyard.max_y),
-        ),
+        {
+            let r = |r: &RectNm| {
+                format!("({}, {}, {}, {})", fmt_mm(r.min_x), fmt_mm(r.min_y), fmt_mm(r.max_x), fmt_mm(r.max_y))
+            };
+            if comp.courtyard_extra.is_empty() {
+                format!("courtyard={}", r(&comp.courtyard))
+            } else {
+                let all: Vec<String> =
+                    std::iter::once(&comp.courtyard).chain(comp.courtyard_extra.iter()).map(r).collect();
+                format!("courtyard=[{}]", all.join(", "))
+            }
+        },
         format!("mount=\"{}\"", mount_s),
     ];
     if comp.allow_edge_overhang {
@@ -1155,6 +1160,7 @@ mod tests {
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
             silk: vec![],
+            courtyard_extra: Vec::new(),
             thermal_vias: vec![],
         };
         // 0-pad mechanical logo footprint must be skipped
@@ -1329,6 +1335,7 @@ mod tests {
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
             silk: vec![],
+            courtyard_extra: Vec::new(),
             thermal_vias: vec![],
         };
         u1.pin_aliases.insert("VIN".into(), vec!["1".into()]);

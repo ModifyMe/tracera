@@ -456,7 +456,7 @@ fn keepout_push(
     let kb = k.shape.bbox();
     let ox = bi.max_x.min(kb.max_x) - bi.min_x.max(kb.min_x);
     let oy = bi.max_y.min(kb.max_y) - bi.min_y.max(kb.min_y);
-    if ox <= 1_000 || oy <= 1_000 {
+    if ox <= 0 || oy <= 0 {
         return None;
     }
     if let KeepoutShape::Circle { center, radius_nm } = k.shape {
@@ -564,13 +564,10 @@ fn legalize_impl(state: &mut BoardState, pin: &[bool]) -> Result<Vec<(String, i6
                     continue;
                 }
                 let pair_hv = hv_extra[i].max(hv_extra[j]);
-                let bi = ci.world_courtyard_bbox();
-                let bj = cj.world_courtyard_bbox();
-                let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x) + pair_hv;
-                let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y) + pair_hv;
-                if ox <= 0 || oy <= 0 {
+                // Worst overlapping courtyard piece pair (single rect unless `courtyard_extra`).
+                let Some((ox, oy)) = ci.courtyard_overlap(cj, pair_hv) else {
                     continue;
-                }
+                };
                 // Separate along shortest escape axis (+ 0.10 mm breathing room), with
                 // deterministic index tie-break for identically stacked components.
                 let (mut sx, mut sy) = if ox <= oy {
@@ -687,13 +684,9 @@ fn legalize_impl(state: &mut BoardState, pin: &[bool]) -> Result<Vec<(String, i6
                             continue;
                         }
                         let pair_hv = hv_extra[i].max(hv_extra[j]);
-                        let bi = ci.world_courtyard_bbox();
-                        let bj = cj.world_courtyard_bbox();
-                        let ox = bi.max_x.min(bj.max_x) - bi.min_x.max(bj.min_x) + pair_hv;
-                        let oy = bi.max_y.min(bj.max_y) - bi.min_y.max(bj.min_y) + pair_hv;
-                        if ox <= 0 || oy <= 0 {
+                        let Some((ox, oy)) = ci.courtyard_overlap(cj, pair_hv) else {
                             continue;
-                        }
+                        };
                         (ci.pos, cj.pos, ox, oy)
                     };
                     max_ov = max_ov.max(ox.min(oy));

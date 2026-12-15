@@ -439,11 +439,11 @@ fn test_kicad_esp32_t_courtyard_roundtrip_has_no_false_courtyard_overlaps() {
         assert!(cy.is_empty(), "{}: false courtyard overlaps: {:?}", tag, cy);
     }
 
-    // The 48 mm antenna wings are kept as two top-side component keep-outs (not dropped): a part
-    // placed in a wing is still flagged, before and after decompile -> eval.
-    let wings: Vec<_> = st.keepouts.iter().filter(|k| k.label.starts_with("U1_crtyd")).collect();
-    assert_eq!(wings.len(), 2, "{:?}", st.keepouts);
-    assert!(wings.iter().all(|k| k.block_components && !k.block_copper && !k.block_vias));
+    // The 48 mm antenna wings are kept as two extra courtyard pieces of U1 itself (no board-level
+    // keep-outs): a part placed in a wing is still flagged after import, decompile -> eval and a
+    // KiCad export -> re-import, and the pieces move with the part.
+    assert!(st.keepouts.is_empty(), "{:?}", st.keepouts);
+    assert_eq!(u1.courtyard_extra.len(), 2, "{:?}", u1.courtyard_extra);
     let pcb_w = pcb.replacen(
         "  (footprint \"RF_Module",
         &(cap("C3", "F", 152.0, 125.0, "", "", "") + "  (footprint \"RF_Module"),
@@ -453,15 +453,26 @@ fn test_kicad_esp32_t_courtyard_roundtrip_has_no_false_courtyard_overlaps() {
     let mut st_wrt = BoardState::new();
     tracera_lang::eval_script(&mut st_wrt, &tracera_fp::decompile_board_to_trc(&st_w), &mut NoopHooks)
         .unwrap();
-    for (tag, s) in [("import", &st_w), ("roundtrip", &st_wrt)] {
-        let cy: Vec<_> = tracera_drc::verify_board(s)
+    let st_wk = tracera_fp::parse_kicad_pcb(&export_kicad_pcb(&st_wrt).unwrap(), &rules).unwrap();
+    for s in [&st_wrt, &st_wk] {
+        assert_eq!(s.components["U1"].courtyard, u1.courtyard);
+        assert_eq!(s.components["U1"].courtyard_extra, u1.courtyard_extra);
+    }
+    let cy_of = |s: &BoardState| -> Vec<String> {
+        tracera_drc::verify_board(s)
             .drc_errors
             .into_iter()
             .filter(|v| v.kind == ViolationKind::DrcCourtyardOverlap)
             .map(|v| v.message)
-            .collect();
-        assert!(cy.len() == 1 && cy[0].contains("C3") && cy[0].contains("keepout"), "{}: {:?}", tag, cy);
+            .collect()
+    };
+    for (tag, s) in [("import", &st_w), ("roundtrip", &st_wrt), ("kicad", &st_wk)] {
+        assert_eq!(cy_of(s), vec!["courtyard overlap between C3 and U1".to_string()], "{}", tag);
     }
+    let mut moved = st_wrt.clone();
+    // 20 mm west: the right wing slides off C3 and the stem lands on C2.
+    std::sync::Arc::make_mut(&mut moved.components).get_mut("U1").unwrap().pos.x -= 20_000_000;
+    assert_eq!(cy_of(&moved), vec!["courtyard overlap between C2 and U1".to_string()], "pieces must move with U1");
 
     // Via-size exemption edges: drill 0 (malformed) and non-SMD parts still claim both sides.
     let mut u = st.components["U1"].clone();

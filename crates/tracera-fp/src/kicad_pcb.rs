@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tracera_core::{
-    cross128, deg_to_mdeg, dist_sq128, fmt_nm_mm, isqrt128, local_to_board, mm_to_nm, norm_mdeg, point_in_polygon,
+    cross128, deg_to_mdeg, dist_sq128, fmt_nm_mm, isqrt128, mm_to_nm, norm_mdeg, point_in_polygon,
     polygon_area_2x, polygon_bbox, rect_with_corner_radius_poly, rotate_pt, validate_model3d_path,
     BoardOutline, BoardState, Component, CopperOrigin, CopperPour, CoreError, DesignRules,
     HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer, Model3dRef, MountType, Net, NetClass,
@@ -390,7 +390,6 @@ pub fn parse_kicad_pcb_with_options(
                     &mut placement_dag,
                     &mut nets_map,
                     &mut labels,
-                    &mut keepouts,
                 )?;
             }
             "segment" => {
@@ -993,7 +992,6 @@ fn parse_pcb_footprint(
     placement_dag: &mut BTreeMap<String, PlacementConstraint>,
     nets_map: &mut BTreeMap<String, Net>,
     labels: &mut Vec<SilkLabel>,
-    keepouts: &mut Vec<Keepout>,
 ) -> Result<(), CoreError> {
     let fp_name = sub
         .get(1)
@@ -1509,25 +1507,8 @@ fn parse_pcb_footprint(
         (Some(p), Some(b)) => Some(p.union(&b)),
         (p, b) => p.or(b),
     };
-    // Orthogonal placements only: the leftover outline pieces become exact world-space
-    // component keep-outs (a rotated piece's bbox would overlap the part itself).
-    let core_cy = core
-        .filter(|_| frot.rem_euclid(90_000) == 0)
-        .and_then(|c| core_courtyard(&crtyd_segs, c));
-    if let Some((_, rest)) = &core_cy {
-        for (k, r) in rest.iter().enumerate() {
-            let a = local_to_board(Pt::new(r.min_x, r.min_y), comp_pos, frot, is_bottom);
-            let b = local_to_board(Pt::new(r.max_x, r.max_y), comp_pos, frot, is_bottom);
-            keepouts.push(Keepout {
-                label: format!("{}_crtyd{}", refdes, k + 1),
-                shape: KeepoutShape::Rect(RectNm::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))),
-                layers: if is_bottom { KeepoutLayers::Bottom } else { KeepoutLayers::Top },
-                block_copper: false,
-                block_vias: false,
-                block_components: true,
-            });
-        }
-    }
+    let core_cy = core.and_then(|c| core_courtyard(&crtyd_segs, c));
+    let courtyard_extra = core_cy.as_ref().map(|(_, rest)| rest.clone()).unwrap_or_default();
     let courtyard = core_cy
         .map(|(r, _)| r)
         .or_else(|| pts_bbox(&crtyd_pts))
@@ -1606,6 +1587,7 @@ fn parse_pcb_footprint(
         pin_aliases,
         nc_pads,
         silk,
+        courtyard_extra,
         thermal_vias: Vec::new(),
     };
 
@@ -2454,36 +2436,71 @@ fn push_rect_segs(segs: &mut Vec<(Pt, Pt)>, r: RectNm) {
 
 /// Rectilinear but non-rectangular courtyard outlines (e.g. the ESP32-S3-WROOM-1 "T" whose
 /// antenna keep-out wings are 48 mm wide vs a 19.5 mm module) must not collapse to their bbox,
-/// which would swallow every neighbour beside the module. Returns the maximal inscribed
-/// rectangle around `core` (pads ∪ fab body, + half the IPC margin so stepped SOT/SOIC
-/// courtyards keep their body tabs via the bbox fallback) plus the remaining outline pieces
-/// (merged per band) that the caller keeps as component keep-outs, so no area is lost.
-/// `None` = plain rectangle / non-rectilinear / core does not fit.
+/// which would swallow every neighbour beside the module. The segments must stitch into closed
+/// loops (several overlapping rects are unioned; any open / stray line -> `None`, bbox fallback).
+/// Returns the maximal inscribed rectangle around `core` (pads ∪ fab body, + half the IPC margin
+/// so stepped SOT/SOIC courtyards keep their body tabs via the bbox fallback) plus the remaining
+/// outline pieces (merged per band), kept as `Component::courtyard_extra` so no area is lost.
 #[inline(never)]
 fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<(RectNm, Vec<RectNm>)> {
     let core = core.expand(CRTYD_MARGIN / 2);
+    let segs: Vec<(Pt, Pt)> = segs.iter().copied().filter(|(a, b)| a != b).collect();
+    if segs.is_empty() || segs.len() > 256 || segs.iter().any(|&(a, b)| a.x != b.x && a.y != b.y) {
+        return None;
+    }
+    // Stitch into closed loops (walk shared endpoints); a dangling end means a stray line.
+    let mut used = vec![false; segs.len()];
+    let mut loops: Vec<Vec<usize>> = Vec::new();
+    for s0 in 0..segs.len() {
+        if used[s0] {
+            continue;
+        }
+        used[s0] = true;
+        let (start, mut end) = segs[s0];
+        let mut lp = vec![s0];
+        while end != start {
+            let k = (0..segs.len()).find(|&k| !used[k] && (segs[k].0 == end || segs[k].1 == end))?;
+            used[k] = true;
+            end = if segs[k].0 == end { segs[k].1 } else { segs[k].0 };
+            lp.push(k);
+        }
+        loops.push(lp);
+    }
     let bb = pts_bbox(&segs.iter().flat_map(|&(a, b)| [a, b]).collect::<Vec<_>>())?;
-    let on_bb = |a: Pt, b: Pt| {
+    let on_bb = |&(a, b): &(Pt, Pt)| {
         (a.x == b.x && (a.x == bb.min_x || a.x == bb.max_x))
             || (a.y == b.y && (a.y == bb.min_y || a.y == bb.max_y))
     };
-    if segs.iter().any(|&(a, b)| a.x != b.x && a.y != b.y) || segs.iter().all(|&(a, b)| on_bb(a, b)) {
+    if segs.iter().all(on_bb) {
         return None;
     }
     let cx = (core.min_x + core.max_x) / 2;
     let mut ys: Vec<i64> = segs.iter().flat_map(|&(a, b)| [a.y, b.y]).collect();
     ys.sort_unstable();
     ys.dedup();
-    // Polygon x-intervals inside band `i` (even-odd over vertical edges).
+    // Union over loops of each loop's even-odd x-intervals inside band `i`.
     let spans = |i: usize| -> Vec<[i64; 2]> {
         let m2 = ys[i] + ys[i + 1];
-        let mut xs: Vec<i64> = segs
-            .iter()
-            .filter(|&&(a, b)| a.x == b.x && 2 * a.y.min(b.y) < m2 && m2 < 2 * a.y.max(b.y))
-            .map(|&(a, _)| a.x)
-            .collect();
-        xs.sort_unstable();
-        xs.chunks(2).filter(|c| c.len() == 2 && c[0] < c[1]).map(|c| [c[0], c[1]]).collect()
+        let mut iv: Vec<[i64; 2]> = Vec::new();
+        for lp in &loops {
+            let mut xs: Vec<i64> = lp
+                .iter()
+                .map(|&k| segs[k])
+                .filter(|&(a, b)| a.x == b.x && 2 * a.y.min(b.y) < m2 && m2 < 2 * a.y.max(b.y))
+                .map(|(a, _)| a.x)
+                .collect();
+            xs.sort_unstable();
+            iv.extend(xs.chunks(2).filter(|c| c.len() == 2 && c[0] < c[1]).map(|c| [c[0], c[1]]));
+        }
+        iv.sort_unstable();
+        let mut out: Vec<[i64; 2]> = Vec::new();
+        for [a, b] in iv {
+            match out.last_mut() {
+                Some(l) if a <= l[1] => l[1] = l[1].max(b),
+                _ => out.push([a, b]),
+            }
+        }
+        out
     };
     // The interval containing `cx`.
     let span = |i: usize| spans(i).into_iter().find(|c| c[0] <= cx && cx <= c[1]).map(|c| (c[0], c[1]));
@@ -2642,6 +2659,31 @@ fn stitch_closed_loops(segs: &[(PtMm, PtMm)]) -> Vec<Vec<PtMm>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Overlapping closed courtyard rects are unioned (a "+" stays fully covered), while an open /
+    /// stray CrtYd line falls back to the plain bbox instead of silently trimming area.
+    #[test]
+    fn test_core_courtyard_unions_loops_and_rejects_stray_lines() {
+        let mm = |v: f64| (v * 1e6) as i64;
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| RectNm::new(mm(x0), mm(y0), mm(x1), mm(y1));
+        let mut segs = Vec::new();
+        push_rect_segs(&mut segs, rect(-5.0, -1.0, 5.0, 1.0));
+        push_rect_segs(&mut segs, rect(-1.0, -5.0, 1.0, 5.0));
+        let (main, extra) = core_courtyard(&segs, rect(-0.5, -0.5, 0.5, 0.5)).unwrap();
+        let covered = |x: f64, y: f64| {
+            let p = Pt::new(mm(x), mm(y));
+            std::iter::once(&main).chain(extra.iter()).any(|r| r.contains_pt(p))
+        };
+        for (x, y) in [(4.5, 0.0), (-4.5, 0.0), (0.0, 4.5), (0.0, -4.5), (0.0, 0.0), (0.9, 0.9)] {
+            assert!(covered(x, y), "({x}, {y}) lost: {main:?} {extra:?}");
+        }
+        assert!(!covered(3.0, 3.0));
+
+        let mut segs = Vec::new();
+        push_rect_segs(&mut segs, rect(-5.0, -3.0, 5.0, 3.0));
+        segs.push((Pt::new(mm(3.0), mm(-3.0)), Pt::new(mm(3.0), mm(3.0))));
+        assert_eq!(core_courtyard(&segs, rect(-0.5, -0.5, 0.5, 0.5)), None);
+    }
 
     /// Stepped KiCad SOT-23-5 courtyard (pad band ±1.5 + body tabs ±1.7): the body tabs are real
     /// courtyard, so the inscribed-rect path must not trim them (review regression).

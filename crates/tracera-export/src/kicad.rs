@@ -797,14 +797,15 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         };
         let _ = writeln!(out, "    (attr {})", attr_s);
 
-        // Footprint courtyard rectangle (F.CrtYd / B.CrtYd)
-        if comp.courtyard.width() > 0 && comp.courtyard.height() > 0 {
-            let (cx1, cx2) = if comp.is_bottom() {
-                (-comp.courtyard.max_x, -comp.courtyard.min_x)
-            } else {
-                (comp.courtyard.min_x, comp.courtyard.max_x)
-            };
-            let (cy1, cy2) = (-comp.courtyard.max_y, -comp.courtyard.min_y);
+        // Footprint courtyard rectangle(s) (F.CrtYd / B.CrtYd): the main rect plus one closed
+        // rect per `courtyard_extra` piece; KiCad unions them (re-import restitches the same outline).
+        for (ci, cr) in std::iter::once(&comp.courtyard).chain(comp.courtyard_extra.iter()).enumerate() {
+            if cr.width() <= 0 || cr.height() <= 0 {
+                continue;
+            }
+            let (cx1, cx2) = if comp.is_bottom() { (-cr.max_x, -cr.min_x) } else { (cr.min_x, cr.max_x) };
+            let (cy1, cy2) = (-cr.max_y, -cr.min_y);
+            let key = if ci == 0 { format!("fp:{}:crtyd", comp.refdes) } else { format!("fp:{}:crtyd{}", comp.refdes, ci) };
             let _ = writeln!(
                 out,
                 "    (fp_rect (start {} {}) (end {} {}) (stroke (width 0.05) (type default)) (fill none) (layer \"{}\") (uuid \"{}\"))",
@@ -813,7 +814,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 fmt_nm_mm(cx2, 4),
                 fmt_nm_mm(cy2, 4),
                 crtyd_s,
-                det_uuid(&format!("fp:{}:crtyd", comp.refdes))
+                det_uuid(&key)
             );
         }
 
@@ -1424,6 +1425,7 @@ mod tests {
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
             silk: vec![],
+            courtyard_extra: Vec::new(),
             thermal_vias: vec![],
         }
     }
@@ -1653,6 +1655,7 @@ mod tests {
             body: tracera_core::RectNm::new(-2_000_000, -2_000_000, 2_000_000, 2_000_000),
             courtyard: tracera_core::RectNm::new(-2_250_000, -2_250_000, 2_250_000, 2_250_000),
             silk: vec![],
+            courtyard_extra: Vec::new(),
             thermal_vias: vec![],
             locked: false,
             allow_edge_overhang: false,

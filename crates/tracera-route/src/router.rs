@@ -5538,16 +5538,19 @@ fn route_reversed_multi_terminal(
     let z = Pt::new(0, 0);
     let fanout = target.out_dir != z || source_pads.iter().any(|t| t.out_dir != z);
     let first = !grid.occ.is_empty();
+    let pops0 = *global_pops;
     let r = route_reversed_multi_terminal_pass(
         grid, ctx, source_pads, source_copper, target, dyn_grid, dyn_vias, same_net_vias, scratch,
         global_pops, pair_pop_cap, global_pop_limit, negotiate, p_fac, first,
     );
-    if r.is_ok() || first || !fanout {
+    // The neck retry shares the pair's pop cap (it must not eat budget of later nets).
+    let left = pair_pop_cap.saturating_sub(*global_pops - pops0);
+    if r.is_ok() || first || !fanout || left < 4_000 {
         return r;
     }
     route_reversed_multi_terminal_pass(
         grid, ctx, source_pads, source_copper, target, dyn_grid, dyn_vias, same_net_vias, scratch,
-        global_pops, pair_pop_cap, global_pop_limit, negotiate, p_fac, true,
+        global_pops, left, global_pop_limit, negotiate, p_fac, true,
     )
 }
 
@@ -6521,6 +6524,7 @@ mod tests {
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
             silk: vec![],
+            courtyard_extra: Vec::new(),
             thermal_vias: vec![],
         }
     }

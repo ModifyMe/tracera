@@ -1602,17 +1602,21 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             if !(a.occupies_both_sides() || b.occupies_both_sides() || a.side == b.side) {
                 continue;
             }
-            if !a.world_courtyard_bbox().strictly_overlaps(&b.world_courtyard_bbox()) {
-                continue;
-            }
-            // Inset by 1 um to check strict interior overlap (touching edges at gap=0 do not false-fire)
-            let mut ra = a.world_courtyard_oriented();
-            let mut rb = b.world_courtyard_oriented();
-            ra.half_w = (ra.half_w - 1_000).max(0);
-            ra.half_h = (ra.half_h - 1_000).max(0);
-            rb.half_w = (rb.half_w - 1_000).max(0);
-            rb.half_h = (rb.half_h - 1_000).max(0);
-            if oriented_roundrect_dist(&ra, &rb) == 0 {
+            // Every piece pair (stepped / "T" courtyards carry `courtyard_extra` pieces), each inset
+            // by 1 um to check strict interior overlap (touching edges at gap=0 do not false-fire).
+            let inset = |mut r: OrientedRoundRect| {
+                r.half_w = (r.half_w - 1_000).max(0);
+                r.half_h = (r.half_h - 1_000).max(0);
+                r
+            };
+            let (pa, pb) = (a.world_courtyard_pieces(), b.world_courtyard_pieces());
+            let hit = pa.iter().any(|ra| {
+                pb.iter().any(|rb| {
+                    ra.bbox().strictly_overlaps(&rb.bbox())
+                        && oriented_roundrect_dist(&inset(*ra), &inset(*rb)) == 0
+                })
+            });
+            if hit {
                 push_viol(
                     &mut rep.drc_errors,
                     Severity::Error,
@@ -1626,7 +1630,7 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         }
         // Component keepouts
         let ca = comps[i];
-        let ba = ca.world_courtyard_bbox();
+        let boxes: Vec<RectNm> = ca.world_courtyard_pieces().iter().map(|r| r.bbox()).collect();
         for k in state.keepouts.iter() {
             if !k.block_components || ca.refdes.starts_with("H_") {
                 continue;
@@ -1637,17 +1641,15 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             if !applies {
                 continue;
             }
-            let hit = match k.shape {
-                // 1 µm slack: oriented-bbox rounding (+2 nm) must not flag a part against the
-                // keep-out pieces of its own stepped courtyard that merely share an edge.
-                KeepoutShape::Rect(r) => ba.strictly_overlaps(&r.expand(-1_000)),
+            let hit = boxes.iter().any(|ba| match k.shape {
+                KeepoutShape::Rect(r) => ba.strictly_overlaps(&r),
                 KeepoutShape::Circle { center, radius_nm } => {
                     let cx = center.x.clamp(ba.min_x, ba.max_x);
                     let cy = center.y.clamp(ba.min_y, ba.max_y);
                     dist_sq128(center, Pt::new(cx, cy))
                         < ((radius_nm - 50_000).max(0) as i128).pow(2)
                 }
-            };
+            });
             if hit {
                 push_viol(
                     &mut rep.drc_errors,
@@ -3168,6 +3170,7 @@ mod tests {
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
             silk: vec![],
+            courtyard_extra: Vec::new(),
             thermal_vias: vec![],
         }
     }
