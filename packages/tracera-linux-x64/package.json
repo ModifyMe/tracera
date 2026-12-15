@@ -1,6 +1,6 @@
 {
   "name": "@tracera/linux-x64",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Precompiled native Tracera PCB engine binary for linux-x64",
   "license": "MIT OR Apache-2.0",
   "repository": {
