@@ -322,6 +322,92 @@ fn test_kicad_pcb_oracle_roundtrip_and_violation_detection() {
     assert!(r_bad.report.unrouted_count() >= 1, "expected unrouted airwire on net B");
 }
 
+/// KiCad export emits Tracera's materialized pours as pre-filled `(filled_polygon ...)` blocks
+/// (shapes ∪ thermal spokes, holes keyholed) at exact nm with the sheet Y-flip, on outer and
+/// inner layers; a re-import reads the same copper back without re-materializing.
+#[test]
+fn test_kicad_export_prefilled_zone_polygons_exact_and_roundtrip() {
+    use tracera_core::{polygon_area_2x, DesignRules, Layer};
+    let mm = |nm: i64| {
+        let s = tracera_core::fmt_nm_mm(nm, 6);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    for (name, src, layers) in [
+        ("ex02", include_str!("../../../exercises/ex02_usbc_ldo_psu.trc"), &[Layer::Top, Layer::Bottom][..]),
+        ("ex06", include_str!("../../../exercises/ex06_4l_mixed_signal.trc"), &[Layer::In1, Layer::In2, Layer::Bottom][..]),
+    ] {
+        let mut s = Session::new(None);
+        let r = s.eval(src, true, &[], RenderView::Layers).unwrap();
+        assert_eq!(r.status, EvalStatus::Ok, "{}", name);
+        let st = &s.state;
+        assert!(!st.pours_dirty);
+        let pcb = export_kicad_pcb(st).unwrap();
+        let max_y = st.outline.as_ref().unwrap().bbox().max_y;
+        for &layer in layers {
+            let pours: Vec<_> = st.pours.iter().filter(|p| p.layer == layer).collect();
+            assert!(!pours.is_empty(), "{} {:?}", name, layer);
+            let tag = format!("(filled_polygon (layer \"{}\") (pts", layer.kicad_name());
+            let lines: Vec<&str> = pcb.lines().filter(|l| l.contains(&tag)).collect();
+            let regions: Vec<_> = pours.iter().flat_map(|p| tracera_route::pour_fill_regions(p)).collect();
+            assert_eq!(lines.len(), regions.len(), "{} {:?}: one filled_polygon per copper region", name, layer);
+            // Every outer vertex of every region appears verbatim (exact nm, Y flipped).
+            for (reg, line) in regions.iter().zip(&lines) {
+                for p in &reg.outer {
+                    let xy = format!("(xy {} {})", mm(100_000_000 + p.x), mm(100_000_000 + (max_y - p.y)));
+                    assert!(line.contains(&xy), "{} {:?}: {} missing", name, layer, xy);
+                }
+            }
+        }
+        assert_eq!(pcb.matches("(fill yes").count(), st.plane_intents.len(), "{}", name);
+        assert_eq!(pcb.matches("(filled_areas_thickness no)").count(), st.plane_intents.len(), "{}", name);
+
+        // Round-trip: the importer takes the fills as-is (no re-materialization) and the copper
+        // area per net & layer is bit-identical (slits are zero-width).
+        let rt = tracera_fp::parse_kicad_pcb(&pcb, &DesignRules::jlcpcb_2l()).unwrap();
+        assert!(!rt.pours_dirty, "{}: zones must import as filled", name);
+        let area = |shapes: &[tracera_core::PourShape]| -> i128 {
+            shapes
+                .iter()
+                .map(|sh| polygon_area_2x(&sh.outer).abs() - sh.holes.iter().map(|h| polygon_area_2x(h).abs()).sum::<i128>())
+                .sum()
+        };
+        let bb = st.outline.as_ref().unwrap().bbox();
+        for p in st.pours.iter() {
+            let regions = tracera_route::pour_fill_regions(p);
+            let want = area(&regions);
+            let got: i128 = rt.pours.iter().filter(|q| q.net == p.net && q.layer == p.layer).map(|q| area(&q.shapes)).sum();
+            // A keyhole slit ending mid-way along a diagonal edge rounds to the nm grid (as KiCad's
+            // own fracture does): at most a 1 nm sliver along an edge per hole.
+            let n_holes: usize = regions.iter().map(|r| r.holes.len()).sum();
+            let tol = 2 * n_holes as i128 * (bb.width() + bb.height()) as i128;
+            assert!((got - want).abs() <= tol, "{} {} {:?}: {} vs {} (tol {})", name, p.net, p.layer, got, want, tol);
+        }
+        // ... and the importer reads the emitted polygons back bit-exactly.
+        for &layer in layers {
+            let tag = format!("(filled_polygon (layer \"{}\") (pts", layer.kicad_name());
+            let emitted: i128 = pcb
+                .lines()
+                .filter(|l| l.contains(&tag))
+                .map(|l| {
+                    let pts: Vec<tracera_core::Pt> = l
+                        .split("(xy ")
+                        .skip(1)
+                        .map(|t| {
+                            let mut it = t.split([' ', ')']);
+                            let mut nm = || (it.next().unwrap().parse::<f64>().unwrap() * 1e6).round() as i64;
+                            let (x, y) = (nm(), nm());
+                            tracera_core::Pt::new(x - 100_000_000, max_y - (y - 100_000_000))
+                        })
+                        .collect();
+                    polygon_area_2x(&pts).abs()
+                })
+                .sum();
+            let got: i128 = rt.pours.iter().filter(|q| q.layer == layer).map(|q| area(&q.shapes)).sum();
+            assert_eq!(got, emitted, "{} {:?}", name, layer);
+        }
+    }
+}
+
 /// Regression (Fix 4): an ESP32-S3-WROOM-1-sized module with the real KiCad "T" courtyard
 /// (48 mm antenna keep-out wings vs a 19.5 mm stem), EPAD thermal vias, silk / Cmts.User
 /// keep-out art and a stray opposite-side courtyard, plus top parts beside the stem and

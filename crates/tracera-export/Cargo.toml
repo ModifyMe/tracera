@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 tracera-core.workspace = true
+tracera-route.workspace = true
 miniz_oxide.workspace = true

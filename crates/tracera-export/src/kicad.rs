@@ -424,6 +424,75 @@ fn push_kicad_model(out: &mut String, m: &Model3dRef) {
     out.push_str(")))\n");
 }
 
+/// One KiCad `(filled_polygon (layer ..) (pts ..))` line. Same sheet offset / Y-flip as `to_k`
+/// but at full nm precision (KiCad's internal unit) so the fill round-trips bit-exactly.
+fn write_filled_polygon(out: &mut String, layer: &str, ring: &[Pt], max_y: i64) {
+    if ring.len() < 3 {
+        return;
+    }
+    let mm = |nm: i64| {
+        let s = fmt_nm_mm(nm, 6);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    let _ = write!(out, "    (filled_polygon (layer \"{}\") (pts", layer);
+    for &p in ring {
+        let _ = write!(out, " (xy {} {})", mm(SHEET_OFFSET_NM + p.x), mm(SHEET_OFFSET_NM + (max_y - p.y)));
+    }
+    out.push_str("))\n");
+}
+
+/// KiCad stores each filled area as ONE fractured outline: every hole is bridged into the outer
+/// ring by a zero-width slit. Holes are merged right-to-left (by rightmost vertex), each via a
+/// horizontal ray to +x that hits the nearest edge of the ring merged so far, so no slit crosses
+/// copper or another hole. Pure integer, deterministic.
+#[inline(never)]
+fn fracture_pour_shape(outer: &[Pt], holes: &[Vec<Pt>]) -> Vec<Pt> {
+    let mut ring: Vec<Pt> = outer.to_vec();
+    if tracera_core::polygon_area_2x(&ring) < 0 {
+        ring.reverse();
+    }
+    let rightmost = |h: &[Pt]| (0..h.len()).max_by_key(|&i| (h[i].x, h[i].y, std::cmp::Reverse(i))).unwrap_or(0);
+    let mut hs: Vec<&Vec<Pt>> = holes.iter().filter(|h| h.len() >= 3).collect();
+    tracera_core::compact_sort_by_key(&mut hs, |h| {
+        let p = h[rightmost(h)];
+        std::cmp::Reverse((p.x, p.y))
+    });
+    for h in hs {
+        let mut h = h.clone();
+        if tracera_core::polygon_area_2x(&h) > 0 {
+            h.reverse();
+        }
+        let pi = rightmost(&h);
+        let p = h[pi];
+        let n = ring.len();
+        let mut best: Option<(i64, usize)> = None;
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            if a.y == b.y || p.y < a.y.min(b.y) || p.y > a.y.max(b.y) {
+                continue;
+            }
+            let x = a.x + ((p.y - a.y) as i128 * (b.x - a.x) as i128 / (b.y - a.y) as i128) as i64;
+            if x >= p.x && best.is_none_or(|(bx, _)| x < bx) {
+                best = Some((x, i));
+            }
+        }
+        let Some((x, i)) = best else {
+            continue;
+        };
+        let xp = Pt::new(x, p.y);
+        let mut ins = vec![xp];
+        ins.extend(h[pi..].iter().chain(h[..pi].iter()).copied());
+        ins.push(p);
+        ins.push(xp);
+        ring.splice(i + 1..i + 1, ins);
+    }
+    ring.dedup();
+    while ring.len() > 1 && ring.first() == ring.last() {
+        ring.pop();
+    }
+    ring
+}
+
 /// Pure-integer Sutherland-Hodgman polygon clip against an axis-aligned rectangle (for bounded split pours).
 fn clip_poly_to_rect(poly: &[Pt], r: RectNm) -> Vec<Pt> {
     fn clip_edge<F, I>(pts: &[Pt], inside: F, intersect: I) -> Vec<Pt>
@@ -1089,7 +1158,28 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         }
     }
 
-    // Copper pour zone outlines (refilled cleanly by `kicad-cli pcb drc --refill-zones` or pressing B)
+    // Copper pour zones. Materialized pours are emitted as pre-filled `(filled_polygon ...)` blocks
+    // (one fractured outline per region of shapes ∪ thermal spokes) so `kicad-cli pcb drc` sees the
+    // same copper as Tracera without a refill; each shape goes to the first zone with the same
+    // net & layer whose bounds contain it.
+    let mut fills: Vec<String> = vec![String::new(); state.plane_intents.len()];
+    if !state.pours_dirty {
+        for pour in state.pours.iter() {
+            let owner = |c: Pt| {
+                state.plane_intents.iter().position(|it| {
+                    it.net == pour.net
+                        && it.layer == pour.layer
+                        && it.bounds.is_none_or(|b| b.contains_pt(c))
+                })
+            };
+            let ln = pour.layer.kicad_name();
+            for sh in tracera_route::pour_fill_regions(pour) {
+                if let Some(zi) = owner(tracera_core::polygon_bbox(&sh.outer).center()) {
+                    write_filled_polygon(&mut fills[zi], ln, &fracture_pour_shape(&sh.outer, &sh.holes), board_bb.max_y);
+                }
+            }
+        }
+    }
     for (zi, intent) in state.plane_intents.iter().enumerate() {
         let nid = net_id_of(&intent.net).unwrap_or(0);
         let clr_s = fmt_nm_mm(intent.clearance_nm, 4);
@@ -1107,13 +1197,15 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         }
         let _ = writeln!(
             out,
-            "  (zone (net {}) (net_name \"{}\") (layer \"{}\") (uuid \"{}\") (hatch edge 0.5){} (min_thickness {}) (fill (thermal_gap {}) (thermal_bridge_width {}) (island_removal_mode 0))",
+            "  (zone (net {}) (net_name \"{}\") (layer \"{}\") (uuid \"{}\") (hatch edge 0.5){} (min_thickness {}){} (thermal_gap {}) (thermal_bridge_width {}) (island_removal_mode 0))",
             nid,
             kicad_escape(&intent.net),
             intent.layer.kicad_name(),
             det_uuid(&format!("zone:{}:{}", intent.net, zi)),
             connect,
             fmt_nm_mm(state.rules.min_pour_width_nm, 3),
+            // KiCad >= 6 inflates fills by min_thickness/2 unless `filled_areas_thickness no`.
+            if fills[zi].is_empty() { " (fill" } else { " (filled_areas_thickness no) (fill yes" },
             fmt_nm_mm(intent.clearance_nm, 3),
             fmt_nm_mm(intent.spoke_width_nm, 3)
         );
@@ -1123,6 +1215,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             let _ = write!(out, " (xy {} {})", kx, ky);
         }
         let _ = writeln!(out, "))");
+        out.push_str(&fills[zi]);
         let _ = writeln!(out, "  )");
     }
 
@@ -1592,6 +1685,35 @@ mod tests {
             pcb.matches("    (model \"").count(),
             expected_models.len(),
             "fiducials, mounting holes, testpoints, and custom footprints must emit zero (model ...) blocks"
+        );
+    }
+
+    #[test]
+    fn test_fracture_pour_shape_keyholes_holes_exactly() {
+        let mm = |x: i64, y: i64| Pt::new(x * NM_PER_MM, y * NM_PER_MM);
+        // CW outer (gets flipped to CCW), CCW holes (flipped to CW); right hole merged first.
+        let outer = vec![mm(0, 0), mm(0, 10), mm(20, 10), mm(20, 0)];
+        let h_left = vec![mm(2, 4), mm(4, 4), mm(4, 6), mm(2, 6)];
+        let h_right = vec![mm(14, 4), mm(16, 4), mm(16, 6), mm(14, 6)];
+        let ring = fracture_pour_shape(&outer, &[h_left.clone(), h_right.clone()]);
+        let expect = vec![
+            mm(20, 0), mm(20, 6), // slit to the right hole's rightmost vertex
+            mm(16, 6), mm(16, 4), mm(14, 4), mm(14, 6),
+            mm(4, 6), mm(4, 4), mm(2, 4), mm(2, 6), mm(4, 6), // left hole, slit to the right hole's wall
+            mm(14, 6), mm(16, 6), mm(20, 6), mm(20, 10), mm(0, 10), mm(0, 0),
+        ];
+        assert_eq!(ring, expect);
+        // Slits are zero-width: area == outer - holes.
+        assert_eq!(
+            tracera_core::polygon_area_2x(&ring),
+            2 * (200 - 4 - 4) * NM_PER_MM as i128 * NM_PER_MM as i128
+        );
+
+        let mut out = String::new();
+        write_filled_polygon(&mut out, "In1.Cu", &[Pt::new(1, 2), Pt::new(1_500_000, 0), Pt::new(0, 10_000_123)], 10_000_123);
+        assert_eq!(
+            out,
+            "    (filled_polygon (layer \"In1.Cu\") (pts (xy 100.000001 110.000121) (xy 101.5 110.000123) (xy 100 100)))\n"
         );
     }
 

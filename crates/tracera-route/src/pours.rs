@@ -51,6 +51,56 @@ fn floor_div_unit(nm: i64) -> i32 {
     nm.div_euclid(POUR_UNIT_NM) as i32
 }
 
+/// Copper of one materialized pour as disjoint filled regions: `shapes` united with every thermal
+/// spoke rectangle. KiCad treats each `(filled_polygon ...)` as its own connectivity island, so a
+/// spoke emitted separately would never join its pad to the plane.
+#[inline(never)]
+pub fn pour_fill_regions(pour: &CopperPour) -> Vec<PourShape> {
+    if pour.spokes.is_empty() {
+        return pour.shapes.clone();
+    }
+    // NonZero winding: outers / spokes counter-clockwise (+1), holes clockwise (-1).
+    let oriented = |pts: &[Pt], ccw: bool| -> IntContour<i32> {
+        let mut c: IntContour<i32> = pts.iter().copied().map(to_ip).collect();
+        if (polygon_area_2x(pts) > 0) != ccw {
+            c.reverse();
+        }
+        c
+    };
+    let mut ov: Overlay<i32> = Overlay::new(pour.shapes.len() * 8 + pour.spokes.len() * 4);
+    for sh in &pour.shapes {
+        ov.add_contour(&oriented(&sh.outer, true), ShapeType::Subject);
+        for h in &sh.holes {
+            ov.add_contour(&oriented(h, false), ShapeType::Subject);
+        }
+    }
+    for sp in &pour.spokes {
+        let (dx, dy) = ((sp.b.x - sp.a.x) as i128, (sp.b.y - sp.a.y) as i128);
+        let len = isqrt128(dx * dx + dy * dy).max(1) as i128;
+        let hw = (sp.width_nm / 2) as i128;
+        let (ox, oy) = ((-dy * hw / len) as i64, (dx * hw / len) as i64);
+        let r = [
+            Pt::new(sp.a.x + ox, sp.a.y + oy),
+            Pt::new(sp.b.x + ox, sp.b.y + oy),
+            Pt::new(sp.b.x - ox, sp.b.y - oy),
+            Pt::new(sp.a.x - ox, sp.a.y - oy),
+        ];
+        ov.add_contour(&oriented(&r, true), ShapeType::Clip);
+    }
+    ov.overlay(OverlayRule::Union, FillRule::NonZero)
+        .into_iter()
+        .filter(|sh| !sh.is_empty() && sh[0].len() >= 3)
+        .map(|sh| PourShape {
+            outer: sh[0].iter().copied().map(from_ip).collect(),
+            holes: sh[1..]
+                .iter()
+                .filter(|h| h.len() >= 3)
+                .map(|h| h.iter().copied().map(from_ip).collect())
+                .collect(),
+        })
+        .collect()
+}
+
 /// Circumscribed 16-gon approximating a circle of radius `r_nm` (guaranteed >= r_nm everywhere!).
 fn circumscribed_circle(center: Pt, r_nm: i64) -> IntContour<i32> {
     // Circumscribed radius = r / cos(pi / 16) ~= r * 1.0195912

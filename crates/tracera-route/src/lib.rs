@@ -7,6 +7,6 @@ pub mod router;
 pub mod teardrops;
 
 pub use meander::match_diff_pair_lengths;
-pub use pours::{materialize_pours, stitch_vias};
+pub use pours::{materialize_pours, pour_fill_regions, stitch_vias};
 pub use router::autoroute_board;
 pub use teardrops::materialize_teardrops;
