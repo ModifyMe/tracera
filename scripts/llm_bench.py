@@ -256,6 +256,79 @@ TASKS = [
         "exports": ["ibom", "3d-html", "kicad"],
         "render_schematic": True,
     },
+    {
+        "id": "t9a_8l_bga100_hdi_qspi_ipc356",
+        "tier": "Tier 9A (8L 100-Ball HDI BGA + Matched QSPI Bus + 3x Diff Pairs + IPC-356/Fab)",
+        "name": "8-Layer 100-Ball 0.8mm HDI BGA SoC + Matched QSPI + 3x Diff Pairs + IPC-356/Fab",
+        "prompt": (
+            "Design a production-grade 8-layer HDI PCB (56 x 42 mm, rules=\"jlcpcb_8l\", layers=8) "
+            "featuring a 100-ball 0.8mm BGA SoC, matched 4-bit QSPI Flash bus, 3 impedance-controlled diff pairs, "
+            "HDI blind + microvias, JLCPCB Basic Parts, and full manufacturing outputs (IPC-356A, Fab Drawing, iBOM, 3D):\n"
+            "- Corner radius 1.5mm + 4x M2.5 mounting holes (inset=3.0) + 3x asymmetric fiducials (>= 4.2mm from edges)\n"
+            "- USB-C 5V input on west edge + 2x 5.1k CC Rd + usblc6() ESD + 3.3V LDO + 10uF/100nF caps "
+            "(recommend use(\"std/usbc_5v\") and use(\"std/ldo_3v3\")!)\n"
+            "- 100-ball 0.8mm BGA SoC: bga(10, 10, pitch=0.8, unused=\"nc\") near center (rows A..K skipping I, cols 1..10; "
+            "note BGA row letters are A,B,C,D,E,F,G,H,J,K — no 'I'!), assigning BOTH outer-ring AND deep 3rd/4th-ring pins "
+            "(e.g. D4, E5, F6, G7 signals + D5/E4/F5/E6 VDD/GND!) for VDD, GND, USB_DP, USB_DM, CAN_TX, CAN_RX, "
+            "LVDS_P, LVDS_N, QSPI_CLK, QSPI_CS, QSPI_IO0, QSPI_IO1, QSPI_IO2, QSPI_IO3, XTAL_IN, XTAL_OUT, NRST, SWDIO, SWCLK\n"
+            "- QSPI NOR Flash IC: soic(8, unused=\"nc\") near BGA with 100nF decoupling cap (part(\"basic:cap:0603:100nF\")) "
+            "+ 10k QSPI_CS pull-up (part(\"basic:res:0603:10k\")), wired to QSPI_CLK, QSPI_CS, QSPI_IO0..QSPI_IO3, 3V3, GND\n"
+            "- 3225 crystal + 2x 18pF load caps (recommend use(\"std/xtal_3225\"))\n"
+            "- 4x 100nF 0603 BGA decoupling caps (part(\"basic:cap:0603:100nF\")) + 10k NRST pull-up (part(\"basic:res:0603:10k\"))\n"
+            "- CAN transceiver + 100nF cap + 120R term + 1x2 CAN header on east edge (recommend use(\"std/can_bus\"))\n"
+            "- 1x4 LVDS header (3V3, GND, LVDS_P, LVDS_N, dnp()) on north edge + 1x4 SWD header (3V3, GND, SWDIO, SWCLK, dnp()) on south edge\n"
+            "- Place explicit HDI vias in clear space: at least one microvia (`via(x, y, net=\"GND\", span=(\"top\",\"in1\"), kind=\"micro\")`) "
+            "AND one blind via (`via(x, y, net=\"3V3\", span=(\"top\",\"in2\"), kind=\"blind\")`)\n"
+            "- Declare ALL THREE diff pairs: diff_pair(\"USB_DP\",\"USB_DM\", max_skew=1.5, impedance=90), "
+            "diff_pair(\"LVDS_P\",\"LVDS_N\", max_skew=1.5, impedance=100), diff_pair(\"CAN_H\",\"CAN_L\", max_skew=2.0, impedance=120)\n"
+            "- 8-layer pours with clearance=0.15: GND on in1, 3V3 on in2, GND on in5, GND on in6\n"
+            "- Run legalize(), autoroute(), THEN invoke plugin(\"bus_match\", nets=[\"QSPI_IO0\",\"QSPI_IO1\",\"QSPI_IO2\",\"QSPI_IO3\"], tol_mm=2.0) "
+            "for QSPI bus length matching, then stitch_vias(\"GND\", pitch=5.0). Must pass strictly with ERC=0, DRC=0, UNROUTED=0, DFM_ERR=0!"
+        ),
+        "min_parts": 26,
+        "min_nets": 20,
+        "req_layers": 8,
+        "req_hdi_vias": True,
+        "plugins": ["parts", "advanced", "manufacturing", "3d"],
+        "exports": ["ipc356", "fab-drawing", "ibom", "3d-html", "kicad"],
+        "render_schematic": True,
+    },
+    {
+        "id": "t9b_hv_isolated_industrial_ctrl",
+        "tier": "Tier 9B (High-Voltage Isolated Industrial Controller w/ Creepage Slot & 40+ Parts)",
+        "name": "4L/6L High-Voltage Isolated Industrial Power + Dual-Rail Controller (40+ Parts)",
+        "prompt": (
+            "Design a production-grade 4-layer (or 6-layer) High-Voltage Isolated Industrial Controller PCB "
+            "(68 x 46 mm, rules=\"jlcpcb_4l\" or \"jlcpcb_6l\", layers=4 or 6) with >= 40 components, strict high-voltage "
+            "creepage/clearance isolation, milled isolation slot, split bounded planes, and offline basic/lcsc parts:\n"
+            "- Corner radius 2.0mm + 4x M3 mounting holes (dia=3.2, head_dia=5.5, inset=3.2) + 3x asymmetric fiducials (>= 4.2mm from edges)\n"
+            "- Milled HV isolation slot separating Primary (west, x < 22mm) from Secondary (east, x > 26mm): "
+            "add `| cutout(w=2.0, h=22.0, at=(23, 23))` on `board(...)`!\n"
+            "- PRIMARY HIGH-VOLTAGE ZONE (x = 4..20 mm ONLY — keep >= 3mm clear of the cutout and Secondary zone!):\n"
+            "  * 1x2 5.08mm screw_terminal() on west edge for HV_LINE & HV_NEUT (`class(voltage=250, clearance=1.2)` — note: use 1206/2512/SOD-123/5.08mm pitch packages on HV nets so pad-to-pad spacing >= 1.8mm!)\n"
+            "  * 2512 surge/current-limit resistor + 1206 HV bleed resistor + 2x SOD-123 HV rectifier diodes + 1206 HV filter cap + HV_BUS & HV_RTN nets (`class(voltage=250, clearance=1.2)`)\n"
+            "  * Primary-side optocoupler driver resistor (1206, 47k) feeding pins 1 & 2 of an isolation optocoupler\n"
+            "- ISOLATION BARRIER (straddling or bridging across x = 23mm, clear of the cutout at y=12..34, e.g. at y=7 or y=39!):\n"
+            "  * Optocoupler `U_ISO` (`dip(4)` or `dip(6)` with 7.62mm row spacing: pins 1-2 on Primary HV_ISO_A/HV_RTN, pins 3-4 on Secondary ISO_FB/GND; keep HV pins >= 1.2mm clear!)\n"
+            "  * Isolated DC/DC feedback or digital isolator `U_ISO2` (`dip(4)` at opposite end of slot, e.g. y=39, bridging HV_SENSE to SEC_SENSE)\n"
+            "- SECONDARY LOW-VOLTAGE ZONE (x = 28..64 mm ONLY — NEVER route or pour Secondary GND/3V3/5V into x < 26 mm!):\n"
+            "  * CRITICAL: Use BOUNDED split pours on the Secondary side ONLY: `pour(\"GND\", layer=\"in1\", rect=(26.5, 0.5, 67.5, 45.5))` "
+            "and `pour(\"3V3\", layer=\"in2\", rect=(26.5, 0.5, 67.5, 45.5))` so NO copper plane crosses the HV barrier!\n"
+            "  * Dual rails: 5V USB-C input (`use(\"std/usbc_5v\")`, move `J_USB | edge(\"south\", inset=0.0)` with x >= 35 or `edge(\"east\")`) "
+            "+ `part(\"lcsc:C6186\")` (AMS1117-3.3 LDO) + 10uF in/out caps + 4x `part(\"lcsc:C14663\")` (100nF 0603) + 4x `part(\"lcsc:C25804\")` (10k 0603) + `part(\"basic:res:0603:1k\")` + `part(\"basic:cap:0603:100nF\")`\n"
+            "  * Main MCU: qfn(32, pitch=0.5, body=5.0, epad=3.4, unused=\"nc\") with thermal_vias(grid=(2,2)) at (46, 23) + 3225 crystal (`use(\"std/xtal_3225\")`) + NRST 10k/100nF\n"
+            "  * Industrial CAN interface (`use(\"std/can_bus\")` on east edge) + 2x low-side MOSFET relay/load outputs using `part(\"lcsc:C20917\")` (AO3400A SOT-23-3) with gate 100R, 10k pulldown, flyback diode (`diode_pkg(\"SOD-123\")`), and 1x4 load header (`dnp()`)\n"
+            "  * 3x status LEDs (PWR, RUN, FAULT) with 1k series resistors + 1x4 SWD header (`dnp()`) + 3x testpoints (5V, 3V3, GND) -> total >= 40 parts!\n"
+            "- legalize(), autoroute(), stitch_vias(\"GND\", pitch=5.0). Must pass strictly with >= 40 parts, ERC=0, DRC=0, UNROUTED=0, DFM_ERR=0!"
+        ),
+        "min_parts": 40,
+        "min_nets": 18,
+        "req_layers": 4,
+        "req_cutout": True,
+        "plugins": ["parts", "manufacturing", "3d"],
+        "exports": ["ipc356", "fab-drawing", "ibom", "3d-html", "kicad"],
+        "render_schematic": True,
+    },
 ]
 
 
@@ -610,12 +683,21 @@ def post_verify_artifacts(
             issues.append("missing board_ibom.html export")
         if "3d-html" in exports and not (exp_dir / "board_3d.html").exists():
             issues.append("missing board_3d.html export")
+        if "ipc356" in exports and not (exp_dir / "board.ipc").exists():
+            issues.append("missing board.ipc (IPC-D-356A) export")
+        if "fab-drawing" in exports and not (exp_dir / "fab_drawing.svg").exists():
+            issues.append("missing fab_drawing.svg export")
         if task.get("render_schematic") and not (exp_dir / "sch.png").exists():
             issues.append("missing sch.png schematic render")
         if task.get("req_hdi_vias") and (exp_dir / "board.kicad_pcb").exists():
             ktxt = (exp_dir / "board.kicad_pcb").read_text()
             if "(via micro" not in ktxt and "(via blind" not in ktxt:
                 issues.append("missing required HDI microvia or blind via (add via(..., span=(\"top\",\"in1\"), kind=\"micro\"))")
+        if task.get("req_cutout") and (exp_dir / "board.kicad_pcb").exists():
+            ktxt = (exp_dir / "board.kicad_pcb").read_text()
+            # Outer rect has 4+ Edge.Cuts segments (or 8 with rounded corners); a cutout adds 4 more Edge.Cuts segments
+            if ktxt.count('(layer "Edge.Cuts")') < 8:
+                issues.append("missing required HV isolation slot cutout on Edge.Cuts (add | cutout(w=2.0, h=22.0, at=(x,y)) on board())")
     if verify_kicad:
         kpcb = exp_dir / "board.kicad_pcb"
         ksch = exp_dir / "board.kicad_sch"

@@ -864,11 +864,13 @@ fn route_single_net(
             && ((plane_mask & !0b0011) != 0 || poured_layers_with_terms >= 2);
 
         // Track connected SMD plane pads separately so adjacent BGA power/GND balls can bridge
-        // directly to a sibling ball (0.8mm octilinear) and share one dogbone via!
+        // directly to a sibling ball (0.8mm octilinear) and share one dogbone via across up to 4 hops!
         let mut connected_smd_pts: Vec<(Pt, u8)> = Vec::new();
         let mut routed_flag = vec![false; terms.len()];
-        for pass in 0..2 {
+        for pass in 0..4 {
             let mut any_deferred = false;
+            let mut any_progress = false;
+            let is_last_pass = pass == 3;
             for (ti, term) in terms.iter().enumerate() {
                 if routed_flag[ti] {
                     continue;
@@ -885,10 +887,12 @@ fn route_single_net(
                             Layer::Bottom
                         } else {
                             routed_flag[ti] = true;
+                            any_progress = true;
                             continue;
                         }
                     } else {
                         routed_flag[ti] = true;
+                        any_progress = true;
                         continue;
                     }
                 } else if (term.layer_mask & (1 << 0)) != 0 {
@@ -897,6 +901,7 @@ fn route_single_net(
                     Layer::Bottom
                 } else {
                     routed_flag[ti] = true;
+                    any_progress = true;
                     continue;
                 };
 
@@ -913,6 +918,7 @@ fn route_single_net(
                 {
                     connected_smd_pts.push((term.pos, esc_bit));
                     routed_flag[ti] = true;
+                    any_progress = true;
                     continue;
                 }
                 if !need_link_via {
@@ -941,13 +947,14 @@ fn route_single_net(
                         out_tracks.extend(merge_collinear_segments(segs));
                         connected_smd_pts.push((term.pos, esc_bit));
                         routed_flag[ti] = true;
+                        any_progress = true;
                         if let Some(v) = maybe_via {
                             plane_vias_here.push((v.pos, all_mask));
                             need_link_via = false;
                             out_vias.push(v);
                         }
                     }
-                    None if pass == 0 => {
+                    None if !is_last_pass => {
                         any_deferred = true;
                     }
                     None => {
@@ -962,6 +969,21 @@ fn route_single_net(
                 }
             }
             if !any_deferred {
+                break;
+            }
+            if !any_progress && !is_last_pass {
+                // Remaining deferred pads cannot make further progress via sibling sharing; count once.
+                for (ti, term) in terms.iter().enumerate() {
+                    if !routed_flag[ti] {
+                        unrouted += 1;
+                        bottleneck = Some(format!(
+                            "plane-via({}) @ ({:.1},{:.1})",
+                            ctx.net,
+                            term.pos.x as f64 / 1e6,
+                            term.pos.y as f64 / 1e6
+                        ));
+                    }
+                }
                 break;
             }
         }
@@ -1959,6 +1981,7 @@ fn try_dogbone_signal_escape(
             continue;
         };
         let esc_bit = 1u8 << esc_layer.idx();
+        let mut placed = false;
         'search: for &d in &DIAG_OFFSETS {
             for &(sx, sy) in &DIAG_DIRS {
                 let vp = Pt::new(term.pos.x + sx * d, term.pos.y + sy * d);
@@ -1983,7 +2006,7 @@ fn try_dogbone_signal_escape(
                     pos: vp,
                     rect: OrientedRoundRect::new(vp, ctx.v_od, ctx.v_od, ctx.v_od / 2, 0),
                     layer_mask: all_mask & !esc_bit,
-                    fine_pitch: false,
+                    fine_pitch: true,
                     thermal_relief: false,
                     pad_w: ctx.v_od,
                     pad_h: ctx.v_od,
@@ -1996,7 +2019,40 @@ fn try_dogbone_signal_escape(
                 } else {
                     eff_sources[0] = vterm;
                 }
+                placed = true;
                 break 'search;
+            }
+        }
+        // 6L/8L HDI BGA fallback: IPC-4761 Type VII POFV via-in-pad (filled & capped) when all
+        // 4 diagonal dogbone pockets are occupied (unlocks 3rd/4th/5th-ring 100-ball BGA escapes!).
+        if !placed
+            && grid.n_layers >= 6
+            && term.pad_w == term.pad_h
+            && term.pad_w >= 300_000
+            && ctx.via_is_clear_mode(
+                grid, term.pos, dyn_grid, dyn_vias, &extra_vias, scratch, negotiate,
+            )
+        {
+            let mut via =
+                Via::through(term.pos, ctx.v_drill, ctx.v_od, ctx.net.to_string(), CopperOrigin::Auto);
+            via.filled_capped = true;
+            via.tented_top = true;
+            via.tented_bottom = true;
+            let vterm = PadTerminal {
+                pos: term.pos,
+                rect: OrientedRoundRect::new(term.pos, ctx.v_od, ctx.v_od, ctx.v_od / 2, 0),
+                layer_mask: all_mask & !esc_bit,
+                fine_pitch: true,
+                thermal_relief: false,
+                pad_w: ctx.v_od,
+                pad_h: ctx.v_od,
+            };
+            extra_vias.push(via.clone());
+            added_vias.push(via);
+            if pass == 0 {
+                eff_target = vterm;
+            } else {
+                eff_sources[0] = vterm;
             }
         }
     }
@@ -4235,6 +4291,30 @@ fn try_dogbone_plane_via(
                 return Some(res);
             }
         }
+    }
+    // 6L/8L HDI BGA fallback: IPC-4761 Type VII POFV via-in-pad (filled & capped) when all
+    // surrounding dogbone pockets are occupied by adjacent-net vias (e.g. boxed-in 8x8/10x10 BGA power ball).
+    if term.fine_pitch
+        && grid.n_layers >= 6
+        && term.pad_w == term.pad_h
+        && term.pad_w >= 300_000
+        && via_in_bounds(term.pos)
+        && ctx.via_is_clear_mode(
+            grid,
+            term.pos,
+            dyn_grid,
+            dyn_vias,
+            same_net_vias,
+            scratch,
+            negotiate,
+        )
+    {
+        let mut via =
+            Via::through(term.pos, ctx.v_drill, ctx.v_od, ctx.net.to_string(), CopperOrigin::Auto);
+        via.filled_capped = true;
+        via.tented_top = true;
+        via.tented_bottom = true;
+        return Some((Vec::new(), Some(via)));
     }
     None
 }
@@ -7801,5 +7881,93 @@ mod tests {
         let rep = tracera_drc::verify_board(&st);
         assert_eq!(rep.unrouted_count(), 0, "64-ball BGA inner signals+power must route ({res}): {:?}", rep.airwires);
         assert_eq!(rep.drc_count(), 0, "DRC={:?}", rep.drc_errors);
+    }
+
+    #[test]
+    fn test_v24_bga_100ball_pofv_inner_ring_and_boxed_gnd_escape() {
+        // 10x10 100-ball 0.8mm BGA on 8L with 3rd/4th/5th-ring signals + boxed-in GND ball surrounded
+        // by 4 foreign diagonal vias: POFV via-in-pad fallback must escape with 0 unrouted & 0 DRC!
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_8l());
+        let mut out = BoardOutline::rect(52_000_000, 38_000_000, 1_600_000, 1);
+        out.layer_count = 8;
+        st.outline = Some(Arc::new(out));
+        const ROWS: [&str; 10] = ["A", "B", "C", "D", "E", "F", "G", "H", "J", "K"];
+        let mut bga_pads = Vec::with_capacity(100);
+        for (r, rname) in ROWS.iter().enumerate() {
+            for c in 0..10usize {
+                let x = (c as i64 * 800_000) - 3_600_000;
+                let y = 3_600_000 - (r as i64 * 800_000);
+                let mut p = make_smd_pad(&format!("{}{}", rname, c + 1), Pt::new(x, y), 360_000, 360_000);
+                p.fine_pitch = true;
+                bga_pads.push(p);
+            }
+        }
+        let u1 = make_comp("U1", Layer::Top, Pt::new(26_000_000, 19_000_000), bga_pads);
+        let j1 = make_comp(
+            "J1",
+            Layer::Top,
+            Pt::new(6_000_000, 19_000_000),
+            (1..=6)
+                .map(|i| make_smd_pad(&i.to_string(), Pt::new(0, (i as i64 - 3) * 2_000_000), 1_000_000, 1_000_000))
+                .collect(),
+        );
+        let j2 = make_comp(
+            "J2",
+            Layer::Top,
+            Pt::new(46_000_000, 19_000_000),
+            (1..=6)
+                .map(|i| make_smd_pad(&i.to_string(), Pt::new(0, (i as i64 - 3) * 2_000_000), 1_000_000, 1_000_000))
+                .collect(),
+        );
+        for c in [u1, j1, j2] {
+            Arc::make_mut(&mut st.components).insert(c.refdes.clone(), c);
+        }
+        // Box in U1.E5 (center ball at 25.6, 19.4) on all 4 diagonals with locked foreign 3V3 vias!
+        for &(dx, dy) in &[(400_000, 400_000), (-400_000, 400_000), (400_000, -400_000), (-400_000, -400_000)] {
+            let mut v = Via::through(
+                Pt::new(25_600_000 + dx, 19_400_000 + dy),
+                200_000,
+                400_000,
+                "3V3".into(),
+                CopperOrigin::Manual(None),
+            );
+            v.locked = true;
+            Arc::make_mut(&mut st.vias).push(v);
+        }
+        for (net, pads, pwr) in [
+            ("GND", vec![PadRef::new("U1", "E5"), PadRef::new("U1", "F6"), PadRef::new("J1", "1"), PadRef::new("J2", "1")], false),
+            ("3V3", vec![PadRef::new("U1", "D5"), PadRef::new("U1", "E6"), PadRef::new("J1", "2"), PadRef::new("J2", "2")], true),
+            ("QSPI_CLK", vec![PadRef::new("U1", "D4"), PadRef::new("J1", "3")], false),
+            ("QSPI_IO0", vec![PadRef::new("U1", "E4"), PadRef::new("J1", "4")], false),
+            ("QSPI_IO1", vec![PadRef::new("U1", "F4"), PadRef::new("J1", "5")], false),
+            ("QSPI_IO2", vec![PadRef::new("U1", "F5"), PadRef::new("J2", "3")], false),
+            ("QSPI_IO3", vec![PadRef::new("U1", "D6"), PadRef::new("J2", "4")], false),
+            ("SIG_DEEP", vec![PadRef::new("U1", "E7"), PadRef::new("J2", "5")], false),
+        ] {
+            Arc::make_mut(&mut st.nets).insert(
+                net.into(),
+                Net { name: net.into(), pads, class: NetClass::default(), power_source: pwr },
+            );
+        }
+        for (net, layer) in [("GND", Layer::In1), ("3V3", Layer::In2), ("GND", Layer::In5), ("GND", Layer::In6)] {
+            Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+                net: net.into(),
+                layer,
+                clearance_nm: 120_000,
+                thermal: true,
+                spoke_width_nm: 200_000,
+                bounds: None,
+            });
+        }
+        let res = autoroute_board(
+            &mut st,
+            RouteConfig { grid_nm: 125_000, ripup: 20, via_cost: 8.0, ..Default::default() },
+        )
+        .unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0, "100-ball BGA POFV + inner-ring signals must route ({res}): {:?}", rep.airwires);
+        assert_eq!(rep.drc_count(), 0, "DRC={:?}", rep.drc_errors);
+        assert!(st.vias.iter().any(|v| v.filled_capped && v.net == "GND"), "boxed-in GND ball should drop a POFV via-in-pad");
     }
 }

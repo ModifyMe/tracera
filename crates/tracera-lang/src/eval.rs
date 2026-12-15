@@ -408,6 +408,7 @@ pub fn eval_script(
         in_trc_delta: false,
         in_top_level_stmt: false,
         auto_unused_nc_comps: BTreeSet::new(),
+        module_nets: Vec::new(),
         outcome: EvalOutcome::default(),
     };
     let mut errs: Vec<String> = Vec::new();
@@ -485,6 +486,7 @@ struct Evaluator<'a> {
     in_trc_delta: bool,
     in_top_level_stmt: bool,
     auto_unused_nc_comps: BTreeSet<String>,
+    module_nets: Vec<String>,
     outcome: EvalOutcome,
 }
 
@@ -2425,7 +2427,16 @@ impl<'a> Evaluator<'a> {
                     self.clear_auto_nc_for_pads(&pads);
                 }
                 let nets = Arc::make_mut(&mut self.state.nets);
-                if name == "net" {
+                if self.import_depth > 0
+                    && (name == "net" || name == "net_add")
+                    && !self.module_nets.iter().any(|m| m == &net_name)
+                {
+                    self.module_nets.push(net_name.clone());
+                }
+                let merge_module_net = name == "net"
+                    && self.import_depth == 0
+                    && self.module_nets.iter().any(|m| m == &net_name);
+                if name == "net" && !merge_module_net {
                     if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
                         return Err(CoreError::new(format!(
                             "line {}: net limit ({}) exceeded",
@@ -2440,7 +2451,7 @@ impl<'a> Evaluator<'a> {
                         power_source: existing.map(|n| n.power_source).unwrap_or(false),
                     };
                     nets.insert(net_name.clone(), net);
-                } else if name == "net_add" {
+                } else if name == "net_add" || merge_module_net {
                     if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
                         return Err(CoreError::new(format!(
                             "line {}: net limit ({}) exceeded",
@@ -7442,5 +7453,40 @@ legalize()
         assert!(me_err.msg.contains("thermal_vias"), "missing err 1: {}", me_err.msg);
         assert!(me_err.msg.contains("XTAL_IN"), "missing err 2: {}", me_err.msg);
         assert!(!me_err.msg.contains("undefined identifier 'U1'"), "should suppress cascade: {}", me_err.msg);
+
+        // 16. Top-level net() after use() in same script merges instead of wiping module pins
+        struct FakeModHooks;
+        impl EvalHooks for FakeModHooks {
+            fn autoroute(&mut self, _: &mut BoardState, _: RouteConfig) -> Result<String, CoreError> {
+                Ok(String::new())
+            }
+            fn materialize_pours(&mut self, _: &mut BoardState) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn stitch_vias(&mut self, _: &mut BoardState, _: StitchConfig) -> Result<usize, CoreError> {
+                Ok(0)
+            }
+            fn verify(&mut self, _: &mut BoardState) -> Result<tracera_core::VerifyReport, CoreError> {
+                Ok(tracera_core::VerifyReport::default())
+            }
+            fn load_module(&mut self, id: &str) -> Result<String, CoreError> {
+                if id.contains("std/mini") {
+                    Ok("R_M = res(\"0603\", \"5.1k\") | at(8, 8)\nnet_add(\"GND\", [R_M.2])\n".into())
+                } else {
+                    Err(CoreError::new(format!("not found: {}", id)))
+                }
+            }
+        }
+        let mut st_mn = BoardState::new();
+        let mut mh = FakeModHooks;
+        eval_script(
+            &mut st_mn,
+            "board(30,20)\nuse(\"std/mini\")\nR1=res(\"0603\",\"1k\")|at(15,8)\nnet(\"GND\", [R1.2])\nnet(\"SIG\", [R_M.1, R1.1])\n",
+            &mut mh,
+        )
+        .unwrap();
+        let gnd_pads = &st_mn.nets["GND"].pads;
+        assert!(gnd_pads.contains(&PadRef::new("R_M", "2")), "module pad must be preserved: {:?}", gnd_pads);
+        assert!(gnd_pads.contains(&PadRef::new("R1", "2")), "top-level pad must be merged: {:?}", gnd_pads);
     }
 }

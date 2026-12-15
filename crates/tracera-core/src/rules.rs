@@ -136,6 +136,7 @@ impl DesignRules {
         r.name = "jlcpcb_6l".to_string();
         r.min_trace_nm = 90 * NM_PER_UM;
         r.min_clearance_nm = 90 * NM_PER_UM;
+        r.min_pour_width_nm = 90 * NM_PER_UM;
         r.min_via_drill_nm = 150 * NM_PER_UM;
         r.min_via_od_nm = 350 * NM_PER_UM;
         r.min_via_annular_nm = 100 * NM_PER_UM;
