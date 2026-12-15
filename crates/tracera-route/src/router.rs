@@ -324,6 +324,61 @@ fn comp_fine_flags(comp: &tracera_core::Component) -> Vec<bool> {
         .collect()
 }
 
+/// Dense single-row connector (FPC / FFC / board-to-board): >= 8 identical SMD pads on one local
+/// axis at a uniform pitch <= 0.65 mm plus at most 4 other (mounting) pads. Returns each row
+/// pad's routing rank along the connector axis, starting at the row end FARTHEST from the
+/// centroid of the bus's far-end pads, so the bus is routed monotonically pin by pin (best of
+/// outer-first / nearest-end-first / farthest-end-first on reversed, 90-degree-turn and 24-pin
+/// DVP test buses); empty for every other part (QFN / SSOP / USB-C rows do not qualify).
+fn dense_row_ranks(state: &BoardState, comp: &tracera_core::Component) -> Vec<Option<u32>> {
+    let pads = &comp.pads;
+    let smd = |p: &tracera_core::Pad| p.has_copper() && p.hole_type == HoleType::None;
+    for axis in 0..2 {
+        let key = |p: &tracera_core::Pad| (if axis == 0 { p.pos.y } else { p.pos.x }, p.size);
+        let along = |p: &tracera_core::Pad| if axis == 0 { p.pos.x } else { p.pos.y };
+        let Some(best) = pads
+            .iter()
+            .filter(|p| smd(p))
+            .max_by_key(|p| pads.iter().filter(|q| smd(q) && key(q) == key(p)).count())
+        else {
+            return Vec::new();
+        };
+        let k = key(best);
+        let mut row: Vec<(i64, usize)> =
+            (0..pads.len()).filter(|&i| smd(&pads[i]) && key(&pads[i]) == k).map(|i| (along(&pads[i]), i)).collect();
+        if row.len() < 8 || pads.len() - row.len() > 4 {
+            continue;
+        }
+        tracera_core::compact_sort(&mut row);
+        let n = row.len();
+        let pitch = row[1].0 - row[0].0;
+        if !(1..=650_000).contains(&pitch) || row.windows(2).any(|w| (w[1].0 - w[0].0 - pitch).abs() > 1_000) {
+            continue;
+        }
+        // Centroid of the bus nets' pads on other parts.
+        let (mut sx, mut sy, mut cnt) = (0i128, 0i128, 0i128);
+        for &(_, i) in &row {
+            let Some(net) = state.pad_net(&comp.refdes, &pads[i].id).and_then(|n| state.nets.get(n)) else {
+                continue;
+            };
+            for pr in net.pads.iter().filter(|pr| pr.refdes != comp.refdes) {
+                if let Some((_, _, q)) = state.resolve_pad(pr) {
+                    (sx, sy, cnt) = (sx + q.x as i128, sy + q.y as i128, cnt + 1);
+                }
+            }
+        }
+        let c = Pt::new((sx / cnt.max(1)) as i64, (sy / cnt.max(1)) as i64);
+        let end = |r: usize| dist_sq128(comp.pad_world_pos(&pads[row[r].1]), c);
+        let flip = cnt > 0 && end(n - 1) > end(0);
+        let mut out = vec![None; pads.len()];
+        for (r, &(_, i)) in row.iter().enumerate() {
+            out[i] = Some(if flip { n - 1 - r } else { r } as u32);
+        }
+        return out;
+    }
+    Vec::new()
+}
+
 /// Outward H/V fanout axis of a fine-pitch pad (see `PadTerminal::out_dir`), pointing away
 /// from the component's pad-bbox centre `comp_pos`.
 fn pad_out_dir(comp_pos: Pt, rect: &OrientedRoundRect, fine: bool) -> (Pt, i64) {
@@ -3443,9 +3498,32 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     grid.build_fine_mask(&fine_pitch_zones);
 
     let mut net_list: Vec<(i32, usize, String, Vec<PadTerminal>)> = Vec::new();
+    // Monotonic fine-pitch connector bus order: (net, outer-to-inner rank) for signal nets on a
+    // dense single-row connector; every other net keeps the legacy order.
+    let mut bus_rank: Vec<(String, u32)> = Vec::new();
+    let mut row_ranks: Vec<(&tracera_core::Component, Vec<Option<u32>>)> = Vec::new();
+    for c in state.components.values() {
+        let r = dense_row_ranks(state, c);
+        if !r.is_empty() {
+            row_ranks.push((c, r));
+        }
+    }
     for (name, net) in state.nets.iter() {
         if !is_selected(name) {
             continue;
+        }
+        if plane_mask_of(name) == 0 {
+            let r = net
+                .pads
+                .iter()
+                .filter_map(|pr| {
+                    let (comp, ranks) = row_ranks.iter().find(|(c, _)| c.refdes == pr.refdes)?;
+                    ranks[comp.pads.iter().position(|p| p.id == pr.pad_id)?]
+                })
+                .min();
+            if let Some(r) = r {
+                bus_rank.push((name.clone(), r));
+            }
         }
         let mut terms = Vec::new();
         for pr in &net.pads {
@@ -3495,8 +3573,12 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         };
         net_list.push((prio, terms.len(), name.clone(), terms));
     }
+    let rank_of = |n: &str| bus_rank.iter().find(|(k, _)| k == n).map(|(_, r)| *r);
     tracera_core::compact_sort_by(&mut net_list, |a, b| {
-        a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+        a.0.cmp(&b.0)
+            .then_with(|| rank_of(&a.2).cmp(&rank_of(&b.2)))
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
     });
 
     let existing_vias = state.all_vias();
@@ -4248,6 +4330,12 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             state.pours_dirty = true;
             materialize_pours(state)?;
         }
+    }
+
+    // 5. Split-plane pocket heal: stitch still-isolated pour islands to the opposite layer
+    //    (plane islands are not part of `best_unrouted`, so the summary is unaffected).
+    if !plane_nets.is_empty() {
+        crate::pours::heal_plane_pockets(state)?;
     }
 
     if best_unrouted == 0 {

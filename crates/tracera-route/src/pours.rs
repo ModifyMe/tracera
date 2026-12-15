@@ -957,6 +957,72 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
     Ok(count)
 }
 
+/// Split-plane pocket heal (after pours materialize): while a poured net is still split into
+/// islands, drop ONE DRC-clear through via (exact `via_site_clear` gate: inside that net's pours
+/// on `>= 2` layers) at the site nearest an island airwire endpoint (0.125 mm square rings out
+/// to 3 mm), kept only if the island count drops. Each pour-shape pair is tried once. Returns
+/// the number of vias added (0 and no change on boards whose planes are already whole).
+#[inline(never)]
+pub(crate) fn heal_plane_pockets(state: &mut BoardState) -> Result<usize, CoreError> {
+    let mut nets: Vec<String> = state.plane_intents.iter().map(|p| p.net.clone()).collect();
+    tracera_core::compact_sort(&mut nets);
+    nets.dedup();
+    let step = 125_000i64;
+    let mut added = 0;
+    for net in &nets {
+        let mut tried: Vec<Vec<(usize, usize)>> = Vec::new();
+        for _ in 0..8 {
+            let (n0, wires) = tracera_drc::net_connected_components(state, net);
+            let layer_pours = net_layer_pours(state, net);
+            if n0 <= 1 || layer_pours.len() < 2 {
+                break;
+            }
+            let existing = state.all_vias();
+            let (drill, od) = state.net_via_spec(net);
+            let mut healed = false;
+            'site: for c in wires.iter().flat_map(|w| [w.a, w.b]) {
+                for r in 0..=24i64 {
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            if dx.abs().max(dy.abs()) != r {
+                                continue;
+                            }
+                            let pt = Pt::new(c.x + dx * step, c.y + dy * step);
+                            if !via_site_clear(state, net, pt, &existing, &[], &layer_pours) {
+                                continue;
+                            }
+                            let pair: Vec<(usize, usize)> = layer_pours
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(li, (_, sh))| sh.iter().position(|s| point_in_pour_shape(pt, s)).map(|si| (li, si)))
+                                .collect();
+                            if tried.contains(&pair) {
+                                continue;
+                            }
+                            tried.push(pair);
+                            Arc::make_mut(&mut state.vias).push(Via::through(pt, drill, od, net.clone(), CopperOrigin::Auto));
+                            state.pours_dirty = true;
+                            materialize_pours(state)?;
+                            if tracera_drc::net_connected_components(state, net).0 < n0 {
+                                added += 1;
+                                healed = true;
+                                break 'site;
+                            }
+                            Arc::make_mut(&mut state.vias).pop();
+                            state.pours_dirty = true;
+                            materialize_pours(state)?;
+                        }
+                    }
+                }
+            }
+            if !healed {
+                break;
+            }
+        }
+    }
+    Ok(added)
+}
+
 /// Octilinear ring of 8 points at radius `>= r` around `c` (axis first, then diagonals).
 pub(crate) fn ring8(c: Pt, r: i64) -> [Pt; 8] {
     let d = (r * 7072) / 10_000;

@@ -380,6 +380,51 @@ fn test_incremental_autoroute_rips_up_only_the_blocking_net() {
     assert_eq!(s0.state.vias, s1.state.vias);
 }
 
+/// Dense single-row fine-pitch connector bus: 12 signals from a 16-pin 0.5 mm FPC, fully
+/// reversed on the way to a TSSOP-24 on 2L, route monotonically (axis-ordered) to 0 unrouted
+/// (the name-ordered legacy pass left 2 unrouted).
+#[test]
+fn test_fine_pitch_fpc_bus_routes_monotonically_on_2l() {
+    let mut s = Session::new(None);
+    let r = s.eval(include_str!("data/fpc12_bus_reversed.trc"), true, &[], RenderView::Layers).unwrap();
+    assert_eq!(
+        r.status,
+        EvalStatus::Ok,
+        "{:?}: ERC={:?} DRC={:?} UNROUTED={:?}",
+        r.outcome.route_summary,
+        r.report.erc_errors,
+        r.report.drc_errors,
+        r.report.airwires
+    );
+    for k in 0..12 {
+        assert!(s.state.tracks.iter().any(|t| t.net == format!("D{k}")), "D{k} not routed");
+    }
+}
+
+/// 2L split-plane pocket heal: a locked 3V3 ring on F.Cu cuts C1's GND pad and its top-pour
+/// island off from the rest of the top GND; the post-pour heal drops one DRC-clear stitching
+/// via inside that pocket down to the bottom GND plane -> ERC=0 DRC=0 UNROUTED=0.
+#[test]
+fn test_isolated_gnd_pocket_is_stitched_to_opposite_plane() {
+    let mut s = Session::new(None);
+    let r = s.eval(include_str!("data/gnd_pocket.trc"), true, &[], RenderView::Layers).unwrap();
+    assert_eq!(
+        (r.report.erc_count(), r.report.drc_count(), r.report.unrouted_count()),
+        (0, 0, 0),
+        "{:?}: ERC={:?} DRC={:?} UNROUTED={:?}",
+        r.outcome.route_summary,
+        r.report.erc_errors,
+        r.report.drc_errors,
+        r.report.airwires
+    );
+    let inside = |p: tracera_core::Pt| (13_200_000..17_400_000).contains(&p.x) && (6_100_000..9_900_000).contains(&p.y);
+    assert!(
+        s.state.vias.iter().any(|v| v.net == "GND" && inside(v.pos)),
+        "expected a GND via inside the 3V3 ring: {:?}",
+        s.state.vias
+    );
+}
+
 /// KiCad export emits Tracera's materialized pours as pre-filled `(filled_polygon ...)` blocks
 /// (shapes ∪ thermal spokes, holes keyholed) at exact nm with the sheet Y-flip, on outer and
 /// inner layers; a re-import reads the same copper back without re-materializing.

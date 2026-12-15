@@ -1,0 +1,12 @@
+board(24, 16, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
+J1 = header(1, 2) | pins(1="3V3", 2="GND") | dnp() | at(4.0, 8.0)
+C1 = cap("0603", "100nF") | at(14.0, 8.0) | lock()
+C2 = cap("0603", "1uF") | at(14.0, 12.5)
+net("3V3", [J1["3V3"], C1.1, C2.1]) | power_source()
+net("GND", [J1.GND, C1.2, C2.2])
+pour("GND", layer="top", clearance=0.25, thermal=true)
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+# Locked 3V3 ring on F.Cu around C1.2: its F.Cu pour island is cut off from the rest of the top GND.
+route("3V3", layer="top", width=0.3, pts=[C1.1, (13.2, 9.9), (17.4, 9.9), (17.4, 6.1), (13.2, 6.1), C1.1], lock=true)
+legalize()
+autoroute()
