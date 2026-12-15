@@ -80,6 +80,7 @@ pub fn run_circuit_lint(state: &BoardState, rep: &mut VerifyReport) {
     check_connector_current(state, &pad_to_net, rep);
     check_ic_decoupling_presence(state, &pad_to_net, rep);
     check_switch_rail_short(state, &pad_to_net, rep);
+    check_diode_and_mosfet_rail_shorts(state, &pad_to_net, rep);
     check_regulator_bypass(state, &pad_to_net, rep);
 }
 
@@ -162,7 +163,11 @@ fn is_led(c: &Component) -> bool {
 }
 
 fn is_diode(c: &Component) -> bool {
-    c.footprint_name.starts_with("DIODE_") || c.footprint_name.starts_with("D_")
+    let fp = c.footprint_name.as_str();
+    fp.starts_with("DIODE_")
+        || fp.starts_with("D_")
+        || matches!(fp, "SMA" | "SMB" | "SMC")
+        || fp.starts_with("SOD-")
 }
 
 fn is_usb_c(c: &Component) -> bool {
@@ -1623,6 +1628,97 @@ fn check_switch_rail_short(
     }
 }
 
+#[inline(never)]
+fn check_diode_and_mosfet_rail_shorts(
+    state: &BoardState,
+    pad_to_net: &PadNetMap<'_>,
+    rep: &mut VerifyReport,
+) {
+    for comp in state.components.values() {
+        // 1. Unidirectional diode forward-biased directly across positive power rail -> GND (dead short)
+        if is_diode(comp) && !is_led(comp) {
+            let val_up = comp.value.to_ascii_uppercase();
+            let mpn_up = comp.mpn.as_deref().unwrap_or("").to_ascii_uppercase();
+            let is_bidir = val_up.contains("BIDIR")
+                || val_up.ends_with("CA")
+                || mpn_up.ends_with("CA")
+                || val_up.contains("CA ");
+            if !is_bidir {
+                let pa = comp.pin_aliases.get("A").and_then(|v| v.first()).map(String::as_str);
+                let pk = comp.pin_aliases.get("K").and_then(|v| v.first()).map(String::as_str);
+                if let (Some(pa), Some(pk)) = (pa, pk) {
+                    if let (Some(na), Some(nk)) = (
+                        pad_net(pad_to_net, &comp.refdes, pa),
+                        pad_net(pad_to_net, &comp.refdes, pk),
+                    ) {
+                        let a_is_pos_pwr = !BoardState::is_ground_net_name(na)
+                            && !is_negative_rail_name(na)
+                            && state.nets.get(na).is_some_and(is_power_rail_net);
+                        let k_is_gnd = BoardState::is_ground_net_name(nk);
+                        if a_is_pos_pwr && k_is_gnd {
+                            push_circuit_viol(
+                                state,
+                                rep,
+                                true,
+                                ViolationKind::CircuitPowerDomainShort,
+                                format!(
+                                    "diode {} is forward-biased directly across power rail '{}' (A) to '{}' (K) — dead short",
+                                    comp.refdes, na, nk
+                                ),
+                                "flip protection/TVS diode polarity so cathode (K) connects to the positive rail and anode (A) to GND",
+                                Some(comp.refdes.as_str()),
+                                Some(pa),
+                                Some(na),
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2. Discrete 3-pin MOSFET bridging positive power rail directly to GND across D <-> S
+        if comp.pads.len() == 3 {
+            let pd = find_alias_ci(comp, "D").and_then(|v| v.first()).map(String::as_str);
+            let ps = find_alias_ci(comp, "S").and_then(|v| v.first()).map(String::as_str);
+            if let (Some(pd), Some(ps)) = (pd, ps) {
+                if let (Some(nd), Some(ns)) = (
+                    pad_net(pad_to_net, &comp.refdes, pd),
+                    pad_net(pad_to_net, &comp.refdes, ps),
+                ) {
+                    let d_pwr = !BoardState::is_ground_net_name(nd)
+                        && state.nets.get(nd).is_some_and(is_power_rail_net);
+                    let s_pwr = !BoardState::is_ground_net_name(ns)
+                        && state.nets.get(ns).is_some_and(is_power_rail_net);
+                    let d_gnd = BoardState::is_ground_net_name(nd);
+                    let s_gnd = BoardState::is_ground_net_name(ns);
+                    if (d_pwr && s_gnd) || (s_pwr && d_gnd) {
+                        let (pwr_pad, pwr_net, gnd_net) = if d_pwr {
+                            (pd, nd, ns)
+                        } else {
+                            (ps, ns, nd)
+                        };
+                        push_circuit_viol(
+                            state,
+                            rep,
+                            true,
+                            ViolationKind::CircuitPowerDomainShort,
+                            format!(
+                                "MOSFET {} directly shorts power rail '{}' to '{}' across D-S",
+                                comp.refdes, pwr_net, gnd_net
+                            ),
+                            "wire reverse-polarity P-FET in series (fuse -> D, S -> protected rail) or connect a load between the supply rail and D",
+                            Some(comp.refdes.as_str()),
+                            Some(pwr_pad),
+                            Some(pwr_net),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rule 10: CircuitRegulatorBypass (Error)
 // ---------------------------------------------------------------------------
@@ -2495,5 +2591,51 @@ mod tests {
         });
         assert!(reg_err, "expected hard ERC error for AMS1117 on 24V: {:?}", rep.erc_errors);
         assert!(conn_err, "expected hard ERC error for JST-SH on 4A net: {:?}", rep.erc_errors);
+    }
+
+    #[test]
+    fn test_diode_forward_and_mosfet_ds_rail_shorts_are_hard_erc_errors() {
+        let mut st = BoardState::new();
+        // Forward-biased unidirectional TVS across 24V -> GND
+        let mut d_bad = comp("D1", "SMB", "SMBJ33A", &["1", "2"]);
+        d_bad.pin_aliases.insert("A".into(), vec!["1".into()]);
+        d_bad.pin_aliases.insert("K".into(), vec!["2".into()]);
+        add_comp(&mut st, d_bad);
+
+        // Properly reverse-biased TVS across 24V -> GND (must NOT fire)
+        let mut d_ok = comp("D2", "SMB", "SMBJ33A", &["1", "2"]);
+        d_ok.pin_aliases.insert("A".into(), vec!["1".into()]);
+        d_ok.pin_aliases.insert("K".into(), vec!["2".into()]);
+        add_comp(&mut st, d_ok);
+
+        // MOSFET D-S shorted directly across 24V <-> GND
+        let mut q_bad = comp("Q4", "DPAK", "IRF4905", &["1", "2", "3"]);
+        q_bad.pin_aliases.insert("G".into(), vec!["1".into()]);
+        q_bad.pin_aliases.insert("D".into(), vec!["2".into()]);
+        q_bad.pin_aliases.insert("S".into(), vec!["3".into()]);
+        add_comp(&mut st, q_bad);
+
+        // Properly wired low-side MOSFET (D -> LED_R load, S -> GND; must NOT fire)
+        let mut q_ok = comp("Q1", "DPAK", "IRL540N", &["1", "2", "3"]);
+        q_ok.pin_aliases.insert("G".into(), vec!["1".into()]);
+        q_ok.pin_aliases.insert("D".into(), vec!["2".into()]);
+        q_ok.pin_aliases.insert("S".into(), vec!["3".into()]);
+        add_comp(&mut st, q_ok);
+
+        add_net(&mut st, "24V", &[("D1", "1"), ("D2", "2"), ("Q4", "2")], true, Some(24_000));
+        add_net(&mut st, "GND", &[("D1", "2"), ("D2", "1"), ("Q4", "3"), ("Q1", "3")], false, None);
+        add_net(&mut st, "LED_R", &[("Q1", "2")], false, None);
+
+        let rep = crate::verify_board(&st);
+        let refs: BTreeSet<_> = rep
+            .erc_errors
+            .iter()
+            .filter(|e| e.kind == ViolationKind::CircuitPowerDomainShort)
+            .filter_map(|e| e.refdes.as_deref())
+            .collect();
+        assert!(refs.contains("D1"), "expected forward-biased D1 error: {:?}", rep.erc_errors);
+        assert!(refs.contains("Q4"), "expected D-S shorted Q4 error: {:?}", rep.erc_errors);
+        assert!(!refs.contains("D2"), "reverse-biased D2 must not fire: {:?}", rep.erc_errors);
+        assert!(!refs.contains("Q1"), "low-side Q1 must not fire: {:?}", rep.erc_errors);
     }
 }
