@@ -36,7 +36,16 @@ import {
   regularPolygonCcw,
   rotatePtNm,
 } from "./ir.ts";
-import { cleanF32, LocalTransform, nmToM, PrimMesh } from "./mesh.ts";
+import { cleanF32, LocalTransform, nmToM, PrimMesh, transformLocalNmToWorldM, Vec3 } from "./mesh.ts";
+import {
+  affineFlipsWinding,
+  applyAffine,
+  BoardModelResolution,
+  ModelMaterial,
+  ModelResolveOptions,
+  ResolvedComponentModel,
+  resolveBoardModels,
+} from "./model_loader.ts";
 
 // ---------------------------------------------------------------------------
 // 12 PBR Materials
@@ -83,6 +92,60 @@ export interface GltfExportOptions {
   include_copper?: boolean;
   include_tracks?: boolean;
   layer_groups?: boolean;
+  /** Import real manufacturer models from `comp.model3d` (default true). */
+  external_models?: boolean;
+  /** Extra allowed model roots (absolute dirs), searched before env / bundled roots. */
+  model_roots?: string[];
+  /** Environment override for model search vars (tests); defaults to `process.env`. */
+  model_env?: Record<string, string | undefined>;
+  /** Bundled models dir override (`null` disables it). */
+  bundled_models_dir?: string | null;
+  /** Pre-resolved models (shared between exporters). */
+  resolved_models?: BoardModelResolution;
+}
+
+export interface ExternalModelStats {
+  loaded: number;
+  fallbacks: number;
+  triangles: number;
+  parts: { refdes: string; file: string; format: string; triangles: number; decimated: boolean; notes: string[] }[];
+  fallback_notes: { refdes: string; path: string; reason: string }[];
+}
+
+export function modelResolveOptionsFrom(options: GltfExportOptions): ModelResolveOptions & { enabled?: boolean } {
+  return {
+    enabled: options.external_models ?? true,
+    roots: options.model_roots,
+    env: options.model_env,
+    bundledDir: options.bundled_models_dir,
+  };
+}
+
+export function resolveModelsForBoard(board: BoardIrV1, options: GltfExportOptions): BoardModelResolution {
+  return options.resolved_models ?? resolveBoardModels(board.components ?? [], modelResolveOptionsFrom(options));
+}
+
+export function externalModelStats(res: BoardModelResolution, rendered: Set<string>): ExternalModelStats {
+  const parts: ExternalModelStats["parts"] = [];
+  let tris = 0;
+  for (const [refdes, m] of [...res.models.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    if (!m.mesh || !rendered.has(refdes)) continue;
+    tris += m.mesh.triangleCount;
+    parts.push({
+      refdes,
+      file: (m.meshPath ?? m.requestedPath).split(/[\\/]/).pop() ?? m.requestedPath,
+      format: m.mesh.format,
+      triangles: m.mesh.triangleCount,
+      decimated: Boolean(m.mesh.decimated),
+      notes: m.notes,
+    });
+  }
+  const fallback_notes = [...res.fallbacks];
+  for (const [refdes, m] of res.models) {
+    if (!m.mesh) fallback_notes.push({ refdes, path: m.requestedPath, reason: m.notes.join("; ") || "no renderable mesh" });
+  }
+  fallback_notes.sort((a, b) => (a.refdes < b.refdes ? -1 : a.refdes > b.refdes ? 1 : 0));
+  return { loaded: parts.length, fallbacks: fallback_notes.length, triangles: tris, parts, fallback_notes };
 }
 
 export interface LayerSummaryInfo {
@@ -111,6 +174,7 @@ export interface GltfExportResult {
     binary_bytes: number;
     archetypes: Record<string, number>;
     layers?: LayerSummaryInfo[];
+    external_models: ExternalModelStats;
   };
 }
 
@@ -1428,6 +1492,35 @@ function addCopperTrackPrism(
 // Main Exporter: `exportGltfDetailed`
 // ---------------------------------------------------------------------------
 
+/**
+ * Place an imported model's triangles: model space -> footprint local (KiCad model transform, mm)
+ * -> world via the same rigid Top/Bottom transform as the procedural archetypes (det = +1).
+ */
+export function placeExternalModel(
+  ext: ResolvedComponentModel,
+  xform: LocalTransform,
+  meshFor: (mat: ModelMaterial) => PrimMesh,
+): number {
+  const mesh = ext.mesh;
+  if (!mesh) return 0;
+  const flip = affineFlipsWinding(ext.toLocal);
+  let tris = 0;
+  for (const g of mesh.groups) {
+    const target = meshFor(mesh.materials[g.material]);
+    const P = g.positions;
+    for (let i = 0; i < P.length; i += 9) {
+      const w: Vec3[] = [];
+      for (let k = 0; k < 9; k += 3) {
+        const l = applyAffine(ext.toLocal, P[i + k], P[i + k + 1], P[i + k + 2]);
+        w.push(transformLocalNmToWorldM(l[0] * 1e6, l[1] * 1e6, l[2] * 1e6, xform));
+      }
+      target.pushTri(w[0], w[1], w[2], flip);
+      tris++;
+    }
+  }
+  return tris;
+}
+
 export function exportGltfDetailed(
   board: BoardIrV1,
   options: GltfExportOptions = {},
@@ -1742,14 +1835,56 @@ export function exportGltfDetailed(
     }
   }
 
-  // 3. Detailed procedural 3D components (all 9 closed-solid archetypes)
+  // 3. Detailed procedural 3D components (all 9 closed-solid archetypes) or real imported models
   let componentCount = 0;
   let skippedCount = 0;
   const archetypeCounts: Record<string, number> = {};
 
+  const modelRes = resolveModelsForBoard(board, options);
+  const extMaterials: MaterialDef[] = [];
+  const extMatIndex = new Map<string, number>();
+  // matIdx -> [legacy/top mesh, bottom mesh]
+  const extMeshes = new Map<number, { top: PrimMesh; bot: PrimMesh }>();
+  const renderedExternal = new Set<string>();
+  const extMaterialFor = (m: { name: string; baseColorFactor: [number, number, number, number]; metallicFactor: number; roughnessFactor: number }): number => {
+    const key = `${m.baseColorFactor.join(",")}|${m.metallicFactor}|${m.roughnessFactor}`;
+    const hit = extMatIndex.get(key);
+    if (hit !== undefined) return hit;
+    const idx = NUM_MATERIALS + extMaterials.length;
+    const def: MaterialDef = {
+      name: `Ext_${extMaterials.length}_${m.name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 32)}`,
+      baseColorFactor: m.baseColorFactor,
+      metallicFactor: m.metallicFactor,
+      roughnessFactor: m.roughnessFactor,
+    };
+    if (m.baseColorFactor[3] < 0.99) def.alphaMode = "BLEND";
+    extMaterials.push(def);
+    extMatIndex.set(key, idx);
+    extMeshes.set(idx, { top: new PrimMesh(), bot: new PrimMesh() });
+    return idx;
+  };
+
   for (const comp of components) {
     if (!isPhysicalComponent(comp)) {
       skippedCount++;
+      continue;
+    }
+
+    const ext = modelRes.models.get(comp.refdes);
+    if (ext && ext.mesh) {
+      componentCount++;
+      archetypeCounts.ExternalModel = (archetypeCounts.ExternalModel ?? 0) + 1;
+      const bottomExt = isBottomSide(comp.side);
+      placeExternalModel(ext, {
+        compPos: comp.pos,
+        compRotMdeg: comp.rot_mdeg ?? 0,
+        isBottom: bottomExt,
+        zSurfaceNm: bottomExt ? zBotCu : zTopCu,
+      }, (mat) => {
+        const e = extMeshes.get(extMaterialFor(mat))!;
+        return bottomExt && layerGroups ? e.bot : e.top;
+      });
+      renderedExternal.add(comp.refdes);
       continue;
     }
 
@@ -1807,12 +1942,19 @@ export function exportGltfDetailed(
     }
   }
 
+  // External (non-procedural, possibly open-surface) models get their own primitives tagged
+  // `extras.external = true`, so watertightness proofs of procedural solids stay meaningful.
+  const extEntries = [...extMeshes.entries()].sort((a, b) => a[0] - b[0]);
+
   if (!layerGroups) {
     for (let matIdx = 0; matIdx < NUM_MATERIALS; matIdx++) {
       const mesh = legacyMeshes[matIdx];
       if (mesh.indices.length > 0 && mesh.positions.length > 0) {
         buckets.push({ matIdx, mesh });
       }
+    }
+    for (const [matIdx, e] of extEntries) {
+      if (e.top.indices.length > 0) buckets.push({ matIdx, mesh: e.top, extras: { external: true } });
     }
   } else {
     const zTopM = nmToM(zTopCu);
@@ -1835,6 +1977,16 @@ export function exportGltfDetailed(
           mesh: m,
           extras: { group: "comp_bot", zCenterM: zBotM },
         });
+      }
+    }
+    for (const [matIdx, e] of extEntries) {
+      if (e.top.indices.length > 0) {
+        buckets.push({ matIdx, mesh: e.top, extras: { group: "comp_top", zCenterM: zTopM, external: true } });
+      }
+    }
+    for (const [matIdx, e] of extEntries) {
+      if (e.bot.indices.length > 0) {
+        buckets.push({ matIdx, mesh: e.bot, extras: { group: "comp_bot", zCenterM: zBotM, external: true } });
       }
     }
   }
@@ -1988,7 +2140,7 @@ export function exportGltfDetailed(
 
   const b64 = Buffer.from(bin).toString("base64");
 
-  const materialsJson = PBR_MATERIALS.map((m) => {
+  const materialsJson = [...PBR_MATERIALS, ...extMaterials].map((m) => {
     const obj: Record<string, unknown> = {
       name: m.name,
       pbrMetallicRoughness: {
@@ -2045,6 +2197,7 @@ export function exportGltfDetailed(
       binary_bytes: bin.byteLength,
       archetypes: sortedArchetypes,
       ...(layerSummaries ? { layers: layerSummaries } : {}),
+      external_models: externalModelStats(modelRes, renderedExternal),
     },
   };
 }

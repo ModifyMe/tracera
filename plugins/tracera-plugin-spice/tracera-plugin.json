@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "name": "spice",
+  "version": "1.0.0",
+  "description": "Official Tracera SPICE physics verifier: behavioral ngspice netlists (diodes/LEDs/Zeners/TVS, MOSFETs, LDO/buck regulators) solved by ngspice -b when installed or a built-in pure-TS MNA solver; checks component power/current stress, regulator feedback/rail voltages, reverse-polarity protection, and reset/gate-drive RC timing",
+  "protocol": "jsonrpc-2.0-stdio",
+  "command": ["bun", "run", "src/index.ts"],
+  "capabilities": ["drc", "export"],
+  "export_formats": ["spice-report"],
+  "drc_rules": [
+    "spice:power_stress",
+    "spice:led_current",
+    "spice:short_circuit",
+    "spice:rail_regulation",
+    "spice:reverse_polarity",
+    "spice:vgs_max",
+    "spice:rc_timing",
+    "spice:gate_drive",
+    "spice:value_unknown",
+    "spice:convergence"
+  ],
+  "timeout_ms": 20000,
+  "persistent": true,
+  "permissions": {
+    "network": false,
+    "fs": "none"
+  }
+}

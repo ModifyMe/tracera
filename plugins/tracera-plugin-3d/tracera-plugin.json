@@ -2,7 +2,7 @@
   "schema_version": 1,
   "name": "3d",
   "version": "1.0.0",
-  "description": "Official Tracera procedural 3D glTF 2.0 (12 PBR materials, 9 closed-solid component archetypes), STEP AP214 mechanical envelope, and offline WebGL 3D HTML viewer exporter",
+  "description": "Official Tracera 3D exporter: glTF 2.0 (12 PBR materials, 9 closed-solid procedural archetypes) with real manufacturer model import (VRML97 .wrl, STL, OBJ+MTL, STEP envelope + passthrough; sandboxed KiCad model paths), STEP AP214 mechanical assembly, and offline WebGL 3D HTML viewer",
   "protocol": "jsonrpc-2.0-stdio",
   "command": ["bun", "run", "src/index.ts"],
   "capabilities": ["export", "model3d"],

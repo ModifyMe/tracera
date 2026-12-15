@@ -985,6 +985,17 @@ impl StdioPluginHost {
                 cmd.env(key, val);
             }
         }
+        // Read-only 3D model search roots (directory paths only; the 3D plugin sandboxes reads).
+        for key in [
+            "TRACERA_3D_MODEL_DIRS",
+            "KICAD7_3DMODEL_DIR",
+            "KICAD8_3DMODEL_DIR",
+            "KICAD9_3DMODEL_DIR",
+        ] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
         #[cfg(windows)]
         for key in ["SYSTEMROOT", "WINDIR"] {
             if let Some(val) = std::env::var_os(key) {

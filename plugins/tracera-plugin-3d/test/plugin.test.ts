@@ -483,10 +483,10 @@ function makeRichTestBoard(): BoardIrV1 {
  *    with opposite half-edges (u->v and v->u)
  * 4. Positive signed volume (outward normals)
  */
-function verifyGltfWatertightAndBounds(gltfJson: string) {
+function verifyGltfWatertightAndBounds(gltfJson: string, extMaterials = 0) {
   const doc = JSON.parse(gltfJson);
   expect(doc.asset.version).toBe("2.0");
-  expect(doc.materials.length).toBe(12);
+  expect(doc.materials.length).toBe(12 + extMaterials);
 
   // Decode base64 buffer
   const uri: string = doc.buffers[0].uri;
@@ -604,6 +604,9 @@ function verifyGltfWatertightAndBounds(gltfJson: string) {
       }
       totalTris++;
     }
+
+    // Imported manufacturer meshes (extras.external) may be open surfaces; skip the closed-solid proof.
+    if (prim.extras?.external === true) continue;
 
     // Closed 2-manifold assertion: every undirected edge shared by EXACTLY 2 triangles
     // with 1 forward half-edge and 1 reverse half-edge
@@ -1864,5 +1867,383 @@ describe("80/20 parts catalog wireless modules render as silver RF shield module
     const { doc } = verifyGltfWatertightAndBounds(out.gltf);
     expect(out.stats.archetypes["RfShieldModule"]).toBe(uris.length);
     expect(doc.meshes[0].primitives.find((p: { material: number }) => p.material === 4)).toBeDefined();
+  });
+});
+
+// =====================================================================================
+// Real 3D manufacturer model import (.wrl / .stl / .obj / .step passthrough)
+// =====================================================================================
+import {
+  decimateModel,
+  ModelError,
+  parseObj,
+  parseMtl,
+  parseStepBbox,
+  parseStl,
+  parseVrml,
+  resolveBoardModels,
+  resolveModelPath,
+} from "../src/model_loader.ts";
+import { COPPER_THICKNESS_NM } from "../src/ir.ts";
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+
+const FIX = resolve(import.meta.dir, "fixtures", "models");
+const readFix = (name: string) => readFileSync(resolve(FIX, name));
+const MODEL_OPTS = { model_roots: [FIX], model_env: {}, bundled_models_dir: null } as const;
+
+function signedVolume(positions: number[]): number {
+  let v6 = 0;
+  for (let i = 0; i < positions.length; i += 9) {
+    const [ax, ay, az, bx, by, bz, cx, cy, cz] = positions.slice(i, i + 9);
+    v6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+  }
+  return v6 / 6;
+}
+
+function modelPart(refdes: string, path: string, opts: Partial<ComponentIr> = {}, m3d: Record<string, unknown> = {}): ComponentIr {
+  return {
+    refdes,
+    footprint_name: "SOIC-8_3.9x4.9mm_P1.27mm",
+    value: "EXT",
+    mount_type: "smd",
+    side: "top",
+    pos: [mm(20), mm(10)],
+    rot_mdeg: 0,
+    body: [mm(-1.95), mm(-2.45), mm(1.95), mm(2.45)],
+    pads: [makeRectPad("1", -2.7, 1.905, 1.5, 0.6), makeRectPad("2", 2.7, -1.905, 1.5, 0.6)],
+    model3d: { path, offset_nm: [0, 0, 0], rot_mdeg: [0, 0, 0], ...m3d } as ComponentIr["model3d"],
+    ...opts,
+  };
+}
+
+function modelBoard(components: ComponentIr[]): BoardIrV1 {
+  return {
+    ir_version: 1,
+    outline: {
+      width_nm: mm(60),
+      height_nm: mm(40),
+      thickness_nm: mm(1.6),
+      outer: [[0, 0], [mm(60), 0], [mm(60), mm(40)], [0, mm(40)]],
+      cutouts: [],
+    },
+    components,
+  } as BoardIrV1;
+}
+
+/** World-space (m) bounds of every `extras.external` primitive in a glTF document. */
+function externalBounds(doc: { meshes: { primitives: { extras?: { external?: boolean; group?: string }; attributes: { POSITION: number } }[] }[]; accessors: { min: number[]; max: number[] }[] }, group?: string) {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  let n = 0;
+  for (const p of doc.meshes[0].primitives) {
+    if (p.extras?.external !== true || (group && p.extras.group !== group)) continue;
+    const a = doc.accessors[p.attributes.POSITION];
+    for (let k = 0; k < 3; k++) {
+      min[k] = Math.min(min[k], a.min[k]);
+      max[k] = Math.max(max[k], a.max[k]);
+    }
+    n++;
+  }
+  return { min, max, n };
+}
+
+const expectClose = (got: number[], want: number[], tol = 2e-6) => {
+  expect(got.length).toBe(want.length);
+  for (let i = 0; i < want.length; i++) expect(Math.abs(got[i] - want[i])).toBeLessThan(tol);
+};
+
+describe("real 3D model import (VRML97 / STL / OBJ / STEP)", () => {
+  test("VRML97: KiCad 2.54 mm units, Transform/rotation/DEF/USE, multi-material PBR, exact triangle count, outward winding", () => {
+    const m = parseVrml(readFix("multi_material.wrl").toString("utf8"));
+    expect(m.format).toBe("wrl");
+    expect(m.unitScaleMm).toBe(2.54);
+    // body cube 6 quads = 12, pin pentagon (3) + quad (2) = 5, USE'd pin = 5
+    expect(m.triangleCount).toBe(22);
+    expect(m.materials.length).toBe(2);
+    const [body, pin] = m.materials;
+    expect(body.metallicFactor).toBe(0.05);
+    expect(body.roughnessFactor).toBeCloseTo(1 - Math.sqrt(0.3), 3);
+    expect(body.baseColorFactor[0]).toBeCloseTo(Math.pow(0.1, 2.2), 4);
+    expect(pin.metallicFactor).toBe(0.85);
+    expect(pin.baseColorFactor[0]).toBeCloseTo(Math.pow(0.85, 2.2), 4);
+    expect(pin.roughnessFactor).toBe(0.12);
+    // Rotated (90 deg about Z) + translated pins and the -3 unit USE copy set the X extents.
+    expectClose(m.bboxMm.min, [-1.7 * 2.54, -0.5 * 2.54, 0], 1e-9);
+    expectClose(m.bboxMm.max, [1.5 * 2.54, 0.5 * 2.54, 0.4 * 2.54], 1e-9);
+    // The closed body cube has outward winding: positive volume = 2 x 1 x 0.4 units^3.
+    const bodyGroup = m.groups.find((g) => g.material === 0)!;
+    expect(bodyGroup.positions.length / 9).toBe(12);
+    expect(signedVolume(bodyGroup.positions)).toBeCloseTo(0.8 * 2.54 ** 3, 6);
+  });
+
+  test("VRML97: meter-unit files are auto-detected; explicit units override; malformed input throws ModelError", () => {
+    const meters = `#VRML V2.0 utf8\nShape { geometry IndexedFaceSet { coord Coordinate { point [0 0 0, 0.002 0 0, 0 0.001 0] } coordIndex [0 1 2 -1] } }`;
+    const m = parseVrml(meters);
+    expect(m.unitScaleMm).toBe(1000);
+    expectClose(m.bboxMm.max, [2, 1, 0], 1e-9);
+    expect(m.materials[0].name).toBe("Wrl_Default");
+    expect(parseVrml(meters, { units: "mm" }).unitScaleMm).toBe(1);
+    expect(() => parseVrml("#VRML V1.0 ascii\nSeparator {}")).toThrow(ModelError);
+    expect(() => parseVrml("#VRML V2.0 utf8\nShape { geometry IndexedFaceSet { coord Coordinate { point [0 0 0] } coordIndex [0 5 1 -1] } }")).toThrow(ModelError);
+    expect(() => parseVrml("#VRML V2.0 utf8\nTransform { children [")).toThrow(ModelError);
+  });
+
+  test("STL: binary + ASCII parsing with exact triangle counts and bounds; garbage is rejected", () => {
+    const bin = parseStl(new Uint8Array(readFix("box_binary.stl")));
+    expect(bin.triangleCount).toBe(12);
+    expectClose(bin.bboxMm.min, [10, 20, 5], 1e-5);
+    expectClose(bin.bboxMm.max, [12, 21, 5.5], 1e-5);
+    expect(signedVolume(bin.groups[0].positions)).toBeCloseTo(2 * 1 * 0.5, 4);
+    const ascii = parseStl(new Uint8Array(readFix("ascii_tri.stl")));
+    expect(ascii.triangleCount).toBe(2);
+    expect(() => parseStl(new Uint8Array(readFix("broken.stl")))).toThrow(ModelError);
+  });
+
+  test("OBJ + MTL: quads, n-gons, v/vt/vn and negative indices, usemtl colors from the sibling .mtl", () => {
+    const mtl = parseMtl(readFix("quad.mtl").toString("utf8"));
+    const m = parseObj(readFix("quad.obj").toString("utf8"), mtl);
+    expect(m.triangleCount).toBe(6 * 2 + 3);
+    expect(m.materials.map((x) => x.name)).toEqual(["Obj_red_body", "Obj_silver_lead"]);
+    expect(m.materials[0].baseColorFactor[0]).toBeCloseTo(Math.pow(0.8, 2.2), 4);
+    expect(m.materials[1].metallicFactor).toBe(0.85);
+    expect(signedVolume(m.groups[0].positions)).toBeCloseTo(2, 9); // closed 2x1x1 cube, outward
+    // Without the .mtl, keyword colors still apply deterministically.
+    const bare = parseObj(readFix("quad.obj").toString("utf8"));
+    expect(bare.materials[0].baseColorFactor).toEqual([0.6, 0.03, 0.03, 1]);
+  });
+
+  test("STEP bounding envelope honours MILLI METRE and INCH units", () => {
+    const mmBox = parseStepBbox(readFix("sub/withsib.step").toString("utf8"))!;
+    expectClose(mmBox.min, [-1.5, -0.8, 0], 1e-12);
+    expectClose(mmBox.max, [1.5, 0.8, 1.2], 1e-12);
+    const inch = parseStepBbox(readFix("onlystep.step").toString("utf8"))!;
+    expect(inch.unitScaleMm).toBe(25.4);
+    expectClose(inch.max, [2.54, 1.27, 1.016], 1e-9);
+    expect(parseStepBbox("not a step file")).toBeNull();
+  });
+
+  test("decimation keeps dense meshes under the per-part triangle cap", () => {
+    // 2 x 120 x 60 = 14 400 triangles in a binary STL heightfield
+    const nx = 120, ny = 60;
+    const tris: number[][] = [];
+    const h = (i: number, j: number) => 0.3 * Math.sin(i / 7) * Math.cos(j / 5);
+    for (let i = 0; i < nx; i++)
+      for (let j = 0; j < ny; j++) {
+        const p = (a: number, b: number) => [a * 0.1, b * 0.1, h(a, b)];
+        tris.push([...p(i, j), ...p(i + 1, j), ...p(i + 1, j + 1)], [...p(i, j), ...p(i + 1, j + 1), ...p(i, j + 1)]);
+      }
+    const buf = new ArrayBuffer(84 + 50 * tris.length);
+    const dv = new DataView(buf);
+    dv.setUint32(80, tris.length, true);
+    tris.forEach((t, k) => t.forEach((v, q) => dv.setFloat32(84 + k * 50 + 12 + q * 4, v, true)));
+    const dense = parseStl(new Uint8Array(buf));
+    expect(dense.triangleCount).toBe(14_400);
+    const lite = decimateModel(dense, 12_000);
+    expect(lite.triangleCount).toBeLessThanOrEqual(12_000);
+    expect(lite.triangleCount).toBeGreaterThan(1_000);
+    expect(lite.decimated).toBe(true);
+    expect(lite.originalTriangleCount).toBe(14_400);
+    expect(decimateModel(lite, 12_000)).toBe(lite);
+  });
+
+  test("sandboxed resolution: roots, ${KICAD8_3DMODEL_DIR}, TRACERA_3D_MODEL_DIRS, bundled dir, traversal + symlink + size refusal", () => {
+    const base = { roots: [FIX], env: {}, bundledDir: null };
+    const ok = resolveModelPath("quad.obj", base);
+    expect(ok.ok && ok.rel).toBe("quad.obj");
+    // '..' is refused even when it would stay inside the root
+    for (const bad of ["../plugin.test.ts", "sub/../quad.obj", "${KICAD8_3DMODEL_DIR}/../x.wrl"]) {
+      const r = resolveModelPath(bad, base);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.reason).toContain("traversal");
+    }
+    // Absolute paths outside every allowed root are refused
+    const outside = resolveModelPath(resolve(import.meta.dir, "plugin.test.ts"), base);
+    expect(outside.ok).toBe(false);
+    if (!outside.ok) expect(outside.reason).toContain("outside");
+    // Unknown / non-leading variables are refused
+    expect(resolveModelPath("${HOME}/x.wrl", base).ok).toBe(false);
+    expect(resolveModelPath("a/${KICAD8_3DMODEL_DIR}/x.wrl", base).ok).toBe(false);
+    // KiCad variable expansion, and remainder search when the variable is unset
+    const kicad = resolveModelPath("${KICAD8_3DMODEL_DIR}/sub/withsib.wrl", { env: { KICAD8_3DMODEL_DIR: FIX }, bundledDir: null });
+    expect(kicad.ok && kicad.rel).toBe("sub/withsib.wrl");
+    expect(resolveModelPath("${KICAD9_3DMODEL_DIR}/quad.obj", base).ok).toBe(true);
+    // TRACERA_3D_MODEL_DIRS (colon separated), relative entries ignored
+    const envDirs = resolveModelPath("withsib.wrl", { env: { TRACERA_3D_MODEL_DIRS: `relative/dir:${resolve(FIX, "sub")}` }, bundledDir: null });
+    expect(envDirs.ok).toBe(true);
+    // Bundled plugin models/ directory
+    const bundled = resolveModelPath("tracera/m3_hex_standoff_5mm.stl", { env: {} });
+    expect(bundled.ok).toBe(true);
+    // Size cap
+    const capped = resolveModelPath("box_binary.stl", { ...base, maxBytes: 100 });
+    expect(capped.ok).toBe(false);
+    if (!capped.ok) expect(capped.reason).toContain("cap");
+    // Symlink escaping the root is refused
+    const tmpRoot = mkdtempSync(resolve(tmpdir(), "tracera3d-root-"));
+    const tmpOut = mkdtempSync(resolve(tmpdir(), "tracera3d-out-"));
+    writeFileSync(resolve(tmpOut, "secret.stl"), readFix("ascii_tri.stl"));
+    symlinkSync(resolve(tmpOut, "secret.stl"), resolve(tmpRoot, "link.stl"));
+    mkdirSync(resolve(tmpRoot, "d"));
+    const esc = resolveModelPath("link.stl", { roots: [tmpRoot], env: {}, bundledDir: null });
+    expect(esc.ok).toBe(false);
+    if (!esc.ok) expect(esc.reason).toContain("outside");
+  });
+
+  test("Top placement: KiCad units + component rotation + model offset/rotation land at the exact world bounds", () => {
+    const zTop = (mm(1.6) / 2 + COPPER_THICKNESS_NM) * 1e-9;
+    const board = modelBoard([
+      modelPart("U1", "multi_material.wrl", { pos: [mm(20), mm(10)], rot_mdeg: 90_000 }),
+    ]);
+    const out = exportGltfDetailed(board, { ...MODEL_OPTS, include_copper: false });
+    expect(out.stats.external_models.loaded).toBe(1);
+    expect(out.stats.external_models.parts[0]).toMatchObject({ refdes: "U1", format: "wrl", triangles: 22 });
+    expect(out.stats.archetypes.ExternalModel).toBe(1);
+    const { doc } = verifyGltfWatertightAndBounds(out.gltf, 2);
+    const b = externalBounds(doc);
+    expect(b.n).toBe(2);
+    // local x in [-4.318, 3.81], y in [-1.27, 1.27]; CCW 90 deg: world x = 20 - ly, world y = 10 + lx
+    expectClose(b.min, [0.02 - 0.00127, 0.01 - 0.004318, zTop]);
+    expectClose(b.max, [0.02 + 0.00127, 0.01 + 0.00381, zTop + 0.001016]);
+
+    // KiCad model transform: rotate (xyz 0 0 90) = Rz(-90 deg), then offset (1, 0, 0.5) mm
+    const rotated = exportGltfDetailed(
+      modelBoard([modelPart("U2", "multi_material.wrl", { pos: [mm(30), mm(20)] }, { rot_mdeg: [0, 0, 90_000], offset_nm: [mm(1), 0, mm(0.5)] })]),
+      { ...MODEL_OPTS, include_copper: false },
+    );
+    const rb = externalBounds(JSON.parse(rotated.gltf));
+    // Rz(-90): (x, y) -> (y, -x); x in [-1.27, 1.27] + 1, y in [-3.81, 4.318]
+    expectClose(rb.min, [0.03 - 0.00127 + 0.001, 0.02 - 0.00381, zTop + 0.0005]);
+    expectClose(rb.max, [0.03 + 0.00127 + 0.001, 0.02 + 0.004318, zTop + 0.0005 + 0.001016]);
+  });
+
+  test("Bottom placement mirrors X and hangs below the board with det=+1 (winding preserved)", () => {
+    const zBot = -(mm(1.6) / 2 + COPPER_THICKNESS_NM) * 1e-9;
+    const out = exportGltfDetailed(
+      modelBoard([modelPart("U3", "box_binary.stl", { pos: [mm(30), mm(15)], side: "bottom", body: [mm(-1), mm(-1), mm(3), mm(1)] })]),
+      { ...MODEL_OPTS, include_copper: false, layer_groups: true },
+    );
+    const doc = JSON.parse(out.gltf);
+    const b = externalBounds(doc, "comp_bot");
+    expect(b.n).toBe(1);
+    expect(externalBounds(doc, "comp_top").n).toBe(0);
+    // STL is aligned onto the body center (+1, 0) with its bottom on the board; 2 x 1 x 0.5 mm box.
+    // Bottom side mirrors local X: world x = 30 - (1 +/- 1) -> [28, 30]; z = zBot - [0, 0.5]
+    expectClose(b.min, [0.028, 0.0145, zBot - 0.0005]);
+    expectClose(b.max, [0.030, 0.0155, zBot]);
+    // Signed volume of the placed closed box stays positive (outward normals after the rigid flip).
+    const prim = doc.meshes[0].primitives.find((p: { extras?: { external?: boolean } }) => p.extras?.external);
+    const acc = doc.accessors[prim.attributes.POSITION];
+    const bin = Buffer.from(doc.buffers[0].uri.split(",")[1], "base64");
+    const bv = doc.bufferViews[acc.bufferView];
+    const ibv = doc.bufferViews[doc.accessors[prim.indices].bufferView];
+    const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+    const P: number[] = [];
+    for (let t = 0; t < doc.accessors[prim.indices].count; t++) {
+      const i = dv.getUint32(ibv.byteOffset + t * 4, true);
+      for (let k = 0; k < 3; k++) P.push(dv.getFloat32(bv.byteOffset + i * 12 + k * 4, true));
+    }
+    // translate to the origin first to avoid f32 cancellation
+    for (let i = 0; i < P.length; i += 3) P[i] -= 0.029, P[i + 1] -= 0.015, P[i + 2] -= zBot;
+    expect(signedVolume(P)).toBeCloseTo(2e-3 * 1e-3 * 5e-4, 12);
+    expect(signedVolume(P)).toBeGreaterThan(0);
+  });
+
+  test("missing, invalid, traversal and unsupported models fall back to procedural archetypes with non-fatal notes", () => {
+    const board = modelBoard([
+      modelPart("U1", "nothere/missing.wrl"),
+      modelPart("U2", "broken.stl", { pos: [mm(30), mm(10)] }),
+      modelPart("U3", "../escape.wrl", { pos: [mm(40), mm(10)] }),
+      modelPart("U4", "model.3mf", { pos: [mm(50), mm(10)] }),
+      modelPart("U5", "quad.obj", { pos: [mm(20), mm(30)] }),
+    ]);
+    const out = exportGltfDetailed(board, MODEL_OPTS);
+    const em = out.stats.external_models;
+    expect(em.loaded).toBe(1);
+    expect(em.fallback_notes.map((f) => f.refdes)).toEqual(["U1", "U2", "U3", "U4"]);
+    expect(em.fallback_notes[0].reason).toContain("not found");
+    expect(em.fallback_notes[1].reason).toContain("stl");
+    expect(em.fallback_notes[2].reason).toContain("traversal");
+    expect(em.fallback_notes[3].reason).toContain("unsupported");
+    expect(out.stats.archetypes.GullwingIc).toBe(4);
+    verifyGltfWatertightAndBounds(out.gltf, 2);
+    // Disabled import -> no externals at all
+    const off = exportGltfDetailed(board, { ...MODEL_OPTS, external_models: false });
+    expect(off.stats.external_models.loaded).toBe(0);
+    expect(off.stats.archetypes.GullwingIc).toBe(5);
+  });
+
+  test("board-level triangle budget falls back instead of bloating the export", () => {
+    const comps = [0, 1, 2].map((i) => modelPart(`U${i + 1}`, "multi_material.wrl", { pos: [mm(10 + i * 15), mm(20)] }));
+    const res = resolveBoardModels(comps, { roots: [FIX], env: {}, bundledDir: null, maxTotalTriangles: 50 });
+    expect([...res.models.keys()]).toEqual(["U1", "U2"]);
+    expect(res.fallbacks[0]).toMatchObject({ refdes: "U3" });
+    expect(res.fallbacks[0].reason).toContain("budget");
+  });
+
+  test(".step models: sibling .wrl renders, STEP gives the exact envelope + verbatim passthrough + assembly manifest; STEP-only falls back procedurally", () => {
+    const board = modelBoard([
+      modelPart("U1", "sub/withsib.step", { pos: [mm(15), mm(12)], rot_mdeg: 90_000 }),
+      modelPart("U2", "onlystep.step", { pos: [mm(40), mm(25)], side: "bottom" }),
+      modelPart("U3", "multi_material.wrl", { pos: [mm(30), mm(12)] }),
+    ]);
+    const gl = exportGltfDetailed(board, { ...MODEL_OPTS, include_copper: false });
+    expect(gl.stats.external_models.parts.map((p) => p.refdes)).toEqual(["U1", "U3"]);
+    expect(gl.stats.external_models.parts[0].file).toBe("withsib.wrl");
+    expect(gl.stats.external_models.parts[0].triangles).toBe(6);
+    expect(gl.stats.external_models.fallback_notes.map((f) => f.refdes)).toEqual(["U2"]);
+    expect(gl.stats.external_models.fallback_notes[0].reason).toContain("STEP B-rep is not tessellated");
+
+    const st = exportStepDetailed(board, MODEL_OPTS);
+    const { solidNames } = verifyStepClosedShells(st.step);
+    expect(solidNames).toContain("U1_EXT_withsib.step");
+    expect(solidNames).toContain("U2_EXT_onlystep.step");
+    expect(solidNames).toContain("U3_EXT_multi_material.wrl");
+    expect(st.stats.external_envelope_count).toBe(3);
+    expect(st.passthrough.map((f) => f.rel_path)).toEqual(["models/withsib.step", "models/onlystep.step"]);
+    expect(Buffer.from(st.passthrough[0].bytes).equals(readFix("sub/withsib.step"))).toBe(true);
+    expect(st.assembly!.parts.map((p) => [p.refdes, p.side, p.model])).toEqual([
+      ["U1", "top", "models/withsib.step"],
+      ["U2", "bottom", "models/onlystep.step"],
+    ]);
+    expect(st.assembly!.parts[0].position_mm).toEqual([15, 12, 0.8]);
+    expect(st.assembly!.parts[0].rotation_deg).toBe(90);
+    // Exact STEP envelope (U1 rotated 90 deg): x = 15 -/+ 0.8, y = 12 -/+ 1.5, z = 0.8 .. 2.0
+    const pts = [...st.step.matchAll(/CARTESIAN_POINT\('',\(([-\d.E]+),([-\d.E]+),([-\d.E]+)\)\)/g)].map((m) => m.slice(1).map(Number));
+    expect(pts.some((p) => Math.abs(p[0] - 14.2) < 1e-9 && Math.abs(p[1] - 10.5) < 1e-9 && Math.abs(p[2] - 0.8) < 1e-9)).toBe(true);
+    expect(pts.some((p) => Math.abs(p[0] - 15.8) < 1e-9 && Math.abs(p[1] - 13.5) < 1e-9 && Math.abs(p[2] - 2.0) < 1e-9)).toBe(true);
+
+    // JSON-RPC export/generate: board STEP + passthrough files + assembly manifest
+    const resp = handleRpcRequest({ jsonrpc: "2.0", id: 7, method: "export/generate", params: { board, format: "step-detailed", options: MODEL_OPTS } }) as { result: { files: { rel_path: string; content_b64: string }[] } };
+    expect(resp.result.files.map((f) => f.rel_path)).toEqual([
+      "board_detailed.step",
+      "models/withsib.step",
+      "models/onlystep.step",
+      "board_detailed_assembly.json",
+    ]);
+    const manifest = JSON.parse(Buffer.from(resp.result.files[3].content_b64, "base64").toString("utf8"));
+    expect(manifest.parts.length).toBe(2);
+  });
+
+  test("3d-html embeds imported models (Top + Bottom layer groups), stays deterministic and reports them in the HUD", () => {
+    const board = modelBoard([
+      modelPart("U1", "multi_material.wrl"),
+      modelPart("U2", "quad.obj", { pos: [mm(40), mm(20)], side: "bottom" }),
+      modelPart("H1", "tracera/m3_hex_standoff_5mm.stl", { pos: [mm(5), mm(5)] }),
+    ]);
+    const opts = { model_roots: [FIX], model_env: {} };
+    const a = exportDetailed3dHtml(board, opts);
+    const b = exportDetailed3dHtml(board, opts);
+    expect(a.html).toBe(b.html);
+    expect(a.stats.external_models.loaded).toBe(3);
+    expect(a.stats.external_models.parts.find((p) => p.refdes === "H1")!.triangles).toBe(20);
+    expect(a.html).toContain("3 parts (3 real 3D models)");
+    const gltf = /const GLTF = (\{.*?\});\n/s.exec(a.html);
+    expect(gltf).not.toBeNull();
+    const doc = JSON.parse(gltf![1]);
+    expect(externalBounds(doc, "comp_top").n).toBeGreaterThan(0);
+    expect(externalBounds(doc, "comp_bot").n).toBe(2);
+    const resp = handleRpcRequest({ jsonrpc: "2.0", id: 8, method: "export/generate", params: { board, format: "gltf-detailed", options: opts } }) as { result: { files: { rel_path: string; content_b64: string }[]; stats: { external_models: { loaded: number } } } };
+    expect(resp.result.stats.external_models.loaded).toBe(3);
+    verifyGltfWatertightAndBounds(Buffer.from(resp.result.files[0].content_b64, "base64").toString("utf8"), 5);
   });
 });

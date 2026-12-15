@@ -28,6 +28,13 @@ Zero-dependency TypeScript/Bun Tier 2 external plugin for Tracera (`jsonrpc-2.0-
 4. **Batch 3D Metadata & Z-Envelope Resolver (`model3d/resolve_batch`)**
    - Resolves component archetypes, heights (`height_nm`), per-component Z spans, THT tail flags, and board-wide Z-envelope summaries.
 
+5. **Real Manufacturer 3D Model Import (`src/model_loader.ts`)**
+   - Components with `model3d(path, offset, rot)` render the real vendor model instead of the procedural archetype in `gltf-detailed` / `3d-html`, and as a placed envelope solid in `step-detailed`.
+   - Formats: **VRML97** `.wrl`/`.wrz` (Transform translation/rotation/scale/center, Group, DEF/USE, Shape + Appearance/Material → PBR, IndexedFaceSet fan triangulation, `ccw`, KiCad 2.54 mm VRML unit auto-detected), **STL** (ASCII + binary), **OBJ** (+ sandboxed `mtllib` MTL; tris/quads/n-gons, negative indices, `usemtl`), **STEP** (`.step`/`.stp`: bounding envelope from `CARTESIAN_POINT`s with SI/inch units; a sibling `.wrl`/`.stl`/`.obj` is used for rendering; the original STEP file is copied to `models/` and referenced from `board_detailed_assembly.json`).
+   - Placement: KiCad semantics `T(offset) · Rz · Ry · Rx · p` in the footprint frame (Z-up, z = 0 on the copper), then the component's position / rotation / side (bottom side mirrored with an orientation-preserving transform). STL/OBJ meshes are auto-aligned (bbox centre on the body, bottom on the board).
+   - Search order (read-only, symlink- and `..`-safe sandbox): absolute or `${VAR}`-prefixed path inside an allowed root → `TRACERA_3D_MODEL_DIRS` (path list) → `KICAD9/8/7/6_3DMODEL_DIR` / `KISYS3DMOD` → bundled [`models/`](models/README.md).
+   - Caps: 5 MiB per file, 12 000 triangles per part (vertex-clustering decimation above that), 60 000 external triangles per board. Any failure (missing file, traversal, parse error, budget) falls back to the procedural archetype and is recorded in `stats.external_models.fallback_notes` — exports never fail because of a model.
+
 ## Usage
 
 ```bash

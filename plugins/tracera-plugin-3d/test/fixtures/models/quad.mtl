@@ -1,0 +1,9 @@
+newmtl red_body
+Kd 0.8 0.05 0.05
+Ks 0.1 0.1 0.1
+Ns 100
+d 1
+newmtl silver_lead
+Kd 0.75 0.75 0.78
+Ks 0.9 0.9 0.9
+Ns 800

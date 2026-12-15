@@ -33,6 +33,7 @@ export interface Html3dExportStats {
   height_mm: number;
   z_span_mm: number;
   archetypes: Record<string, number>;
+  external_models: import("./gltf_detailed.ts").ExternalModelStats;
 }
 
 export interface Html3dExportResult {
@@ -137,7 +138,11 @@ export function exportDetailed3dHtml(
 
   const layerCountLabel = `${Math.max(1, layers.length)}L`;
   const dimsLabel = `${widthMm.toFixed(1)} \u00d7 ${heightMm.toFixed(1)} \u00d7 ${zSpanMm.toFixed(1)} mm`;
-  const partsLabel = `${gltfRes.stats.component_count} parts`;
+  const extLoaded = gltfRes.stats.external_models.loaded;
+  const partsLabel =
+    extLoaded > 0
+      ? `${gltfRes.stats.component_count} parts (${extLoaded} real 3D model${extLoaded === 1 ? "" : "s"})`
+      : `${gltfRes.stats.component_count} parts`;
   const trisFormatted = String(gltfRes.stats.triangle_count).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   const trisLabel = `${trisFormatted} tris`;
 
@@ -1781,6 +1786,7 @@ html, body {
       height_mm: heightMm,
       z_span_mm: zSpanMm,
       archetypes: gltfRes.stats.archetypes,
+      external_models: gltfRes.stats.external_models,
     },
   };
 }

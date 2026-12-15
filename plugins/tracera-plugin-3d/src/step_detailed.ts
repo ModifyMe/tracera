@@ -9,6 +9,9 @@
  * - Stepped dual-solids for tact switches (base + 16-gon actuator), pin headers/JST/terminals,
  *   and USB-C receptacles (shell + terminal step)
  * - Bottom THT pin-tail protrusion keepout solids (-2.5 mm below bottom surface) for enclosure fit-checks
+ * - Real manufacturer models (`comp.model3d`): exact placed bounding envelope solid (mesh bbox or STEP
+ *   `CARTESIAN_POINT` extents, KiCad offset/rotation applied) + verbatim STEP passthrough files
+ *   (`models/*.step`) with a `board_detailed_assembly.json` placement manifest for CAD re-assembly
  *
  * Every emitted CLOSED_SHELL satisfies:
  * - Euler invariant `V - E + F = 2` (for both genus-0 solids and multi-bound cutout prisms)
@@ -35,21 +38,55 @@ import {
   rectLocalToWorldCcw,
   regularPolygonCcw,
 } from "./ir.ts";
+import { GltfExportOptions, resolveModelsForBoard } from "./gltf_detailed.ts";
+import {
+  MAX_STEP_PASSTHROUGH_BYTES,
+  placedLocalEnvelopeMm,
+  ResolvedComponentModel,
+} from "./model_loader.ts";
+import { readFileSync } from "node:fs";
+import { basename, extname } from "node:path";
 
 export const THT_PINTAIL_KEEPOUT_MM = 2.5;
 
-export interface StepExportOptions {
+export interface StepExportOptions extends Pick<
+  GltfExportOptions,
+  "external_models" | "model_roots" | "model_env" | "bundled_models_dir" | "resolved_models"
+> {
   include_tht_keepouts?: boolean;
+  /** Copy referenced manufacturer `.step` files verbatim into `models/` (default true). */
+  include_step_passthrough?: boolean;
+}
+
+export interface StepPassthroughFile {
+  rel_path: string;
+  bytes: Uint8Array;
+}
+
+export interface StepAssemblyPart {
+  refdes: string;
+  model: string;
+  source_rel: string;
+  side: "top" | "bottom";
+  position_mm: [number, number, number];
+  rotation_deg: number;
+  model_offset_mm: [number, number, number];
+  model_rotation_deg: [number, number, number];
 }
 
 export interface StepExportResult {
   step: string;
+  passthrough: StepPassthroughFile[];
+  assembly: { schema: string; units: "mm"; board: string; board_thickness_mm: number; parts: StepAssemblyPart[] } | null;
   stats: {
     solid_count: number;
     component_count: number;
     skipped_count: number;
     tht_keepout_count: number;
     entity_count: number;
+    external_envelope_count: number;
+    passthrough_count: number;
+    passthrough_skipped: string[];
   };
 }
 
@@ -333,6 +370,7 @@ function emitComponentSolids(
   comp: ComponentIr,
   halfTMm: number,
   includeThtKeepouts: boolean,
+  ext?: ResolvedComponentModel,
 ): { solids: number[]; thtKeepouts: number } {
   const cls = classifyComponent(comp);
   const bottom = isBottomSide(comp.side);
@@ -369,7 +407,24 @@ function emitComponentSolids(
     if (sid !== null) solids.push(sid);
   };
 
-  if (cls.archetype === "ElectrolyticCan") {
+  if (ext) {
+    // Exact placed envelope of the real manufacturer model (component-local, KiCad transform applied).
+    const e = placedLocalEnvelopeMm(ext);
+    const rect: RectNm = [
+      Math.round(e.min[0] * NM_PER_MM),
+      Math.round(e.min[1] * NM_PER_MM),
+      Math.round(e.max[0] * NM_PER_MM),
+      Math.round(e.max[1] * NM_PER_MM),
+    ];
+    const lo = Math.max(0, e.min[2]);
+    const hi = Math.max(lo + 0.05, e.max[2]);
+    if (rect[2] - rect[0] >= 10_000 && rect[3] - rect[1] >= 10_000) {
+      const stem = basename(ext.stepPath ?? ext.meshPath ?? ext.requestedPath).replace(/[^A-Za-z0-9_.-]/g, "_");
+      emitRectStep(`${comp.refdes}_EXT_${stem}`, rect, lo, hi);
+    } else {
+      emitRectStep(`${comp.refdes}_${comp.footprint_name}`, env, 0, hMm);
+    }
+  } else if (cls.archetype === "ElectrolyticCan") {
     // Baseplate envelope + 16-gon cylindrical aluminum can solid
     const baseHMm = clamp(hMm * 0.12, 0.35, Math.min(0.9, hMm * 0.4));
     emitRectStep(`${comp.refdes}_Baseplate`, env, 0, baseHMm);
@@ -506,6 +561,8 @@ export function exportStepDetailed(
   let componentCount = 0;
   let skippedCount = 0;
   let thtKeepoutCount = 0;
+  let externalEnvelopeCount = 0;
+  const modelRes = resolveModelsForBoard(board, options);
 
   for (const comp of components) {
     if (!isPhysicalComponent(comp)) {
@@ -513,7 +570,9 @@ export function exportStepDetailed(
       continue;
     }
     componentCount++;
-    const res = emitComponentSolids(w, comp, halfTMm, includeThtKeepouts);
+    const ext = modelRes.models.get(comp.refdes);
+    if (ext) externalEnvelopeCount++;
+    const res = emitComponentSolids(w, comp, halfTMm, includeThtKeepouts, ext);
     for (const sid of res.solids) {
       items.push(sid);
       solidCount++;
@@ -540,14 +599,82 @@ export function exportStepDetailed(
   ];
   const footer = ["ENDSEC;", "END-ISO-10303-21;", ""];
 
+  // STEP passthrough: verbatim manufacturer STEP files + placement manifest (KiCad model semantics).
+  const passthrough: StepPassthroughFile[] = [];
+  const passthroughSkipped: string[] = [];
+  const parts: StepAssemblyPart[] = [];
+  if (options.include_step_passthrough ?? true) {
+    const relBySource = new Map<string, string>();
+    const usedNames = new Set<string>();
+    let budget = MAX_STEP_PASSTHROUGH_BYTES;
+    for (const comp of components) {
+      const ext = modelRes.models.get(comp.refdes);
+      if (!ext || !ext.stepPath || !isPhysicalComponent(comp)) continue;
+      let rel = relBySource.get(ext.stepPath);
+      if (!rel) {
+        let bytes: Uint8Array;
+        try {
+          bytes = new Uint8Array(readFileSync(ext.stepPath));
+        } catch (e) {
+          passthroughSkipped.push(`${comp.refdes}: ${(e as Error).message}`);
+          continue;
+        }
+        if (bytes.byteLength > budget || passthrough.length >= 12) {
+          passthroughSkipped.push(`${comp.refdes}: STEP passthrough budget exhausted`);
+          continue;
+        }
+        budget -= bytes.byteLength;
+        const stem = basename(ext.stepPath, extname(ext.stepPath)).replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80) || "model";
+        let name = `${stem}.step`;
+        for (let k = 2; usedNames.has(name.toLowerCase()); k++) name = `${stem}_${k}.step`;
+        usedNames.add(name.toLowerCase());
+        rel = `models/${name}`;
+        relBySource.set(ext.stepPath, rel);
+        passthrough.push({ rel_path: rel, bytes });
+      }
+      const bottom = isBottomSide(comp.side);
+      const m3 = comp.model3d!;
+      const off = m3.offset_nm ?? [0, 0, 0];
+      const rot = m3.rot_mdeg ?? [0, 0, 0];
+      parts.push({
+        refdes: comp.refdes,
+        model: rel,
+        source_rel: ext.stepRel ?? basename(ext.stepPath),
+        side: bottom ? "bottom" : "top",
+        position_mm: [
+          Number(fmtStepNum(comp.pos[0] / NM_PER_MM)),
+          Number(fmtStepNum(comp.pos[1] / NM_PER_MM)),
+          Number(fmtStepNum(bottom ? -halfTMm : halfTMm)),
+        ],
+        rotation_deg: (comp.rot_mdeg ?? 0) / 1000,
+        model_offset_mm: [off[0] / 1e6, off[1] / 1e6, off[2] / 1e6],
+        model_rotation_deg: [rot[0] / 1000, rot[1] / 1000, rot[2] / 1000],
+      });
+    }
+  }
+
   return {
     step: [...header, ...w.lines, ...footer].join("\n"),
+    passthrough,
+    assembly:
+      parts.length > 0
+        ? {
+            schema: "tracera.step_assembly.v1 (KiCad model transform: T(offset)*Rz(-rz)*Ry(-ry)*Rx(-rx); bottom = rotate 180 deg about local Y)",
+            units: "mm",
+            board: "board_detailed.step",
+            board_thickness_mm: Number(fmtStepNum(halfTMm * 2)),
+            parts,
+          }
+        : null,
     stats: {
       solid_count: solidCount,
       component_count: componentCount,
       skipped_count: skippedCount,
       tht_keepout_count: thtKeepoutCount,
       entity_count: w.nextId - 1,
+      external_envelope_count: externalEnvelopeCount,
+      passthrough_count: passthrough.length,
+      passthrough_skipped: passthroughSkipped,
     },
   };
 }

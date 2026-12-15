@@ -21,7 +21,7 @@ const ALLOWED_EXTS: &[&str] = &[
 
 const PLUGIN_EXPORT_EXTS: &[&str] = &[
     "svg", "png", "html", "gltf", "glb", "step", "stp", "d356", "ipc", "dsn", "ses", "csv", "txt",
-    "zip", "gtl", "gbl", "g1l", "g2l", "g3l", "g4l", "g5l", "g6l", "gts", "gbs", "gto", "gbo",
+    "md", "json", "cir", "zip", "gtl", "gbl", "g1l", "g2l", "g3l", "g4l", "g5l", "g6l", "gts", "gbs", "gto", "gbo",
     "gtp", "gbp", "gko", "drl",
 ];
 
@@ -642,6 +642,15 @@ mod tests {
                 resolve_plugin_export_path(&out_dir, bad, Some(&dir)).is_err(),
                 "expected rejection for rel_path '{}'",
                 bad
+            );
+        }
+
+        // Passive text report formats (SPICE plugin: report .md/.json + ngspice .cir deck)
+        for good in ["spice_report.md", "spice_report.json", "spice_netlist.cir"] {
+            assert!(
+                resolve_plugin_export_path(&out_dir, good, Some(&dir)).is_ok(),
+                "expected acceptance for rel_path '{}'",
+                good
             );
         }
 

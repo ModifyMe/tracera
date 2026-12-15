@@ -34,7 +34,7 @@ export const PLUGIN_MANIFEST = {
   name: "3d",
   version: "1.0.0",
   description:
-    "Official Tracera procedural 3D glTF 2.0 (12 PBR materials, 9 closed-solid component archetypes), STEP AP214 mechanical envelope, and offline WebGL 3D HTML viewer exporter",
+    "Official Tracera 3D exporter: glTF 2.0 (12 PBR materials, 9 closed-solid procedural archetypes) with real manufacturer model import (VRML97 .wrl, STL, OBJ+MTL, STEP envelope + passthrough; sandboxed KiCad model paths), STEP AP214 mechanical assembly, and offline WebGL 3D HTML viewer",
   protocol: "jsonrpc-2.0-stdio",
   command: ["bun", "run", "src/index.ts"],
   capabilities: ["export", "model3d"],
@@ -301,16 +301,34 @@ export function handleExportGenerate(params: Record<string, unknown>): unknown {
   if (rawFormat === "step-detailed" || rawFormat === "step") {
     const res = exportStepDetailed(board, options as StepExportOptions);
     const buf = Buffer.from(res.step, "utf8");
+    const files: Record<string, unknown>[] = [
+      {
+        rel_path: "board_detailed.step",
+        content_b64: buf.toString("base64"),
+        mime_type: "application/step",
+        byte_length: buf.byteLength,
+      },
+    ];
+    for (const f of res.passthrough) {
+      files.push({
+        rel_path: f.rel_path,
+        content_b64: Buffer.from(f.bytes).toString("base64"),
+        mime_type: "application/step",
+        byte_length: f.bytes.byteLength,
+      });
+    }
+    if (res.assembly) {
+      const abuf = Buffer.from(JSON.stringify(res.assembly, null, 2) + "\n", "utf8");
+      files.push({
+        rel_path: "board_detailed_assembly.json",
+        content_b64: abuf.toString("base64"),
+        mime_type: "application/json",
+        byte_length: abuf.byteLength,
+      });
+    }
     return {
       format: "step-detailed",
-      files: [
-        {
-          rel_path: "board_detailed.step",
-          content_b64: buf.toString("base64"),
-          mime_type: "application/step",
-          byte_length: buf.byteLength,
-        },
-      ],
+      files,
       stats: res.stats,
     };
   }

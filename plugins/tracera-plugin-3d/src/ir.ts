@@ -67,6 +67,13 @@ export interface ComponentIr {
   pads: PadIr[];
   pin_aliases?: Record<string, string[]>;
   nc_pads?: string[];
+  /** External 3D model reference (`.trc` `model3d(path, offset, rot)`; KiCad `(model ...)` semantics). */
+  model3d?: {
+    path: string;
+    offset_nm?: [number, number, number];
+    rot_mdeg?: [number, number, number];
+    scale?: [number, number, number];
+  } | null;
 }
 
 export interface TrackIr {
