@@ -4874,7 +4874,8 @@ fn route_reversed_multi_terminal(
                 let bend_pen = match prev_dir {
                     Some((pdx, pdy)) if pdx == dx && pdy == dy => 0,
                     Some((pdx, pdy)) if pdx * dx + pdy * dy < 0 => 14, // discourage acute >90 deg turn
-                    Some(_) => 2,                                      // gentle 45/90 bend preference
+                    Some((pdx, pdy)) if pdx * dx + pdy * dy > 0 => 2,  // prefer 45 deg bends
+                    Some(_) => 6,                                      // discourage 90 deg bends
                     None => 0,
                 };
                 let b_cost = base_step * layer_mult + bend_pen;
@@ -5211,6 +5212,89 @@ fn smooth_path_drc_gated(
                     i += 2;
                     changed = true;
                     continue;
+                }
+            }
+            out.push(cur[i].clone());
+            i += 1;
+        }
+        cur = merge_collinear_segments(out);
+    }
+    // Pass B: DRC-gated 90° -> 45° corner chamfering on unpinned bends
+    if cur.len() >= 2 {
+        let mut pinned_all: Vec<Pt> = base_pinned;
+        push_deg3_pts(&cur, &mut pinned_all);
+        let mut out: Vec<TrackSegment> = Vec::with_capacity(cur.len() + 8);
+        let mut i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len()
+                && cur[i].layer == cur[i + 1].layer
+                && cur[i].width_nm == cur[i + 1].width_nm
+                && cur[i].b == cur[i + 1].a
+            {
+                let a = cur[i].a;
+                let b = cur[i].b;
+                let c = cur[i + 1].b;
+                let layer = cur[i].layer;
+                let w = cur[i].width_nm;
+                let v0 = b.sub(a);
+                let v1 = c.sub(b);
+                let b_is_pinned = pinned_all.iter().any(|&p| dist_sq128(b, p) <= pin_tol2);
+                if !b_is_pinned
+                    && is_octilinear(a, b)
+                    && is_octilinear(b, c)
+                    && dot128(v0.x, v0.y, v1.x, v1.y) == 0
+                    && (v0.x != 0 || v0.y != 0)
+                    && (v1.x != 0 || v1.y != 0)
+                {
+                    let d0x = v0.x.signum();
+                    let d0y = v0.y.signum();
+                    let d1x = v1.x.signum();
+                    let d1y = v1.y.signum();
+                    let ax0 = v0.x.abs().max(v0.y.abs());
+                    let ax1 = v1.x.abs().max(v1.y.abs());
+                    let base_c = (w * 2).max(grid.step).clamp(250_000, 1_500_000);
+                    let target_c = if d0x != 0 && d0y != 0 {
+                        (base_c * 707) / 1000
+                    } else {
+                        base_c
+                    };
+                    let cham = target_c.min(ax0 / 3).min(ax1 / 3);
+                    if cham >= 100_000 {
+                        let p_before = Pt::new(b.x - d0x * cham, b.y - d0y * cham);
+                        let p_after = Pt::new(b.x + d1x * cham, b.y + d1y * cham);
+                        let tap_tol = w / 2 + 5_000;
+                        let tap_tol2 = (tap_tol as i128) * (tap_tol as i128);
+                        let corner_has_tap = pinned_all.iter().any(|&p| {
+                            point_to_segment_dist_sq(p, p_before, b) <= tap_tol2
+                                || point_to_segment_dist_sq(p, b, p_after) <= tap_tol2
+                        }) || cur.iter().enumerate().any(|(j, other)| {
+                            if j == i || j == i + 1 || other.layer != layer {
+                                return false;
+                            }
+                            [other.a, other.b].into_iter().any(|p| {
+                                point_to_segment_dist_sq(p, p_before, b) <= tap_tol2
+                                    || point_to_segment_dist_sq(p, b, p_after) <= tap_tol2
+                            })
+                        });
+                        if !corner_has_tap
+                            && p_before != p_after
+                            && is_octilinear(p_before, p_after)
+                            && ctx.seg_is_clear(
+                                grid, layer, p_before, p_after, w, dyn_grid, dyn_vias, scratch,
+                            )
+                        {
+                            let mut s0 = cur[i].clone();
+                            s0.b = p_before;
+                            out.push(s0);
+                            let mut miter = cur[i].clone();
+                            miter.a = p_before;
+                            miter.b = p_after;
+                            out.push(miter);
+                            cur[i + 1].a = p_after;
+                            i += 1;
+                            continue;
+                        }
+                    }
                 }
             }
             out.push(cur[i].clone());
@@ -7986,5 +8070,86 @@ mod tests {
         assert_eq!(rep.unrouted_count(), 0, "100-ball BGA POFV + inner-ring signals must route ({res}): {:?}", rep.airwires);
         assert_eq!(rep.drc_count(), 0, "DRC={:?}", rep.drc_errors);
         assert!(st.vias.iter().any(|v| v.filled_capped && v.net == "GND"), "boxed-in GND ball should drop a POFV via-in-pad");
+    }
+
+    #[test]
+    fn test_single_ended_90deg_corner_chamfered_to_45deg() {
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_2l());
+        st.outline = Some(Arc::new(BoardOutline::rect(40_000_000, 30_000_000, 1_600_000, 1)));
+        let r1 = make_comp(
+            "R1",
+            Layer::Top,
+            Pt::new(8_000_000, 8_000_000),
+            vec![
+                make_smd_pad("1", Pt::new(-950_000, 0), 1_000_000, 1_400_000),
+                make_smd_pad("2", Pt::new(950_000, 0), 1_000_000, 1_400_000),
+            ],
+        );
+        let r2 = make_comp(
+            "R2",
+            Layer::Top,
+            Pt::new(32_000_000, 22_000_000),
+            vec![
+                make_smd_pad("1", Pt::new(-950_000, 0), 1_000_000, 1_400_000),
+                make_smd_pad("2", Pt::new(950_000, 0), 1_000_000, 1_400_000),
+            ],
+        );
+        let blk = make_comp(
+            "R3",
+            Layer::Top,
+            Pt::new(20_000_000, 15_000_000),
+            vec![
+                make_smd_pad("1", Pt::new(-1_500_000, 0), 1_200_000, 1_800_000),
+                make_smd_pad("2", Pt::new(1_500_000, 0), 1_200_000, 1_800_000),
+            ],
+        );
+        for c in [r1, r2, blk] {
+            Arc::make_mut(&mut st.components).insert(c.refdes.clone(), c);
+        }
+        Arc::make_mut(&mut st.nets).insert(
+            "SIG".into(),
+            Net {
+                name: "SIG".into(),
+                pads: vec![PadRef::new("R1", "2"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        autoroute_board(&mut st, RouteConfig { grid_nm: 250_000, ripup: 10, ..Default::default() })
+            .unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0);
+        assert_eq!(rep.drc_count(), 0);
+        // Verify zero 90° bends remain between consecutive same-layer segments on SIG
+        let sig_segs: Vec<&TrackSegment> = st.tracks.iter().filter(|t| t.net == "SIG").collect();
+        for i in 0..sig_segs.len() {
+            for j in (i + 1)..sig_segs.len() {
+                let (a, b) = (sig_segs[i], sig_segs[j]);
+                if a.layer != b.layer {
+                    continue;
+                }
+                let (va, vb) = if a.b == b.a {
+                    (a.a.sub(a.b), b.b.sub(b.a))
+                } else if a.a == b.b {
+                    (a.b.sub(a.a), b.a.sub(b.b))
+                } else if a.a == b.a {
+                    (a.b.sub(a.a), b.b.sub(b.a))
+                } else if a.b == b.b {
+                    (a.a.sub(a.b), b.a.sub(b.b))
+                } else {
+                    continue;
+                };
+                assert_ne!(
+                    dot128(va.x, va.y, vb.x, vb.y),
+                    0,
+                    "90 deg bend found on SIG between {:?}->{:?} and {:?}->{:?}",
+                    a.a,
+                    a.b,
+                    b.a,
+                    b.b
+                );
+            }
+        }
     }
 }

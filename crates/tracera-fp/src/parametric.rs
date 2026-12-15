@@ -999,10 +999,15 @@ pub fn configure_thermal_vias(
         )));
     }
     let od = rules.min_via_od_nm.max(drill_nm + 2 * rules.min_via_annular_nm);
+    let ep_alias_id: Option<&str> = comp
+        .pin_aliases
+        .iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case("epad") && v.len() == 1)
+        .map(|(_, v)| v[0].as_str());
     let ep_idx = comp
         .pads
         .iter()
-        .position(|p| p.id == "epad")
+        .position(|p| p.id == "epad" || ep_alias_id == Some(p.id.as_str()))
         .ok_or_else(|| {
             CoreError::new(format!(
                 "thermal_vias requires a component with an 'epad' (only qfn/dfn with epad=... support it; remove | thermal_vias(...) on '{}')",
@@ -2593,5 +2598,16 @@ pub(crate) mod tests {
         assert!(bga(4, 4, 800_000, 450_000, None, None, &["A5".into()], false, &rules).is_err());
         assert!(bga(22, 4, 800_000, 450_000, None, None, &["AA1:Y4".into()], false, &rules).is_err());
         assert!(bga(2, 2, 800_000, 450_000, None, None, &["A1:B2".into()], false, &rules).is_err()); // 100% depop
+    }
+
+    #[test]
+    fn test_thermal_vias_matches_epad_pin_alias() {
+        let rules = DesignRules::jlcpcb_2l();
+        let mut comp = smd_chip("R", "1206", "MOD", &rules).unwrap();
+        // Add a large thermal pad with numeric id "41" and EPAD alias (like ESP32-S3-WROOM-1)
+        comp.pads.push(smd_pad("41", Pt::new(0, 0), 3_900_000, 3_900_000, false));
+        comp.pin_aliases.insert("EPAD".into(), vec!["41".into()]);
+        configure_thermal_vias(&mut comp, 3, 3, 300_000, "GND", &rules).unwrap();
+        assert_eq!(comp.thermal_vias.len(), 9);
     }
 }
