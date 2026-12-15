@@ -476,7 +476,10 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                 ViolationKind::ErcSinglePinNet,
                 None,
                 pos,
-                format_args!("net '{}' has only 1 pad ({}.{})", net.name, pr.refdes, pr.pad_id),
+                format_args!(
+                    "net '{}' has only 1 pad ({}.{}) — fix via net_remove(\"{}\", [{}.{}]) + net_add(\"<NET>\", [{}.{}])",
+                    net.name, pr.refdes, pr.pad_id, net.name, pr.refdes, pr.pad_id, pr.refdes, pr.pad_id
+                ),
                 Some("connect a second pad or remove the dangling net"),
                 Some(&pr.refdes),
                 Some(&pr.pad_id),
@@ -506,8 +509,8 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                             None,
                             pos,
                             format_args!(
-                                "pad {}.{} assigned to both '{}' and '{}'",
-                                pr.refdes, pr.pad_id, prev_net, net.name
+                                "pad {}.{} assigned to both '{}' and '{}' (fix via net_remove(\"<WRONG>\", [{}.{}]))",
+                                pr.refdes, pr.pad_id, prev_net, net.name, pr.refdes, pr.pad_id
                             ),
                             Some("remove the duplicate pad from one net"),
                             Some(&pr.refdes),
@@ -4893,6 +4896,29 @@ mod tests {
             }),
             "via crowding fiducial contrast ring (0.609mm < 0.650mm) must fail Tracera DRC for KiCad parity: {:?}",
             rep_fid.drc_errors
+        );
+
+        // 6. Actionable MCP-delta net_remove() hints on ErcSinglePinNet & ErcShort
+        let mut st_erc_h = st.clone();
+        Arc::make_mut(&mut st_erc_h.nets).insert(
+            "STRAY".into(),
+            Net {
+                name: "STRAY".into(),
+                pads: vec![PadRef::new("R1", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        let rep_eh = verify_board(&st_erc_h);
+        assert!(
+            rep_eh.erc_errors.iter().any(|e| e.kind == ViolationKind::ErcSinglePinNet && e.message.contains("net_remove(")),
+            "ErcSinglePinNet must include net_remove hint: {:?}",
+            rep_eh.erc_errors
+        );
+        assert!(
+            rep_eh.erc_errors.iter().any(|e| e.kind == ViolationKind::ErcShort && e.message.contains("net_remove(")),
+            "ErcShort must include net_remove hint: {:?}",
+            rep_eh.erc_errors
         );
     }
 }

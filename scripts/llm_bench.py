@@ -362,6 +362,7 @@ def load_system_prompt(include_advanced_topics: bool = False, std_modules: bool 
             "- use(\"std/mosfet_lowside\") -> Q_M1, R_G1, R_PD1, D_FB1 + PWM1/M1_GATE/M1_OUT/VBAT/GND\n"
             "After `use(...)`, simply connect your MCU/BGA pins using `net_add(...)` (NEVER overwrite module nets with `net(...)`, and do NOT re-declare components already created by `use(\"std/...\")`!).\n"
             "Note: `bga(...)` has NO exposed thermal pad — never apply `| thermal_vias(...)` to `bga(...)` (only `qfn`/`dfn` with `epad=...`).\n"
+            "Note: For 6L/8L boards, OMIT `stackup=` on `board(...)` (do NOT pass 4L `stackup=\"7628\"`). Fiducials are standalone `FID1 = fiducial() | at(x, y)`, NOT piped onto `board(...)`.\n"
         )
     return (
         "You are an expert PCB design engineer writing Tracera DSL (`.trc`) code.\n"
