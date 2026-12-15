@@ -285,13 +285,13 @@ pub struct Session {
     #[cfg(feature = "native")]
     plugin_host: Option<(Option<PathBuf>, Arc<StdioPluginHost>)>,
     undo_stack: VecDeque<(String, BoardState, Option<LastMetrics>)>,
-    checkpoints: BTreeMap<String, (BoardState, Option<LastMetrics>)>,
+    checkpoints: Vec<(String, (BoardState, Option<LastMetrics>))>,
     auto_seq: u64,
     cp_seq: u64,
     state_rev: u64,
     eval_turns: u64,
     last_metrics: Option<LastMetrics>,
-    exported_revs: BTreeMap<String, u64>,
+    exported_revs: Vec<(String, u64)>,
 }
 
 impl Default for Session {
@@ -312,13 +312,13 @@ impl Session {
             #[cfg(feature = "native")]
             plugin_host: None,
             undo_stack: VecDeque::new(),
-            checkpoints: BTreeMap::new(),
+            checkpoints: Vec::new(),
             auto_seq: 0,
             cp_seq: 0,
             state_rev: 0,
             eval_turns: 0,
             last_metrics: None,
-            exported_revs: BTreeMap::new(),
+            exported_revs: Vec::new(),
         }
     }
 
@@ -336,13 +336,13 @@ impl Session {
             plugin_config,
             plugin_host: None,
             undo_stack: VecDeque::new(),
-            checkpoints: BTreeMap::new(),
+            checkpoints: Vec::new(),
             auto_seq: 0,
             cp_seq: 0,
             state_rev: 0,
             eval_turns: 0,
             last_metrics: None,
-            exported_revs: BTreeMap::new(),
+            exported_revs: Vec::new(),
         }
     }
 
@@ -386,10 +386,17 @@ impl Session {
         tag
     }
 
+    fn record_export_rev(&mut self, key: String, rev: u64) {
+        match self.exported_revs.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(i) => self.exported_revs[i].1 = rev,
+            Err(i) => self.exported_revs.insert(i, (key, rev)),
+        }
+    }
+
     pub fn stale_exports(&self) -> Vec<String> {
         self.exported_revs
             .iter()
-            .filter(|(_, &rev)| rev < self.state_rev)
+            .filter(|(_, rev)| *rev < self.state_rev)
             .map(|(p, _)| p.clone())
             .collect()
     }
@@ -670,7 +677,7 @@ impl Session {
         self.eval_turns += 1;
         self.last_metrics = Some(cur_metrics);
         for k in norm_keys {
-            self.exported_revs.insert(k, self.state_rev);
+            self.record_export_rev(k, self.state_rev);
         }
 
         Ok(SessionEvalResult {
@@ -744,7 +751,7 @@ impl Session {
         for p in paths {
             let s = p.to_string_lossy().into_owned();
             let k = normalize_export_key(&s, &p, self.sandbox_root.as_deref());
-            self.exported_revs.insert(k, self.state_rev);
+            self.record_export_rev(k, self.state_rev);
             res.wrote.push(s);
         }
         Ok(res)
@@ -790,7 +797,7 @@ impl Session {
             report,
         )?;
         for k in norm_keys {
-            self.exported_revs.insert(k, self.state_rev);
+            self.record_export_rev(k, self.state_rev);
         }
         Ok(res)
     }
@@ -1068,28 +1075,32 @@ impl Session {
                     None => loop {
                         self.cp_seq += 1;
                         let candidate = format!("cp_{}", self.cp_seq);
-                        if !self.checkpoints.contains_key(&candidate) {
+                        if !self.checkpoints.iter().any(|(k, _)| k == &candidate) {
                             break candidate;
                         }
                     },
                 };
-                if !self.checkpoints.contains_key(&name) && self.checkpoints.len() >= MAX_CHECKPOINTS
-                {
-                    return Err(CoreError::new(format!(
-                        "checkpoint limit ({}) reached",
-                        MAX_CHECKPOINTS
-                    )));
+                if let Some(entry) = self.checkpoints.iter_mut().find(|(k, _)| k == &name) {
+                    entry.1 = (self.state.clone(), self.last_metrics);
+                } else {
+                    if self.checkpoints.len() >= MAX_CHECKPOINTS {
+                        return Err(CoreError::new(format!(
+                            "checkpoint limit ({}) reached",
+                            MAX_CHECKPOINTS
+                        )));
+                    }
+                    self.checkpoints
+                        .push((name.clone(), (self.state.clone(), self.last_metrics)));
                 }
-                self.checkpoints
-                    .insert(name.clone(), (self.state.clone(), self.last_metrics));
                 Ok(format!("checkpoint saved: {}", name))
             }
             "rollback" => {
                 let name = tag.ok_or_else(|| CoreError::new("rollback requires tag"))?;
                 let (snap_state, snap_metrics) = self
                     .checkpoints
-                    .get(name)
-                    .cloned()
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
                     .ok_or_else(|| CoreError::new(format!("unknown checkpoint '{}'", name)))?;
                 let prev_state = self.state.clone();
                 let prev_metrics = self.last_metrics;

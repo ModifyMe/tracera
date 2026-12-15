@@ -6,7 +6,6 @@
 //! - Verifies `net_connected_components` does not increase before committing each meander bump.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tracera_core::{
@@ -445,16 +444,19 @@ pub fn match_diff_pair_lengths(state: &mut BoardState) {
         return;
     }
 
-    let plane_layers: BTreeSet<Layer> = state.plane_intents.iter().map(|p| p.layer).collect();
+    let mut plane_layer_mask = 0u8;
+    for p in state.plane_intents.iter() {
+        plane_layer_mask |= 1u8 << p.layer.idx();
+    }
     let preferred_layers: Vec<Layer> = {
         let mut v = Vec::new();
         for &l in state.active_layers() {
-            if l.is_outer() && !plane_layers.contains(&l) {
+            if l.is_outer() && (plane_layer_mask & (1u8 << l.idx())) == 0 {
                 v.push(l);
             }
         }
         for &l in state.active_layers() {
-            if !l.is_outer() && !plane_layers.contains(&l) {
+            if !l.is_outer() && (plane_layer_mask & (1u8 << l.idx())) == 0 {
                 v.push(l);
             }
         }

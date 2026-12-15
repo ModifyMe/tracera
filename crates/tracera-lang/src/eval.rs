@@ -494,18 +494,20 @@ impl<'a> Evaluator<'a> {
         if self.auto_unused_nc_comps.is_empty() {
             return;
         }
-        let mut connected: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut connected: Vec<(&str, &str)> = Vec::new();
         for net in self.state.nets.values() {
             for pr in &net.pads {
-                connected.insert((pr.refdes.as_str(), pr.pad_id.as_str()));
+                connected.push((pr.refdes.as_str(), pr.pad_id.as_str()));
             }
         }
+        tracera_core::compact_sort(&mut connected);
+        connected.dedup();
         let comps = Arc::make_mut(&mut self.state.components);
         for refdes in &self.auto_unused_nc_comps {
             if let Some(comp) = comps.get_mut(refdes) {
                 for pad in &comp.pads {
                     if pad.has_copper() {
-                        if !connected.contains(&(refdes.as_str(), pad.id.as_str())) {
+                        if connected.binary_search(&(refdes.as_str(), pad.id.as_str())).is_err() {
                             comp.nc_pads.insert(pad.id.clone());
                         } else if pad.pin_type != PinType::Nc {
                             comp.nc_pads.remove(&pad.id);

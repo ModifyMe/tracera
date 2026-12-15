@@ -174,7 +174,7 @@ struct ParsedSheet {
     placed_symbols: Vec<PlacedSymbol>,
     wires: Vec<WireSeg>,
     junctions: Vec<GridPt>,
-    no_connects: BTreeSet<GridPt>,
+    no_connects: Vec<GridPt>,
     labels: Vec<SchLabel>,
 }
 
@@ -195,7 +195,7 @@ struct AccComponent {
 
 #[derive(Default)]
 struct NetAcc {
-    pads: BTreeSet<PadRef>,
+    pads: Vec<PadRef>,
     global_names: BTreeSet<String>,
     local_names: BTreeSet<String>,
     power_source: bool,
@@ -299,7 +299,7 @@ fn parse_sheet_elements(
     let mut raw_placed_nodes: Vec<&[SExpr]> = Vec::new();
     let mut wires: Vec<WireSeg> = Vec::new();
     let mut junctions: Vec<GridPt> = Vec::new();
-    let mut no_connects: BTreeSet<GridPt> = BTreeSet::new();
+    let mut no_connects: Vec<GridPt> = Vec::new();
     let mut labels: Vec<SchLabel> = Vec::new();
     let mut sheet_count = 0usize;
     let mut bus_entry_count = 0usize;
@@ -360,7 +360,7 @@ fn parse_sheet_elements(
                     )));
                 }
                 if let Some(at) = find_child(sub, "at") {
-                    no_connects.insert(parse_snapped_xy(at, "no_connect.at")?);
+                    no_connects.push(parse_snapped_xy(at, "no_connect.at")?);
                 }
             }
             "label" | "global_label" | "hierarchical_label" => {
@@ -407,6 +407,8 @@ fn parse_sheet_elements(
         ));
     }
 
+    tracera_core::compact_sort(&mut no_connects);
+    no_connects.dedup();
     summary.wires = wires.len();
     summary.junctions = junctions.len();
     summary.labels = labels.len();
@@ -755,7 +757,7 @@ fn resolve_connectivity_and_populate(
                 }
             }
 
-            if no_connects.contains(&tip) || pin.elec == KicadPinElec::NoConnect {
+            if no_connects.binary_search(&tip).is_ok() || pin.elec == KicadPinElec::NoConnect {
                 entry.nc_pads.insert(pin_num);
             }
         }
@@ -950,7 +952,7 @@ fn materialize_nets(
             } else {
                 root_to_group[root_id]
             };
-            groups[gidx].pads.insert(PadRef::new(refdes.clone(), pin_num.clone()));
+            groups[gidx].pads.push(PadRef::new(refdes.clone(), pin_num.clone()));
         }
     }
     for (name, node_id) in global_label_nodes {
@@ -978,15 +980,17 @@ fn materialize_nets(
     // Order candidates: global-named first (so Global wins canonical name on collision with disconnected Local),
     // then local-named, then auto-named unnamed nets.
     let mut net_candidates: Vec<(u8, String, Vec<PadRef>, bool)> = Vec::new();
-    for g in groups {
+    for mut g in groups {
         if g.pads.is_empty() {
             continue;
         }
+        tracera_core::compact_sort(&mut g.pads);
+        g.pads.dedup();
         let has_label = !g.global_names.is_empty() || !g.local_names.is_empty();
         if g.pads.len() < 2 && !has_label {
             continue;
         }
-        let pads_vec: Vec<PadRef> = g.pads.into_iter().collect();
+        let pads_vec = g.pads;
         let (tier, base_name) = if let Some(gn) = g.global_names.iter().next() {
             (0u8, gn.clone())
         } else if let Some(ln) = g.local_names.iter().next() {
@@ -1024,11 +1028,9 @@ fn materialize_nets(
         }
 
         if let Some(existing) = nets_map.get_mut(&final_name) {
-            let mut merged: BTreeSet<PadRef> = existing.pads.iter().cloned().collect();
-            for p in pads {
-                merged.insert(p);
-            }
-            existing.pads = merged.into_iter().collect();
+            existing.pads.extend(pads);
+            tracera_core::compact_sort(&mut existing.pads);
+            existing.pads.dedup();
             existing.power_source |= power_source;
         } else {
             nets_map.insert(

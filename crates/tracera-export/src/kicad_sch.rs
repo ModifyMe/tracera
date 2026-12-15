@@ -712,14 +712,17 @@ pub fn export_kicad_sch_sheet(sheet: &SchematicSheet) -> Result<String, CoreErro
     }
 
     // 2. Collect unique power port nets and allocate deterministic `"TraceraPower:<LibNet>"` names.
-    let mut power_nets: BTreeMap<String, bool> = BTreeMap::new();
+    let mut power_nets: Vec<(String, bool)> = Vec::new();
     for pp in &sheet.power_ports {
-        power_nets.entry(pp.net.clone()).or_insert(pp.is_gnd);
+        if !power_nets.iter().any(|(n, _)| n == &pp.net) {
+            power_nets.push((pp.net.clone(), pp.is_gnd));
+        }
     }
+    tracera_core::compact_sort_by(&mut power_nets, |a, b| a.0.cmp(&b.0));
     let mut used_pwr_lib_names: BTreeSet<String> = BTreeSet::new();
     used_pwr_lib_names.insert("PWR_FLAG".to_string());
     let mut pwr_net_to_lib: BTreeMap<String, String> = BTreeMap::new();
-    for net in power_nets.keys() {
+    for (net, _) in &power_nets {
         let lname = alloc_unique_lib_name(net, &mut used_pwr_lib_names);
         pwr_net_to_lib.insert(net.clone(), lname);
     }
@@ -759,9 +762,9 @@ pub fn export_kicad_sch_sheet(sheet: &SchematicSheet) -> Result<String, CoreErro
     for (lib_name, sym) in &lib_defs {
         push_component_lib_symbol(&mut out, lib_name, sym);
     }
-    for (net, &is_gnd) in &power_nets {
+    for (net, is_gnd) in &power_nets {
         let lib_net = &pwr_net_to_lib[net];
-        push_power_lib_symbol(&mut out, lib_net, net, is_gnd);
+        push_power_lib_symbol(&mut out, lib_net, net, *is_gnd);
     }
     if !sheet.pwr_flags.is_empty() {
         push_pwr_flag_lib_symbol(&mut out);

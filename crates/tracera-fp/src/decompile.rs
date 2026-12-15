@@ -227,12 +227,14 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
     }
 
     // Collect pads that belong to any net so we don't mark wired pads as NC
-    let mut wired_pads: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut wired_pads: Vec<(&str, &str)> = Vec::new();
     for net in state.nets.values() {
         for pr in &net.pads {
-            wired_pads.insert((pr.refdes.as_str(), pr.pad_id.as_str()));
+            wired_pads.push((pr.refdes.as_str(), pr.pad_id.as_str()));
         }
     }
+    tracera_core::compact_sort(&mut wired_pads);
+    wired_pads.dedup();
 
     let circuit_only = state.outline.is_none();
 
@@ -340,7 +342,7 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                 .nc_pads
                 .iter()
                 .filter(|pid| {
-                    !wired_pads.contains(&(refdes.as_str(), pid.as_str()))
+                    wired_pads.binary_search(&(refdes.as_str(), pid.as_str())).is_err()
                         && !(ctor.implicit_nc_1 && pid.as_str() == "1")
                         && comp.pads.iter().any(|p| p.id == **pid)
                 })
@@ -461,15 +463,15 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
     }
 
     // 6. Locked explicit routes (chained polylines for tracks + explicit vias)
-    let mut track_groups: BTreeMap<(String, Layer, i64), Vec<(Pt, Pt)>> = BTreeMap::new();
+    let mut track_items: Vec<(&str, Layer, i64, Pt, Pt)> = Vec::new();
     for tr in state.tracks.iter() {
         if tr.a != tr.b {
-            track_groups
-                .entry((tr.net.clone(), tr.layer, tr.width_nm))
-                .or_default()
-                .push((tr.a, tr.b));
+            track_items.push((tr.net.as_str(), tr.layer, tr.width_nm, tr.a, tr.b));
         }
     }
+    tracera_core::compact_sort_by(&mut track_items, |a, b| {
+        a.0.cmp(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+    });
 
     let mut all_vias = state.all_vias();
     tracera_core::compact_sort_by(&mut all_vias, |a, b| {
@@ -480,9 +482,20 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
             .then_with(|| (a.drill_nm, a.outer_dia_nm).cmp(&(b.drill_nm, b.outer_dia_nm)))
     });
 
-    if !track_groups.is_empty() || !all_vias.is_empty() {
+    if !track_items.is_empty() || !all_vias.is_empty() {
         let _ = writeln!(out);
-        for ((net, layer, width_nm), segs) in track_groups {
+        let mut ti = 0usize;
+        while ti < track_items.len() {
+            let (net, layer, width_nm, _, _) = track_items[ti];
+            let mut segs: Vec<(Pt, Pt)> = Vec::new();
+            while ti < track_items.len()
+                && track_items[ti].0 == net
+                && track_items[ti].1 == layer
+                && track_items[ti].2 == width_nm
+            {
+                segs.push((track_items[ti].3, track_items[ti].4));
+                ti += 1;
+            }
             let chains = chain_segments(&segs);
             for chain in chains {
                 for chunk in split_chain(&chain, 200) {
@@ -493,7 +506,7 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                     let _ = writeln!(
                         out,
                         "route(\"{}\", layer=\"{}\", width={}, pts=[{}], lock=true)",
-                        escape_str(&net),
+                        escape_str(net),
                         layer.as_str(),
                         fmt_mm(width_nm),
                         pts_s.join(", "),
@@ -600,7 +613,7 @@ fn emit_non_default_pin_aliases(out: &mut String, comp: &Component, is_default_c
     if comp.pin_aliases.is_empty() {
         return;
     }
-    let mut aliases_by_pad: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
     for (alias, pad_ids) in &comp.pin_aliases {
         if alias.is_empty() {
             continue;
@@ -618,16 +631,26 @@ fn emit_non_default_pin_aliases(out: &mut String, comp: &Component, is_default_c
             if !comp.pads.iter().any(|p| p.id == *pid) {
                 continue;
             }
-            let list = aliases_by_pad.entry(pid.as_str()).or_default();
-            if !list.contains(&alias.as_str()) {
-                list.push(alias.as_str());
-            }
+            pairs.push((pid.as_str(), alias.as_str()));
         }
     }
-    let max_rounds = aliases_by_pad.values().map(|v| v.len()).max().unwrap_or(0);
+    tracera_core::compact_sort(&mut pairs);
+    pairs.dedup();
+    // Group contiguous runs by pid (same sorted order as BTreeMap<&str, Vec<&str>>)
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (pid, alias) in pairs {
+        if let Some(last) = groups.last_mut() {
+            if last.0 == pid {
+                last.1.push(alias);
+                continue;
+            }
+        }
+        groups.push((pid, vec![alias]));
+    }
+    let max_rounds = groups.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
     for round in 0..max_rounds {
         let mut entries = Vec::new();
-        for (pid, aliases) in &aliases_by_pad {
+        for (pid, aliases) in &groups {
             if let Some(&alias) = aliases.get(round) {
                 entries.push(format!("{}=\"{}\"", pid, escape_str(alias)));
             }

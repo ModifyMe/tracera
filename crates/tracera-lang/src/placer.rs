@@ -11,17 +11,20 @@ use tracera_core::{
 
 /// Detect any cycle in `state.placement_dag` via deterministic 3-color DFS.
 pub fn check_placement_cycles(dag: &BTreeMap<String, PlacementConstraint>) -> Result<(), CoreError> {
-    // 0 = unvisited, 1 = visiting, 2 = visited
-    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    // 0 = unvisited, 1 = visiting, 2 = visited (index-aligned to sorted `dag` keys)
+    let keys: Vec<&str> = dag.keys().map(String::as_str).collect();
+    let mut color: Vec<u8> = vec![0; keys.len()];
     let mut stack: Vec<&str> = Vec::new();
 
     fn dfs<'a>(
-        node: &'a str,
+        idx: usize,
+        keys: &[&'a str],
         dag: &'a BTreeMap<String, PlacementConstraint>,
-        color: &mut BTreeMap<&'a str, u8>,
+        color: &mut [u8],
         stack: &mut Vec<&'a str>,
     ) -> Result<(), CoreError> {
-        color.insert(node, 1);
+        let node = keys[idx];
+        color[idx] = 1;
         stack.push(node);
         if let Some(c) = dag.get(node) {
             for dep in c.dependencies() {
@@ -31,32 +34,31 @@ pub fn check_placement_cycles(dag: &BTreeMap<String, PlacementConstraint>) -> Re
                         node, node
                     )));
                 }
-                match color.get(dep).copied().unwrap_or(0) {
-                    1 => {
-                        let start = stack.iter().position(|&s| s == dep).unwrap_or(0);
-                        let mut cycle: Vec<&str> = stack[start..].to_vec();
-                        cycle.push(dep);
-                        return Err(CoreError::new(format!(
-                            "circular placement dependency: {}",
-                            cycle.join(" -> ")
-                        )));
-                    }
-                    0
-                        if dag.contains_key(dep) => {
-                            dfs(dep, dag, color, stack)?;
+                if let Ok(didx) = keys.binary_search(&dep) {
+                    match color[didx] {
+                        1 => {
+                            let start = stack.iter().position(|&s| s == dep).unwrap_or(0);
+                            let mut cycle: Vec<&str> = stack[start..].to_vec();
+                            cycle.push(dep);
+                            return Err(CoreError::new(format!(
+                                "circular placement dependency: {}",
+                                cycle.join(" -> ")
+                            )));
                         }
-                    _ => {}
+                        0 => dfs(didx, keys, dag, color, stack)?,
+                        _ => {}
+                    }
                 }
             }
         }
         stack.pop();
-        color.insert(node, 2);
+        color[idx] = 2;
         Ok(())
     }
 
-    for k in dag.keys() {
-        if color.get(k.as_str()).copied().unwrap_or(0) == 0 {
-            dfs(k.as_str(), dag, &mut color, &mut stack)?;
+    for i in 0..keys.len() {
+        if color[i] == 0 {
+            dfs(i, &keys, dag, &mut color, &mut stack)?;
         }
     }
     Ok(())
@@ -65,31 +67,34 @@ pub fn check_placement_cycles(dag: &BTreeMap<String, PlacementConstraint>) -> Re
 /// Topological order of all nodes in `dag` (dependencies first).
 fn topo_order(dag: &BTreeMap<String, PlacementConstraint>) -> Result<Vec<String>, CoreError> {
     check_placement_cycles(dag)?;
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut order: Vec<String> = Vec::with_capacity(dag.len());
+    let keys: Vec<&str> = dag.keys().map(String::as_str).collect();
+    let mut visited: Vec<bool> = vec![false; keys.len()];
+    let mut order: Vec<String> = Vec::with_capacity(keys.len());
 
     fn visit(
-        node: &str,
+        idx: usize,
+        keys: &[&str],
         dag: &BTreeMap<String, PlacementConstraint>,
-        visited: &mut BTreeSet<String>,
+        visited: &mut [bool],
         order: &mut Vec<String>,
     ) {
-        if visited.contains(node) {
+        if visited[idx] {
             return;
         }
-        visited.insert(node.to_string());
+        visited[idx] = true;
+        let node = keys[idx];
         if let Some(c) = dag.get(node) {
             for dep in c.dependencies() {
-                if dag.contains_key(dep) {
-                    visit(dep, dag, visited, order);
+                if let Ok(didx) = keys.binary_search(&dep) {
+                    visit(didx, keys, dag, visited, order);
                 }
             }
         }
         order.push(node.to_string());
     }
 
-    for k in dag.keys() {
-        visit(k, dag, &mut visited, &mut order);
+    for i in 0..keys.len() {
+        visit(i, &keys, dag, &mut visited, &mut order);
     }
     Ok(order)
 }
@@ -125,21 +130,27 @@ pub fn resolve_placement(state: &mut BoardState, force_all: bool) -> Result<(), 
     let dag = state.placement_dag.as_ref().clone();
     let order = topo_order(&dag)?;
     let to_solve = if force_all {
-        dag.keys().cloned().collect::<BTreeSet<_>>()
+        if order.is_empty() {
+            return Ok(());
+        }
+        None
     } else {
-        dirty_closure(&dag, &state.placement_dirty)
+        let dc = dirty_closure(&dag, &state.placement_dirty);
+        if dc.is_empty() {
+            return Ok(());
+        }
+        Some(dc)
     };
-    if to_solve.is_empty() {
-        return Ok(());
-    }
 
     let bbox = outline.bbox();
     let nets_snapshot = state.nets.clone();
     let comps = Arc::make_mut(&mut state.components);
 
     for refdes in order {
-        if !to_solve.contains(&refdes) {
-            continue;
+        if let Some(ref set) = to_solve {
+            if !set.contains(&refdes) {
+                continue;
+            }
         }
         let Some(constraint) = dag.get(&refdes) else {
             continue;
@@ -408,15 +419,14 @@ fn keepout_applies_to_comp(k: &tracera_core::Keepout, c: &Component) -> bool {
 #[inline(never)]
 fn clamp_comp_to_board(
     comp: &mut Component,
-    name: &str,
-    edge_lock: &BTreeMap<String, CardinalDir>,
+    edge_lock: Option<CardinalDir>,
     board_bbox: RectNm,
     edge_margin: i64,
 ) -> bool {
     let old = comp.pos;
     let b = comp.world_courtyard_bbox();
     let overhang_dir = if comp.allow_edge_overhang {
-        edge_lock.get(name).copied()
+        edge_lock
     } else {
         None
     };
@@ -505,39 +515,36 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
     let board_bbox = outline.bbox();
     let edge_margin = 250_000_i64; // 0.25 mm courtyard edge margin
 
-    // Identify pinned components (locked OR attached to Manual/locked traces)
+    // Identify pinned components (locked OR attached to Manual/locked traces) using
+    // index-aligned Vecs over already-sorted `state.components` (zero map allocations).
     let names: Vec<String> = state.components.keys().cloned().collect();
-    let mut pinned: BTreeSet<String> = BTreeSet::new();
-    let mut edge_lock: BTreeMap<String, CardinalDir> = BTreeMap::new();
-    for name in &names {
-        let comp = &state.components[name];
+    let n_comps = names.len();
+    let mut pinned: Vec<bool> = vec![false; n_comps];
+    let mut edge_lock: Vec<Option<CardinalDir>> = vec![None; n_comps];
+    let mut initial_pos: Vec<Pt> = Vec::with_capacity(n_comps);
+    for (i, (name, comp)) in state.components.iter().enumerate() {
+        initial_pos.push(comp.pos);
         if comp.locked || state.has_locked_route(name) {
-            pinned.insert(name.clone());
+            pinned[i] = true;
         }
         if let Some(c) = state.placement_dag.get(name) {
-            if let Some(dir) = c.locks_edge_axis() {
-                edge_lock.insert(name.clone(), dir);
-            }
+            edge_lock[i] = c.locks_edge_axis();
         }
     }
 
-    let initial_pos: BTreeMap<String, Pt> = state
-        .components
-        .iter()
-        .map(|(k, c)| (k.clone(), c.pos))
-        .collect();
     let keepouts = state.keepouts.clone();
     let comps = Arc::make_mut(&mut state.components);
 
     // 2. Damped projection loop (damping = 0.6, max MAX_LEGALIZE_ITERS iterations)
     let mut last_max_overlap = 0_i64;
+    let mut deltas: Vec<(i64, i64)> = vec![(0, 0); n_comps];
     for _iter in 0..MAX_LEGALIZE_ITERS {
-        let mut deltas: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        deltas.fill((0, 0));
         let mut max_overlap = 0_i64;
 
         // 2a. Pairwise component courtyard overlap
-        for i in 0..names.len() {
-            for j in (i + 1)..names.len() {
+        for i in 0..n_comps {
+            for j in (i + 1)..n_comps {
                 let ni = &names[i];
                 let nj = &names[j];
                 let ci = &comps[ni];
@@ -571,70 +578,65 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                 };
                 max_overlap = max_overlap.max(ox.min(oy));
 
-                let axis_locked = |name: &str| -> bool {
-                    edge_lock.get(name).is_some_and(|d| match d {
+                let axis_locked = |idx: usize| -> bool {
+                    edge_lock[idx].is_some_and(|d| match d {
                         CardinalDir::East | CardinalDir::West => sx != 0,
                         CardinalDir::North | CardinalDir::South => sy != 0,
                     })
                 };
-                let pi = pinned.contains(ni) || axis_locked(ni);
-                let pj = pinned.contains(nj) || axis_locked(nj);
+                let pi = pinned[i] || axis_locked(i);
+                let pj = pinned[j] || axis_locked(j);
                 if pi && pj {
                     continue;
                 } else if pi {
                     sx = -sx;
                     sy = -sy;
-                    let e = deltas.entry(nj.clone()).or_default();
-                    e.0 += sx;
-                    e.1 += sy;
+                    deltas[j].0 += sx;
+                    deltas[j].1 += sy;
                 } else if pj {
-                    let e = deltas.entry(ni.clone()).or_default();
-                    e.0 += sx;
-                    e.1 += sy;
+                    deltas[i].0 += sx;
+                    deltas[i].1 += sy;
                 } else {
-                    let ei = deltas.entry(ni.clone()).or_default();
-                    ei.0 += sx / 2;
-                    ei.1 += sy / 2;
-                    let ej = deltas.entry(nj.clone()).or_default();
-                    ej.0 -= sx / 2;
-                    ej.1 -= sy / 2;
+                    deltas[i].0 += sx / 2;
+                    deltas[i].1 += sy / 2;
+                    deltas[j].0 -= sx / 2;
+                    deltas[j].1 -= sy / 2;
                 }
             }
         }
 
         // 2b. Keepout obstacles (screw-head keepouts, antenna zones)
-        for name in &names {
-            if pinned.contains(name) {
+        for (i, name) in names.iter().enumerate() {
+            if pinned[i] {
                 continue;
             }
             let ci = &comps[name];
             let bi = ci.world_courtyard_bbox();
-            let elock = edge_lock.get(name).copied();
+            let elock = edge_lock[i];
             for k in keepouts.iter() {
                 if !keepout_applies_to_comp(k, ci) {
                     continue;
                 }
                 if let Some((sx, sy, ov)) = keepout_push(k, ci, bi, board_bbox, elock) {
                     max_overlap = max_overlap.max(ov);
-                    let e = deltas.entry(name.clone()).or_default();
-                    e.0 += sx;
-                    e.1 += sy;
+                    deltas[i].0 += sx;
+                    deltas[i].1 += sy;
                 }
             }
         }
 
         // 2c. Apply damped displacements + edge-normal lock + board outline clamping
         let mut any_clamped = false;
-        for name in &names {
-            if pinned.contains(name) {
+        for (i, name) in names.iter().enumerate() {
+            if pinned[i] {
                 continue;
             }
-            let (mut dx, mut dy) = deltas.get(name).copied().unwrap_or((0, 0));
+            let (mut dx, mut dy) = deltas[i];
             // Damp by 0.6
             dx = (dx * 3) / 5;
             dy = (dy * 3) / 5;
             // Enforce edge-normal axis lock (edge() components never shove inward!)
-            if let Some(edir) = edge_lock.get(name) {
+            if let Some(edir) = edge_lock[i] {
                 match edir {
                     CardinalDir::North | CardinalDir::South => dy = 0,
                     CardinalDir::East | CardinalDir::West => dx = 0,
@@ -643,7 +645,7 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
             let comp = comps.get_mut(name).unwrap();
             comp.pos.x += dx;
             comp.pos.y += dy;
-            if clamp_comp_to_board(comp, name, &edge_lock, board_bbox, edge_margin) {
+            if clamp_comp_to_board(comp, edge_lock[i], board_bbox, edge_margin) {
                 any_clamped = true;
             }
         }
@@ -662,8 +664,8 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
         for p_iter in 0..30 {
             let mut max_ov = 0_i64;
             let swap_axis = p_iter >= 6 && p_iter % 4 == 3;
-            for i in 0..names.len() {
-                for j in (i + 1)..names.len() {
+            for i in 0..n_comps {
+                for j in (i + 1)..n_comps {
                     let ni = &names[i];
                     let nj = &names[j];
                     let (ci_pos, cj_pos, ox, oy) = {
@@ -698,40 +700,40 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                         };
                         (0, dir * (oy + 100_000))
                     };
-                    let axis_locked = |name: &str| -> bool {
-                        edge_lock.get(name).is_some_and(|d| match d {
+                    let axis_locked = |idx: usize| -> bool {
+                        edge_lock[idx].is_some_and(|d| match d {
                             CardinalDir::East | CardinalDir::West => sx != 0,
                             CardinalDir::North | CardinalDir::South => sy != 0,
                         })
                     };
-                    let pi = pinned.contains(ni) || axis_locked(ni);
-                    let pj = pinned.contains(nj) || axis_locked(nj);
+                    let pi = pinned[i] || axis_locked(i);
+                    let pj = pinned[j] || axis_locked(j);
                     if pi && pj {
                         continue;
                     } else if pi {
                         let cj = comps.get_mut(nj).unwrap();
                         cj.pos.x -= sx;
                         cj.pos.y -= sy;
-                        clamp_comp_to_board(cj, nj, &edge_lock, board_bbox, edge_margin);
+                        clamp_comp_to_board(cj, edge_lock[j], board_bbox, edge_margin);
                     } else if pj {
                         let ci = comps.get_mut(ni).unwrap();
                         ci.pos.x += sx;
                         ci.pos.y += sy;
-                        clamp_comp_to_board(ci, ni, &edge_lock, board_bbox, edge_margin);
+                        clamp_comp_to_board(ci, edge_lock[i], board_bbox, edge_margin);
                     } else {
                         let ci = comps.get_mut(ni).unwrap();
                         ci.pos.x += sx / 2;
                         ci.pos.y += sy / 2;
-                        clamp_comp_to_board(ci, ni, &edge_lock, board_bbox, edge_margin);
+                        clamp_comp_to_board(ci, edge_lock[i], board_bbox, edge_margin);
                         let cj = comps.get_mut(nj).unwrap();
                         cj.pos.x -= sx / 2;
                         cj.pos.y -= sy / 2;
-                        clamp_comp_to_board(cj, nj, &edge_lock, board_bbox, edge_margin);
+                        clamp_comp_to_board(cj, edge_lock[j], board_bbox, edge_margin);
                     }
                 }
             }
-            for name in &names {
-                if pinned.contains(name) {
+            for (i, name) in names.iter().enumerate() {
+                if pinned[i] {
                     continue;
                 }
                 let mut kdx = 0_i64;
@@ -739,7 +741,7 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                 {
                     let ci = &comps[name];
                     let bi = ci.world_courtyard_bbox();
-                    let elock = edge_lock.get(name).copied();
+                    let elock = edge_lock[i];
                     for k in keepouts.iter() {
                         if !keepout_applies_to_comp(k, ci) {
                             continue;
@@ -752,7 +754,7 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                     }
                 }
                 if kdx != 0 || kdy != 0 {
-                    if let Some(edir) = edge_lock.get(name) {
+                    if let Some(edir) = edge_lock[i] {
                         match edir {
                             CardinalDir::North | CardinalDir::South => kdy = 0,
                             CardinalDir::East | CardinalDir::West => kdx = 0,
@@ -761,7 +763,7 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
                     let comp = comps.get_mut(name).unwrap();
                     comp.pos.x += kdx;
                     comp.pos.y += kdy;
-                    clamp_comp_to_board(comp, name, &edge_lock, board_bbox, edge_margin);
+                    clamp_comp_to_board(comp, edge_lock[i], board_bbox, edge_margin);
                 }
             }
             if max_ov == 0 {
@@ -773,7 +775,7 @@ pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError>
     // Clear dirty flags & report displacements > 10 um
     Arc::make_mut(&mut state.placement_dirty).clear();
     let mut moved = Vec::new();
-    for (name, old_p) in initial_pos {
+    for (name, old_p) in names.into_iter().zip(initial_pos) {
         let new_p = state.components[&name].pos;
         let d = (((new_p.x - old_p.x) as f64).hypot((new_p.y - old_p.y) as f64)).round() as i64;
         if d > 10_000 {
@@ -800,12 +802,8 @@ pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, 
     let board_bbox = outline.bbox();
     let edge_margin = 500_000_i64; // 0.50 mm margin during force relaxation
 
-    let initial_pos: BTreeMap<String, Pt> = state
-        .components
-        .iter()
-        .map(|(k, c)| (k.clone(), c.pos))
-        .collect();
     let names: Vec<String> = state.components.keys().cloned().collect();
+    let initial_pos: Vec<Pt> = state.components.values().map(|c| c.pos).collect();
     if names.len() <= 1 {
         return legalize(state);
     }
@@ -816,7 +814,7 @@ pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, 
     // Identify anchored components (edge connectors, locked parts, fiducials/holes, center MCU,
     // and the primary >=20-pad IC anchor so peripherals orbit cleanly around it).
     let mut anchored = vec![false; n_comps];
-    let mut edge_lock: BTreeMap<String, CardinalDir> = BTreeMap::new();
+    let mut edge_lock: Vec<Option<CardinalDir>> = vec![None; n_comps];
     let mut primary_ic: (usize, usize) = (0, usize::MAX);
     for (i, name) in names.iter().enumerate() {
         let c = &state.components[name];
@@ -825,7 +823,7 @@ pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, 
         }
         if let Some(pc) = state.placement_dag.get(name) {
             if let Some(dir) = pc.locks_edge_axis() {
-                edge_lock.insert(name.clone(), dir);
+                edge_lock[i] = Some(dir);
                 anchored[i] = true;
             }
             if matches!(pc, PlacementConstraint::Center) {
@@ -942,7 +940,7 @@ pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, 
             let gy = (ty_buf[ci] / tw_buf[ci]) as i64;
             comp.pos.x += (gx - comp.pos.x) / 4;
             comp.pos.y += (gy - comp.pos.y) / 4;
-            clamp_comp_to_board(comp, name, &edge_lock, board_bbox, edge_margin);
+            clamp_comp_to_board(comp, edge_lock[ci], board_bbox, edge_margin);
         }
         // Mild courtyard repulsion each iteration so connected parts fan out cleanly
         for i in 0..n_comps {
@@ -975,13 +973,13 @@ pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, 
                     let c = comps.get_mut(ni).unwrap();
                     c.pos.x += if pj { sx } else { sx / 2 };
                     c.pos.y += if pj { sy } else { sy / 2 };
-                    clamp_comp_to_board(c, ni, &edge_lock, board_bbox, edge_margin);
+                    clamp_comp_to_board(c, edge_lock[i], board_bbox, edge_margin);
                 }
                 if !pj {
                     let c = comps.get_mut(nj).unwrap();
                     c.pos.x -= if pi { sx } else { sx / 2 };
                     c.pos.y -= if pi { sy } else { sy / 2 };
-                    clamp_comp_to_board(c, nj, &edge_lock, board_bbox, edge_margin);
+                    clamp_comp_to_board(c, edge_lock[j], board_bbox, edge_margin);
                 }
             }
         }
@@ -1007,7 +1005,7 @@ pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, 
                 let c = comps.get_mut(name).unwrap();
                 c.pos.x += kdx;
                 c.pos.y += kdy;
-                clamp_comp_to_board(c, name, &edge_lock, board_bbox, edge_margin);
+                clamp_comp_to_board(c, edge_lock[i], board_bbox, edge_margin);
             }
         }
     }
@@ -1057,7 +1055,7 @@ pub fn optimize_placement(state: &mut BoardState) -> Result<Vec<(String, i64)>, 
     // 3. Final strict overlap & keepout legalization
     let _ = legalize(state)?;
     let mut moved = Vec::new();
-    for (name, old_p) in initial_pos {
+    for (name, old_p) in names.into_iter().zip(initial_pos) {
         let new_p = state.components[&name].pos;
         let d = (((new_p.x - old_p.x) as f64).hypot((new_p.y - old_p.y) as f64)).round() as i64;
         if d > 10_000 {

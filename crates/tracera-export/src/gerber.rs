@@ -3,7 +3,6 @@
 //! - %AM aperture macros for rotated rects, rounded rects, and obrounds.
 //! - Descending-area %LPD / %LPC pour ordering BEFORE pads/tracks/vias/spokes.
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use tracera_core::{
@@ -59,41 +58,32 @@ enum ApertureKey {
 }
 
 struct ApertureTable {
-    map: BTreeMap<(Option<AperFunc>, ApertureKey), u32>,
-    next_d: u32,
+    entries: Vec<(Option<AperFunc>, ApertureKey)>,
 }
 
 impl ApertureTable {
     fn new() -> Self {
         Self {
-            map: BTreeMap::new(),
-            next_d: 10,
+            entries: Vec::new(),
         }
     }
 
     fn intern(&mut self, func: Option<AperFunc>, key: ApertureKey) -> u32 {
         let full = (func, key);
-        if let Some(&d) = self.map.get(&full) {
-            return d;
+        if let Some(idx) = self.entries.iter().position(|e| *e == full) {
+            return 10 + idx as u32;
         }
-        let d = self.next_d;
-        self.next_d += 1;
-        self.map.insert(full, d);
+        let d = 10 + self.entries.len() as u32;
+        self.entries.push(full);
         d
     }
 
     fn emit_definitions(&self, out: &mut String) {
-        // Emit D-codes sorted by D-code number (deterministic!)
-        let mut ordered: Vec<(u32, Option<AperFunc>, &ApertureKey)> = self
-            .map
-            .iter()
-            .map(|((f, k), &d)| (d, *f, k))
-            .collect();
-        tracera_core::compact_sort_by(&mut ordered, |a, b| a.0.cmp(&b.0));
-
+        // Entries are already stored in exact ascending D-code order (10, 11, ...).
         // Pass 1: Emit per-aperture literal %AM macros (zero $ variables, zero unary minus,
         // zero 5-param Prim 1 rotation, Prim 20 rot=0 on pre-rotated endpoints).
-        for &(d, _, k) in &ordered {
+        for (idx, (_, k)) in self.entries.iter().enumerate() {
+            let d = 10 + idx as u32;
             match *k {
                 ApertureKey::RotRect {
                     w_nm,
@@ -187,7 +177,9 @@ impl ApertureTable {
 
         // Pass 2: Emit %TA.AperFunction attributes + %ADD aperture definitions
         let mut active_func: Option<AperFunc> = None;
-        for (d, func, k) in ordered {
+        for (idx, (func, k)) in self.entries.iter().enumerate() {
+            let func = *func;
+            let d = 10 + idx as u32;
             if func != active_func {
                 match func {
                     Some(f) => {

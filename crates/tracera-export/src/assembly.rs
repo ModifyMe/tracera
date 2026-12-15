@@ -1,6 +1,5 @@
 //! JLCPCB-compatible grouped BOM CSV & populated SMD CPL CSV (§6).
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use tracera_core::{
@@ -65,35 +64,42 @@ pub fn export_bom_csv(state: &BoardState) -> Result<String, CoreError> {
         state
     };
     // Group by (Comment, Footprint, LCSC Part #)
-    let mut groups: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    let mut rows: Vec<(&str, &str, &str, String)> = Vec::new();
     for comp in st.components.values() {
         if comp.dnp || comp.mount_type == MountType::Mech {
             continue;
         }
         let comment = if comp.value.is_empty() {
-            comp.footprint_name.clone()
+            comp.footprint_name.as_str()
         } else {
-            comp.value.clone()
+            comp.value.as_str()
         };
-        let lcsc = comp.lcsc.clone().unwrap_or_default();
-        groups
-            .entry((comment, comp.footprint_name.clone(), lcsc))
-            .or_default()
-            .push(comp.refdes.clone());
+        let lcsc = comp.lcsc.as_deref().unwrap_or("");
+        rows.push((comment, comp.footprint_name.as_str(), lcsc, comp.refdes.clone()));
     }
+    tracera_core::compact_sort_by(&mut rows, |a, b| {
+        a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2))
+    });
 
     let mut out = String::from("Comment,Designator,Footprint,LCSC Part #,Quantity\n");
-    for ((comment, fp, lcsc), mut refs) in groups {
+    let mut i = 0;
+    while i < rows.len() {
+        let (comment, fp, lcsc) = (rows[i].0, rows[i].1, rows[i].2);
+        let mut refs: Vec<String> = Vec::new();
+        while i < rows.len() && rows[i].0 == comment && rows[i].1 == fp && rows[i].2 == lcsc {
+            refs.push(std::mem::take(&mut rows[i].3));
+            i += 1;
+        }
         tracera_core::compact_sort_by_key(&mut refs, |r| natural_ref_key(r));
         let qty = refs.len();
         let des = refs.join(",");
         let _ = writeln!(
             out,
             "{},{},{},{},{}",
-            csv_escape(&comment),
+            csv_escape(comment),
             csv_escape(&des),
-            csv_escape(&fp),
-            csv_escape(&lcsc),
+            csv_escape(fp),
+            csv_escape(lcsc),
             qty
         );
     }

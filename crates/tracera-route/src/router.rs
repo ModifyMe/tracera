@@ -15,7 +15,7 @@
 //! - Pipeline: route/commit -> `meander::match_diff_pair_lengths` -> `teardrops::materialize_teardrops` -> `pours::materialize_pours`.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use tracera_core::{
@@ -64,14 +64,14 @@ impl Watchdog {
 
 /// Deterministic `u16` net ID interner (`0` = no-net sentinel, NEVER skipped in clearance checks!).
 struct NetInterner {
-    map: BTreeMap<String, u16>,
+    entries: Vec<(String, u16)>,
     next_id: u16,
 }
 
 impl NetInterner {
     fn new() -> Self {
         Self {
-            map: BTreeMap::new(),
+            entries: Vec::new(),
             next_id: 1,
         }
     }
@@ -80,22 +80,36 @@ impl NetInterner {
         if name.is_empty() {
             return 0;
         }
-        if let Some(&id) = self.map.get(name) {
-            return id;
+        match self.entries.binary_search_by(|(k, _)| k.as_str().cmp(name)) {
+            Ok(i) => self.entries[i].1,
+            Err(i) => {
+                let id = self.next_id;
+                self.next_id = self.next_id.saturating_add(1);
+                self.entries.insert(i, (name.to_string(), id));
+                id
+            }
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        self.map.insert(name.to_string(), id);
-        id
     }
 
     fn get(&self, name: &str) -> u16 {
         if name.is_empty() {
             0
         } else {
-            self.map.get(name).copied().unwrap_or(0)
+            self.entries
+                .binary_search_by(|(k, _)| k.as_str().cmp(name))
+                .map(|i| self.entries[i].1)
+                .unwrap_or(0)
         }
     }
+}
+
+type NetSpecEntry = (String, (u16, i64, i64, i64, i64, i64));
+
+fn lookup_net_spec(specs: &[NetSpecEntry], name: &str) -> (u16, i64, i64, i64, i64, i64) {
+    let idx = specs
+        .binary_search_by(|(k, _)| k.as_str().cmp(name))
+        .expect("net_spec must exist for net");
+    specs[idx].1
 }
 
 #[derive(Clone)]
@@ -2138,7 +2152,7 @@ fn route_coupled_diff_pair_chain3(
 fn route_coupled_pairs_pass<'a>(
     coupled_pairs: &[(String, String, i64)],
     net_list: &'a [(i32, usize, String, Vec<PadTerminal>)],
-    net_specs: &BTreeMap<String, (u16, i64, i64, i64, i64, i64)>,
+    net_specs: &[NetSpecEntry],
     base_ctx: &RouteCtx<'a>,
     grid: &mut RouteGrid,
     dyn_grid: &mut DynSegGrid,
@@ -2161,7 +2175,7 @@ fn route_coupled_pairs_pass<'a>(
             continue;
         };
         let make_ctx = |name: &'a str| -> RouteCtx<'a> {
-            let (net_id, full_w, neck_w, clr, v_drill, v_od) = net_specs[name];
+            let (net_id, full_w, neck_w, clr, v_drill, v_od) = lookup_net_spec(net_specs, name);
             RouteCtx {
                 net: name,
                 net_id,
@@ -2277,32 +2291,49 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 .all(|pr| state.resolve_pad(pr).is_some_and(|(_, _, pos)| b.contains_pt(pos)))
     };
 
-    let mut plane_nets: BTreeMap<String, u8> = BTreeMap::new();
-    let mut plane_bounds: BTreeMap<String, RectNm> = BTreeMap::new();
+    let mut plane_nets: Vec<(String, u8)> = Vec::new();
+    let mut plane_bounds: Vec<(String, RectNm)> = Vec::new();
     let mut poured_layer_mask: u8 = 0;
     for p in state.plane_intents.iter() {
         let bit = 1u8 << p.layer.idx();
         if (bit & all_layer_mask) != 0 {
             poured_layer_mask |= bit;
             if net_covered_by_intent(p) {
-                *plane_nets.entry(p.net.clone()).or_insert(0) |= bit;
+                if let Some(entry) = plane_nets.iter_mut().find(|(k, _)| k == &p.net) {
+                    entry.1 |= bit;
+                } else {
+                    plane_nets.push((p.net.clone(), bit));
+                }
                 if let Some(b) = p.bounds {
-                    plane_bounds
-                        .entry(p.net.clone())
-                        .and_modify(|acc| {
-                            let ix0 = acc.min_x.max(b.min_x);
-                            let iy0 = acc.min_y.max(b.min_y);
-                            let ix1 = acc.max_x.min(b.max_x);
-                            let iy1 = acc.max_y.min(b.max_y);
-                            if ix0 < ix1 && iy0 < iy1 {
-                                *acc = RectNm::new(ix0, iy0, ix1, iy1);
-                            }
-                        })
-                        .or_insert(b);
+                    if let Some((_, acc)) = plane_bounds.iter_mut().find(|(k, _)| k == &p.net) {
+                        let ix0 = acc.min_x.max(b.min_x);
+                        let iy0 = acc.min_y.max(b.min_y);
+                        let ix1 = acc.max_x.min(b.max_x);
+                        let iy1 = acc.max_y.min(b.max_y);
+                        if ix0 < ix1 && iy0 < iy1 {
+                            *acc = RectNm::new(ix0, iy0, ix1, iy1);
+                        }
+                    } else {
+                        plane_bounds.push((p.net.clone(), b));
+                    }
                 }
             }
         }
     }
+    tracera_core::compact_sort_by(&mut plane_nets, |a, b| a.0.cmp(&b.0));
+    let plane_mask_of = |name: &str| -> u8 {
+        plane_nets
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, m)| *m)
+            .unwrap_or(0)
+    };
+    let plane_bounds_of = |name: &str| -> Option<RectNm> {
+        plane_bounds
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, b)| *b)
+    };
 
     // Layer step multipliers indexed by Layer::idx() (`Top=0, Bottom=1, In1=2..In6=7`)
     let mut layer_mult = [1u32; 8];
@@ -2328,12 +2359,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                             .plane_intents
                             .iter()
                             .filter(|p| p.layer == layer)
-                            .all(|p| {
-                                plane_nets
-                                    .get(&p.net)
-                                    .map(|&m| (m & !0b11) != 0)
-                                    .unwrap_or(false)
-                            });
+                            .all(|p| (plane_mask_of(&p.net) & !0b11) != 0);
                         layer_mult[li] = if backed_by_inner { 1 } else { 3 };
                     } else {
                         layer_mult[li] = 8;
@@ -2636,12 +2662,6 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     );
     grid.build_fine_mask(&fine_pitch_zones);
 
-    let diff_nets: BTreeSet<String> = state
-        .diff_pairs
-        .iter()
-        .flat_map(|d| [d.net_p.clone(), d.net_n.clone()])
-        .collect();
-
     let mut net_list: Vec<(i32, usize, String, Vec<PadTerminal>)> = Vec::new();
     for (name, net) in state.nets.iter() {
         if !is_selected(name) {
@@ -2673,10 +2693,11 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         if terms.len() < 2 {
             continue;
         }
-        let is_plane = plane_nets.contains_key(name);
+        let is_plane = plane_mask_of(name) != 0;
+        let is_diff = state.diff_pairs.iter().any(|d| d.net_p == *name || d.net_n == *name);
         let prio = if is_plane {
             100
-        } else if diff_nets.contains(name) {
+        } else if is_diff {
             -100 - net.class.priority
         } else {
             -net.class.priority
@@ -2714,15 +2735,16 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
 
     let mut total_iters = 0usize;
     let max_iters = cfg.ripup.clamp(1, 50);
-    let mut net_specs: BTreeMap<String, (u16, i64, i64, i64, i64, i64)> = BTreeMap::new();
+    let mut net_specs: Vec<NetSpecEntry> = Vec::with_capacity(net_list.len());
     for (_, _, net_name, _) in &net_list {
         let net_id = interner.get(net_name);
         let full_w = state.net_trace_width(net_name);
         let neck_w = full_w.min(rules.min_trace_nm);
         let clr = state.net_clearance(net_name).max(rules.min_clearance_nm);
         let (v_drill, v_od) = state.net_via_spec(net_name);
-        net_specs.insert(net_name.clone(), (net_id, full_w, neck_w, clr, v_drill, v_od));
+        net_specs.push((net_name.clone(), (net_id, full_w, neck_w, clr, v_drill, v_od)));
     }
+    tracera_core::compact_sort_by(&mut net_specs, |a, b| a.0.cmp(&b.0));
     let via_cost_u32 = (cfg.via_cost * 10.0).round() as u32;
     let base_ctx = RouteCtx {
         net: "",
@@ -2754,7 +2776,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     macro_rules! build_ctx {
         ($net_name:expr) => {{
             let name_s: &str = $net_name;
-            let (net_id, full_w, neck_w, clr, v_drill, v_od) = net_specs[name_s];
+            let (net_id, full_w, neck_w, clr, v_drill, v_od) = lookup_net_spec(&net_specs, name_s);
             RouteCtx {
                 net: name_s,
                 net_id,
@@ -2770,13 +2792,13 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
 
     let mut coupled_pairs: Vec<(String, String, i64)> = Vec::new();
     {
-        let mut claimed: BTreeSet<String> = BTreeSet::new();
+        let mut claimed: Vec<&str> = Vec::new();
         for dp in state.diff_pairs.iter() {
             if dp.net_p == dp.net_n
-                || claimed.contains(&dp.net_p)
-                || claimed.contains(&dp.net_n)
-                || plane_nets.contains_key(&dp.net_p)
-                || plane_nets.contains_key(&dp.net_n)
+                || claimed.contains(&dp.net_p.as_str())
+                || claimed.contains(&dp.net_n.as_str())
+                || plane_mask_of(&dp.net_p) != 0
+                || plane_mask_of(&dp.net_n) != 0
             {
                 continue;
             }
@@ -2795,8 +2817,8 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     .gap_nm
                     .unwrap_or_else(|| rules.min_clearance_nm.max(150_000));
                 coupled_pairs.push((dp.net_p.clone(), dp.net_n.clone(), gap_nm));
-                claimed.insert(dp.net_p.clone());
-                claimed.insert(dp.net_n.clone());
+                claimed.push(dp.net_p.as_str());
+                claimed.push(dp.net_n.as_str());
             }
         }
     }
@@ -2859,8 +2881,8 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     continue;
                 }
                 let ctx = build_ctx!(net_name);
-                let pmask = plane_nets.get(net_name).copied().unwrap_or(0);
-                let pbounds = plane_bounds.get(net_name).copied();
+                let pmask = plane_mask_of(net_name);
+                let pbounds = plane_bounds_of(net_name);
                 let (ntrks, nvias, nunr, nbneck, ncorrs) = route_single_net(
                     &mut grid,
                     &ctx,
@@ -2927,10 +2949,12 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             if unrouted == 0 {
                 break;
             }
-            let fset: BTreeSet<String> = failed_nets.into_iter().collect();
+            let mut fset = failed_nets;
+            tracera_core::compact_sort(&mut fset);
+            fset.dedup();
             tracera_core::compact_sort_by(&mut net_list, |a, b| {
-                let fa = !fset.contains(&a.2);
-                let fb = !fset.contains(&b.2);
+                let fa = fset.binary_search(&a.2).is_err();
+                let fb = fset.binary_search(&b.2).is_err();
                 fa.cmp(&fb).then(a.0.cmp(&b.0)).then(a.2.cmp(&b.2))
             });
             for seg in &cur_tracks {
@@ -3014,16 +3038,16 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
 
                 // Route ripped-up nets with PathFinder soft congestion pricing (`negotiate = true`)
-                let mut pf_failed: BTreeSet<usize> = BTreeSet::new();
+                let mut conflicts = vec![false; num_nets];
                 for &ni in &ripup_set {
                     if global_pops >= pf_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
-                        pf_failed.insert(ni);
+                        conflicts[ni] = true;
                         continue;
                     }
                     let (_, _, ref net_name, ref terms) = net_list[ni];
                     let ctx = build_ctx!(net_name);
-                    let pmask = plane_nets.get(net_name).copied().unwrap_or(0);
-                    let pbounds = plane_bounds.get(net_name).copied();
+                    let pmask = plane_mask_of(net_name);
+                    let pbounds = plane_bounds_of(net_name);
                     let (ntrks, nvias, nunr, nbneck, _) = route_single_net(
                         &mut grid,
                         &ctx,
@@ -3048,7 +3072,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                         ok: nunr == 0,
                     };
                     if nunr > 0 {
-                        pf_failed.insert(ni);
+                        conflicts[ni] = true;
                         if nbneck.is_some() {
                             last_bottleneck = nbneck;
                         }
@@ -3060,7 +3084,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 dyn_vias.clear();
                 for ni in 0..num_nets {
                     let net_name = &net_list[ni].2;
-                    let (nid, _, _, clr, _, _) = net_specs[net_name];
+                    let (nid, _, _, clr, _, _) = lookup_net_spec(&net_specs, net_name);
                     for s in &net_routes[ni].tracks {
                         dyn_grid.push(DynSeg {
                             layer: s.layer,
@@ -3094,8 +3118,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
 
                 // Identify nets with exact DRC collisions or failed pairs (exact DRC prevents false
                 // fine-pitch QFN halo loops; occ > 1 still prices congestion & bumps history!).
-                let mut conflicts: BTreeSet<usize> = pf_failed;
-                let mut bumped_cells: BTreeSet<(usize, usize)> = BTreeSet::new();
+                let mut bumped_cells: Vec<(usize, usize)> = Vec::new();
                 for ni in 0..num_nets {
                     let net_name = &net_list[ni].2;
                     let ctx = build_ctx!(net_name);
@@ -3127,21 +3150,26 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     }
                     if has_conflict {
                         for &(li, ci) in &net_routes[ni].occ_cells {
-                            let occ = grid.occ[li][ci];
-                            if occ > 1 && bumped_cells.insert((li, ci)) {
-                                let delta = (h_inc / 2).max(2).saturating_mul((occ - 1) as u32);
-                                grid.history[li][ci] =
-                                    grid.history[li][ci].saturating_add(delta).min(1500);
+                            if grid.occ[li][ci] > 1 {
+                                bumped_cells.push((li, ci));
                             }
                         }
-                        conflicts.insert(ni);
+                        conflicts[ni] = true;
                     }
                 }
+                tracera_core::compact_sort(&mut bumped_cells);
+                bumped_cells.dedup();
+                for (li, ci) in bumped_cells {
+                    let occ = grid.occ[li][ci];
+                    let delta = (h_inc / 2).max(2).saturating_mul((occ - 1) as u32);
+                    grid.history[li][ci] =
+                        grid.history[li][ci].saturating_add(delta).min(1500);
+                }
 
-                if conflicts.is_empty() {
+                ripup_set = (0..num_nets).filter(|&i| conflicts[i]).collect();
+                if ripup_set.is_empty() {
                     break;
                 }
-                ripup_set = conflicts.into_iter().collect();
                 // Deterministic priority order: highest priority nets first
                 tracera_core::compact_sort_by(&mut ripup_set, |&a, &b| {
                     net_list[a]
@@ -3251,8 +3279,8 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
                 let (_, _, ref net_name, ref terms) = net_list[ni];
                 let ctx = build_ctx!(net_name);
-                let pmask = plane_nets.get(net_name).copied().unwrap_or(0);
-                let pbounds = plane_bounds.get(net_name).copied();
+                let pmask = plane_mask_of(net_name);
+                let pbounds = plane_bounds_of(net_name);
                 let (ntrks, nvias, nunr, nbneck, _) = route_single_net(
                     &mut grid,
                     &ctx,
@@ -3347,7 +3375,8 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
 
         // Generalized 2L/4L split-plane heal across all poured plane nets!
         let mut split_excess = 0usize;
-        for (pname, &pmask) in &plane_nets {
+        for (pname, pmask) in &plane_nets {
+            let pmask = *pmask;
             let (ncomp, _) = tracera_drc::net_connected_components(state, pname);
             if ncomp > 1 {
                 split_excess += ncomp - 1;
@@ -4564,10 +4593,6 @@ fn route_reversed_multi_terminal(
         ));
     }
 
-    let mut src_pad_map: BTreeMap<(usize, usize, usize), Option<Pt>> = BTreeMap::new();
-    for &(li, cx, cy, maybe_pad) in &src_seeds {
-        src_pad_map.entry((li, cx, cy)).or_insert(maybe_pad);
-    }
     let (tcx, tcy) = grid.pt_to_cell(target.pos);
 
     let mut src_bb = RectNm::new(target.pos.x, target.pos.y, target.pos.x, target.pos.y);
@@ -4891,7 +4916,11 @@ fn route_reversed_multi_terminal(
             let mut segs = Vec::new();
             let mut vias = Vec::new();
             let first = chain[0];
-            if let Some(&Some(src_pad_pt)) = src_pad_map.get(&first) {
+            if let Some(src_pad_pt) = src_seeds
+                .iter()
+                .find(|&&(li, cx, cy, _)| (li, cx, cy) == first)
+                .and_then(|x| x.3)
+            {
                 let fp = grid.cell_pt(first.1, first.2);
                 let layer0 = Layer::from_idx(first.0).unwrap();
                 let w0 = ctx.seg_width_pts(grid, src_pad_pt, fp);
@@ -4975,17 +5004,28 @@ fn smooth_path_drc_gated(
     dyn_vias: &[DynVia],
     scratch: &mut Scratch,
 ) -> Vec<TrackSegment> {
-    let mut pre_deg: BTreeMap<(i64, i64), usize> = BTreeMap::new();
-    for s in &segs {
-        *pre_deg.entry((s.a.x, s.a.y)).or_insert(0) += 1;
-        *pre_deg.entry((s.b.x, s.b.y)).or_insert(0) += 1;
-    }
-    let mut base_pinned: Vec<Pt> = pinned_pts.to_vec();
-    for (&(x, y), &deg) in &pre_deg {
-        if deg >= 3 {
-            base_pinned.push(Pt::new(x, y));
+    fn push_deg3_pts(segs: &[TrackSegment], out: &mut Vec<Pt>) {
+        let mut pts: Vec<(i64, i64)> = Vec::with_capacity(segs.len() * 2);
+        for s in segs {
+            pts.push((s.a.x, s.a.y));
+            pts.push((s.b.x, s.b.y));
+        }
+        tracera_core::compact_sort(&mut pts);
+        let mut i = 0;
+        while i < pts.len() {
+            let mut j = i + 1;
+            while j < pts.len() && pts[j] == pts[i] {
+                j += 1;
+            }
+            if j - i >= 3 {
+                out.push(Pt::new(pts[i].0, pts[i].1));
+            }
+            i = j;
         }
     }
+
+    let mut base_pinned: Vec<Pt> = pinned_pts.to_vec();
+    push_deg3_pts(&segs, &mut base_pinned);
 
     let mut cur = merge_collinear_segments(segs);
     if cur.len() < 2 {
@@ -4997,17 +5037,8 @@ fn smooth_path_drc_gated(
     while changed && passes < 3 {
         changed = false;
         passes += 1;
-        let mut deg_map: BTreeMap<(i64, i64), usize> = BTreeMap::new();
-        for s in &cur {
-            *deg_map.entry((s.a.x, s.a.y)).or_insert(0) += 1;
-            *deg_map.entry((s.b.x, s.b.y)).or_insert(0) += 1;
-        }
         let mut pinned_all: Vec<Pt> = base_pinned.clone();
-        for (&(x, y), &deg) in &deg_map {
-            if deg >= 3 {
-                pinned_all.push(Pt::new(x, y));
-            }
-        }
+        push_deg3_pts(&cur, &mut pinned_all);
 
         let mut out: Vec<TrackSegment> = Vec::with_capacity(cur.len());
         let mut i = 0;
@@ -5263,6 +5294,7 @@ fn merge_collinear_segments(segs: Vec<TrackSegment>) -> Vec<TrackSegment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
     use tracera_core::{
         Component, DesignRules, DiffPair, KeepoutLayers, MountType, Net, NetClass, Pad, PadRef,
         PadShape, PinType, PlaneIntent, TeardropConfig, NM_PER_MM,

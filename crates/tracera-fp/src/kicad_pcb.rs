@@ -603,7 +603,7 @@ pub fn parse_kicad_pcb_with_options(
     // Register every non-empty net discovered on tracks, arcs, vias, pours, or plane intents
     // (essential for KiCad 10.0 where top-level `(net <id> "<name>")` declarations are absent),
     // and prune unused top-level KiCad 6–9 net declarations that have zero pads or copper.
-    let used_copper_nets: BTreeSet<String> = tracks
+    let mut used_copper_nets: Vec<String> = tracks
         .iter()
         .map(|t| t.net.clone())
         .chain(vias.iter().map(|v| v.net.clone()))
@@ -611,6 +611,8 @@ pub fn parse_kicad_pcb_with_options(
         .chain(plane_intents.iter().map(|p| p.net.clone()))
         .filter(|n| !n.is_empty())
         .collect();
+    tracera_core::compact_sort(&mut used_copper_nets);
+    used_copper_nets.dedup();
     for name in &used_copper_nets {
         nets_map.entry(name.clone()).or_insert_with(|| Net {
             name: name.clone(),
@@ -619,7 +621,7 @@ pub fn parse_kicad_pcb_with_options(
             power_source: false,
         });
     }
-    nets_map.retain(|k, v| !v.pads.is_empty() || used_copper_nets.contains(k));
+    nets_map.retain(|k, v| !v.pads.is_empty() || used_copper_nets.binary_search(k).is_ok());
 
     state.components = Arc::new(comps_map);
     state.placement_dag = Arc::new(placement_dag);
@@ -1767,7 +1769,7 @@ fn parse_pcb_zone(
 
     // Group `(filled_polygon ...)` contours by copper layer
     let default_layer = zone_layers[0];
-    let mut polys_by_layer: BTreeMap<Layer, Vec<Vec<Pt>>> = BTreeMap::new();
+    let mut polys_by_layer: [Vec<Vec<Pt>>; 8] = Default::default();
     for item in &sub[1..] {
         let Some(node) = item.as_list() else {
             continue;
@@ -1796,7 +1798,7 @@ fn parse_pcb_zone(
                 poly.pop();
             }
             if poly.len() >= 3 && polygon_area_2x(&poly) != 0 {
-                polys_by_layer.entry(fp_layer).or_default().push(poly);
+                polys_by_layer[fp_layer.idx()].push(poly);
             }
         }
     }
@@ -1815,7 +1817,7 @@ fn parse_pcb_zone(
                 bounds: zone_bounds,
             });
         }
-        let raw_polys = polys_by_layer.remove(&layer).unwrap_or_default();
+        let raw_polys = std::mem::take(&mut polys_by_layer[layer.idx()]);
         let shapes = reconstruct_pour_shapes(raw_polys);
         if shapes.is_empty() {
             *any_unfilled_zone = true;

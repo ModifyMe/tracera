@@ -2,7 +2,6 @@
 //! and Phase-2 (full PCB, `outline: Some(...)`) with deterministic ordering and structured
 //! target metadata (`refdes`, `pad_id`, `net`) for schematic callout rings.
 
-use std::collections::BTreeSet;
 
 use tracera_core::{
     BoardState, Component, DrcViolation, Layer, MountType, Net, Pt, VerifyReport, ViolationKind,
@@ -1047,10 +1046,10 @@ fn check_i2c_pullups(
     rep: &mut VerifyReport,
 ) {
     // Collect I2C nets by name plus jst_sh(4) pins that still carry explicit SDA/SCL aliases
-    let mut i2c_nets: BTreeSet<&str> = BTreeSet::new();
+    let mut i2c_nets: Vec<&str> = Vec::new();
     for net in state.nets.values() {
         if net.pads.len() >= 2 && is_i2c_net_name(&net.name) {
-            i2c_nets.insert(net.name.as_str());
+            i2c_nets.push(net.name.as_str());
         }
     }
     for comp in state.components.values() {
@@ -1077,20 +1076,22 @@ fn check_i2c_pullups(
                             .get(net_name)
                             .is_some_and(|n| n.pads.len() >= 2)
                         {
-                            i2c_nets.insert(net_name);
+                            i2c_nets.push(net_name);
                         }
                     }
                 }
             }
         }
     }
+    tracera_core::compact_sort(&mut i2c_nets);
+    i2c_nets.dedup();
 
     for net_name in i2c_nets {
         let Some(net) = state.nets.get(net_name) else {
             continue;
         };
         let mut has_pullup = false;
-        let mut active_ics: BTreeSet<&str> = BTreeSet::new();
+        let mut active_ics: Vec<&str> = Vec::new();
         let mut has_ext_conn = false;
         let mut target_pr: Option<(&str, &str)> = None;
 
@@ -1099,7 +1100,9 @@ fn check_i2c_pullups(
                 continue;
             };
             if is_active_ic(comp) {
-                active_ics.insert(comp.refdes.as_str());
+                if !active_ics.contains(&comp.refdes.as_str()) {
+                    active_ics.push(comp.refdes.as_str());
+                }
                 target_pr.get_or_insert((pr.refdes.as_str(), pr.pad_id.as_str()));
             }
             if is_i2c_external_connector(comp) {
@@ -1420,7 +1423,7 @@ fn check_ic_decoupling_presence(
     rep: &mut VerifyReport,
 ) {
     // Precompute every power rail that has at least one CAP_* bridging rail <-> GND
-    let mut decoupled_rails: BTreeSet<&str> = BTreeSet::new();
+    let mut decoupled_rails: Vec<&str> = Vec::new();
     for comp in state.components.values() {
         if !is_capacitor(comp) {
             continue;
@@ -1441,10 +1444,12 @@ fn check_ic_decoupling_presence(
         }
         if has_gnd {
             if let Some(rail) = pwr_net {
-                decoupled_rails.insert(rail);
+                decoupled_rails.push(rail);
             }
         }
     }
+    tracera_core::compact_sort(&mut decoupled_rails);
+    decoupled_rails.dedup();
 
     for comp in state.components.values() {
         if !is_active_ic(comp) {
@@ -1476,7 +1481,7 @@ fn check_ic_decoupling_presence(
             }
         }
         for (rail, pad_id) in ic_rails {
-            if !decoupled_rails.contains(rail) {
+            if decoupled_rails.binary_search(&rail).is_err() {
                 push_circuit_viol(
                     state,
                     rep,
@@ -1609,7 +1614,7 @@ fn check_regulator_bypass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
     use tracera_core::{
         HoleType, NetClass, Pad, PadRef, PadShape, PinType, RectNm, VerifyMode,

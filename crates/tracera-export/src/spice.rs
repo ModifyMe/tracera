@@ -598,21 +598,27 @@ fn normalize_spice_value(raw: &str, kind: PassiveKind) -> (String, Option<String
 /// Works in both Phase-1 circuit-only mode (`outline: None`) and Phase-2 PCB mode.
 pub fn export_spice(state: &BoardState) -> Result<String, CoreError> {
     // 1. Collect copper pad -> net map across all nets.
-    let mut pad_to_net: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut pad_to_net: Vec<((&str, &str), &str)> = Vec::new();
     let mut copper_nets: BTreeSet<String> = BTreeSet::new();
     for net in state.nets.values() {
         for pr in &net.pads {
             if let Some((comp, pad, _)) = state.resolve_pad(pr) {
                 if pad.has_copper() && !comp.nc_pads.contains(&pad.id) && pad.pin_type != PinType::Nc
                 {
-                    pad_to_net
-                        .entry((comp.refdes.clone(), pad.id.clone()))
-                        .or_insert_with(|| net.name.clone());
+                    pad_to_net.push(((comp.refdes.as_str(), pad.id.as_str()), net.name.as_str()));
                     copper_nets.insert(net.name.clone());
                 }
             }
         }
     }
+    tracera_core::compact_sort_by(&mut pad_to_net, |a, b| a.0.cmp(&b.0));
+    pad_to_net.dedup_by(|a, b| a.0 == b.0);
+    let lookup_pad_net = |r: &str, p: &str| -> Option<&str> {
+        pad_to_net
+            .binary_search_by(|(k, _)| k.cmp(&(r, p)))
+            .ok()
+            .map(|i| pad_to_net[i].1)
+    };
 
     // 2. Determine single primary ground net -> `"0"`, and reserve BOTH `"0"` and `"gnd"` (CI).
     let primary_gnd = select_primary_ground(state, &copper_nets);
@@ -669,7 +675,7 @@ pub fn export_spice(state: &BoardState) -> Result<String, CoreError> {
         if comp.mount_type == MountType::Mech {
             let any_wired = cu_pads
                 .iter()
-                .any(|p| pad_to_net.contains_key(&(refdes.clone(), p.id.clone())));
+                .any(|p| lookup_pad_net(refdes, &p.id).is_some());
             if !any_wired {
                 continue;
             }
@@ -688,7 +694,7 @@ pub fn export_spice(state: &BoardState) -> Result<String, CoreError> {
         }
 
         let mut resolve_pad_node = |pad_id: &str| -> String {
-            if let Some(net_name) = pad_to_net.get(&(refdes.clone(), pad_id.to_string())) {
+            if let Some(net_name) = lookup_pad_net(refdes, pad_id) {
                 if let Some(node) = net_to_node.get(net_name) {
                     return node.clone();
                 }

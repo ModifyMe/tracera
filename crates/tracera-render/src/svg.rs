@@ -1,6 +1,5 @@
 //! Dimensioned XML-escaped SVG fab & assembly blueprint (§6).
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
 use tracera_core::{
     expand_panel, fmt_nm_mm, local_to_board, norm_mdeg, BoardState, CoreError, HoleType, Layer,
@@ -54,11 +53,18 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
     // Collect deterministic drill summary: (dia_nm, is_plated, is_slot) -> count
     let lc = state.layer_count();
     let draw_layers = Layer::all_for_count(lc);
-    let mut drill_counts: BTreeMap<(i64, bool, bool), usize> = BTreeMap::new();
+    let mut drill_counts: Vec<((i64, bool, bool), usize)> = Vec::new();
+    let mut add_drill = |key: (i64, bool, bool)| {
+        if let Some(entry) = drill_counts.iter_mut().find(|(k, _)| *k == key) {
+            entry.1 += 1;
+        } else {
+            drill_counts.push((key, 1));
+        }
+    };
     let all_vias = state.all_vias();
     for v in &all_vias {
         if v.drill_nm > 0 && draw_layers.iter().any(|&l| v.spans_layer(l, lc)) {
-            *drill_counts.entry((v.drill_nm, true, false)).or_default() += 1;
+            add_drill((v.drill_nm, true, false));
         }
     }
     for comp in state.components.values() {
@@ -66,10 +72,11 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
             if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
                 let is_plated = pad.hole_type == HoleType::Pth;
                 let is_slot = p0 != p1;
-                *drill_counts.entry((dia, is_plated, is_slot)).or_default() += 1;
+                add_drill((dia, is_plated, is_slot));
             }
         }
     }
+    tracera_core::compact_sort_by(&mut drill_counts, |a, b| a.0.cmp(&b.0));
 
     // Non-mechanical parts for sidebar PARTS list
     let parts: Vec<&tracera_core::Component> = state
