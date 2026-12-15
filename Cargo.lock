@@ -97,6 +97,7 @@ version = "2.5.0"
 dependencies = [
  "miniz_oxide",
  "tracera-core",
+ "tracera-route",
 ]
 
 [[package]]
