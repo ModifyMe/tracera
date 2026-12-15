@@ -999,6 +999,7 @@ fn parse_pcb_footprint(
         .unwrap_or("Unknown")
         .rsplit(':')
         .next()
+        .filter(|n| !n.is_empty())
         .unwrap_or("Unknown")
         .to_string();
 
@@ -1103,7 +1104,10 @@ fn parse_pcb_footprint(
     let mut npth_seq = 1usize;
 
     let mut silk: Vec<SilkPrimitive> = Vec::new();
-    let mut crtyd_pts: Vec<Pt> = Vec::new();
+    // Only the footprint's OWN courtyard layer counts (KiCad mirrors F.CrtYd -> B.CrtYd on flip);
+    // silk, Cmts.User/Dwgs.User keep-out art and opposite-side courtyards never inflate it.
+    let own_crtyd = if is_bottom { "B.CrtYd" } else { "F.CrtYd" };
+    let mut crtyd_segs: Vec<(Pt, Pt)> = Vec::new();
     let mut body_pts: Vec<Pt> = Vec::new();
     let mut model3d: Option<Model3dRef> = None;
 
@@ -1334,10 +1338,7 @@ fn parse_pcb_footprint(
                             let w = parse_stroke_w(node).max(SILK_W);
                             silk.push(SilkPrimitive::Line { a, b, width_nm: w });
                         }
-                        "F.CrtYd" | "B.CrtYd" => {
-                            crtyd_pts.push(a);
-                            crtyd_pts.push(b);
-                        }
+                        _ if l == own_crtyd => crtyd_segs.push((a, b)),
                         "F.Fab" | "B.Fab" => {
                             body_pts.push(a);
                             body_pts.push(b);
@@ -1373,10 +1374,7 @@ fn parse_pcb_footprint(
                                 silk.push(SilkPrimitive::Line { a, b, width_nm: w });
                             }
                         }
-                        "F.CrtYd" | "B.CrtYd" => {
-                            crtyd_pts.push(Pt::new(r.min_x, r.min_y));
-                            crtyd_pts.push(Pt::new(r.max_x, r.max_y));
-                        }
+                        _ if l == own_crtyd => push_rect_segs(&mut crtyd_segs, r),
                         "F.Fab" | "B.Fab" => {
                             body_pts.push(Pt::new(r.min_x, r.min_y));
                             body_pts.push(Pt::new(r.max_x, r.max_y));
@@ -1396,6 +1394,9 @@ fn parse_pcb_footprint(
                     let center = to_local_pt(cx, cy)?;
                     let end_p = to_local_pt(ex, ey)?;
                     let r = tracera_core::isqrt128(dist_sq128(center, end_p));
+                    if l == own_crtyd && r > 0 {
+                        push_rect_segs(&mut crtyd_segs, RectNm::from_center_size(center, 2 * r, 2 * r));
+                    }
                     if matches!(l, "F.SilkS" | "B.SilkS" | "F.Silkscreen" | "B.Silkscreen") && r > 0
                     {
                         let filled = find_child(node, "fill")
@@ -1414,6 +1415,23 @@ fn parse_pcb_footprint(
                             width_nm: w,
                             filled,
                         });
+                    }
+                }
+            }
+            "fp_poly" => {
+                let l = find_child(node, "layer")
+                    .and_then(|v| v.get(1))
+                    .and_then(|e| e.as_atom())
+                    .unwrap_or("");
+                if l == own_crtyd {
+                    if let Some(pts_node) = find_child(node, "pts") {
+                        let mut poly = Vec::new();
+                        for (x, y) in parse_pts_mm(pts_node) {
+                            poly.push(to_local_pt(x, y)?);
+                        }
+                        for i in 0..poly.len() {
+                            crtyd_segs.push((poly[i], poly[(i + 1) % poly.len()]));
+                        }
                     }
                 }
             }
@@ -1483,12 +1501,20 @@ fn parse_pcb_footprint(
             None => bb,
         });
     }
-    let courtyard = pts_bbox(&crtyd_pts)
+    let body_bb = pts_bbox(&body_pts);
+    let crtyd_pts: Vec<Pt> = crtyd_segs.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let core = match (pad_bb, body_bb) {
+        (Some(p), Some(b)) => Some(p.union(&b)),
+        (p, b) => p.or(b),
+    };
+    let core_cy = core.and_then(|c| core_courtyard(&crtyd_segs, c));
+    let courtyard_extra = core_cy.as_ref().map(|(_, rest)| rest.clone()).unwrap_or_default();
+    let courtyard = core_cy
+        .map(|(r, _)| r)
+        .or_else(|| pts_bbox(&crtyd_pts))
         .or_else(|| pad_bb.map(|b| b.expand(CRTYD_MARGIN)))
         .unwrap_or(RectNm::new(-250_000, -250_000, 250_000, 250_000));
-    let body = pts_bbox(&body_pts)
-        .or(pad_bb)
-        .unwrap_or(courtyard);
+    let body = body_bb.or(pad_bb).unwrap_or(courtyard);
 
     let mount_type = if pads.iter().all(|p| p.hole_type == HoleType::Npth)
         || fp_name.to_ascii_lowercase().contains("fiducial")
@@ -1561,6 +1587,7 @@ fn parse_pcb_footprint(
         pin_aliases,
         nc_pads,
         silk,
+        courtyard_extra,
         thermal_vias: Vec::new(),
     };
 
@@ -2395,6 +2422,126 @@ fn is_text_hidden(node: &[SExpr]) -> bool {
     node.iter().any(|e| e.as_atom() == Some("hide"))
 }
 
+fn push_rect_segs(segs: &mut Vec<(Pt, Pt)>, r: RectNm) {
+    let c = [
+        Pt::new(r.min_x, r.min_y),
+        Pt::new(r.max_x, r.min_y),
+        Pt::new(r.max_x, r.max_y),
+        Pt::new(r.min_x, r.max_y),
+    ];
+    for i in 0..4 {
+        segs.push((c[i], c[(i + 1) % 4]));
+    }
+}
+
+/// Rectilinear but non-rectangular courtyard outlines (e.g. the ESP32-S3-WROOM-1 "T" whose
+/// antenna keep-out wings are 48 mm wide vs a 19.5 mm module) must not collapse to their bbox,
+/// which would swallow every neighbour beside the module. The segments must stitch into closed
+/// loops (several overlapping rects are unioned; any open / stray line -> `None`, bbox fallback).
+/// Returns the maximal inscribed rectangle around `core` (pads ∪ fab body, + half the IPC margin
+/// so stepped SOT/SOIC courtyards keep their body tabs via the bbox fallback) plus the remaining
+/// outline pieces (merged per band), kept as `Component::courtyard_extra` so no area is lost.
+#[inline(never)]
+fn core_courtyard(segs: &[(Pt, Pt)], core: RectNm) -> Option<(RectNm, Vec<RectNm>)> {
+    let core = core.expand(CRTYD_MARGIN / 2);
+    let segs: Vec<(Pt, Pt)> = segs.iter().copied().filter(|(a, b)| a != b).collect();
+    if segs.is_empty() || segs.len() > 256 || segs.iter().any(|&(a, b)| a.x != b.x && a.y != b.y) {
+        return None;
+    }
+    // Stitch into closed loops (walk shared endpoints); a dangling end means a stray line.
+    let mut used = vec![false; segs.len()];
+    let mut loops: Vec<Vec<usize>> = Vec::new();
+    for s0 in 0..segs.len() {
+        if used[s0] {
+            continue;
+        }
+        used[s0] = true;
+        let (start, mut end) = segs[s0];
+        let mut lp = vec![s0];
+        while end != start {
+            let k = (0..segs.len()).find(|&k| !used[k] && (segs[k].0 == end || segs[k].1 == end))?;
+            used[k] = true;
+            end = if segs[k].0 == end { segs[k].1 } else { segs[k].0 };
+            lp.push(k);
+        }
+        loops.push(lp);
+    }
+    let bb = pts_bbox(&segs.iter().flat_map(|&(a, b)| [a, b]).collect::<Vec<_>>())?;
+    let on_bb = |&(a, b): &(Pt, Pt)| {
+        (a.x == b.x && (a.x == bb.min_x || a.x == bb.max_x))
+            || (a.y == b.y && (a.y == bb.min_y || a.y == bb.max_y))
+    };
+    if segs.iter().all(on_bb) {
+        return None;
+    }
+    let cx = (core.min_x + core.max_x) / 2;
+    let mut ys: Vec<i64> = segs.iter().flat_map(|&(a, b)| [a.y, b.y]).collect();
+    ys.sort_unstable();
+    ys.dedup();
+    // Union over loops of each loop's even-odd x-intervals inside band `i`.
+    let spans = |i: usize| -> Vec<[i64; 2]> {
+        let m2 = ys[i] + ys[i + 1];
+        let mut iv: Vec<[i64; 2]> = Vec::new();
+        for lp in &loops {
+            let mut xs: Vec<i64> = lp
+                .iter()
+                .map(|&k| segs[k])
+                .filter(|&(a, b)| a.x == b.x && 2 * a.y.min(b.y) < m2 && m2 < 2 * a.y.max(b.y))
+                .map(|(a, _)| a.x)
+                .collect();
+            xs.sort_unstable();
+            iv.extend(xs.chunks(2).filter(|c| c.len() == 2 && c[0] < c[1]).map(|c| [c[0], c[1]]));
+        }
+        iv.sort_unstable();
+        let mut out: Vec<[i64; 2]> = Vec::new();
+        for [a, b] in iv {
+            match out.last_mut() {
+                Some(l) if a <= l[1] => l[1] = l[1].max(b),
+                _ => out.push([a, b]),
+            }
+        }
+        out
+    };
+    // The interval containing `cx`.
+    let span = |i: usize| spans(i).into_iter().find(|c| c[0] <= cx && cx <= c[1]).map(|c| (c[0], c[1]));
+    let nb = ys.len().checked_sub(1)?;
+    let hit: Vec<usize> = (0..nb).filter(|&i| ys[i + 1] > core.min_y && ys[i] < core.max_y).collect();
+    let (mut lo, mut hi) = (*hit.first()?, *hit.last()?);
+    let (mut x0, mut x1) = (i64::MIN, i64::MAX);
+    for i in lo..=hi {
+        let (a, b) = span(i)?;
+        x0 = x0.max(a);
+        x1 = x1.min(b);
+    }
+    let fits = |i: usize| span(i).is_some_and(|(a, b)| a <= x0 && x1 <= b);
+    while lo > 0 && fits(lo - 1) {
+        lo -= 1;
+    }
+    while hi + 1 < nb && fits(hi + 1) {
+        hi += 1;
+    }
+    let r = RectNm::new(x0, ys[lo], x1, ys[hi + 1]);
+    if !(r.min_x <= core.min_x && r.max_x >= core.max_x && r.min_y <= core.min_y && r.max_y >= core.max_y) {
+        return None;
+    }
+    let mut rest: Vec<RectNm> = Vec::new();
+    for i in 0..nb {
+        for [a, b] in spans(i) {
+            let pieces = if (lo..=hi).contains(&i) { [[a, b.min(x0)], [a.max(x1), b]] } else { [[a, b], [0, 0]] };
+            for [p, q] in pieces {
+                if p >= q {
+                    continue;
+                }
+                match rest.iter_mut().find(|k| k.min_x == p && k.max_x == q && k.max_y == ys[i]) {
+                    Some(k) => k.max_y = ys[i + 1],
+                    None => rest.push(RectNm::new(p, ys[i], q, ys[i + 1])),
+                }
+            }
+        }
+    }
+    Some((r, rest))
+}
+
 fn pts_bbox(pts: &[Pt]) -> Option<RectNm> {
     let first = *pts.first()?;
     let mut r = RectNm::new(first.x, first.y, first.x, first.y);
@@ -2512,6 +2659,75 @@ fn stitch_closed_loops(segs: &[(PtMm, PtMm)]) -> Vec<Vec<PtMm>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Overlapping closed courtyard rects are unioned (a "+" stays fully covered), while an open /
+    /// stray CrtYd line falls back to the plain bbox instead of silently trimming area.
+    #[test]
+    fn test_core_courtyard_unions_loops_and_rejects_stray_lines() {
+        let mm = |v: f64| (v * 1e6) as i64;
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| RectNm::new(mm(x0), mm(y0), mm(x1), mm(y1));
+        let mut segs = Vec::new();
+        push_rect_segs(&mut segs, rect(-5.0, -1.0, 5.0, 1.0));
+        push_rect_segs(&mut segs, rect(-1.0, -5.0, 1.0, 5.0));
+        let (main, extra) = core_courtyard(&segs, rect(-0.5, -0.5, 0.5, 0.5)).unwrap();
+        let covered = |x: f64, y: f64| {
+            let p = Pt::new(mm(x), mm(y));
+            std::iter::once(&main).chain(extra.iter()).any(|r| r.contains_pt(p))
+        };
+        for (x, y) in [(4.5, 0.0), (-4.5, 0.0), (0.0, 4.5), (0.0, -4.5), (0.0, 0.0), (0.9, 0.9)] {
+            assert!(covered(x, y), "({x}, {y}) lost: {main:?} {extra:?}");
+        }
+        assert!(!covered(3.0, 3.0));
+
+        let mut segs = Vec::new();
+        push_rect_segs(&mut segs, rect(-5.0, -3.0, 5.0, 3.0));
+        segs.push((Pt::new(mm(3.0), mm(-3.0)), Pt::new(mm(3.0), mm(3.0))));
+        assert_eq!(core_courtyard(&segs, rect(-0.5, -0.5, 0.5, 0.5)), None);
+    }
+
+    /// Stepped KiCad SOT-23-5 courtyard (pad band ±1.5 + body tabs ±1.7): the body tabs are real
+    /// courtyard, so the inscribed-rect path must not trim them (review regression).
+    #[test]
+    fn test_stepped_sot23_courtyard_keeps_body_tabs() {
+        let mut crtyd = String::new();
+        let pts = [
+            (-1.13, -1.7), (1.13, -1.7), (1.13, -1.5), (2.05, -1.5), (2.05, 1.5), (1.13, 1.5),
+            (1.13, 1.7), (-1.13, 1.7), (-1.13, 1.5), (-2.05, 1.5), (-2.05, -1.5), (-1.13, -1.5),
+        ];
+        for i in 0..pts.len() {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            crtyd.push_str(&format!(
+                "(fp_line (start {} {}) (end {} {}) (stroke (width 0.05) (type solid)) (layer \"F.CrtYd\"))\n",
+                a.0, a.1, b.0, b.1
+            ));
+        }
+        let mut pads = String::new();
+        for (i, (x, y)) in [(-1.1375, -0.95), (-1.1375, 0.0), (-1.1375, 0.95), (1.1375, 0.95), (1.1375, -0.95)]
+            .iter()
+            .enumerate()
+        {
+            pads.push_str(&format!(
+                "(pad \"{}\" smd roundrect (at {} {}) (size 1.325 0.6) (roundrect_rratio 0.25) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))\n",
+                i + 1, x, y
+            ));
+        }
+        let pcb = format!(
+            r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+  (footprint "Package_TO_SOT_SMD:SOT-23-5" (layer "F.Cu") (at 110 110)
+    (property "Reference" "U2" (at 0 -2.4) (layer "F.SilkS"))
+    (attr smd)
+    (fp_line (start -0.8 -1.45) (end 0.8 -1.45) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+    (fp_line (start 0.8 -1.45) (end 0.8 1.45) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+    (fp_line (start 0.8 1.45) (end -0.8 1.45) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+    (fp_line (start -0.8 1.45) (end -0.8 -1.45) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+{crtyd}{pads}  )
+)"#
+        );
+        let st = parse_kicad_pcb(&pcb, &DesignRules::jlcpcb_2l()).unwrap();
+        assert_eq!(st.components["U2"].courtyard, RectNm::new(-2_050_000, -1_700_000, 2_050_000, 1_700_000));
+        assert!(st.keepouts.is_empty(), "no leftover keep-outs for a bbox courtyard");
+    }
 
     #[test]
     fn test_parse_external_kicad8_board_arcs_cutout_bottom_and_zones() {

@@ -173,6 +173,7 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
         pin_aliases: aliases,
         nc_pads: nc,
         silk,
+        courtyard_extra: Vec::new(),
         thermal_vias: Vec::new(),
     })
 }
@@ -267,6 +268,7 @@ pub fn jst_sh(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> 
             b: Pt::new(bw / 2, -2_150_000),
             width_nm: SILK_W,
         }],
+        courtyard_extra: Vec::new(),
         thermal_vias: Vec::new(),
     })
 }

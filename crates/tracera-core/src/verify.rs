@@ -278,6 +278,8 @@ pub struct RouteConfig {
     pub via_cost: f64,
     pub grid_nm: i64,
     pub nets: Option<Vec<String>>,
+    /// Router wall-clock limit override (ms); `None` = `ROUTER_WATCHDOG_MS` scaled by board size.
+    pub timeout_ms: Option<u64>,
 }
 
 impl Default for RouteConfig {
@@ -287,6 +289,7 @@ impl Default for RouteConfig {
             via_cost: 8.0,
             grid_nm: 125_000, // 0.125 mm
             nets: None,
+            timeout_ms: None,
         }
     }
 }

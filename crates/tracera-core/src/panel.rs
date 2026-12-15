@@ -693,6 +693,7 @@ fn make_npth_mech(refdes: &str, fp: &str, pos: Pt, holes: Vec<(Pt, i64)>) -> Com
         pin_aliases: BTreeMap::new(),
         nc_pads: BTreeSet::new(),
         silk: Vec::new(),
+        courtyard_extra: Vec::new(),
         thermal_vias: Vec::new(),
     }
 }
@@ -741,6 +742,7 @@ fn make_panel_fiducial(refdes: &str, pos: Pt) -> Component {
         pin_aliases: BTreeMap::new(),
         nc_pads: BTreeSet::new(),
         silk: Vec::new(),
+        courtyard_extra: Vec::new(),
         thermal_vias: Vec::new(),
     }
 }
@@ -801,6 +803,7 @@ mod tests {
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
             silk: Vec::new(),
+            courtyard_extra: Vec::new(),
             thermal_vias: Vec::new(),
         };
         Arc::make_mut(&mut st.components).insert("R1".into(), r1);

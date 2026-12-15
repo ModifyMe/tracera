@@ -7532,6 +7532,7 @@ mod tests {
             pin_aliases,
             nc_pads: BTreeSet::new(),
             silk: Vec::new(),
+            courtyard_extra: Vec::new(),
             thermal_vias: Vec::new(),
         }
     }

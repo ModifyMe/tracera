@@ -235,6 +235,7 @@ pub(crate) fn base_component(
         pin_aliases: BTreeMap::new(),
         nc_pads: BTreeSet::new(),
         silk,
+        courtyard_extra: Vec::new(),
         thermal_vias: Vec::new(),
     }
 }
@@ -1395,6 +1396,7 @@ pub fn custom_footprint(
         pin_aliases: BTreeMap::new(),
         nc_pads,
         silk,
+        courtyard_extra: Vec::new(),
         thermal_vias: Vec::new(),
     })
 }

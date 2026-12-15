@@ -389,6 +389,7 @@ mod tests {
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
             silk: vec![],
+            courtyard_extra: Vec::new(),
             thermal_vias: vec![],
         }
     }

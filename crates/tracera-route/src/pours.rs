@@ -1057,6 +1057,7 @@ mod tests {
             silk: Vec::new(),
             pin_aliases: Default::default(),
             nc_pads: Default::default(),
+            courtyard_extra: Vec::new(),
             thermal_vias: Vec::new(),
         };
         Arc::make_mut(&mut st.components).insert("J1".into(), j1);
@@ -1104,6 +1105,7 @@ mod tests {
             silk: Vec::new(),
             pin_aliases: Default::default(),
             nc_pads: ["1".to_string()].into_iter().collect(),
+            courtyard_extra: Vec::new(),
             thermal_vias: Vec::new(),
         };
         Arc::make_mut(&mut st.components).insert("FID1".into(), fid);

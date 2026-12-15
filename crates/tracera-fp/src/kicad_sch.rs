@@ -918,6 +918,7 @@ fn materialize_components(
                 pin_aliases,
                 nc_pads: nc_pads_acc,
                 silk: Vec::new(),
+                courtyard_extra: Vec::new(),
                 thermal_vias: Vec::new(),
             },
         );

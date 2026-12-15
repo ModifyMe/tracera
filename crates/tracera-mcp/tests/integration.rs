@@ -321,3 +321,184 @@ fn test_kicad_pcb_oracle_roundtrip_and_violation_detection() {
     assert!(r_bad.report.drc_count() >= 2, "expected edge + clearance DRC errors: {:?}", r_bad.report.drc_errors);
     assert!(r_bad.report.unrouted_count() >= 1, "expected unrouted airwire on net B");
 }
+
+/// Regression (Fix 4): an ESP32-S3-WROOM-1-sized module with the real KiCad "T" courtyard
+/// (48 mm antenna keep-out wings vs a 19.5 mm stem), EPAD thermal vias, silk / Cmts.User
+/// keep-out art and a stray opposite-side courtyard, plus top parts beside the stem and
+/// bottom parts underneath, must survive kicad_pcb -> decompile -> eval -> verify_board with
+/// zero DrcCourtyardOverlap (was 38 false positives on the real drone board).
+#[test]
+fn test_kicad_esp32_t_courtyard_roundtrip_has_no_false_courtyard_overlaps() {
+    use tracera_core::{BoardState, DesignRules, Layer, NoopHooks, ViolationKind};
+
+    let cap = |r: &str, side: &str, x: f64, y: f64, n1: &str, n2: &str, stray: &str| {
+        let s = if side == "B" { "B" } else { "F" };
+        format!(
+            r#"  (footprint "Capacitor_SMD:C_0603_1608Metric" (layer "{s}.Cu") (at {x} {y})
+    (property "Reference" "{r}" (at 0 -1.4) (layer "{s}.SilkS") (effects (font (size 0.8 0.8) (thickness 0.12))))
+    (property "Value" "100n" (at 0 1.4) (layer "{s}.Fab"))
+    (attr smd)
+    (fp_rect (start -1.48 -0.73) (end 1.48 0.73) (stroke (width 0.05) (type solid)) (fill none) (layer "{s}.CrtYd"))
+    (fp_rect (start -0.8 -0.4) (end 0.8 0.4) (stroke (width 0.1) (type solid)) (fill none) (layer "{s}.Fab"))
+    {stray}
+    (pad "1" smd roundrect (at -0.775 0) (size 0.9 0.95) (roundrect_rratio 0.25) (layers "{s}.Cu" "{s}.Paste" "{s}.Mask") (net 0 "{n1}"))
+    (pad "2" smd roundrect (at 0.775 0) (size 0.9 0.95) (roundrect_rratio 0.25) (layers "{s}.Cu" "{s}.Paste" "{s}.Mask") (net 0 "{n2}"))
+  )
+"#
+        )
+    };
+    let mut crtyd = String::new();
+    for (a, b) in [
+        ((24.0, -6.75), (24.0, -27.75)),
+        ((24.0, -27.75), (-24.0, -27.75)),
+        ((9.75, -6.75), (24.0, -6.75)),
+        ((9.75, -6.75), (9.75, 13.45)),
+        ((-9.75, 13.45), (9.75, 13.45)),
+        ((-9.75, 13.45), (-9.75, -6.75)),
+        ((-24.0, -6.75), (-9.75, -6.75)),
+        ((-24.0, -27.75), (-24.0, -6.75)),
+    ] {
+        crtyd.push_str(&format!(
+            "    (fp_line (start {} {}) (end {} {}) (stroke (width 0.05) (type solid)) (layer \"F.CrtYd\"))\n",
+            a.0, a.1, b.0, b.1
+        ));
+    }
+    let mut u1_pads = String::new();
+    for i in 0..8 {
+        let y = -5.26 + 1.27 * i as f64;
+        u1_pads.push_str(&format!(
+            "    (pad \"{}\" smd rect (at -8.75 {y:.2}) (size 1.5 0.9) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\") (net 0 \"{}\"))\n    (pad \"{}\" smd rect (at 8.75 {y:.2}) (size 1.5 0.9) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\") (net 0 \"{}\"))\n",
+            i + 1, if i == 0 { "GND" } else { "" }, 40 - i, if i == 0 { "SIG" } else { "" }
+        ));
+    }
+    let pcb = format!(
+        r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (net 0 "")
+  (gr_rect (start 100 100) (end 170 170) (layer "Edge.Cuts"))
+  (footprint "RF_Module:ESP32-S3-WROOM-1" (layer "F.Cu") (at 135 140)
+    (property "Reference" "U1" (at -10.5 11.4 90) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+    (property "Value" "ESP32-S3-WROOM-1" (at 0 14.6) (layer "F.Fab"))
+    (attr smd)
+    (fp_line (start -30 -29) (end 30 -29) (stroke (width 0.12) (type solid)) (layer "F.SilkS"))
+    (fp_line (start -9.2 12.9) (end 9.2 12.9) (stroke (width 0.12) (type solid)) (layer "F.SilkS"))
+    (fp_rect (start -32 -40) (end 32 25) (stroke (width 0.1) (type solid)) (fill none) (layer "Cmts.User"))
+    (fp_line (start -40 -20) (end 40 -20) (stroke (width 0.1) (type solid)) (layer "Dwgs.User"))
+    (fp_rect (start -20 -5) (end 20 30) (stroke (width 0.05) (type solid)) (fill none) (layer "B.CrtYd"))
+{crtyd}    (fp_rect (start -9 -12.75) (end 9 12.75) (stroke (width 0.1) (type solid)) (fill none) (layer "F.Fab"))
+{u1_pads}    (pad "41" smd rect (at -1.5 2.46) (size 3.9 3.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 0 "GND"))
+    (pad "41" thru_hole circle (at -2.2 1.76) (size 0.45 0.45) (drill 0.2) (layers "*.Cu" "F.Mask") (net 0 "GND"))
+    (pad "41" thru_hole circle (at -0.8 3.16) (size 0.45 0.45) (drill 0.2) (layers "*.Cu" "F.Mask") (net 0 "GND"))
+  )
+{c1}{c2}{r1}{r2})
+"#,
+        // Top parts beside the stem: inside the old 48 mm bbox, outside the real courtyard.
+        c1 = cap("C1", "F", 147.0, 145.0, "SIG", "GND", ""),
+        c2 = cap("C2", "F", 123.0, 148.0, "GND", "", ""),
+        // Bottom parts directly underneath U1; R2 carries a stray 12 mm F.CrtYd that must be
+        // ignored (only its own B.CrtYd counts).
+        r1 = cap("R1", "B", 135.0, 146.0, "BOT", "GND", ""),
+        r2 = cap(
+            "R2",
+            "B",
+            135.0,
+            138.0,
+            "BOT",
+            "GND",
+            r#"(fp_rect (start -6 -6) (end 6 10) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))"#
+        ),
+    );
+
+    let rules = DesignRules::jlcpcb_2l();
+    let st = tracera_fp::parse_kicad_pcb(&pcb, &rules).unwrap();
+    let u1 = &st.components["U1"];
+    let w = u1.courtyard.max_x - u1.courtyard.min_x;
+    let h = u1.courtyard.max_y - u1.courtyard.min_y;
+    assert_eq!((w, h), (19_500_000, 41_200_000), "stem + antenna strip, not the 48 mm wings: {:?}", u1.courtyard);
+    assert!(!u1.occupies_both_sides(), "0.2 mm EPAD thermal vias must not make U1 two-sided");
+    let r2 = &st.components["R2"];
+    assert_eq!(r2.side, Layer::Bottom);
+    assert_eq!(r2.courtyard.max_x - r2.courtyard.min_x, 2_960_000, "stray F.CrtYd leaked into bottom part");
+
+    let dec = tracera_fp::decompile_board_to_trc(&st);
+    assert!(dec.contains("R1 = ") && dec.matches("side(\"bottom\")").count() >= 2, "{}", dec);
+    let mut st_rt = BoardState::new();
+    tracera_lang::eval_script(&mut st_rt, &dec, &mut NoopHooks).unwrap_or_else(|e| panic!("{}\n{}", e.msg, dec));
+    assert_eq!(st_rt.components["R1"].side, Layer::Bottom);
+    assert_eq!(st_rt.components["R2"].side, Layer::Bottom);
+    assert_eq!(st_rt.components["U1"].courtyard, u1.courtyard);
+
+    for (tag, s) in [("import", &st), ("roundtrip", &st_rt)] {
+        let rep = tracera_drc::verify_board(s);
+        let cy: Vec<_> = rep
+            .drc_errors
+            .iter()
+            .filter(|v| v.kind == ViolationKind::DrcCourtyardOverlap)
+            .map(|v| v.message.clone())
+            .collect();
+        assert!(cy.is_empty(), "{}: false courtyard overlaps: {:?}", tag, cy);
+    }
+
+    // The 48 mm antenna wings are kept as two extra courtyard pieces of U1 itself (no board-level
+    // keep-outs): a part placed in a wing is still flagged after import, decompile -> eval and a
+    // KiCad export -> re-import, and the pieces move with the part.
+    assert!(st.keepouts.is_empty(), "{:?}", st.keepouts);
+    assert_eq!(u1.courtyard_extra.len(), 2, "{:?}", u1.courtyard_extra);
+    let pcb_w = pcb.replacen(
+        "  (footprint \"RF_Module",
+        &(cap("C3", "F", 152.0, 125.0, "", "", "") + "  (footprint \"RF_Module"),
+        1,
+    );
+    let st_w = tracera_fp::parse_kicad_pcb(&pcb_w, &rules).unwrap();
+    let mut st_wrt = BoardState::new();
+    tracera_lang::eval_script(&mut st_wrt, &tracera_fp::decompile_board_to_trc(&st_w), &mut NoopHooks)
+        .unwrap();
+    let st_wk = tracera_fp::parse_kicad_pcb(&export_kicad_pcb(&st_wrt).unwrap(), &rules).unwrap();
+    for s in [&st_wrt, &st_wk] {
+        assert_eq!(s.components["U1"].courtyard, u1.courtyard);
+        assert_eq!(s.components["U1"].courtyard_extra, u1.courtyard_extra);
+    }
+    let cy_of = |s: &BoardState| -> Vec<String> {
+        tracera_drc::verify_board(s)
+            .drc_errors
+            .into_iter()
+            .filter(|v| v.kind == ViolationKind::DrcCourtyardOverlap)
+            .map(|v| v.message)
+            .collect()
+    };
+    for (tag, s) in [("import", &st_w), ("roundtrip", &st_wrt), ("kicad", &st_wk)] {
+        assert_eq!(cy_of(s), vec!["courtyard overlap between C3 and U1".to_string()], "{}", tag);
+    }
+    let mut moved = st_wrt.clone();
+    // 20 mm west: the right wing slides off C3 and the stem lands on C2.
+    std::sync::Arc::make_mut(&mut moved.components).get_mut("U1").unwrap().pos.x -= 20_000_000;
+    assert_eq!(cy_of(&moved), vec!["courtyard overlap between C2 and U1".to_string()], "pieces must move with U1");
+
+    // Via-size exemption edges: drill 0 (malformed) and non-SMD parts still claim both sides.
+    let mut u = st.components["U1"].clone();
+    for p in u.pads.iter_mut().filter(|p| p.hole_type == tracera_core::HoleType::Pth) {
+        p.drill_nm = 0;
+    }
+    assert!(u.occupies_both_sides(), "drill 0 must not count as a via");
+    let mut u = st.components["U1"].clone();
+    u.mount_type = tracera_core::MountType::Mech;
+    assert!(u.occupies_both_sides(), "only SMD parts get the via-size exemption");
+}
+
+/// Review regression: fine-pitch neck fanout is a fallback, so a QFN board that already routes with
+/// legacy escapes must not grow neck-driven vias inside neighbouring pads.
+#[test]
+fn test_qfn_board_keeps_legacy_escapes_without_via_in_pad() {
+    let src = include_str!("../../../exercises/ex04_qfn24_mcu_mini.trc");
+    let mut s = Session::new(None);
+    let r = s.eval(src, true, &[], RenderView::Both).unwrap();
+    assert_eq!(r.report.drc_count() + r.report.unrouted_count(), 0);
+    let vip: Vec<_> = r
+        .report
+        .lint_warnings
+        .iter()
+        .filter(|v| v.kind == tracera_core::ViolationKind::LintViaInPad)
+        .map(|v| v.message.clone())
+        .collect();
+    assert!(vip.is_empty(), "{:?}", vip);
+}

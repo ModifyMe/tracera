@@ -801,6 +801,7 @@ pub fn parse_kicad_mod(src: &str, rules: &DesignRules) -> Result<Component, Core
         pin_aliases,
         nc_pads,
         silk,
+        courtyard_extra: Vec::new(),
         thermal_vias: Vec::new(),
     })
 }

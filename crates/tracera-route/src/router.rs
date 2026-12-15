@@ -15,7 +15,7 @@
 //! - Pipeline: route/commit -> `meander::match_diff_pair_lengths` -> `teardrops::materialize_teardrops` -> `pours::materialize_pours`.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
 use tracera_core::{
@@ -34,29 +34,46 @@ use crate::teardrops::materialize_teardrops;
 /// Sentinel infinity for pure-integer `i32` squared-cell Felzenszwalb-Huttenlocher DT.
 pub(crate) const DT_INF: i32 = 100_000_000;
 
-/// WASM-safe wall-clock watchdog seam (`Instant` gated out on `wasm32`).
+/// WASM-safe wall-clock watchdog seam (`Instant` gated out on `wasm32`) with a per-run limit
+/// (`ROUTER_WATCHDOG_MS`, scaled for large boards or overridden by `autoroute(timeout_ms=...)`).
 struct Watchdog {
     #[cfg(not(target_arch = "wasm32"))]
     start: std::time::Instant,
+    limit_ms: u64,
 }
 
 impl Watchdog {
-    fn start() -> Self {
+    fn start(limit_ms: u64) -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             start: std::time::Instant::now(),
+            limit_ms,
         }
     }
 
     #[inline]
-    fn expired(&self, limit_ms: u64) -> bool {
+    fn expired(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.start.elapsed().as_millis() as u64 >= limit_ms
+            self.start.elapsed().as_millis() as u64 >= self.limit_ms
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = limit_ms;
+            self.limit_ms == 0
+        }
+    }
+
+    /// Hard deadline `max(2 x limit, limit + 5 s)` that also stops the budget-exempt plane nets,
+    /// so many-pad planes cannot overrun the watchdog unboundedly. Never fires on wasm.
+    #[inline]
+    fn hard_expired(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let hard = (2 * self.limit_ms).max(self.limit_ms + 5_000);
+            self.start.elapsed().as_millis() as u64 >= hard
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
             false
         }
     }
@@ -282,6 +299,56 @@ struct PadTerminal {
     thermal_relief: bool,
     pad_w: i64,
     pad_h: i64,
+    /// Fine-pitch fanout axis: unit H/V step pointing away from the component centre along the
+    /// pad's long axis (`(0,0)` = no necked off-grid escape), and the pad half-length on it.
+    out_dir: Pt,
+    out_half: i64,
+}
+
+/// Fine-pitch flags per pad: `pad.fine_pitch` or nearest same-component copper SMD sibling at
+/// `<= 0.70 mm` centre pitch (decompiled / custom footprints often lack the explicit flag).
+#[inline(never)]
+fn comp_fine_flags(comp: &tracera_core::Component) -> Vec<bool> {
+    let lim2 = 700_000_i128 * 700_000_i128;
+    let smd = |p: &tracera_core::Pad| p.has_copper() && p.hole_type == HoleType::None;
+    comp.pads
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            a.fine_pitch
+                || (smd(a)
+                    && comp.pads.iter().enumerate().any(|(j, b)| {
+                        j != i && smd(b) && dist_sq128(a.pos, b.pos) <= lim2
+                    }))
+        })
+        .collect()
+}
+
+/// Outward H/V fanout axis of a fine-pitch pad (see `PadTerminal::out_dir`), pointing away
+/// from the component's pad-bbox centre `comp_pos`.
+fn pad_out_dir(comp_pos: Pt, rect: &OrientedRoundRect, fine: bool) -> (Pt, i64) {
+    if !fine {
+        return (Pt::new(0, 0), 0);
+    }
+    let (ax, half) = if rect.half_w >= rect.half_h {
+        (rect.axis_x, rect.half_w)
+    } else {
+        (rect.axis_y, rect.half_h)
+    };
+    let tol = 1_i64 << 10;
+    let dir = if ax.y.abs() < tol {
+        Pt::new(ax.x.signum(), 0)
+    } else if ax.x.abs() < tol {
+        Pt::new(0, ax.y.signum())
+    } else {
+        return (Pt::new(0, 0), 0);
+    };
+    let dot = (rect.center.x - comp_pos.x) * dir.x + (rect.center.y - comp_pos.y) * dir.y;
+    match dot.signum() {
+        1 => (dir, half),
+        -1 => (Pt::new(-dir.x, -dir.y), half),
+        _ => (Pt::new(0, 0), 0),
+    }
 }
 
 struct Scratch {
@@ -303,6 +370,40 @@ impl Scratch {
             drill_ep_buf: Vec::new(),
             drill_ep: 0,
         }
+    }
+}
+
+/// Exact even-odd scanline equivalent of `point_in_polygon` for one grid row (`px = ox + x*step`):
+/// edge crossing `px < x_int` <=> `px < ceil(x_int)` for integer `px`, so each active edge yields one
+/// integer threshold. Points exactly on an edge may differ from `point_in_polygon`'s boundary rule;
+/// callers block the edge-clearance band around every edge anyway.
+#[inline(never)]
+fn row_inside_mask(poly: &[Pt], py: i64, ox: i64, step: i64, row: &mut [bool], ts: &mut Vec<i64>) {
+    ts.clear();
+    let n = poly.len();
+    if n >= 3 {
+        for i in 0..n {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            if (a.y > py) != (b.y > py) {
+                let mut num = ((py - a.y) as i128) * ((b.x - a.x) as i128);
+                let mut den = (b.y - a.y) as i128;
+                if den < 0 {
+                    num = -num;
+                    den = -den;
+                }
+                let c = a.x as i128 - (-num).div_euclid(den);
+                ts.push(c.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+            }
+        }
+    }
+    ts.sort_unstable();
+    let mut k = 0usize;
+    for (x, cell) in row.iter_mut().enumerate() {
+        let px = ox + (x as i64) * step;
+        while k < ts.len() && ts[k] <= px {
+            k += 1;
+        }
+        *cell = (ts.len() - k) % 2 == 1;
     }
 }
 
@@ -526,15 +627,27 @@ impl RouteGrid {
                 }
             }
         } else {
-            // Concave outer polygon + cutouts containment
+            // Concave outer polygon + cutouts containment: exact per-row even-odd scanline
+            // (O(rows x edges + cells) instead of an O(edges) point_in_polygon per cell, which made
+            // X-frame / irregular outlines at grid 0.125 scan mostly-empty bounding boxes slowly).
+            let mut ts: Vec<i64> = Vec::new();
+            let mut row_in = vec![false; cols];
+            let mut row_cut = vec![false; cols];
             for y in 0..rows {
                 let off = y * cols;
+                let py = self.oy + (y as i64) * step;
+                row_inside_mask(&outline.outer, py, self.ox, step, &mut row_in, &mut ts);
                 for x in 0..cols {
-                    let p = self.cell_pt(x, y);
-                    if !point_in_polygon(p, &outline.outer)
-                        || outline.cutouts.iter().any(|c| point_in_polygon(p, c))
-                    {
+                    if !row_in[x] {
                         base_blocked[off + x] = true;
+                    }
+                }
+                for c in &outline.cutouts {
+                    row_inside_mask(c, py, self.ox, step, &mut row_cut, &mut ts);
+                    for x in 0..cols {
+                        if row_cut[x] {
+                            base_blocked[off + x] = true;
+                        }
                     }
                 }
             }
@@ -2615,6 +2728,8 @@ fn try_dogbone_signal_escape(
                     thermal_relief: false,
                     pad_w: ctx.v_od,
                     pad_h: ctx.v_od,
+                    out_dir: Pt::new(0, 0),
+                    out_half: 0,
                 };
                 extra_segs.push(seg);
                 extra_vias.push(via.clone());
@@ -2651,6 +2766,8 @@ fn try_dogbone_signal_escape(
                 thermal_relief: false,
                 pad_w: ctx.v_od,
                 pad_h: ctx.v_od,
+                out_dir: Pt::new(0, 0),
+                out_half: 0,
             };
             extra_vias.push(via.clone());
             added_vias.push(via);
@@ -2826,7 +2943,7 @@ fn route_coupled_pairs_pass<'a>(
 ) -> Vec<(usize, Vec<TrackSegment>, i64)> {
     let mut routed = Vec::new();
     for (net_p, net_n, gap_nm) in coupled_pairs {
-        if *global_pops >= global_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
+        if *global_pops >= global_pop_limit || watchdog.expired() {
             break;
         }
         let Some(ni_p) = net_list.iter().position(|(_, _, n, _)| n == net_p) else {
@@ -3045,9 +3162,21 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     let mut static_drills: Vec<StaticDrill> = Vec::new();
     let mut fine_pitch_zones: Vec<Pt> = Vec::new();
     let mut via_keepouts: Vec<Keepout> = Vec::new();
+    // Per-component fine-pitch flags (O(P^2) once) + world pad-bbox centre (fanout axis origin;
+    // footprints with a pin-1 origin must not get inward necks).
+    let mut comp_fan: BTreeMap<&str, (Vec<bool>, Pt)> = BTreeMap::new();
 
     for comp in state.components.values() {
-        for pad in &comp.pads {
+        let fine_flags = comp_fine_flags(comp);
+        let mut pbb: Option<RectNm> = None;
+        for pad in comp.pads.iter() {
+            let q = comp.pad_world_pos(pad);
+            let r = RectNm::new(q.x, q.y, q.x, q.y);
+            pbb = Some(pbb.map_or(r, |b| b.union(&r)));
+        }
+        let centre = pbb.map_or(comp.pos, |b| b.center());
+        comp_fan.insert(comp.refdes.as_str(), (fine_flags.clone(), centre));
+        for pad in comp.pads.iter() {
             let pos = comp.pad_world_pos(pad);
             let net = state.pad_net(&comp.refdes, &pad.id).unwrap_or("");
             let net_id = interner.get(net);
@@ -3327,14 +3456,25 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                         layer_mask |= 1u8 << l.idx();
                     }
                 }
+                let pi = comp.pads.iter().position(|p| std::ptr::eq(p, pad)).unwrap_or(0);
+                // `fine_pitch` (stub width, fine mask) stays the footprint flag; sibling pitch only
+                // makes the pad eligible for neck fanout, so already-routable boards are untouched.
+                let fine = pad.fine_pitch;
+                let (sib, centre) = comp_fan
+                    .get(comp.refdes.as_str())
+                    .map_or((fine, comp.pos), |(f, c)| (f.get(pi).copied().unwrap_or(fine), *c));
+                let rect = comp.pad_world_oriented(pad);
+                let (out_dir, out_half) = pad_out_dir(centre, &rect, sib);
                 terms.push(PadTerminal {
                     pos,
-                    rect: comp.pad_world_oriented(pad),
+                    rect,
                     layer_mask,
-                    fine_pitch: pad.fine_pitch,
+                    fine_pitch: fine,
                     thermal_relief: pad.thermal_relief,
                     pad_w: pad.size.0,
                     pad_h: pad.size.1,
+                    out_dir,
+                    out_half,
                 });
             }
         }
@@ -3357,12 +3497,22 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     });
 
     let existing_vias = state.all_vias();
-    let watchdog = Watchdog::start();
     let total_pairs: usize = net_list
         .iter()
         .map(|n| n.1.saturating_sub(1))
         .sum::<usize>()
         .max(1);
+    // Large boards (> 40 parts or > 60 pairs) get proportionally more pops and wall-clock headroom
+    // (x1 .. x2 by pair count) instead of the fixed 1.8M / 15 s envelope sized for ~60 pairs.
+    let scale_pct: usize = if state.components.len() > 40 || total_pairs > 60 {
+        (total_pairs * 100 / 60).clamp(125, 200)
+    } else {
+        100
+    };
+    let watchdog = Watchdog::start(
+        cfg.timeout_ms
+            .unwrap_or(ROUTER_WATCHDOG_MS * scale_pct as u64 / 100),
+    );
     let pair_pop_cap = if total_pairs <= 25 {
         MAX_ASTAR_POPS_PER_PAIR
     } else {
@@ -3370,7 +3520,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     };
     let global_pop_limit = MAX_ASTAR_POPS_GLOBAL
         .max(total_pairs * 25_000)
-        .min(1_800_000);
+        .min(1_800_000 * scale_pct / 100);
     let mut global_pops = 0usize;
     let mut scratch = Scratch::new();
     let mut dyn_grid = DynSegGrid::new(board_bb, n_layers);
@@ -3538,12 +3688,15 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 if coupled_done[ni] {
                     continue;
                 }
-                if global_pops >= global_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
+                let pmask = plane_mask_of(net_name);
+                // Poured-plane nets (prio 100, routed last) are not starved by the signal-net budget
+                // (each via drop is locally bounded); only the hard 2x pop / time cap stops them.
+                let hard = global_pops >= 2 * global_pop_limit || watchdog.hard_expired();
+                if hard || (pmask == 0 && (global_pops >= global_pop_limit || watchdog.expired())) {
                     unrouted += terms.len().saturating_sub(1).max(1);
                     continue;
                 }
                 let ctx = build_ctx!(net_name);
-                let pmask = plane_mask_of(net_name);
                 let pbounds = plane_bounds_of(net_name);
                 let (ntrks, nvias, nunr, nbneck, ncorrs) = route_single_net(
                     &mut grid,
@@ -3618,7 +3771,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         if unrouted > 0
             && total_iters < max_iters
             && global_pops < pf_pop_limit
-            && !watchdog.expired(ROUTER_WATCHDOG_MS)
+            && !watchdog.expired()
         {
             grid.ensure_occ();
             let num_nets = net_list.len();
@@ -3659,7 +3812,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             while total_iters < max_iters
                 && !ripup_set.is_empty()
                 && global_pops < pf_pop_limit
-                && !watchdog.expired(ROUTER_WATCHDOG_MS)
+                && !watchdog.expired()
             {
                 total_iters += 1;
                 pf_iter += 1;
@@ -3679,13 +3832,14 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 // Route ripped-up nets with PathFinder soft congestion pricing (`negotiate = true`)
                 let mut conflicts = vec![false; num_nets];
                 for &ni in &ripup_set {
-                    if global_pops >= pf_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
+                    let (_, _, ref net_name, ref terms) = net_list[ni];
+                    let pmask = plane_mask_of(net_name);
+                    let hard = global_pops >= 2 * pf_pop_limit || watchdog.hard_expired();
+                    if hard || (pmask == 0 && (global_pops >= pf_pop_limit || watchdog.expired())) {
                         conflicts[ni] = true;
                         continue;
                     }
-                    let (_, _, ref net_name, ref terms) = net_list[ni];
                     let ctx = build_ctx!(net_name);
-                    let pmask = plane_mask_of(net_name);
                     let pbounds = plane_bounds_of(net_name);
                     let (ntrks, nvias, nunr, nbneck, _) = route_single_net(
                         &mut grid,
@@ -3870,13 +4024,14 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             let p3_pop_limit = pf_pop_limit.max(global_pops + 500_000).min(5_400_000);
             let mut final_unrouted = 0usize;
             for ni in dirty_nets {
-                if global_pops >= p3_pop_limit || watchdog.expired(ROUTER_WATCHDOG_MS) {
-                    final_unrouted += net_list[ni].3.len().saturating_sub(1).max(1);
+                let (_, _, ref net_name, ref terms) = net_list[ni];
+                let pmask = plane_mask_of(net_name);
+                let hard = global_pops >= 2 * p3_pop_limit || watchdog.hard_expired();
+                if hard || (pmask == 0 && (global_pops >= p3_pop_limit || watchdog.expired())) {
+                    final_unrouted += terms.len().saturating_sub(1).max(1);
                     continue;
                 }
-                let (_, _, ref net_name, ref terms) = net_list[ni];
                 let ctx = build_ctx!(net_name);
-                let pmask = plane_mask_of(net_name);
                 let pbounds = plane_bounds_of(net_name);
                 let (ntrks, nvias, nunr, nbneck, _) = route_single_net(
                     &mut grid,
@@ -4711,6 +4866,121 @@ impl<'a> RouteCtx<'a> {
     }
 }
 
+/// Pad -> grid-cell escape polyline, first DRC-clear candidate in a fixed deterministic order:
+/// `0` direct octilinear, `1` H/V+45 miter, `2` straight, and only when all legacy stubs fail
+/// `3` fine-pitch neck (straight out along `out_dir` to 0.25 / 0.50 / 0.75 mm past the pad edge,
+/// then an octilinear or mitred hop onto `gp` that never doubles back toward the pad).
+/// Seed validation and path emission share this order, so the emitted stub is the validated one.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pad_escape_path(
+    grid: &RouteGrid,
+    ctx: &RouteCtx<'_>,
+    layer: Layer,
+    term: &PadTerminal,
+    gp: Pt,
+    w: i64,
+    dyn_grid: &DynSegGrid,
+    dyn_vias: &[DynVia],
+    scratch: &mut Scratch,
+    negotiate: bool,
+    allow_neck: bool,
+) -> Option<(u8, Vec<Pt>)> {
+    let a = term.pos;
+    // Neck segments are always drawn at the neck width (pads may qualify by sibling pitch only).
+    let nw = ctx.neck_w.min(w);
+    let mut clear = |p: Pt, q: Pt, w: i64| {
+        p == q || ctx.seg_is_clear_mode(grid, layer, p, q, w, dyn_grid, dyn_vias, scratch, negotiate)
+    };
+    let miters = |p: Pt, q: Pt| -> [Pt; 2] {
+        let (dx, dy) = (q.x - p.x, q.y - p.y);
+        let m = dx.abs().min(dy.abs());
+        let (sx, sy) = (dx.signum(), dy.signum());
+        [Pt::new(q.x - sx * m, q.y - sy * m), Pt::new(p.x + sx * m, p.y + sy * m)]
+    };
+    if is_octilinear(a, gp) {
+        if clear(a, gp, w) {
+            return Some((0, vec![a, gp]));
+        }
+    } else {
+        for mid in miters(a, gp) {
+            if clear(a, mid, w) && clear(mid, gp, w) {
+                return Some((1, vec![a, mid, gp]));
+            }
+        }
+    }
+    if !is_octilinear(a, gp) && clear(a, gp, w) {
+        return Some((2, vec![a, gp]));
+    }
+    if allow_neck && term.out_dir != Pt::new(0, 0) {
+        for ext in [250_000_i64, 500_000, 750_000] {
+            let l = term.out_half + ext;
+            let p1 = Pt::new(a.x + term.out_dir.x * l, a.y + term.out_dir.y * l);
+            let fwd = (gp.x - p1.x) * term.out_dir.x + (gp.y - p1.y) * term.out_dir.y;
+            if p1 == gp || fwd < 0 || !clear(a, p1, nw) {
+                continue;
+            }
+            if is_octilinear(p1, gp) {
+                if clear(p1, gp, nw) {
+                    return Some((3, vec![a, p1, gp]));
+                }
+            } else {
+                for mid in miters(p1, gp) {
+                    if clear(p1, mid, nw) && clear(mid, gp, nw) {
+                        return Some((3, vec![a, p1, mid, gp]));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Emit the escape between `term` and the grid point `gp` (validated order of `pad_escape_path`).
+/// Non-neck stubs keep the legacy `emit_octilinear_escape` geometry and width exactly.
+#[allow(clippy::too_many_arguments)]
+fn emit_pad_escape(
+    grid: &RouteGrid,
+    ctx: &RouteCtx<'_>,
+    layer: Layer,
+    term: &PadTerminal,
+    gp: Pt,
+    dyn_grid: &DynSegGrid,
+    dyn_vias: &[DynVia],
+    scratch: &mut Scratch,
+    negotiate: bool,
+    to_pad: bool,
+    out: &mut Vec<TrackSegment>,
+) {
+    let stub_w = if term.fine_pitch { ctx.neck_w } else { ctx.full_w };
+    if term.out_dir != Pt::new(0, 0) {
+        if let Some((3, mut pts)) =
+            pad_escape_path(grid, ctx, layer, term, gp, stub_w, dyn_grid, dyn_vias, scratch, negotiate, true)
+        {
+            if to_pad {
+                pts.reverse();
+            }
+            for win in pts.windows(2) {
+                out.push(TrackSegment {
+                    layer,
+                    a: win[0],
+                    b: win[1],
+                    width_nm: ctx.neck_w.min(stub_w),
+                    net: ctx.net.to_string(),
+                    origin: CopperOrigin::Auto,
+                    locked: false,
+                });
+            }
+            return;
+        }
+    }
+    // Legacy stub, drawn in the caller's direction (pad -> grid, or grid -> pad for targets) so
+    // miter choice and collinear merging match the pre-neck router exactly.
+    let (a, b) = if to_pad { (gp, term.pos) } else { (term.pos, gp) };
+    let w = ctx.seg_width_pts(grid, a, b);
+    emit_octilinear_escape(grid, ctx, layer, a, b, w, dyn_grid, dyn_vias, scratch, negotiate, out);
+}
+
 fn live_pad_entry_cells(
     grid: &RouteGrid,
     ctx: &RouteCtx<'_>,
@@ -4719,78 +4989,69 @@ fn live_pad_entry_cells(
     dyn_vias: &[DynVia],
     scratch: &mut Scratch,
     negotiate: bool,
+    necks: bool,
 ) -> Vec<(usize, usize, usize, i64)> {
     let mut seeds: Vec<(u8, i128, usize, usize, usize, i64)> = Vec::new();
+    let mut neck_seeds: Vec<(u8, i128, usize, usize, usize, i64)> = Vec::new();
     let stub_w = if term.fine_pitch { ctx.neck_w } else { ctx.full_w };
     let search_r = (term.pad_w.max(term.pad_h) / 2 + grid.step * 2).min(1_200_000);
     let cells_r = (((search_r + grid.step - 1) / grid.step).clamp(1, 8)) as isize;
     let (bcx, bcy) = grid.pt_to_cell(term.pos);
+    // Candidate cells: the pad's 2-step neighbourhood, plus (fine-pitch fanout) the 3x3 cells around
+    // each neck end 0.25 / 0.50 / 0.75 mm past the pad edge (beyond pinching neighbours).
+    let mut cells: Vec<(isize, isize, bool)> = Vec::new();
+    for dy in -cells_r..=cells_r {
+        for dx in -cells_r..=cells_r {
+            cells.push((bcx + dx, bcy + dy, false));
+        }
+    }
+    if necks && term.out_dir != Pt::new(0, 0) {
+        for ext in [250_000_i64, 500_000, 750_000] {
+            let l = term.out_half + ext;
+            let p1 = Pt::new(term.pos.x + term.out_dir.x * l, term.pos.y + term.out_dir.y * l);
+            let (ncx, ncy) = grid.pt_to_cell(p1);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let c = (ncx + dx, ncy + dy);
+                    if !cells.iter().any(|&(x, y, _)| (x, y) == c) {
+                        cells.push((c.0, c.1, true));
+                    }
+                }
+            }
+        }
+    }
 
     for li in 0..grid.n_layers {
         if (term.layer_mask & (1u8 << li)) == 0 {
             continue;
         }
         let layer = Layer::from_idx(li).unwrap();
-        for dy in -cells_r..=cells_r {
-            let cy = bcy + dy;
-            if cy < 1 || cy >= grid.rows as isize - 1 {
+        for &(cx, cy, is_neck_cell) in &cells {
+            if cy < 1 || cy >= grid.rows as isize - 1 || cx < 1 || cx >= grid.cols as isize - 1 {
                 continue;
             }
-            for dx in -cells_r..=cells_r {
-                let cx = bcx + dx;
-                if cx < 1 || cx >= grid.cols as isize - 1 {
-                    continue;
-                }
-                let gp = grid.cell_pt(cx as usize, cy as usize);
-                if point_to_oriented_roundrect_dist(gp, &term.rect) > grid.step * 2 {
-                    continue;
-                }
-                // Prefer exact octilinear (rank 0) or 2-seg H/V+45° miter (rank 1) over straight off-grid (rank 2)
-                let mut rank = 2u8;
-                let mut ok = false;
-                if is_octilinear(term.pos, gp) {
-                    if ctx.seg_is_clear_mode(
-                        grid, layer, term.pos, gp, stub_w, dyn_grid, dyn_vias, scratch, negotiate,
-                    ) {
-                        rank = 0;
-                        ok = true;
-                    }
-                } else {
-                    let ddx = gp.x - term.pos.x;
-                    let ddy = gp.y - term.pos.y;
-                    let m = ddx.abs().min(ddy.abs());
-                    let sx = ddx.signum();
-                    let sy = ddy.signum();
-                    let mid2 = Pt::new(gp.x - sx * m, gp.y - sy * m);
-                    let mid1 = Pt::new(term.pos.x + sx * m, term.pos.y + sy * m);
-                    if (ctx.seg_is_clear_mode(
-                        grid, layer, term.pos, mid2, stub_w, dyn_grid, dyn_vias, scratch, negotiate,
-                    ) && ctx.seg_is_clear_mode(
-                        grid, layer, mid2, gp, stub_w, dyn_grid, dyn_vias, scratch, negotiate,
-                    )) || (ctx.seg_is_clear_mode(
-                        grid, layer, term.pos, mid1, stub_w, dyn_grid, dyn_vias, scratch, negotiate,
-                    ) && ctx.seg_is_clear_mode(
-                        grid, layer, mid1, gp, stub_w, dyn_grid, dyn_vias, scratch, negotiate,
-                    )) {
-                        rank = 1;
-                        ok = true;
-                    } else if ctx.seg_is_clear_mode(
-                        grid, layer, term.pos, gp, stub_w, dyn_grid, dyn_vias, scratch, negotiate,
-                    ) {
-                        rank = 2;
-                        ok = true;
-                    }
-                }
-                if ok {
-                    seeds.push((rank, dist_sq128(gp, term.pos), li, cx as usize, cy as usize, stub_w));
-                }
+            let gp = grid.cell_pt(cx as usize, cy as usize);
+            if !is_neck_cell && point_to_oriented_roundrect_dist(gp, &term.rect) > grid.step * 2 {
+                continue;
+            }
+            if let Some((rank, _)) = pad_escape_path(
+                grid, ctx, layer, term, gp, stub_w, dyn_grid, dyn_vias, scratch, negotiate, necks,
+            ) {
+                let sd = (rank, dist_sq128(gp, term.pos), li, cx as usize, cy as usize, stub_w);
+                if is_neck_cell { neck_seeds.push(sd) } else { seeds.push(sd) }
             }
         }
     }
-    tracera_core::compact_sort_by(&mut seeds, |a, b| {
+    let key = |a: &(u8, i128, usize, usize, usize, i64), b: &(u8, i128, usize, usize, usize, i64)| {
         (a.0, a.1, a.2, a.4, a.3).cmp(&(b.0, b.1, b.2, b.4, b.3))
-    });
+    };
+    // The 20 best window seeds (unchanged legacy set & order), then up to 12 fanout-cell seeds past
+    // pinching neighbours, which must not displace or be crowded out by near-but-dead-end pockets.
+    tracera_core::compact_sort_by(&mut seeds, key);
+    tracera_core::compact_sort_by(&mut neck_seeds, key);
     seeds.truncate(20);
+    neck_seeds.truncate(12);
+    seeds.extend(neck_seeds);
     seeds
         .into_iter()
         .map(|(_, _, li, cx, cy, w)| (li, cx, cy, w))
@@ -4925,7 +5186,9 @@ fn try_dogbone_plane_via(
     None
 }
 
-#[inline(never)]
+/// Fine-pitch necks (`PadTerminal::out_dir`) are a fallback: Phase 1 tries the legacy pad escapes
+/// first and retries with necks only when that fails, so boards that route cleanly keep identical
+/// copper; the PathFinder / finalization phases (`grid.occ` allocated) offer necks from the start.
 #[allow(clippy::too_many_arguments)]
 fn route_plane_via_drop(
     grid: &mut RouteGrid,
@@ -4942,6 +5205,37 @@ fn route_plane_via_drop(
     negotiate: bool,
     p_fac: u32,
     allow_pofv: bool,
+) -> Option<(Vec<TrackSegment>, Option<Via>)> {
+    for necks in [!grid.occ.is_empty(), true] {
+        let r = route_plane_via_drop_pass(
+            grid, ctx, escape_layer, term, plane_bounds, existing_plane_pts, dyn_grid, dyn_vias,
+            same_net_vias, scratch, global_pops, negotiate, p_fac, allow_pofv, necks,
+        );
+        if r.is_some() || necks || term.out_dir == Pt::new(0, 0) {
+            return r;
+        }
+    }
+    None
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn route_plane_via_drop_pass(
+    grid: &mut RouteGrid,
+    ctx: &RouteCtx<'_>,
+    escape_layer: Layer,
+    term: &PadTerminal,
+    plane_bounds: Option<RectNm>,
+    existing_plane_pts: &[Pt],
+    dyn_grid: &DynSegGrid,
+    dyn_vias: &[DynVia],
+    same_net_vias: &[Via],
+    scratch: &mut Scratch,
+    global_pops: &mut usize,
+    negotiate: bool,
+    p_fac: u32,
+    allow_pofv: bool,
+    necks: bool,
 ) -> Option<(Vec<TrackSegment>, Option<Via>)> {
     let li_esc = escape_layer.idx();
     let stub_w = if term.fine_pitch { ctx.neck_w } else { ctx.full_w };
@@ -5063,7 +5357,7 @@ fn route_plane_via_drop(
         ));
     }
 
-    let seeds = live_pad_entry_cells(grid, ctx, term, dyn_grid, dyn_vias, scratch, negotiate);
+    let seeds = live_pad_entry_cells(grid, ctx, term, dyn_grid, dyn_vias, scratch, negotiate, necks);
     if seeds.is_empty() {
         return try_dogbone_plane_via(
             grid,
@@ -5195,19 +5489,8 @@ fn route_plane_via_drop(
 
     let mut segs = Vec::new();
     if let Some(&first_gp) = grid_pts.first() {
-        let w0 = ctx.seg_width_pts(grid, term.pos, first_gp);
-        emit_octilinear_escape(
-            grid,
-            ctx,
-            escape_layer,
-            term.pos,
-            first_gp,
-            w0,
-            dyn_grid,
-            dyn_vias,
-            scratch,
-            negotiate,
-            &mut segs,
+        emit_pad_escape(
+            grid, ctx, escape_layer, term, first_gp, dyn_grid, dyn_vias, scratch, negotiate, false, &mut segs,
         );
     }
     for win in grid_pts.windows(2) {
@@ -5233,7 +5516,8 @@ fn route_plane_via_drop(
     Some((segs, Some(via)))
 }
 
-#[inline(never)]
+/// Neck fallback policy as in `route_plane_via_drop` (neck seeds start at g = 0, so offering them
+/// up front would out-bid working legacy seeds on boards that already route).
 #[allow(clippy::too_many_arguments)]
 fn route_reversed_multi_terminal(
     grid: &mut RouteGrid,
@@ -5251,8 +5535,46 @@ fn route_reversed_multi_terminal(
     negotiate: bool,
     p_fac: u32,
 ) -> Result<(Vec<TrackSegment>, Vec<Via>, Vec<(usize, usize, usize)>), String> {
+    let z = Pt::new(0, 0);
+    let fanout = target.out_dir != z || source_pads.iter().any(|t| t.out_dir != z);
+    let first = !grid.occ.is_empty();
+    let pops0 = *global_pops;
+    let r = route_reversed_multi_terminal_pass(
+        grid, ctx, source_pads, source_copper, target, dyn_grid, dyn_vias, same_net_vias, scratch,
+        global_pops, pair_pop_cap, global_pop_limit, negotiate, p_fac, first,
+    );
+    // The neck retry shares the pair's pop cap (it must not eat budget of later nets).
+    let left = pair_pop_cap.saturating_sub(*global_pops - pops0);
+    if r.is_ok() || first || !fanout || left < 4_000 {
+        return r;
+    }
+    route_reversed_multi_terminal_pass(
+        grid, ctx, source_pads, source_copper, target, dyn_grid, dyn_vias, same_net_vias, scratch,
+        global_pops, left, global_pop_limit, negotiate, p_fac, true,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn route_reversed_multi_terminal_pass(
+    grid: &mut RouteGrid,
+    ctx: &RouteCtx<'_>,
+    source_pads: &[PadTerminal],
+    source_copper: &[(usize, usize, usize)],
+    target: &PadTerminal,
+    dyn_grid: &DynSegGrid,
+    dyn_vias: &[DynVia],
+    same_net_vias: &[Via],
+    scratch: &mut Scratch,
+    global_pops: &mut usize,
+    pair_pop_cap: usize,
+    global_pop_limit: usize,
+    negotiate: bool,
+    p_fac: u32,
+    necks: bool,
+) -> Result<(Vec<TrackSegment>, Vec<Via>, Vec<(usize, usize, usize)>), String> {
     let target_seeds =
-        live_pad_entry_cells(grid, ctx, target, dyn_grid, dyn_vias, scratch, negotiate);
+        live_pad_entry_cells(grid, ctx, target, dyn_grid, dyn_vias, scratch, negotiate, necks);
     if target_seeds.is_empty() {
         return Err(format!(
             "trapped pad on '{}' @ ({:.1},{:.1})",
@@ -5262,15 +5584,15 @@ fn route_reversed_multi_terminal(
         ));
     }
 
-    let mut src_seeds: Vec<(usize, usize, usize, Option<Pt>)> = Vec::new();
+    let mut src_seeds: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
     for &(li, cx, cy) in source_copper {
         src_seeds.push((li, cx, cy, None));
     }
-    for sp in source_pads {
+    for (si, sp) in source_pads.iter().enumerate() {
         for (li, cx, cy, _) in
-            live_pad_entry_cells(grid, ctx, sp, dyn_grid, dyn_vias, scratch, negotiate)
+            live_pad_entry_cells(grid, ctx, sp, dyn_grid, dyn_vias, scratch, negotiate, necks)
         {
-            src_seeds.push((li, cx, cy, Some(sp.pos)));
+            src_seeds.push((li, cx, cy, Some(si)));
         }
     }
     if src_seeds.is_empty() {
@@ -5605,25 +5927,24 @@ fn route_reversed_multi_terminal(
             let mut segs = Vec::new();
             let mut vias = Vec::new();
             let first = chain[0];
-            if let Some(src_pad_pt) = src_seeds
+            if let Some(si) = src_seeds
                 .iter()
                 .find(|&&(li, cx, cy, _)| (li, cx, cy) == first)
                 .and_then(|x| x.3)
             {
                 let fp = grid.cell_pt(first.1, first.2);
                 let layer0 = Layer::from_idx(first.0).unwrap();
-                let w0 = ctx.seg_width_pts(grid, src_pad_pt, fp);
-                emit_octilinear_escape(
+                emit_pad_escape(
                     grid,
                     ctx,
                     layer0,
-                    src_pad_pt,
+                    &source_pads[si],
                     fp,
-                    w0,
                     dyn_grid,
                     dyn_vias,
                     scratch,
                     negotiate,
+                    false,
                     &mut segs,
                 );
             }
@@ -5655,19 +5976,8 @@ fn route_reversed_multi_terminal(
             let last = *chain.last().unwrap();
             let lp = grid.cell_pt(last.1, last.2);
             let layer_last = Layer::from_idx(last.0).unwrap();
-            let w_last = ctx.seg_width_pts(grid, lp, target.pos);
-            emit_octilinear_escape(
-                grid,
-                ctx,
-                layer_last,
-                lp,
-                target.pos,
-                w_last,
-                dyn_grid,
-                dyn_vias,
-                scratch,
-                negotiate,
-                &mut segs,
+            emit_pad_escape(
+                grid, ctx, layer_last, target, lp, dyn_grid, dyn_vias, scratch, negotiate, true, &mut segs,
             );
             return Ok((merge_collinear_segments(segs), vias, chain));
         }
@@ -6214,6 +6524,7 @@ mod tests {
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
             silk: vec![],
+            courtyard_extra: Vec::new(),
             thermal_vias: vec![],
         }
     }
@@ -7412,6 +7723,224 @@ mod tests {
         let rep = tracera_drc::verify_board(&st);
         assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
         assert_eq!(rep.unrouted_count(), 0, "airwires={:?}", rep.airwires);
+    }
+
+    /// 0.5 mm-pitch LGA-14 (BMI270-class, 2.5 x 3.0 mm) placed OFF the 0.25 mm routing grid, with a
+    /// 0.5 mm-pitch bottom-side FPC connector right next to it (its pads pinch the via escape field).
+    fn fine_pitch_lga_board() -> BoardState {
+        let mut st = base_board(24, 18);
+        let mut lga = Vec::new();
+        // pads: left 1-4, bottom 5-7, right 8-11, top 12-14 (0.25 x 0.5 mm, long axis outward)
+        for i in 0..4_i64 {
+            lga.push(make_smd_pad(&(i + 1).to_string(), Pt::new(-1_000_000, -750_000 + i * 500_000), 500_000, 250_000));
+        }
+        for i in 0..3_i64 {
+            lga.push(make_smd_pad(&(i + 5).to_string(), Pt::new(-500_000 + i * 500_000, 1_350_000), 250_000, 500_000));
+        }
+        for i in 0..4_i64 {
+            lga.push(make_smd_pad(&(i + 8).to_string(), Pt::new(1_000_000, 750_000 - i * 500_000), 500_000, 250_000));
+        }
+        for i in 0..3_i64 {
+            lga.push(make_smd_pad(&(i + 12).to_string(), Pt::new(500_000 - i * 500_000, -1_350_000), 250_000, 500_000));
+        }
+        // off-grid placement (0.06 / 0.07 mm off the 0.25 lattice)
+        let u_pos = Pt::new(10_060_000, 9_070_000);
+        let mut u1 = make_comp("U1", Layer::Top, u_pos, lga);
+        u1.courtyard = RectNm::new(-1_300_000, -1_650_000, 1_300_000, 1_650_000);
+        u1.body = RectNm::new(-1_250_000, -1_500_000, 1_250_000, 1_500_000);
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        // Bottom-side 1x8 0.5 mm FPC connector 2.4 mm to the right of U1 (pads 0.3 x 1.2 mm)
+        let mut fpc = Vec::new();
+        for i in 0..8_i64 {
+            fpc.push(make_smd_pad(&(i + 1).to_string(), Pt::new(0, -1_750_000 + i * 500_000), 1_200_000, 300_000));
+        }
+        Arc::make_mut(&mut st.components).insert(
+            "J1".into(),
+            make_comp("J1", Layer::Bottom, Pt::new(13_500_000, 9_000_000), fpc),
+        );
+        // 0201 decoupling caps (no nets assigned: pure obstacles) straddling the escape axes of U1.2
+        // (left) and U1.10 (right, above the bottom FPC): the only legal exit is a straight 0.15 mm
+        // neck between the cap pads (0.25 mm each side), every 0.25 grid cell in reach is blocked.
+        for (r, pid_y, side) in [("C1", -250_000_i64, -1_i64), ("C2", -250_000_i64, 1_i64)] {
+            let cx = u_pos.x + side * (1_250_000 + 300_000);
+            let cy = u_pos.y + pid_y;
+            let mut cap = make_comp(
+                r,
+                Layer::Top,
+                Pt::new(cx, cy),
+                vec![
+                    make_smd_pad("1", Pt::new(0, -400_000), 300_000, 300_000),
+                    make_smd_pad("2", Pt::new(0, 400_000), 300_000, 300_000),
+                ],
+            );
+            cap.courtyard = RectNm::new(-200_000, -600_000, 200_000, 600_000);
+            cap.body = RectNm::new(-150_000, -300_000, 150_000, 300_000);
+            Arc::make_mut(&mut st.components).insert(r.into(), cap);
+        }
+        // Top-side 0402-ish test pads around the board edge for the remaining 6 LGA pins
+        let tps = [(3_000_000, 4_000_000), (3_000_000, 9_000_000), (3_000_000, 14_000_000), (10_000_000, 15_000_000), (10_000_000, 3_000_000), (20_000_000, 15_000_000)];
+        for (k, &(x, y)) in tps.iter().enumerate() {
+            let r = format!("TP{}", k + 1);
+            Arc::make_mut(&mut st.components).insert(
+                r.clone(),
+                make_comp(&r, Layer::Top, Pt::new(x, y), vec![make_smd_pad("1", Pt::new(0, 0), 800_000, 800_000)]),
+            );
+        }
+        // nets: right + top LGA pins (8..14) + pin 5 -> J1.1..8 ; the rest -> TPs
+        let to_j1 = ["8", "9", "10", "11", "12", "13", "14", "7"];
+        for (k, pid) in to_j1.iter().enumerate() {
+            let name = format!("S{}", pid);
+            Arc::make_mut(&mut st.nets).insert(
+                name.clone(),
+                Net {
+                    name,
+                    pads: vec![PadRef::new("U1", *pid), PadRef::new("J1", (k + 1).to_string())],
+                    class: NetClass::default(),
+                    power_source: false,
+                },
+            );
+        }
+        for (k, pid) in ["1", "2", "3", "4", "5", "6"].iter().enumerate() {
+            let name = format!("S{}", pid);
+            Arc::make_mut(&mut st.nets).insert(
+                name.clone(),
+                Net {
+                    name,
+                    pads: vec![PadRef::new("U1", *pid), PadRef::new(format!("TP{}", k + 1), "1")],
+                    class: NetClass::default(),
+                    power_source: false,
+                },
+            );
+        }
+        st
+    }
+
+    #[test]
+    fn test_fine_pitch_lga_off_grid_escape_on_coarse_grid() {
+        let mut st = fine_pitch_lga_board();
+        let res = autoroute_board(&mut st, RouteConfig { grid_nm: 250_000, ripup: 15, ..Default::default() }).unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0, "fine-pitch LGA escape on grid 0.25 ({res}): {:?}", rep.airwires);
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+    }
+
+    #[test]
+    fn test_plane_net_never_starved_by_exhausted_budget() {
+        // 12 two-pad parts: pad 1 -> GND (poured Bottom plane), pad 2 -> 6 two-terminal signal nets.
+        // `timeout_ms = 0` exhausts the signal budget before the first net (deterministically),
+        // which previously also skipped the prio-100 GND plane net -> 12 starved GND pads.
+        let mut st = base_board(40, 30);
+        let mut gnd = Vec::new();
+        for i in 0..12_i64 {
+            let r = format!("R{}", i + 1);
+            let pos = Pt::new((5 + (i % 6) * 6) * NM_PER_MM, (8 + (i / 6) * 14) * NM_PER_MM);
+            Arc::make_mut(&mut st.components).insert(
+                r.clone(),
+                make_comp(
+                    &r,
+                    Layer::Top,
+                    pos,
+                    vec![
+                        make_smd_pad("1", Pt::new(-800_000, 0), 800_000, 900_000),
+                        make_smd_pad("2", Pt::new(800_000, 0), 800_000, 900_000),
+                    ],
+                ),
+            );
+            gnd.push(PadRef::new(&r, "1"));
+        }
+        for k in 0..6_i64 {
+            let name = format!("SIG{}", k);
+            Arc::make_mut(&mut st.nets).insert(
+                name.clone(),
+                Net {
+                    name,
+                    pads: vec![
+                        PadRef::new(format!("R{}", k + 1), "2"),
+                        PadRef::new(format!("R{}", k + 7), "2"),
+                    ],
+                    class: NetClass::default(),
+                    power_source: false,
+                },
+            );
+        }
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net { name: "GND".into(), pads: gnd, class: NetClass::default(), power_source: false },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: None,
+        });
+        autoroute_board(&mut st, RouteConfig { timeout_ms: Some(0), ..Default::default() }).unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        let gnd_air = rep.airwires.iter().filter(|a| a.net == "GND").count();
+        assert_eq!(gnd_air, 0, "GND starved under an exhausted budget: {:?}", rep.airwires);
+        assert!(st.vias.iter().filter(|v| v.net == "GND").count() >= 6, "expected GND plane-drop vias");
+        // Signal nets really were skipped (proves the budget was exhausted, not merely generous).
+        assert!(rep.airwires.iter().any(|a| a.net.starts_with("SIG")), "signal nets should be starved");
+        assert_eq!(rep.drc_count(), 0, "drc={:?}", rep.drc_errors);
+    }
+
+    #[test]
+    fn test_scanline_containment_matches_point_in_polygon_on_concave_x_frame() {
+        // X-frame drone outline (concave, 70 % empty bbox) + a central cutout.
+        let mm = NM_PER_MM;
+        let c = 49 * mm;
+        let (arm, hub) = (6 * mm, 14 * mm);
+        let mut outer = Vec::new();
+        for (sx, sy) in [(1, -1), (1, 1), (-1, 1), (-1, -1)] {
+            let tip = Pt::new(c + sx * 46 * mm, c + sy * 46 * mm);
+            outer.push(Pt::new(c + sx * hub, c + sy * (hub - arm)));
+            outer.push(Pt::new(tip.x, tip.y - sy * arm));
+            outer.push(Pt::new(tip.x - sx * arm, tip.y));
+            outer.push(Pt::new(c + sx * (hub - arm), c + sy * hub));
+        }
+        let cut = vec![
+            Pt::new(c - 3 * mm, c - 3 * mm),
+            Pt::new(c + 3 * mm, c - 3 * mm),
+            Pt::new(c + 3_500_000, c + 3 * mm),
+            Pt::new(c - 3 * mm, c + 2_500_000),
+        ];
+        let step = 125_000;
+        let cols = 98 * mm / step + 1;
+        let mut ts = Vec::new();
+        let mut row = vec![false; cols as usize];
+        let on_edge = |p: Pt, poly: &[Pt]| {
+            (0..poly.len()).any(|i| {
+                point_to_segment_dist_sq(p, poly[i], poly[(i + 1) % poly.len()]) == 0
+            })
+        };
+        let mut checked = 0usize;
+        for poly in [&outer, &cut] {
+            for y in (0..cols).step_by(3) {
+                let py = y * step + 17;
+                row_inside_mask(poly, py, 0, step, &mut row, &mut ts);
+                for x in 0..cols as usize {
+                    let p = Pt::new(x as i64 * step, py);
+                    if on_edge(p, poly) {
+                        continue;
+                    }
+                    assert_eq!(row[x], point_in_polygon(p, poly), "mismatch at {:?}", p);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 100_000);
+        assert!(row_inside_mask_sanity(&outer, c, step));
+    }
+
+    fn row_inside_mask_sanity(outer: &[Pt], c: i64, step: i64) -> bool {
+        // hub centre inside, bbox corner (empty air between arms) outside
+        let mut ts = Vec::new();
+        let mut row = vec![false; 1];
+        row_inside_mask(outer, c, c, step, &mut row, &mut ts);
+        let hub_in = row[0];
+        row_inside_mask(outer, c, 0, step, &mut row, &mut ts);
+        hub_in && !row[0]
     }
 
     #[test]
@@ -8956,6 +9485,8 @@ mod tests {
                     thermal_relief: true,
                     pad_w: 800_000,
                     pad_h: 800_000,
+                    out_dir: Pt::new(0, 0),
+                    out_half: 0,
                 }
             })
             .collect();
@@ -9244,6 +9775,8 @@ mod tests {
                 thermal_relief: true,
                 pad_w: 800_000,
                 pad_h: 800_000,
+                out_dir: Pt::new(0, 0),
+                out_half: 0,
             })
             .collect();
         let run = |cp: &[(u16, u8)]| {
