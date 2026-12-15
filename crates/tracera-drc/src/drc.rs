@@ -2509,6 +2509,167 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
             }
         }
     }
+
+    // 11. Placement & functional partitioning lints (high-current co-location, USB/XTAL proximity, buck SW hot-loop)
+    check_placement_spans(state, rep);
+}
+
+#[inline(never)]
+fn check_placement_spans(state: &BoardState, rep: &mut VerifyReport) {
+    let tracks = state.tracks.as_ref();
+    let poured_nets: Vec<&str> = state
+        .pours
+        .iter()
+        .map(|p| p.net.as_str())
+        .chain(state.plane_intents.iter().map(|p| p.net.as_str()))
+        .collect();
+
+    for (net_name, net) in state.nets.iter() {
+        if BoardState::is_ground_net_name(net_name) || net.pads.len() < 2 {
+            continue;
+        }
+        let upper = net_name.to_ascii_uppercase();
+        let mut pts: Vec<(&str, Pt)> = Vec::with_capacity(net.pads.len());
+        for pr in &net.pads {
+            if let Some((comp, pad, pos)) = state.resolve_pad(pr) {
+                if pad.has_copper() {
+                    pts.push((comp.refdes.as_str(), pos));
+                }
+            }
+        }
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut max_span_nm = 0_i64;
+        let mut far_pair = (pts[0].0, pts[1].0, pts[0].1);
+        for i in 0..pts.len() {
+            for j in (i + 1)..pts.len() {
+                if pts[i].0 == pts[j].0 {
+                    continue;
+                }
+                let d = isqrt128(dist_sq128(pts[i].1, pts[j].1));
+                if d > max_span_nm {
+                    max_span_nm = d;
+                    far_pair = (pts[i].0, pts[j].0, pts[i].1);
+                }
+            }
+        }
+        let mut routed_nm = 0_i64;
+        for t in tracks {
+            if t.net == *net_name {
+                routed_nm = routed_nm.saturating_add(isqrt128(dist_sq128(t.a, t.b)));
+            }
+        }
+
+        // A. High-current / thick-trace co-location (not poured as a plane)
+        let is_high_current = net.class.current_ma.is_some_and(|ma| ma >= 1_500)
+            || net.class.width_nm.is_some_and(|w| w >= 800_000);
+        let is_poured = poured_nets.contains(&net_name.as_str());
+        if is_high_current && !is_poured && (max_span_nm > 42_000_000 || routed_nm > 60_000_000) {
+            let metric = routed_nm.max(max_span_nm);
+            push_viol_target(
+                &mut rep.lint_warnings,
+                Severity::Warning,
+                ViolationKind::LintPlacementSpan,
+                None,
+                Some(far_pair.2),
+                format_args!(
+                    "high-current net '{}' spans {}mm between {} and {} (routed {}mm) — co-locate power/load parts in one zone",
+                    net_name,
+                    NmMm(max_span_nm, 1),
+                    far_pair.0,
+                    far_pair.1,
+                    NmMm(metric, 1)
+                ),
+                Some("partition high-current power & MOSFET/connector parts together to shorten thick traces and reduce vias/EMI"),
+                Some(far_pair.0),
+                None,
+                Some(net_name),
+            );
+            continue;
+        }
+
+        // B. USB data proximity (USB connector close to MCU)
+        let is_usb_data = matches!(
+            upper.as_str(),
+            "USB_DP" | "USB_DN" | "USB_DM" | "USB_D+" | "USB_D-" | "D+" | "D-" | "USBD_P" | "USBD_N"
+        );
+        if is_usb_data && (max_span_nm > 32_000_000 || routed_nm > 40_000_000) {
+            push_viol_target(
+                &mut rep.lint_warnings,
+                Severity::Warning,
+                ViolationKind::LintPlacementSpan,
+                None,
+                Some(far_pair.2),
+                format_args!(
+                    "USB data net '{}' spans {}mm (routed {}mm) between {} and {} — place USB connector close to MCU",
+                    net_name,
+                    NmMm(max_span_nm, 1),
+                    NmMm(routed_nm, 1),
+                    far_pair.0,
+                    far_pair.1
+                ),
+                Some("move the USB connector directly beside the MCU/bridge USB pins to minimize stub/via discontinuities"),
+                Some(far_pair.0),
+                None,
+                Some(net_name),
+            );
+            continue;
+        }
+
+        // C. Crystal proximity (XTAL / OSC right beside MCU)
+        let is_xtal = (upper.starts_with("XTAL") || upper.starts_with("OSC_"))
+            && !upper.contains("GND")
+            && !upper.contains("VDD");
+        if is_xtal && (max_span_nm > 18_000_000 || routed_nm > 26_000_000) {
+            push_viol_target(
+                &mut rep.lint_warnings,
+                Severity::Warning,
+                ViolationKind::LintPlacementSpan,
+                None,
+                Some(far_pair.2),
+                format_args!(
+                    "crystal net '{}' spans {}mm (routed {}mm) between {} and {} — place crystal & load caps next to MCU",
+                    net_name,
+                    NmMm(max_span_nm, 1),
+                    NmMm(routed_nm, 1),
+                    far_pair.0,
+                    far_pair.1
+                ),
+                Some("keep crystal and load capacitors within 10mm of MCU oscillator pins"),
+                Some(far_pair.0),
+                None,
+                Some(net_name),
+            );
+            continue;
+        }
+
+        // D. Buck switching node (PH / SW / LX) compact EMI hot-loop
+        let is_sw_node = matches!(upper.as_str(), "PH" | "SW" | "LX" | "BUCK_SW" | "SW_NODE");
+        let has_ind_and_ic = pts.iter().any(|(r, _)| r.starts_with('L'))
+            && pts.iter().any(|(r, _)| r.starts_with('U'));
+        if is_sw_node && has_ind_and_ic && (max_span_nm > 16_000_000 || routed_nm > 24_000_000) {
+            push_viol_target(
+                &mut rep.lint_warnings,
+                Severity::Warning,
+                ViolationKind::LintPlacementSpan,
+                None,
+                Some(far_pair.2),
+                format_args!(
+                    "switching node '{}' spans {}mm (routed {}mm) between {} and {} — keep buck IC, inductor, and catch diode tightly clustered",
+                    net_name,
+                    NmMm(max_span_nm, 1),
+                    NmMm(routed_nm, 1),
+                    far_pair.0,
+                    far_pair.1
+                ),
+                Some("shrink the switching hot-loop (U -> L -> catch diode) to < 15mm to minimize radiated EMI"),
+                Some(far_pair.0),
+                None,
+                Some(net_name),
+            );
+        }
+    }
 }
 
 #[inline(never)]
@@ -4920,5 +5081,60 @@ mod tests {
             "ErcShort must include net_remove hint: {:?}",
             rep_eh.erc_errors
         );
+    }
+
+    #[test]
+    fn test_lint_placement_spans_high_current_usb_xtal_and_sw() {
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_2l());
+        st.outline = Some(Arc::new(BoardOutline::rect(80_000_000, 60_000_000, 1_600_000, 1)));
+        let mk = |refdes: &str, x_mm: i64, y_mm: i64| {
+            make_comp(
+                refdes,
+                Pt::new(x_mm * 1_000_000, y_mm * 1_000_000),
+                vec![
+                    make_smd_pad("1", Pt::new(-900_000, 0), 1_000_000, 1_400_000),
+                    make_smd_pad("2", Pt::new(900_000, 0), 1_000_000, 1_400_000),
+                ],
+            )
+        };
+        for c in [
+            mk("Q4", 8, 10),
+            mk("J2", 70, 50),
+            mk("J3", 10, 50),
+            mk("U3", 65, 10),
+            mk("Y1", 40, 50),
+            mk("U1", 20, 30),
+            mk("L1", 45, 30),
+        ] {
+            Arc::make_mut(&mut st.components).insert(c.refdes.clone(), c);
+        }
+        let hc_class = NetClass {
+            current_ma: Some(4_000),
+            width_nm: Some(1_000_000),
+            ..Default::default()
+        };
+        for (name, pads, class) in [
+            ("24V", vec![PadRef::new("Q4", "1"), PadRef::new("J2", "1")], hc_class),
+            ("USB_DP", vec![PadRef::new("J3", "1"), PadRef::new("U3", "1")], NetClass::default()),
+            ("XTAL_32K", vec![PadRef::new("Y1", "1"), PadRef::new("U3", "2")], NetClass::default()),
+            ("PH", vec![PadRef::new("U1", "1"), PadRef::new("L1", "1")], NetClass::default()),
+        ] {
+            Arc::make_mut(&mut st.nets).insert(
+                name.into(),
+                Net { name: name.into(), pads, class, power_source: name == "24V" },
+            );
+        }
+        let rep = verify_board(&st);
+        let spans: Vec<&str> = rep
+            .lint_warnings
+            .iter()
+            .filter(|w| w.kind == ViolationKind::LintPlacementSpan)
+            .map(|w| w.message.as_str())
+            .collect();
+        assert!(spans.iter().any(|m| m.contains("'24V'")), "expected high-current span lint: {spans:?}");
+        assert!(spans.iter().any(|m| m.contains("'USB_DP'")), "expected USB proximity lint: {spans:?}");
+        assert!(spans.iter().any(|m| m.contains("'XTAL_32K'")), "expected XTAL proximity lint: {spans:?}");
+        assert!(spans.iter().any(|m| m.contains("'PH'")), "expected buck SW hot-loop lint: {spans:?}");
     }
 }
