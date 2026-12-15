@@ -14,9 +14,11 @@
  * - QFP/QFN/SOIC land patterns follow the datasheet "recommended footprint" figures where the
  *   vendor publishes one (RP2040 7.75/6.00 mm, ST LQFP48 9.70 mm, ST LQFP64 12.7 mm), else
  *   the EasyEDA land pattern. Pin 1 is always at the top of the west side, numbered CCW.
- * - `voltage_rating_mv` is the highest absolute-maximum supply-pin voltage from the datasheet
- *   (what `CircuitVoltageDerating` compares against the hottest known net on any pin), except
- *   where noted (ATmega328P summary datasheet: max operating 5.5 V; MP1584EN: 28 V, LCSC
+ * - `mpn` / `lcsc` are fixed per package name; a `value` override only changes the displayed value.
+ * - `voltage_rating_mv` is the highest absolute-maximum pin voltage the part is normally wired
+ *   to (what `CircuitVoltageDerating` compares against the hottest known net on any pin; one
+ *   number per part, so e.g. INA219 carries its 26 V IN+/IN- rating, not the 6 V VS limit, and
+ *   STM32 carries 4.0 V VDD even though FT I/Os tolerate 5 V), except where noted (ATmega328P summary datasheet: max operating 5.5 V; MP1584EN: 28 V, LCSC
  *   ships no machine-readable datasheet; RAK3172: 3.6 V max operating, no abs-max table).
  *
  * All dimensions are exact integer nanometers.
@@ -204,8 +206,6 @@ interface CatalogDef {
   defaultType?: PinType;
   fine?: boolean;
   allow_edge_overhang?: boolean;
-  /** Extra numeric aliases for merged sub-pads (e.g. C6 thermal pads 30..37 -> 29). */
-  extraAliases?: Record<string, string[]>;
   /** Y (local) of an antenna keep-out separator line drawn across the module silk. */
   antennaY?: number;
 }
@@ -249,7 +249,7 @@ function buildCatalogSpec(def: CatalogDef): ComponentSpec {
     courtyard[0] = Math.min(courtyard[0], cx - r - Math.floor(SILK_W_NM / 2));
   }
 
-  const pin_aliases = { ...parseAliases(def.aliases), ...(def.extraAliases ?? {}) };
+  const pin_aliases = parseAliases(def.aliases);
   for (const [k, ids] of Object.entries(pin_aliases)) {
     for (const id of ids) {
       if (!pads.some((p) => p.id === id)) throw new Error(`${def.footprint_name}: alias ${k} -> missing pad ${id}`);
@@ -280,12 +280,16 @@ const ids = (a: number, b: number): string[] => Array.from({ length: b - a + 1 }
 // =====================================================================================
 
 /** ESP32-WROOM-32E (18.0 x 25.5 x 3.1 mm): 38 castellated pads @1.27 mm + 3.7 mm GND EPAD 39. LCSC C701341. */
-export function buildEsp32Wroom32eSpec(value = "ESP32-WROOM-32E-N4", lcsc = "C701341"): ComponentSpec {
+export function buildEsp32Wroom32eSpec(
+  value = "ESP32-WROOM-32E-N4",
+  lcsc = "C701341",
+  mpn = "ESP32-WROOM-32E-N4"
+): ComponentSpec {
   const p = 1_270_000;
   return buildCatalogSpec({
     footprint_name: "ESP32-WROOM-32E",
     value,
-    mpn: value,
+    mpn,
     lcsc,
     voltage_rating_mv: 3_600,
     height_nm: mm(3.1),
@@ -314,7 +318,7 @@ export function buildEsp32C3Wroom02Spec(value = "ESP32-C3-WROOM-02-N4"): Compone
   return buildCatalogSpec({
     footprint_name: "ESP32-C3-WROOM-02",
     value,
-    mpn: value,
+    mpn: "ESP32-C3-WROOM-02-N4",
     lcsc: "C2934560",
     voltage_rating_mv: 3_600,
     height_nm: mm(3.2),
@@ -342,7 +346,7 @@ export function buildEsp32C3Mini1Spec(value = "ESP32-C3-MINI-1-N4"): ComponentSp
   return buildCatalogSpec({
     footprint_name: "ESP32-C3-MINI-1",
     value,
-    mpn: value,
+    mpn: "ESP32-C3-MINI-1-N4",
     lcsc: "C2838502",
     voltage_rating_mv: 3_600,
     height_nm: mm(2.4),
@@ -372,15 +376,14 @@ export function buildEsp32C3Mini1Spec(value = "ESP32-C3-MINI-1-N4"): ComponentSp
   });
 }
 
-/** ESP32-C6-WROOM-1 (18.0 x 25.5 x 3.2 mm): 28 pads @1.27 mm + 9 GND thermal pads 29..37 merged into EPAD 29. LCSC C5366877. */
+/** ESP32-C6-WROOM-1 (18.0 x 25.5 x 3.2 mm): 28 pads @1.27 mm + 9 GND thermal sub-pads merged into one EPAD 29
+ * (the datasheet numbers them all as pin 29; EasyEDA's 30..37 are intentionally not aliased so a typo can't bind to GND). LCSC C5366877. */
 export function buildEsp32C6Wroom1Spec(value = "ESP32-C6-WROOM-1-N8"): ComponentSpec {
   const p = 1_270_000;
-  const extra: Record<string, string[]> = {};
-  for (const i of ids(30, 37)) extra[i] = ["29"];
   return buildCatalogSpec({
     footprint_name: "ESP32-C6-WROOM-1",
     value,
-    mpn: value,
+    mpn: "ESP32-C6-WROOM-1-N8",
     lcsc: "C5366877",
     voltage_rating_mv: 3_600,
     height_nm: mm(3.2),
@@ -396,7 +399,6 @@ export function buildEsp32C6Wroom1Spec(value = "ESP32-C6-WROOM-1-N8"): Component
       "1:GND 2:3V3/VDD 3:EN 4:IO4 5:IO5 6:IO6 7:IO7 8:IO0 9:IO1 10:IO8 11:IO10 12:IO11 " +
       "13:IO12/USB_DN/USB_DM 14:IO13/USB_DP 15:IO9/BOOT 16:IO18 17:IO19 18:IO20 19:IO21 20:IO22 21:IO23 " +
       "23:IO15 24:RXD0/RX0/IO17 25:TXD0/TX0/IO16 26:IO3 27:IO2 28:GND 29:GND/EPAD",
-    extraAliases: extra,
     nc: ["22"],
     defaultType: "bidir",
     types: { pwr_in: ["1", "2", "28", "29"], in: ["3"] },
@@ -411,7 +413,7 @@ export function buildEsp32S3Mini1Spec(value = "ESP32-S3-MINI-1-N8"): ComponentSp
   return buildCatalogSpec({
     footprint_name: "ESP32-S3-MINI-1",
     value,
-    mpn: value,
+    mpn: "ESP32-S3-MINI-1-N8",
     lcsc: "C2913206",
     voltage_rating_mv: 3_600,
     height_nm: mm(2.4),
@@ -747,7 +749,11 @@ export function buildDrv8833Spec(value = "DRV8833PWPR"): ComponentSpec {
   });
 }
 
-/** Worldsemi WS2812B 5050 addressable RGB LED (1=VDD 2=DOUT 3=VSS 4=DIN), pin-1 chamfer silk. LCSC C114586. */
+/**
+ * Worldsemi WS2812B 5050 addressable RGB LED (1=VDD 2=DOUT 3=VSS 4=DIN). LCSC C114586.
+ * The package's cut corner is at pin 3 (VSS, bottom-right in the datasheet top view,
+ * "Mechanical Dimensions" + "PIN Configuration"), so the silk chamfer marks that corner.
+ */
 export function buildWs2812bSpec(value = "WS2812B"): ComponentSpec {
   const pads: PadDef[] = [
     { id: "1", x: mm(-2.5), y: mm(1.65), w: mm(1.5), h: mm(1.0) },
@@ -758,15 +764,15 @@ export function buildWs2812bSpec(value = "WS2812B"): ComponentSpec {
   const typeOf: Record<string, PinType> = { "1": "pwr_in", "2": "out", "3": "pwr_in", "4": "in" };
   const spPads = pads.map((p) => smdPad(p.id, p.x, p.y, p.w, p.h, { pin_type: typeOf[p.id] }));
   const body: RectNm = [mm(-2.5), mm(-2.5), mm(2.5), mm(2.5)];
-  // Top / bottom body edges plus a 45-degree chamfer marking the pin-1 (VDD) corner.
+  // Top / bottom body edges plus a 45-degree chamfer at the package's cut (pin-3, VSS) corner.
   const yT = mm(2.9);
   const silk: SilkPrimitive[] = [
-    { kind: "line", a: [mm(-3.0), yT], b: [mm(3.3), yT], width_nm: SILK_W_NM },
-    { kind: "line", a: [mm(-3.3), -yT], b: [mm(3.3), -yT], width_nm: SILK_W_NM },
-    { kind: "line", a: [mm(-3.0), yT], b: [mm(-3.6), mm(2.3)], width_nm: SILK_W_NM },
+    { kind: "line", a: [mm(-3.3), yT], b: [mm(3.3), yT], width_nm: SILK_W_NM },
+    { kind: "line", a: [mm(-3.3), -yT], b: [mm(3.0), -yT], width_nm: SILK_W_NM },
+    { kind: "line", a: [mm(3.0), -yT], b: [mm(3.6), mm(-2.3)], width_nm: SILK_W_NM },
   ];
   const courtyard = computeCourtyard(spPads, body);
-  courtyard[0] = Math.min(courtyard[0], mm(-3.6) - Math.floor(SILK_W_NM / 2));
+  courtyard[2] = Math.max(courtyard[2], mm(3.6) + Math.floor(SILK_W_NM / 2));
   courtyard[1] = Math.min(courtyard[1], -yT - Math.floor(SILK_W_NM / 2));
   courtyard[3] = Math.max(courtyard[3], yT + Math.floor(SILK_W_NM / 2));
   return makeComponentSpec({
@@ -821,7 +827,7 @@ const CATALOG: Record<string, Builder> = {
   esp32_wroom_32: (v) => buildEsp32Wroom32eSpec(v),
   esp32_wroom_32d: (v) => buildEsp32Wroom32eSpec(v),
   esp32_wroom_32e_n4: (v) => buildEsp32Wroom32eSpec(v),
-  esp32_wroom_32e_n8: (v) => buildEsp32Wroom32eSpec(v ?? "ESP32-WROOM-32E-N8", "C701342"),
+  esp32_wroom_32e_n8: (v) => buildEsp32Wroom32eSpec(v ?? "ESP32-WROOM-32E-N8", "C701342", "ESP32-WROOM-32E-N8"),
   esp32_c3_wroom_02: buildEsp32C3Wroom02Spec,
   esp32_c3_wroom: buildEsp32C3Wroom02Spec,
   esp32_c3_wroom_02_n4: buildEsp32C3Wroom02Spec,

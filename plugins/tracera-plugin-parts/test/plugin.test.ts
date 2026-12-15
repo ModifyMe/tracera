@@ -557,7 +557,7 @@ describe("pkg: 80/20 common wireless modules, MCUs & workhorse ICs catalog", () 
       pins: { "3V3": ["3"], EN: ["8"], IO9: ["23"], USB_DN: ["26"], USB_DP: ["27"], RXD0: ["30"], TXD0: ["31"] },
       nc: ["4", "7", "9", "10", "15", "17", "24", "25", "28", "29", "32", "33", "34", "35"], epad: "49", edge: true },
     { uri: "pkg:esp32_c6_wroom_1", pads: 29, lcsc: "C5366877", mpn: "ESP32-C6-WROOM-1-N8", mv: 3_600, fp: "ESP32-C6-WROOM-1",
-      pins: { GND: ["1", "28", "29"], "3V3": ["2"], EN: ["3"], IO9: ["15"], USB_DN: ["13"], USB_DP: ["14"], RXD0: ["24"], TXD0: ["25"], "37": ["29"] },
+      pins: { GND: ["1", "28", "29"], "3V3": ["2"], EN: ["3"], IO9: ["15"], USB_DN: ["13"], USB_DP: ["14"], RXD0: ["24"], TXD0: ["25"] },
       nc: ["22"], epad: "29", edge: true },
     { uri: "pkg:esp32_s3_mini_1", pads: 65, lcsc: "C2913206", mpn: "ESP32-S3-MINI-1-N8", mv: 3_600, fp: "ESP32-S3-MINI-1",
       pins: { "3V3": ["3"], IO0: ["4"], USB_DN: ["23"], USB_DP: ["24"], TXD0: ["39"], RXD0: ["40"], EN: ["45"] },
@@ -678,6 +678,12 @@ describe("pkg: 80/20 common wireless modules, MCUs & workhorse ICs catalog", () 
     expect(resolvePackageUri("pkg:esp32_wroom_32e_n8").lcsc).toBe("C701342");
     expect(resolvePackageUri("pkg:esp32_wroom_32").footprint_name).toBe("ESP32-WROOM-32E");
     expect(resolvePackageUri("pkg:ws2812b", { value: "LED1" }).value).toBe("LED1");
+    // A value override is display-only: mpn stays tied to the fixed LCSC code (no BOM mismatch).
+    const custom = resolvePackageUri("pkg:esp32_wroom_32e", { value: "ESP32-WROOM-32E-N16" });
+    expect([custom.value, custom.mpn, custom.lcsc]).toEqual(["ESP32-WROOM-32E-N16", "ESP32-WROOM-32E-N4", "C701341"]);
+    const n8 = resolvePackageUri("pkg:esp32_wroom_32e_n8");
+    expect([n8.mpn, n8.lcsc]).toEqual(["ESP32-WROOM-32E-N8", "C701342"]);
+    expect(resolvePackageUri("pkg:esp32_c6_wroom_1").pin_aliases["37"]).toBeUndefined();
   });
 
   test("castellated module geometry: pitch, off-center EPAD, antenna-up body", () => {
@@ -723,10 +729,18 @@ describe("pkg: 80/20 common wireless modules, MCUs & workhorse ICs catalog", () 
     expect(f4.pads.find((p) => p.id === "64")!.pos).toEqual([-3_750_000, 5_750_000]);
   });
 
-  test("WS2812B has a pin-1 chamfer silk line and parseAliases accumulates", () => {
+  test("WS2812B chamfer marks the package's cut corner at pin 3 (VSS), per Worldsemi top view", () => {
     const ws = resolvePackageUri("pkg:ws2812b_5050");
     const diag = ws.silk.filter((s) => s.kind === "line" && s.a[0] !== s.b[0] && s.a[1] !== s.b[1]);
     expect(diag.length).toBe(1);
+    const vss = ws.pads.find((p) => p.id === ws.pin_aliases.VSS[0])!;
+    expect(vss.pos[0]).toBeGreaterThan(0);
+    expect(vss.pos[1]).toBeLessThan(0);
+    const d = diag[0] as { a: [number, number]; b: [number, number] };
+    for (const pt of [d.a, d.b]) {
+      expect(Math.sign(pt[0])).toBe(Math.sign(vss.pos[0]));
+      expect(Math.sign(pt[1])).toBe(Math.sign(vss.pos[1]));
+    }
     expect(parseAliases("1:GND 2:VDD/3V3 5:GND")).toEqual({ GND: ["1", "5"], VDD: ["2"], "3V3": ["2"] });
     expect(() => parseAliases("GND")).toThrow();
   });
