@@ -382,6 +382,15 @@ pub fn sot23(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> {
         rules,
     );
     comp.courtyard.min_x = comp.courtyard.min_x.min(pin1_x - pin1_r);
+    if pins == 3 {
+        // Standard SOT-23-3 MOSFET pinout (AO3400, 2N7002, BSS138): 1=G, 2=S, 3=D
+        comp.pin_aliases.insert("G".into(), vec!["1".into()]);
+        comp.pin_aliases.insert("GATE".into(), vec!["1".into()]);
+        comp.pin_aliases.insert("S".into(), vec!["2".into()]);
+        comp.pin_aliases.insert("SOURCE".into(), vec!["2".into()]);
+        comp.pin_aliases.insert("D".into(), vec!["3".into()]);
+        comp.pin_aliases.insert("DRAIN".into(), vec!["3".into()]);
+    }
     Ok(comp)
 }
 
@@ -1579,7 +1588,14 @@ pub fn dpak(rules: &DesignRules) -> Component {
         silk,
         rules,
     );
+    // Standard TO-252 / DPAK MOSFET pinout: 1=G, 2=D(TAB), 3=S
+    comp.pin_aliases.insert("G".into(), vec!["1".into()]);
+    comp.pin_aliases.insert("GATE".into(), vec!["1".into()]);
+    comp.pin_aliases.insert("D".into(), vec!["2".into()]);
+    comp.pin_aliases.insert("DRAIN".into(), vec!["2".into()]);
     comp.pin_aliases.insert("TAB".into(), vec!["2".into()]);
+    comp.pin_aliases.insert("S".into(), vec!["3".into()]);
+    comp.pin_aliases.insert("SOURCE".into(), vec!["3".into()]);
     if let Some(sbb) = silk_bbox(&comp.silk) {
         comp.courtyard = comp.courtyard.union(&sbb);
     }

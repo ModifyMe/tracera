@@ -41,6 +41,7 @@ export const EXTENDED_PACKAGE_NAMES = [
   "microsd",
   "rj45",
   "barrel_jack",
+  "esp32_s3_wroom_1",
 ] as const;
 
 export type ExtendedPackageName = (typeof EXTENDED_PACKAGE_NAMES)[number];
@@ -847,6 +848,141 @@ export function buildBarrelJackSpec(value = "DC-005_5.5x2.1mm"): ComponentSpec {
 }
 
 /**
+ * Espressif ESP32-S3-WROOM-1 / N8R8 / N16R8 41-pad 18.0 x 25.5 mm castellated Wi-Fi/BLE module.
+ * - Top 7.0 mm (+5.75..+12.75 mm) is the pad-free PCB antenna section (place near board edge!).
+ * - Left column (1..14), bottom row (15..27), right column (28..40) at 1.27 mm pitch.
+ * - Pad 41 = central 3.9 x 3.9 mm thermal ground EPAD; `GND` alias maps to `["1", "40", "41"]`.
+ * - `voltage_rating_mv: 3_600` (3.6 V abs-max VDD) triggers circuit_lint if hooked to 5V/24V.
+ */
+export function buildEsp32S3Wroom1Spec(value = "ESP32-S3-WROOM-1-N8R8"): ComponentSpec {
+  const pitch = 1_270_000;
+  const sideX = 9_000_000; // inner pad edge at +/-8.30 mm -> 0.28 mm clear of bottom row outer pads
+  const sidePadW = 1_400_000;
+  const sidePadH = 800_000;
+  const yTopPin = 4_850_000; // 7.90 mm below top antenna edge (+12.75 mm)
+
+  const botY = -12_700_000;
+  const botPadW = 800_000;
+  const botPadH = 1_400_000;
+
+  const pads: PadSpec[] = [];
+
+  // Left column: Pins 1..14 (top to bottom)
+  for (let i = 0; i < 14; i++) {
+    const id = String(i + 1);
+    const y = yTopPin - i * pitch;
+    const pt: PinType =
+      id === "1" || id === "2" ? "pwr_in" : id === "3" ? "in" : "bidir";
+    pads.push(smdPad(id, -sideX, y, sidePadW, sidePadH, { pin_type: pt }));
+  }
+
+  // Bottom row: Pins 15..27 (left to right, 13 pins centered at x=0)
+  for (let i = 0; i < 13; i++) {
+    const id = String(15 + i);
+    const x = (i - 6) * pitch;
+    pads.push(smdPad(id, x, botY, botPadW, botPadH, { pin_type: "bidir" }));
+  }
+
+  // Right column: Pins 28..40 (bottom to top)
+  for (let i = 0; i < 13; i++) {
+    const id = String(28 + i);
+    const y = yTopPin - (13 - i) * pitch;
+    const pt: PinType = id === "40" ? "pwr_in" : "bidir";
+    pads.push(smdPad(id, sideX, y, sidePadW, sidePadH, { pin_type: pt }));
+  }
+
+  // Central exposed thermal ground pad 41 (3.9 x 3.9 mm)
+  pads.push(
+    smdPad("41", 0, -2_500_000, 3_900_000, 3_900_000, {
+      shape: "rect",
+      pin_type: "pwr_in",
+      thermal_relief: false,
+      paste_apertures: [
+        [-1_700_000, -1_700_000, -200_000, -200_000],
+        [200_000, -1_700_000, 1_700_000, -200_000],
+        [-1_700_000, 200_000, -200_000, 1_700_000],
+        [200_000, 200_000, 1_700_000, 1_700_000],
+      ],
+    })
+  );
+
+  const body: RectNm = [-9_000_000, -12_750_000, 9_000_000, 12_750_000];
+  // Top antenna boundary & side shield outline clear of all pad masks (>= 0.25 mm)
+  const silk: SilkPrimitive[] = [
+    { kind: "line", a: [-9_000_000, 12_750_000], b: [9_000_000, 12_750_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-9_000_000, 5_750_000], b: [-9_000_000, 12_750_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [9_000_000, 5_750_000], b: [9_000_000, 12_750_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-7_500_000, 5_750_000], b: [7_500_000, 5_750_000], width_nm: SILK_W_NM },
+    { kind: "circle", center: [-10_200_000, yTopPin], radius_nm: 250_000, width_nm: SILK_W_NM, filled: true },
+  ];
+
+  const pinAliases: Record<string, string[]> = {
+    GND: ["1", "40", "41"],
+    EPAD: ["41"],
+    "3V3": ["2"],
+    VDD: ["2"],
+    EN: ["3"],
+    IO4: ["4"],
+    IO5: ["5"],
+    IO6: ["6"],
+    IO7: ["7"],
+    IO15: ["8"],
+    IO16: ["9"],
+    IO17: ["10"],
+    IO18: ["11"],
+    IO8: ["12"],
+    IO19: ["13"],
+    USB_DN: ["13"],
+    USB_DM: ["13"],
+    IO20: ["14"],
+    USB_DP: ["14"],
+    IO3: ["15"],
+    IO46: ["16"],
+    IO9: ["17"],
+    IO10: ["18"],
+    IO11: ["19"],
+    IO12: ["20"],
+    IO13: ["21"],
+    IO14: ["22"],
+    IO21: ["23"],
+    IO47: ["24"],
+    IO48: ["25"],
+    IO45: ["26"],
+    IO0: ["27"],
+    BOOT: ["27"],
+    IO35: ["28"],
+    IO36: ["29"],
+    IO37: ["30"],
+    IO38: ["31"],
+    IO39: ["32"],
+    IO40: ["33"],
+    IO41: ["34"],
+    IO42: ["35"],
+    RXD0: ["36"],
+    RX0: ["36"],
+    TXD0: ["37"],
+    TX0: ["37"],
+    IO2: ["38"],
+    IO1: ["39"],
+  };
+
+  return makeComponentSpec({
+    footprint_name: "ESP32-S3-WROOM-1",
+    value,
+    lcsc: "C2913202",
+    mpn: value,
+    voltage_rating_mv: 3_600,
+    height_nm: 3_200_000,
+    mount_type: "smd",
+    allow_edge_overhang: true,
+    body,
+    pads,
+    pin_aliases: pinAliases,
+    silk,
+  });
+}
+
+/**
  * Resolve `pkg:<name>[:<variant>]` into a validated exact-integer ComponentSpec.
  */
 export function resolvePackageUri(
@@ -925,6 +1061,11 @@ export function resolvePackageUri(
     case "barrel_jack":
     case "dc_jack":
       return buildBarrelJackSpec(value ?? "DC-005_5.5x2.1mm");
+    case "esp32_s3_wroom_1":
+    case "esp32_s3_wroom":
+    case "esp32_s3_wroom_1_n8r8":
+    case "esp32_s3_wroom_1_n16r8":
+      return buildEsp32S3Wroom1Spec(value ?? "ESP32-S3-WROOM-1-N8R8");
     default:
       throw new Error(
         `unknown package '${pkgName}' (supported: ${EXTENDED_PACKAGE_NAMES.join(", ")})`

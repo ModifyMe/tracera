@@ -338,8 +338,8 @@ describe("kicad_sym: streaming KiCad 6/7/8/9 .kicad_sym parser", () => {
 });
 
 describe("pkg: parametric IPC-7351B extended packages", () => {
-  test("generates valid ComponentSpec for all 16 extended packages", () => {
-    expect(EXTENDED_PACKAGE_NAMES.length).toBe(16);
+  test("generates valid ComponentSpec for all 17 extended packages", () => {
+    expect(EXTENDED_PACKAGE_NAMES.length).toBe(17);
     for (const pkg of EXTENDED_PACKAGE_NAMES) {
       const spec = resolvePackageUri(`pkg:${pkg}`);
       validateComponentSpec(spec);
@@ -349,7 +349,7 @@ describe("pkg: parametric IPC-7351B extended packages", () => {
     }
   });
 
-  test("verifies specific package invariants (D2PAK segmented paste, DIP variants, barrel_jack slots, RJ45 pegs)", () => {
+  test("verifies specific package invariants (D2PAK segmented paste, DIP variants, barrel_jack slots, RJ45 pegs, ESP32-S3-WROOM-1)", () => {
     const d2pak = resolvePackageUri("pkg:d2pak");
     expect(d2pak.pads.find((p) => p.id === "2")?.paste_apertures.length).toBe(4);
     expect(d2pak.pin_aliases.TAB).toEqual(["2"]);
@@ -375,6 +375,17 @@ describe("pkg: parametric IPC-7351B extended packages", () => {
     const microsd = resolvePackageUri("pkg:microsd");
     expect(microsd.pads.length).toBe(13);
     expect(microsd.pin_aliases.MOSI).toEqual(["3"]);
+
+    const esp = resolvePackageUri("pkg:esp32_s3_wroom_1");
+    expect(esp.footprint_name).toBe("ESP32-S3-WROOM-1");
+    expect(esp.pads.length).toBe(41);
+    expect(esp.voltage_rating_mv).toBe(3_600);
+    expect(esp.pin_aliases.GND).toEqual(["1", "40", "41"]);
+    expect(esp.pin_aliases["3V3"]).toEqual(["2"]);
+    expect(esp.pin_aliases.EN).toEqual(["3"]);
+    expect(esp.pin_aliases.USB_DN).toEqual(["13"]);
+    expect(esp.pin_aliases.USB_DP).toEqual(["14"]);
+    expect(esp.pin_aliases.IO0).toEqual(["27"]);
   });
 });
 

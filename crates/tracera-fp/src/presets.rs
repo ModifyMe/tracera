@@ -304,12 +304,13 @@ pub fn ch340c(rules: &DesignRules) -> Component {
     c
 }
 
-/// AMS1117-3.3 LDO Voltage Regulator (SOT-223, LCSC C6186).
+/// AMS1117-3.3 LDO Voltage Regulator (SOT-223, LCSC C6186; absolute max VIN = 15 V).
 pub fn ams1117(rules: &DesignRules) -> Component {
     let mut c = sot223(rules);
     c.value = "AMS1117-3.3".into();
     c.lcsc = Some("C6186".into());
     c.mpn = Some("AMS1117-3.3".into());
+    c.voltage_rating_mv = Some(15_000);
     c.pin_aliases.insert("GND".into(), vec!["1".into()]);
     // Both Pin 2 and Pin 4 (TAB) are VOUT!
     c.pin_aliases

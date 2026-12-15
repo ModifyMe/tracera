@@ -77,6 +77,7 @@ pub fn run_circuit_lint(state: &BoardState, rep: &mut VerifyReport) {
     check_i2c_pullups(state, &pad_to_net, rep);
     check_xtal_load_caps(state, &pad_to_net, rep);
     check_voltage_derating(state, &pad_to_net, rep);
+    check_connector_current(state, &pad_to_net, rep);
     check_ic_decoupling_presence(state, &pad_to_net, rep);
     check_switch_rail_short(state, &pad_to_net, rep);
     check_regulator_bypass(state, &pad_to_net, rep);
@@ -1313,14 +1314,28 @@ fn check_voltage_derating(
     rep: &mut VerifyReport,
 ) {
     for comp in state.components.values() {
-        // Honor explicit comp.voltage_rating_mv on ANY component; parse `_<N>V` suffix ONLY on passives!
-        let rating_mv = comp.voltage_rating_mv.or_else(|| {
-            if is_passive(comp) {
-                parse_passive_voltage_rating_mv(&comp.value)
-            } else {
-                None
-            }
-        });
+        // Honor explicit comp.voltage_rating_mv on ANY component; infer 15V abs-max on AMS1117
+        // regulators; parse `_<N>V` suffix ONLY on passives!
+        let val_up = comp.value.to_ascii_uppercase();
+        let mpn_up = comp
+            .mpn
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let is_ams1117 = val_up.contains("AMS1117") || mpn_up.contains("AMS1117");
+        let is_regulator = is_ams1117
+            || (find_alias_ci(comp, "VIN").is_some() && find_alias_ci(comp, "VOUT").is_some());
+
+        let rating_mv = comp
+            .voltage_rating_mv
+            .or(if is_ams1117 { Some(15_000) } else { None })
+            .or_else(|| {
+                if is_passive(comp) {
+                    parse_passive_voltage_rating_mv(&comp.value)
+                } else {
+                    None
+                }
+            });
         let Some(rating_mv) = rating_mv.filter(|&v| v > 0) else {
             continue;
         };
@@ -1397,17 +1412,77 @@ fn check_voltage_derating(
                     applied_mv as f64 / 1000.0,
                 )
             };
+            let hard_err = is_regulator || is_active_ic(comp);
+            let hint = if is_regulator {
+                "regulator abs-max VIN exceeded — step high-voltage rails (e.g. 24V) down to 5V with a buck converter first"
+            } else if hard_err {
+                "IC abs-max voltage exceeded — supply from a regulated rail within component voltage rating"
+            } else {
+                "select a higher voltage-rated component (1.5x margin for ceramic capacitors)"
+            };
             push_circuit_viol(
                 state,
                 rep,
-                false,
+                hard_err,
                 ViolationKind::CircuitVoltageDerating,
                 msg,
-                "select a higher voltage-rated component (1.5x margin for ceramic capacitors)",
+                hint,
                 Some(comp.refdes.as_str()),
                 Some(off_pad),
                 Some(off_net),
             );
+        }
+    }
+}
+
+#[inline(never)]
+fn check_connector_current(
+    state: &BoardState,
+    pad_to_net: &PadNetMap<'_>,
+    rep: &mut VerifyReport,
+) {
+    for comp in state.components.values() {
+        let fp_low = comp.footprint_name.to_ascii_lowercase();
+        let max_ma: i64 = if fp_low.starts_with("jst_sh") || fp_low.contains("jst-sh") {
+            1_000
+        } else if fp_low.starts_with("jst_ph") || fp_low.contains("jst-ph") {
+            2_000
+        } else {
+            continue;
+        };
+        for pad in &comp.pads {
+            if !pad.has_copper() {
+                continue;
+            }
+            let Some(net_name) = pad_net(pad_to_net, &comp.refdes, &pad.id) else {
+                continue;
+            };
+            let Some(net) = state.nets.get(net_name) else {
+                continue;
+            };
+            if let Some(cur_ma) = net.class.current_ma {
+                if cur_ma > max_ma {
+                    push_circuit_viol(
+                        state,
+                        rep,
+                        true,
+                        ViolationKind::CircuitVoltageDerating,
+                        format!(
+                            "connector {} ({}) rated {:.1}A max is exceeded by net '{}' ({:.1}A)",
+                            comp.refdes,
+                            comp.footprint_name,
+                            max_ma as f64 / 1000.0,
+                            net_name,
+                            cur_ma as f64 / 1000.0,
+                        ),
+                        "replace fine-pitch JST connector with screw_terminal() for high-current (>1A/2A) power or LED loads",
+                        Some(comp.refdes.as_str()),
+                        Some(pad.id.as_str()),
+                        Some(net_name),
+                    );
+                    break;
+                }
+            }
         }
     }
 }
@@ -2384,5 +2459,41 @@ mod tests {
             "expected CircuitIcDecouplingPresence on +5V net: {:?}",
             rep.lint_warnings
         );
+    }
+
+    #[test]
+    fn test_regulator_overvoltage_and_connector_overcurrent_are_hard_erc_errors() {
+        let mut st = BoardState::new();
+        // AMS1117-3.3 wired directly to 24V rail (exceeds 15V abs-max VIN!)
+        let mut reg = comp("U_REG", "SOT-223", "AMS1117-3.3", &["1", "2", "3", "4"]);
+        reg.pin_aliases.insert("GND".into(), vec!["1".into()]);
+        reg.pin_aliases.insert("VOUT".into(), vec!["2".into(), "4".into()]);
+        reg.pin_aliases.insert("VIN".into(), vec!["3".into()]);
+        add_comp(&mut st, reg);
+
+        // JST-SH 4-pin connector wired to a 4A 24V net (exceeds 1.0A rating!)
+        let j_led = comp("J_LED", "JST_SH_SM04B-SRSS-TB", "JST-SH-4", &["1", "2", "3", "4"]);
+        add_comp(&mut st, j_led);
+
+        add_net(&mut st, "24V", &[("U_REG", "3"), ("J_LED", "1")], true, Some(24_000));
+        Arc::make_mut(&mut st.nets)
+            .get_mut("24V")
+            .unwrap()
+            .class
+            .current_ma = Some(4_000);
+        add_net(&mut st, "3V3", &[("U_REG", "2"), ("U_REG", "4")], false, Some(3_300));
+        add_net(&mut st, "GND", &[("U_REG", "1"), ("J_LED", "2")], false, None);
+
+        let rep = crate::verify_board(&st);
+        let reg_err = rep.erc_errors.iter().any(|e| {
+            e.kind == ViolationKind::CircuitVoltageDerating
+                && e.refdes.as_deref() == Some("U_REG")
+        });
+        let conn_err = rep.erc_errors.iter().any(|e| {
+            e.kind == ViolationKind::CircuitVoltageDerating
+                && e.refdes.as_deref() == Some("J_LED")
+        });
+        assert!(reg_err, "expected hard ERC error for AMS1117 on 24V: {:?}", rep.erc_errors);
+        assert!(conn_err, "expected hard ERC error for JST-SH on 4A net: {:?}", rep.erc_errors);
     }
 }
