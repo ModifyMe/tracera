@@ -1678,7 +1678,11 @@ fn check_diode_and_mosfet_rail_shorts(
         }
 
         // 2. Discrete 3-pin MOSFET bridging positive power rail directly to GND across D <-> S
-        if comp.pads.len() == 3 {
+        //    (exclude 3-pin DPAK/SOT-23 voltage regulators that carry VIN/VOUT aliases!)
+        if comp.pads.len() == 3
+            && find_alias_ci(comp, "VIN").is_none()
+            && find_alias_ci(comp, "VOUT").is_none()
+        {
             let pd = find_alias_ci(comp, "D").and_then(|v| v.first()).map(String::as_str);
             let ps = find_alias_ci(comp, "S").and_then(|v| v.first()).map(String::as_str);
             if let (Some(pd), Some(ps)) = (pd, ps) {
