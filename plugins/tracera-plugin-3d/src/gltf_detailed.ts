@@ -19,10 +19,13 @@ import {
 import {
   BoardIrV1,
   ComponentIr,
+  computeStackupLayers,
   COPPER_THICKNESS_NM,
   isBottomLayer,
   isBottomSide,
   isTopLayer,
+  LayerKey,
+  normalizeLayerKey,
   PadIr,
   padOccupiesBottom,
   padOccupiesTop,
@@ -33,7 +36,7 @@ import {
   regularPolygonCcw,
   rotatePtNm,
 } from "./ir.ts";
-import { cleanF32, LocalTransform, PrimMesh } from "./mesh.ts";
+import { cleanF32, LocalTransform, nmToM, PrimMesh } from "./mesh.ts";
 
 // ---------------------------------------------------------------------------
 // 12 PBR Materials
@@ -79,6 +82,22 @@ export const PBR_MATERIALS: readonly MaterialDef[] = [
 export interface GltfExportOptions {
   include_copper?: boolean;
   include_tracks?: boolean;
+  layer_groups?: boolean;
+}
+
+export interface LayerSummaryInfo {
+  key: LayerKey;
+  label: string;
+  shortLabel: string;
+  index: number;
+  zCenterM: number;
+  colorHex: string;
+  colorLin: [number, number, number];
+  trackCount: number;
+  padCount: number;
+  pourCount: number;
+  pourNets: string[];
+  viaCount: number;
 }
 
 export interface GltfExportResult {
@@ -91,6 +110,7 @@ export interface GltfExportResult {
     vertex_count: number;
     binary_bytes: number;
     archetypes: Record<string, number>;
+    layers?: LayerSummaryInfo[];
   };
 }
 
@@ -1418,78 +1438,306 @@ export function exportGltfDetailed(
 
   const includeCopper = options.include_copper ?? true;
   const includeTracks = options.include_tracks ?? true;
+  const layerGroups = options.layer_groups ?? false;
 
-  const meshes: PrimMesh[] = Array.from({ length: NUM_MATERIALS }, () => new PrimMesh());
   const outline = board.outline;
   const thicknessNm = Math.max(100_000, Math.round(outline.thickness_nm || 1_600_000));
   const halfT = Math.round(thicknessNm / 2);
   const zTopCu = halfT + COPPER_THICKNESS_NM;
   const zBotCu = -halfT - COPPER_THICKNESS_NM;
 
-  // 1. Watertight FR-4 PCB Substrate prism with cutouts
-  meshes[MAT_FR4_GREEN].addWorldPolygonPrism(
-    outline.outer,
-    outline.cutouts ?? [],
-    -halfT,
-    halfT,
-  );
+  interface PrimitiveBucket {
+    matIdx: number;
+    mesh: PrimMesh;
+    extras?: Record<string, unknown>;
+  }
 
   // Deterministic sorted component list
   const components = [...(board.components ?? [])].sort((a, b) =>
     a.refdes < b.refdes ? -1 : a.refdes > b.refdes ? 1 : 0,
   );
 
-  // 2. Copper pads, vias, and outer-layer tracks (all thin closed 3D prisms)
-  if (includeCopper) {
-    for (const comp of components) {
-      for (const pad of comp.pads ?? []) {
-        if (padOccupiesTop(pad, comp.side)) {
-          addCopperPadPrism(meshes[MAT_COPPER_ENIG], comp, pad, halfT + 2_000, zTopCu);
+  const buckets: PrimitiveBucket[] = [];
+  let layerSummaries: LayerSummaryInfo[] | undefined;
+
+  // Component builders write into a 12-material PrimMesh array
+  const legacyMeshes: PrimMesh[] = layerGroups
+    ? []
+    : Array.from({ length: NUM_MATERIALS }, () => new PrimMesh());
+  const topCompMeshes: PrimMesh[] = layerGroups
+    ? Array.from({ length: NUM_MATERIALS }, () => new PrimMesh())
+    : [];
+  const botCompMeshes: PrimMesh[] = layerGroups
+    ? Array.from({ length: NUM_MATERIALS }, () => new PrimMesh())
+    : [];
+
+  if (!layerGroups) {
+    // 1. Watertight FR-4 PCB Substrate prism with cutouts
+    legacyMeshes[MAT_FR4_GREEN].addWorldPolygonPrism(
+      outline.outer,
+      outline.cutouts ?? [],
+      -halfT,
+      halfT,
+    );
+
+    // 2. Copper pads, vias, and outer-layer tracks (all thin closed 3D prisms)
+    if (includeCopper) {
+      for (const comp of components) {
+        for (const pad of comp.pads ?? []) {
+          if (padOccupiesTop(pad, comp.side)) {
+            addCopperPadPrism(legacyMeshes[MAT_COPPER_ENIG], comp, pad, halfT + 2_000, zTopCu);
+          }
+          if (padOccupiesBottom(pad, comp.side)) {
+            addCopperPadPrism(legacyMeshes[MAT_COPPER_ENIG], comp, pad, zBotCu, -halfT - 2_000);
+          }
         }
-        if (padOccupiesBottom(pad, comp.side)) {
-          addCopperPadPrism(meshes[MAT_COPPER_ENIG], comp, pad, zBotCu, -halfT - 2_000);
+      }
+
+      const vias = board.all_vias ?? board.vias ?? [];
+      for (const via of vias) {
+        const r = Math.max(50_000, Math.round((via.outer_dia_nm || 450_000) * 0.5));
+        const startL = via.start_layer ?? "top";
+        const endL = via.end_layer ?? "bottom";
+        const onTop = isTopLayer(startL) || isTopLayer(endL);
+        const onBot = isBottomLayer(startL) || isBottomLayer(endL);
+        if (onTop) {
+          const poly = regularPolygonCcw(via.pos[0], via.pos[1], r, 10);
+          legacyMeshes[MAT_COPPER_ENIG].addWorldPolygonPrism(poly, [], halfT + 4_000, zTopCu + 2_000);
+        }
+        if (onBot) {
+          const poly = regularPolygonCcw(via.pos[0], via.pos[1], r, 10);
+          legacyMeshes[MAT_COPPER_ENIG].addWorldPolygonPrism(poly, [], zBotCu - 2_000, -halfT - 4_000);
+        }
+      }
+
+      if (includeTracks) {
+        for (const trk of board.tracks ?? []) {
+          if (isTopLayer(trk.layer)) {
+            addCopperTrackPrism(
+              legacyMeshes[MAT_COPPER_ENIG],
+              trk.a,
+              trk.b,
+              trk.width_nm,
+              halfT + 1_000,
+              zTopCu - 2_000,
+            );
+          } else if (isBottomLayer(trk.layer)) {
+            addCopperTrackPrism(
+              legacyMeshes[MAT_COPPER_ENIG],
+              trk.a,
+              trk.b,
+              trk.width_nm,
+              zBotCu + 2_000,
+              -halfT - 1_000,
+            );
+          }
+        }
+      }
+    }
+  } else {
+    // Layer-grouped 3D build: FR-4 + all physical copper layers (1L/2L/4L/6L/8L) + pours + via barrels + Top/Bot components
+    const fr4Mesh = new PrimMesh();
+    fr4Mesh.addWorldPolygonPrism(
+      outline.outer,
+      outline.cutouts ?? [],
+      -halfT,
+      halfT,
+    );
+    buckets.push({
+      matIdx: MAT_FR4_GREEN,
+      mesh: fr4Mesh,
+      extras: { group: "fr4", zCenterM: 0 },
+    });
+
+    const stackup = computeStackupLayers(board);
+    const layerByKey = new Map<LayerKey, number>();
+    for (const l of stackup) layerByKey.set(l.key, l.index);
+    const resolveLayerIdx = (name?: string, fallbackIdx = 0): number => {
+      const k = normalizeLayerKey(name);
+      const found = layerByKey.get(k);
+      if (typeof found === "number") return found;
+      return Math.max(0, Math.min(stackup.length - 1, fallbackIdx));
+    };
+
+    const copperMeshes = stackup.map(() => new PrimMesh());
+    const pourMeshes = stackup.map(() => new PrimMesh());
+    const trackCounts = stackup.map(() => 0);
+    const padCounts = stackup.map(() => 0);
+    const pourCounts = stackup.map(() => 0);
+    const pourNetSets = stackup.map(() => new Set<string>());
+    const viaCounts = stackup.map(() => 0);
+    const viaSpanMeshes = new Map<
+      string,
+      { startIdx: number; endIdx: number; mesh: PrimMesh }
+    >();
+
+    if (includeCopper) {
+      const topIdx = 0;
+      const botIdx = stackup.length - 1;
+
+      // Pads on outer layers + PTH annular rings on inner layers
+      for (const comp of components) {
+        for (const pad of comp.pads ?? []) {
+          const isPth = pad.hole_type === "pth";
+          if (padOccupiesTop(pad, comp.side)) {
+            const L = stackup[topIdx];
+            addCopperPadPrism(copperMeshes[topIdx], comp, pad, L.z0Nm + 1_000, L.z1Nm);
+            padCounts[topIdx]++;
+          }
+          if (botIdx > 0 && padOccupiesBottom(pad, comp.side)) {
+            const L = stackup[botIdx];
+            addCopperPadPrism(copperMeshes[botIdx], comp, pad, L.z0Nm, L.z1Nm - 1_000);
+            padCounts[botIdx]++;
+          }
+          if (isPth && stackup.length > 2) {
+            for (let li = 1; li < botIdx; li++) {
+              const L = stackup[li];
+              addCopperPadPrism(copperMeshes[li], comp, pad, L.z0Nm, L.z1Nm);
+              padCounts[li]++;
+            }
+          }
+        }
+      }
+
+      // Vias: annular pads on every spanned copper layer + vertical copper barrels per (start, end) span
+      const vias = board.all_vias ?? board.vias ?? [];
+      for (const via of vias) {
+        const rOuter = Math.max(50_000, Math.round((via.outer_dia_nm || 450_000) * 0.5));
+        const rDrill = Math.max(30_000, Math.round((via.drill_nm || 200_000) * 0.5));
+        const rBarrel = Math.max(45_000, Math.min(rOuter, Math.round(Math.max(rDrill + 35_000, rOuter * 0.62))));
+        const idxA = resolveLayerIdx(via.start_layer ?? "top", topIdx);
+        const idxB = resolveLayerIdx(via.end_layer ?? "bottom", botIdx);
+        const sIdx = Math.min(idxA, idxB);
+        const eIdx = Math.max(idxA, idxB);
+
+        for (let li = sIdx; li <= eIdx; li++) {
+          const L = stackup[li];
+          const zPad = L.key === "top" ? L.z1Nm + 1_000 : L.key === "bottom" ? L.z0Nm - 1_000 : L.zCenterNm + 5_000;
+          copperMeshes[li].addWorldCopperDisc(
+            via.pos[0],
+            via.pos[1],
+            rOuter,
+            zPad,
+            8,
+          );
+          viaCounts[li]++;
+        }
+
+        if (eIdx > sIdx) {
+          const spanKey = `${sIdx}_${eIdx}`;
+          let entry = viaSpanMeshes.get(spanKey);
+          if (!entry) {
+            entry = { startIdx: sIdx, endIdx: eIdx, mesh: new PrimMesh() };
+            viaSpanMeshes.set(spanKey, entry);
+          }
+          const zHi = stackup[sIdx].zCenterNm;
+          const zLo = stackup[eIdx].zCenterNm;
+          if (zHi - zLo > 1_000) {
+            const barrelPoly = regularPolygonCcw(via.pos[0], via.pos[1], rBarrel, 6);
+            entry.mesh.addWorldPolygonPrism(barrelPoly, [], zLo, zHi);
+          }
+        }
+      }
+
+      // All tracks across ALL layers (F.Cu, In1.Cu..In6.Cu, B.Cu)
+      if (includeTracks) {
+        for (const trk of board.tracks ?? []) {
+          const li = resolveLayerIdx(trk.layer, topIdx);
+          const L = stackup[li];
+          const zTrk = L.key === "top" ? L.z1Nm - 2_000 : L.key === "bottom" ? L.z0Nm + 2_000 : L.zCenterNm + 3_000;
+          copperMeshes[li].addWorldCopperTrackQuad(trk.a, trk.b, trk.width_nm, zTrk);
+          trackCounts[li]++;
+        }
+      }
+
+      // Copper pours & thermal spokes across ALL layers
+      for (const pour of board.pours ?? []) {
+        const li = resolveLayerIdx(pour.layer, topIdx);
+        const L = stackup[li];
+        const zPour0 = L.key === "top" ? L.z0Nm : L.key === "bottom" ? L.z0Nm + 10_000 : L.zCenterNm - 6_000;
+        const zPour1 = L.key === "top" ? L.z1Nm - 10_000 : L.key === "bottom" ? L.z1Nm : L.zCenterNm - 2_000;
+        const shapes = pour.shapes ?? [];
+        if (shapes.length > 0) {
+          pourCounts[li]++;
+          if (pour.net) pourNetSets[li].add(pour.net);
+          for (const sh of shapes) {
+            if (!sh.outer || sh.outer.length < 3) continue;
+            pourMeshes[li].addWorldCopperPourSheet(sh.outer, sh.holes ?? [], zPour0, zPour1);
+          }
+        }
+        for (const sp of pour.spokes ?? []) {
+          const sLi = resolveLayerIdx(sp.layer ?? pour.layer, li);
+          const sL = stackup[sLi];
+          const zSp = sL.key === "top" ? sL.z1Nm - 3_000 : sL.key === "bottom" ? sL.z0Nm + 3_000 : sL.zCenterNm + 2_000;
+          copperMeshes[sLi].addWorldCopperTrackQuad(sp.a, sp.b, sp.width_nm, zSp);
         }
       }
     }
 
-    const vias = board.all_vias ?? board.vias ?? [];
-    for (const via of vias) {
-      const r = Math.max(50_000, Math.round((via.outer_dia_nm || 450_000) * 0.5));
-      const startL = via.start_layer ?? "top";
-      const endL = via.end_layer ?? "bottom";
-      const onTop = isTopLayer(startL) || isTopLayer(endL);
-      const onBot = isBottomLayer(startL) || isBottomLayer(endL);
-      if (onTop) {
-        const poly = regularPolygonCcw(via.pos[0], via.pos[1], r, 10);
-        meshes[MAT_COPPER_ENIG].addWorldPolygonPrism(poly, [], halfT + 4_000, zTopCu + 2_000);
+    layerSummaries = stackup.map((L, i) => ({
+      key: L.key,
+      label: L.label,
+      shortLabel: L.shortLabel,
+      index: i,
+      zCenterM: nmToM(L.zCenterNm),
+      colorHex: L.colorHex,
+      colorLin: L.colorLin,
+      trackCount: trackCounts[i],
+      padCount: padCounts[i],
+      pourCount: pourCounts[i],
+      pourNets: Array.from(pourNetSets[i]).sort(),
+      viaCount: viaCounts[i],
+    }));
+
+    for (let i = 0; i < stackup.length; i++) {
+      const L = stackup[i];
+      if (copperMeshes[i].indices.length > 0) {
+        buckets.push({
+          matIdx: MAT_COPPER_ENIG,
+          mesh: copperMeshes[i],
+          extras: {
+            group: "copper",
+            layerKey: L.key,
+            layerIndex: i,
+            label: L.label,
+            zCenterM: nmToM(L.zCenterNm),
+            colorHex: L.colorHex,
+            colorLin: L.colorLin,
+          },
+        });
       }
-      if (onBot) {
-        const poly = regularPolygonCcw(via.pos[0], via.pos[1], r, 10);
-        meshes[MAT_COPPER_ENIG].addWorldPolygonPrism(poly, [], zBotCu - 2_000, -halfT - 4_000);
+      if (pourMeshes[i].indices.length > 0) {
+        buckets.push({
+          matIdx: MAT_COPPER_ENIG,
+          mesh: pourMeshes[i],
+          extras: {
+            group: "pour",
+            layerKey: L.key,
+            layerIndex: i,
+            label: `${L.label} Pour`,
+            zCenterM: nmToM(L.zCenterNm),
+            colorHex: L.colorHex,
+            colorLin: L.colorLin,
+          },
+        });
       }
     }
 
-    if (includeTracks) {
-      for (const trk of board.tracks ?? []) {
-        if (isTopLayer(trk.layer)) {
-          addCopperTrackPrism(
-            meshes[MAT_COPPER_ENIG],
-            trk.a,
-            trk.b,
-            trk.width_nm,
-            halfT + 1_000,
-            zTopCu - 2_000,
-          );
-        } else if (isBottomLayer(trk.layer)) {
-          addCopperTrackPrism(
-            meshes[MAT_COPPER_ENIG],
-            trk.a,
-            trk.b,
-            trk.width_nm,
-            zBotCu + 2_000,
-            -halfT - 1_000,
-          );
-        }
+    const sortedViaSpans = Array.from(viaSpanMeshes.entries()).sort((a, b) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
+    );
+    for (const [, entry] of sortedViaSpans) {
+      if (entry.mesh.indices.length > 0) {
+        buckets.push({
+          matIdx: MAT_COPPER_ENIG,
+          mesh: entry.mesh,
+          extras: {
+            group: "via",
+            startIdx: entry.startIdx,
+            endIdx: entry.endIdx,
+            label: `Vias ${stackup[entry.startIdx].label}-${stackup[entry.endIdx].label}`,
+          },
+        });
       }
     }
   }
@@ -1510,6 +1758,11 @@ export function exportGltfDetailed(
     archetypeCounts[cls.archetype] = (archetypeCounts[cls.archetype] ?? 0) + 1;
 
     const bottom = isBottomSide(comp.side);
+    const targetMeshes = layerGroups
+      ? bottom
+        ? botCompMeshes
+        : topCompMeshes
+      : legacyMeshes;
     const xform: LocalTransform = {
       compPos: comp.pos,
       compRotMdeg: comp.rot_mdeg ?? 0,
@@ -1519,48 +1772,80 @@ export function exportGltfDetailed(
 
     switch (cls.archetype as ComponentArchetype) {
       case "ChipPassive":
-        buildChipPassive(meshes, comp, cls, xform);
+        buildChipPassive(targetMeshes, comp, cls, xform);
         break;
       case "ChipLed":
-        buildChipLed(meshes, comp, cls, xform);
+        buildChipLed(targetMeshes, comp, cls, xform);
         break;
       case "GullwingIc":
-        buildGullwingIc(meshes, comp, cls, xform);
+        buildGullwingIc(targetMeshes, comp, cls, xform);
         break;
       case "LeadlessIc":
-        buildLeadlessIc(meshes, comp, cls, xform);
+        buildLeadlessIc(targetMeshes, comp, cls, xform);
         break;
       case "RfShieldModule":
-        buildRfShieldModule(meshes, comp, cls, xform);
+        buildRfShieldModule(targetMeshes, comp, cls, xform);
         break;
       case "BgaPackage":
-        buildBgaPackage(meshes, comp, cls, xform);
+        buildBgaPackage(targetMeshes, comp, cls, xform);
         break;
       case "ElectrolyticCan":
-        buildElectrolyticCan(meshes, comp, cls, xform);
+        buildElectrolyticCan(targetMeshes, comp, cls, xform);
         break;
       case "UsbCReceptacle":
-        buildUsbCReceptacle(meshes, comp, cls, thicknessNm, xform);
+        buildUsbCReceptacle(targetMeshes, comp, cls, thicknessNm, xform);
         break;
       case "HeaderJstTerminal":
-        buildHeaderJstTerminal(meshes, comp, cls, thicknessNm, xform);
+        buildHeaderJstTerminal(targetMeshes, comp, cls, thicknessNm, xform);
         break;
       case "TactSwitch":
-        buildTactSwitch(meshes, comp, cls, thicknessNm, xform);
+        buildTactSwitch(targetMeshes, comp, cls, thicknessNm, xform);
         break;
       case "Crystal":
-        buildCrystal(meshes, comp, cls, xform);
+        buildCrystal(targetMeshes, comp, cls, xform);
         break;
     }
   }
 
-  // 4. Pack non-empty material meshes into a single 4-byte-aligned binary buffer
+  if (!layerGroups) {
+    for (let matIdx = 0; matIdx < NUM_MATERIALS; matIdx++) {
+      const mesh = legacyMeshes[matIdx];
+      if (mesh.indices.length > 0 && mesh.positions.length > 0) {
+        buckets.push({ matIdx, mesh });
+      }
+    }
+  } else {
+    const zTopM = nmToM(zTopCu);
+    const zBotM = nmToM(zBotCu);
+    for (let matIdx = 0; matIdx < NUM_MATERIALS; matIdx++) {
+      const m = topCompMeshes[matIdx];
+      if (m.indices.length > 0 && m.positions.length > 0) {
+        buckets.push({
+          matIdx,
+          mesh: m,
+          extras: { group: "comp_top", zCenterM: zTopM },
+        });
+      }
+    }
+    for (let matIdx = 0; matIdx < NUM_MATERIALS; matIdx++) {
+      const m = botCompMeshes[matIdx];
+      if (m.indices.length > 0 && m.positions.length > 0) {
+        buckets.push({
+          matIdx,
+          mesh: m,
+          extras: { group: "comp_bot", zCenterM: zBotM },
+        });
+      }
+    }
+  }
+
+  // 4. Pack non-empty primitive buckets into a single 4-byte-aligned binary buffer
   let totalBytes = 0;
-  for (const mesh of meshes) {
-    if (mesh.indices.length === 0 || mesh.positions.length === 0) continue;
-    totalBytes += mesh.positions.length * 4;
-    totalBytes += mesh.normals.length * 4;
-    totalBytes += mesh.indices.length * 4;
+  for (const b of buckets) {
+    if (b.mesh.indices.length === 0 || b.mesh.positions.length === 0) continue;
+    totalBytes += b.mesh.positions.length * 4;
+    totalBytes += b.mesh.normals.length * 4;
+    totalBytes += b.mesh.indices.length * 4;
   }
   if (totalBytes === 0) {
     throw new Error("cannot export empty 3D mesh to glTF");
@@ -1589,6 +1874,7 @@ export function exportGltfDetailed(
     indices: number;
     material: number;
     mode: 4;
+    extras?: Record<string, unknown>;
   }
 
   const bufferViews: BufferViewMeta[] = [];
@@ -1598,8 +1884,8 @@ export function exportGltfDetailed(
   let totalVertices = 0;
   let totalTriangles = 0;
 
-  for (let matIdx = 0; matIdx < NUM_MATERIALS; matIdx++) {
-    const mesh = meshes[matIdx];
+  for (const b of buckets) {
+    const mesh = b.mesh;
     if (mesh.indices.length === 0 || mesh.positions.length === 0) continue;
 
     totalVertices += mesh.vertexCount;
@@ -1688,12 +1974,16 @@ export function exportGltfDetailed(
       type: "SCALAR",
     });
 
-    primitives.push({
+    const prim: PrimMeta = {
       attributes: { POSITION: posAccIdx, NORMAL: normAccIdx },
       indices: idxAccIdx,
-      material: matIdx,
+      material: b.matIdx,
       mode: 4,
-    });
+    };
+    if (b.extras) {
+      prim.extras = b.extras;
+    }
+    primitives.push(prim);
   }
 
   const b64 = Buffer.from(bin).toString("base64");
@@ -1754,6 +2044,7 @@ export function exportGltfDetailed(
       vertex_count: totalVertices,
       binary_bytes: bin.byteLength,
       archetypes: sortedArchetypes,
+      ...(layerSummaries ? { layers: layerSummaries } : {}),
     },
   };
 }

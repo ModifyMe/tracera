@@ -117,7 +117,7 @@ export function exportDetailed3dHtml(
   board: BoardIrV1,
   options: Html3dExportOptions = {},
 ): Html3dExportResult {
-  const gltfRes = exportGltfDetailed(board, options);
+  const gltfRes = exportGltfDetailed(board, { ...options, layer_groups: true });
   const { widthMm, heightMm, zSpanMm } = computeBoundsMm(gltfRes.gltf, board);
 
   const rawTitle =
@@ -126,10 +126,16 @@ export function exportDetailed3dHtml(
       : "Tracera 3D PCB Viewer";
   const safeTitleHtml = escapeHtml(rawTitle);
 
-  // Compact single-line glTF JSON safely escaped for inline <script>
+  // Compact single-line glTF JSON & stackup layer metadata safely escaped for inline <script>
   const compactGltf = JSON.stringify(JSON.parse(gltfRes.gltf));
   const safeGltfJs = escapeJsonForScript(compactGltf);
+  const layers = gltfRes.stats.layers ?? [];
+  const safeLayersJs = escapeJsonForScript(JSON.stringify(layers));
+  const boardThicknessMm = roundMm(
+    Math.max(100_000, Math.round(board.outline?.thickness_nm || 1_600_000)) / NM_PER_MM,
+  );
 
+  const layerCountLabel = `${Math.max(1, layers.length)}L`;
   const dimsLabel = `${widthMm.toFixed(1)} \u00d7 ${heightMm.toFixed(1)} \u00d7 ${zSpanMm.toFixed(1)} mm`;
   const partsLabel = `${gltfRes.stats.component_count} parts`;
   const trisFormatted = String(gltfRes.stats.triangle_count).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -300,6 +306,179 @@ html, body {
   border-color: #58a6ff;
   color: #ffffff;
 }
+.layer-bar {
+  pointer-events: auto;
+  width: min(560px, calc(100vw - 20px));
+  padding: 8px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.layer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.layer-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.layer-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #58a6ff;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  flex-shrink: 0;
+}
+.layer-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f0f6fc;
+  white-space: nowrap;
+}
+.layer-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: #8b949e;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.layer-modes {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.pill {
+  appearance: none;
+  border: 1px solid rgba(240, 246, 252, 0.14);
+  background: rgba(33, 38, 45, 0.78);
+  color: #b1bac4;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.pill:hover { background: rgba(56, 65, 77, 0.9); color: #f0f6fc; }
+.pill.active {
+  background: rgba(31, 111, 235, 0.88);
+  border-color: #58a6ff;
+  color: #ffffff;
+}
+.layer-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.step-btn {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(240, 246, 252, 0.16);
+  background: rgba(33, 38, 45, 0.88);
+  color: #e6edf3;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.step-btn:hover { background: rgba(56, 65, 77, 0.95); border-color: rgba(88, 166, 255, 0.5); }
+.step-btn:disabled { opacity: 0.35; cursor: default; }
+#layer-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1;
+  height: 28px;
+  background: transparent;
+  margin: 0;
+  cursor: pointer;
+  touch-action: pan-x;
+}
+#layer-slider:focus { outline: none; }
+#layer-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(110, 118, 129, 0.45);
+  border: 1px solid rgba(240, 246, 252, 0.12);
+}
+#layer-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  margin-top: -8px;
+  border-radius: 50%;
+  background: var(--slider-accent, #58a6ff);
+  border: 2px solid #f0f6fc;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+}
+#layer-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(110, 118, 129, 0.45);
+  border: 1px solid rgba(240, 246, 252, 0.12);
+}
+#layer-slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--slider-accent, #58a6ff);
+  border: 2px solid #f0f6fc;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+}
+.layer-chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 1px;
+  touch-action: pan-x;
+}
+.layer-chips::-webkit-scrollbar { display: none; }
+.lchip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid rgba(240, 246, 252, 0.13);
+  background: rgba(22, 27, 34, 0.85);
+  color: #b1bac4;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.lchip:hover { background: rgba(48, 54, 61, 0.92); color: #f0f6fc; }
+.lchip.active {
+  background: rgba(31, 111, 235, 0.35);
+  border-color: var(--chip-color, #58a6ff);
+  color: #ffffff;
+}
+.lchip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
 .hint {
   font-size: 11px;
   color: rgba(159, 177, 197, 0.82);
@@ -334,9 +513,13 @@ html, body {
   .legend-toggle { display: inline-block; pointer-events: auto; }
   .legend { display: none; grid-template-columns: 1fr; padding: 6px 8px; }
   .legend.open { display: grid; }
-  .hud-bottom { bottom: max(10px, env(safe-area-inset-bottom)); }
+  .hud-bottom { bottom: max(8px, env(safe-area-inset-bottom)); gap: 5px; }
+  .layer-bar { padding: 7px 9px; gap: 5px; }
+  .layer-title { font-size: 11.5px; }
+  .layer-meta { font-size: 10px; }
+  .pill { padding: 3px 6.5px; font-size: 10px; }
   .toolbar { gap: 4px; padding: 5px; }
-  .btn { padding: 6px 8px; font-size: 11px; }
+  .btn { padding: 5px 7.5px; font-size: 11px; }
   .hint { display: none; }
 }
 </style>
@@ -347,6 +530,7 @@ html, body {
   <div class="panel title-card">
     <h1>${safeTitleHtml}</h1>
     <div class="stats-line">
+      <span class="dim">${escapeHtml(layerCountLabel)}</span>
       <span class="dim">${escapeHtml(dimsLabel)}</span>
       <span>${escapeHtml(partsLabel)}</span>
       <span>${escapeHtml(trisLabel)}</span>
@@ -359,6 +543,28 @@ html, body {
   </div>
 </div>
 <div class="hud-bottom">
+  <div class="panel layer-bar" id="layer-bar">
+    <div class="layer-head">
+      <div class="layer-info">
+        <span class="layer-dot" id="layer-dot"></span>
+        <span class="layer-title" id="layer-title">All Layers (${escapeHtml(layerCountLabel)})</span>
+        <span class="layer-meta" id="layer-meta">Full 3D assembly</span>
+      </div>
+      <div class="layer-modes">
+        <button type="button" class="pill active" id="mode-solo" title="Show only selected layer (hide all other layers)">Solo</button>
+        <button type="button" class="pill" id="mode-peel" title="Peel away layers above the selected layer">Peel</button>
+        <button type="button" class="pill" id="mode-stack" title="Explode all copper layers vertically in 3D">Stack</button>
+        <button type="button" class="pill" id="btn-ghost" title="Toggle translucent ghost of hidden layers">Ghost</button>
+        <button type="button" class="pill" id="btn-vias" title="Toggle vertical copper via barrels">Vias</button>
+      </div>
+    </div>
+    <div class="layer-slider-row">
+      <button type="button" class="step-btn" id="layer-prev" aria-label="Previous layer">&#9664;</button>
+      <input type="range" id="layer-slider" min="0" max="${layers.length}" step="1" value="0" aria-label="Layer visibility slider">
+      <button type="button" class="step-btn" id="layer-next" aria-label="Next layer">&#9654;</button>
+    </div>
+    <div class="layer-chips" id="layer-chips"></div>
+  </div>
   <div class="panel toolbar" id="toolbar">
     <button type="button" class="btn active" data-preset="iso">Iso</button>
     <button type="button" class="btn" data-preset="top">Top</button>
@@ -368,7 +574,7 @@ html, body {
     <button type="button" class="btn" id="btn-spin">Spin</button>
     <button type="button" class="btn" id="btn-wire">Wire</button>
   </div>
-  <div class="hint">Drag: Orbit &bull; Right / Shift-Drag: Pan &bull; Scroll: Zoom &bull; DblClick: Reset</div>
+  <div class="hint">Drag: Orbit &bull; Right / Shift-Drag: Pan &bull; Scroll: Zoom &bull; 0-${layers.length}: Layers &bull; E: Stack &bull; G: Ghost</div>
 </div>
 <div id="webgl-error">WebGL is unavailable in this browser context.</div>
 <script>
@@ -376,6 +582,8 @@ html, body {
   "use strict";
 
   const GLTF = ${safeGltfJs};
+  const LAYERS = ${safeLayersJs};
+  const BOARD_THICKNESS_M = ${boardThicknessMm * 0.001};
 
   const canvas = document.getElementById("gl-canvas");
   const errEl = document.getElementById("webgl-error");
@@ -405,12 +613,15 @@ html, body {
     "attribute vec3 aPos;",
     "attribute vec3 aNorm;",
     "uniform mat4 uMvp;",
+    "uniform float uZScale;",
+    "uniform float uZShift;",
     "varying vec3 vWorldPos;",
     "varying vec3 vNorm;",
     "void main() {",
-    "  vWorldPos = aPos;",
+    "  vec3 pos = vec3(aPos.x, aPos.y, aPos.z * uZScale + uZShift);",
+    "  vWorldPos = pos;",
     "  vNorm = aNorm;",
-    "  gl_Position = uMvp * vec4(aPos, 1.0);",
+    "  gl_Position = uMvp * vec4(pos, 1.0);",
     "}"
   ].join("\\n");
 
@@ -425,7 +636,7 @@ html, body {
     "uniform float uWireMode;",
     "void main() {",
     "  if (uWireMode > 0.5) {",
-    "    gl_FragColor = vec4(0.36, 0.82, 1.0, 0.85);",
+    "    gl_FragColor = vec4(uBaseColor.rgb, 0.88);",
     "    return;",
     "  }",
     "  vec3 N = normalize(vNorm);",
@@ -496,6 +707,8 @@ html, body {
   const aPosLoc = gl.getAttribLocation(prog, "aPos");
   const aNormLoc = gl.getAttribLocation(prog, "aNorm");
   const uMvpLoc = gl.getUniformLocation(prog, "uMvp");
+  const uZScaleLoc = gl.getUniformLocation(prog, "uZScale");
+  const uZShiftLoc = gl.getUniformLocation(prog, "uZShift");
   const uEyeLoc = gl.getUniformLocation(prog, "uEye");
   const uBaseColorLoc = gl.getUniformLocation(prog, "uBaseColor");
   const uMetallicLoc = gl.getUniformLocation(prog, "uMetallic");
@@ -603,6 +816,7 @@ html, body {
       }
     }
 
+    const ex = prim.extras || {};
     drawables.push({
       matIdx: matIdx,
       matName: mat.name || ("Mat " + matIdx),
@@ -610,6 +824,12 @@ html, body {
       metallic: metallic,
       roughness: roughness,
       isBlend: isBlend,
+      group: ex.group || "other",
+      layerIndex: typeof ex.layerIndex === "number" ? ex.layerIndex : -1,
+      startIdx: typeof ex.startIdx === "number" ? ex.startIdx : -1,
+      endIdx: typeof ex.endIdx === "number" ? ex.endIdx : -1,
+      zCenterM: typeof ex.zCenterM === "number" ? ex.zCenterM : 0,
+      colorLin: Array.isArray(ex.colorLin) ? ex.colorLin : null,
       posBuf: posBuf,
       normBuf: normBuf,
       idxBuf: idxBuf,
@@ -1031,14 +1251,375 @@ html, body {
     requestRender();
   });
 
-  function drawSolidList(list) {
+  // --- Interactive 3D Layer Inspector State & Controls ---
+  const layerBarEl = document.getElementById("layer-bar");
+  const layerDotEl = document.getElementById("layer-dot");
+  const layerTitleEl = document.getElementById("layer-title");
+  const layerMetaEl = document.getElementById("layer-meta");
+  const layerSliderEl = document.getElementById("layer-slider");
+  const layerPrevEl = document.getElementById("layer-prev");
+  const layerNextEl = document.getElementById("layer-next");
+  const layerChipsEl = document.getElementById("layer-chips");
+  const modeSoloBtn = document.getElementById("mode-solo");
+  const modePeelBtn = document.getElementById("mode-peel");
+  const modeStackBtn = document.getElementById("mode-stack");
+  const ghostBtn = document.getElementById("btn-ghost");
+  const viasBtn = document.getElementById("btn-vias");
+
+  let layerVal = 0; // 0 = All layers; 1..LAYERS.length = specific physical layer (index = layerVal - 1)
+  let layerMode = "solo"; // "solo" | "peel" | "stack"
+  let ghostOther = false;
+  let showVias = false;
+  let viasTouchedManually = false;
+
+  const halfBoardT = Math.max(0.0004, BOARD_THICKNESS_M * 0.5);
+  const stackExplodeFactor = Math.max(4.5, Math.min(12.0, (radius * 0.42) / halfBoardT));
+
+  const layerChipEls = [];
+  if (layerChipsEl) {
+    function makeChip(val, text, colorHex) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "lchip";
+      b.style.setProperty("--chip-color", colorHex);
+      const dot = document.createElement("span");
+      dot.className = "lchip-dot";
+      dot.style.backgroundColor = colorHex;
+      const lbl = document.createElement("span");
+      lbl.textContent = text;
+      b.appendChild(dot);
+      b.appendChild(lbl);
+      b.addEventListener("click", function () {
+        setLayerValue(val);
+      });
+      layerChipsEl.appendChild(b);
+      layerChipEls.push({ val: val, el: b });
+    }
+    makeChip(0, "All", "#58a6ff");
+    for (let i = 0; i < LAYERS.length; i++) {
+      const L = LAYERS[i];
+      makeChip(i + 1, "L" + (i + 1) + " " + L.label, L.colorHex || "#58a6ff");
+    }
+  }
+
+  function formatLayerMeta(L) {
+    const parts = [];
+    if (L.pourNets && L.pourNets.length > 0) {
+      parts.push(L.pourNets.join("/") + " plane");
+    } else if (L.pourCount > 0) {
+      parts.push(L.pourCount + " pour" + (L.pourCount === 1 ? "" : "s"));
+    }
+    if (L.trackCount > 0) {
+      parts.push(L.trackCount + " track" + (L.trackCount === 1 ? "" : "s"));
+    }
+    if (L.padCount > 0) {
+      parts.push(L.padCount + " pad" + (L.padCount === 1 ? "" : "s"));
+    }
+    if (L.viaCount > 0) {
+      parts.push(L.viaCount + " via" + (L.viaCount === 1 ? "" : "s"));
+    }
+    return parts.length > 0 ? parts.join(" \u00b7 ") : "Empty copper layer";
+  }
+
+  function syncLayerUi() {
+    if (layerSliderEl) layerSliderEl.value = String(layerVal);
+    if (layerPrevEl) layerPrevEl.disabled = layerVal <= 0;
+    if (layerNextEl) layerNextEl.disabled = layerVal >= LAYERS.length;
+
+    let accent = "#58a6ff";
+    if (layerVal === 0) {
+      if (layerMode === "stack") {
+        if (layerTitleEl) layerTitleEl.textContent = "Exploded Stack (" + LAYERS.length + "L)";
+        if (layerMetaEl) layerMetaEl.textContent = "All copper layers + vias separated in Z";
+      } else {
+        if (layerTitleEl) layerTitleEl.textContent = "All Layers (" + LAYERS.length + "L)";
+        if (layerMetaEl) layerMetaEl.textContent = "Full 3D assembly";
+      }
+    } else {
+      const L = LAYERS[layerVal - 1];
+      if (L) {
+        accent = L.colorHex || "#58a6ff";
+        const modeTag = layerMode === "peel" ? " (Peel)" : layerMode === "stack" ? " (Stack)" : "";
+        if (layerTitleEl) layerTitleEl.textContent = L.shortLabel + modeTag;
+        if (layerMetaEl) layerMetaEl.textContent = formatLayerMeta(L);
+      }
+    }
+    if (layerDotEl) layerDotEl.style.backgroundColor = accent;
+    if (layerSliderEl) layerSliderEl.style.setProperty("--slider-accent", accent);
+
+    if (modeSoloBtn) modeSoloBtn.classList.toggle("active", layerMode === "solo");
+    if (modePeelBtn) modePeelBtn.classList.toggle("active", layerMode === "peel");
+    if (modeStackBtn) modeStackBtn.classList.toggle("active", layerMode === "stack");
+    if (ghostBtn) ghostBtn.classList.toggle("active", ghostOther);
+    if (viasBtn) viasBtn.classList.toggle("active", showVias);
+
+    for (let i = 0; i < layerChipEls.length; i++) {
+      layerChipEls[i].el.classList.toggle("active", layerChipEls[i].val === layerVal);
+    }
+    requestRender();
+  }
+
+  function setLayerValue(nextVal) {
+    const clamped = clamp(Math.round(nextVal), 0, LAYERS.length);
+    layerVal = clamped;
+    if (!viasTouchedManually) {
+      showVias = layerMode === "stack";
+    }
+    syncLayerUi();
+  }
+
+  function setLayerMode(nextMode) {
+    if (nextMode === "stack" && layerMode === "stack") {
+      layerMode = "solo";
+      if (!viasTouchedManually) showVias = false;
+    } else {
+      layerMode = nextMode;
+      if (nextMode === "peel" && layerVal === 0 && LAYERS.length > 0) {
+        layerVal = 1;
+      }
+      if (!viasTouchedManually) {
+        showVias = nextMode === "stack";
+      }
+    }
+    syncLayerUi();
+  }
+
+  if (layerSliderEl) {
+    layerSliderEl.addEventListener("input", function () {
+      setLayerValue(parseInt(layerSliderEl.value, 10) || 0);
+    });
+  }
+  if (layerPrevEl) {
+    layerPrevEl.addEventListener("click", function () { setLayerValue(layerVal - 1); });
+  }
+  if (layerNextEl) {
+    layerNextEl.addEventListener("click", function () { setLayerValue(layerVal + 1); });
+  }
+  if (modeSoloBtn) {
+    modeSoloBtn.addEventListener("click", function () { setLayerMode("solo"); });
+  }
+  if (modePeelBtn) {
+    modePeelBtn.addEventListener("click", function () { setLayerMode("peel"); });
+  }
+  if (modeStackBtn) {
+    modeStackBtn.addEventListener("click", function () { setLayerMode("stack"); });
+  }
+  if (ghostBtn) {
+    ghostBtn.addEventListener("click", function () {
+      ghostOther = !ghostOther;
+      syncLayerUi();
+    });
+  }
+  if (viasBtn) {
+    viasBtn.addEventListener("click", function () {
+      viasTouchedManually = true;
+      showVias = !showVias;
+      syncLayerUi();
+    });
+  }
+
+  // Prevent HUD touch/mouse interactions from orbiting the underlying canvas
+  if (layerBarEl) {
+    ["touchstart", "touchmove", "mousedown"].forEach(function (evName) {
+      layerBarEl.addEventListener(evName, function (e) { e.stopPropagation(); }, { passive: true });
+    });
+  }
+
+  // Keyboard shortcuts for fast desktop layer scrubbing
+  window.addEventListener("keydown", function (e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key >= "0" && e.key <= "9") {
+      const n = parseInt(e.key, 10);
+      if (n <= LAYERS.length) setLayerValue(n);
+    } else if (e.key === "ArrowRight" || e.key === "]") {
+      setLayerValue(layerVal + 1);
+    } else if (e.key === "ArrowLeft" || e.key === "[") {
+      setLayerValue(layerVal - 1);
+    } else if (e.key === "e" || e.key === "E") {
+      setLayerMode("stack");
+    } else if (e.key === "g" || e.key === "G") {
+      ghostOther = !ghostOther;
+      syncLayerUi();
+    } else if (e.key === "v" || e.key === "V") {
+      viasTouchedManually = true;
+      showVias = !showVias;
+      syncLayerUi();
+    }
+  });
+
+  // Evaluate per-drawable visibility, color, alpha, and Z-explode transform for current layer state
+  function evalDrawableState(d) {
+    const inspecting = layerVal > 0 || layerMode === "stack";
+    const activeIdx = layerVal - 1; // -1 when layerVal === 0
+    const isStack = layerMode === "stack";
+    const exp = isStack ? stackExplodeFactor : 1.0;
+
+    let zScale = 1.0;
+    let zShift = 0.0;
+    if (isStack) {
+      if (d.group === "via") {
+        zScale = exp;
+        zShift = 0.0;
+      } else if (d.group !== "fr4") {
+        zScale = 1.0;
+        zShift = d.zCenterM * (exp - 1.0);
+      }
+    }
+
+    // Full realistic assembly view (slider = 0, not in Stack mode)
+    if (!inspecting) {
+      if (!matVisible[d.matIdx]) return null;
+      const r = d.group === "pour" ? d.baseColor[0] * 0.86 : d.baseColor[0];
+      const g = d.group === "pour" ? d.baseColor[1] * 0.86 : d.baseColor[1];
+      const b = d.group === "pour" ? d.baseColor[2] * 0.86 : d.baseColor[2];
+      return {
+        r: r, g: g, b: b, a: d.baseColor[3],
+        metallic: d.metallic,
+        roughness: d.roughness,
+        zScale: 1.0,
+        zShift: 0.0,
+        blend: d.isBlend
+      };
+    }
+
+    // Layer inspection / Stack mode
+    const isCopperOrPour = d.group === "copper" || d.group === "pour";
+    const isPour = d.group === "pour";
+    const shade = isPour ? 0.56 : 1.0;
+    const metalCu = isPour ? 0.25 : 0.35;
+    const roughCu = isPour ? 0.52 : 0.32;
+
+    if (isStack) {
+      if (d.group === "fr4") {
+        if (!ghostOther) return null;
+        return { r: 0.08, g: 0.32, b: 0.18, a: 0.07, metallic: 0.05, roughness: 0.6, zScale: 1.0, zShift: 0.0, blend: true };
+      }
+      if (d.group === "comp_top" || d.group === "comp_bot") {
+        if (!ghostOther) return null;
+        return {
+          r: d.baseColor[0], g: d.baseColor[1], b: d.baseColor[2], a: 0.14,
+          metallic: d.metallic, roughness: d.roughness, zScale: zScale, zShift: zShift, blend: true
+        };
+      }
+      if (d.group === "via") {
+        if (!showVias) return null;
+        const touches = activeIdx < 0 || (d.startIdx <= activeIdx && activeIdx <= d.endIdx);
+        if (!touches) {
+          if (!ghostOther) return null;
+          return { r: 0.85, g: 0.70, b: 0.30, a: 0.12, metallic: 0.7, roughness: 0.3, zScale: zScale, zShift: zShift, blend: true };
+        }
+        return { r: 0.94, g: 0.79, b: 0.32, a: 1.0, metallic: 0.85, roughness: 0.24, zScale: zScale, zShift: zShift, blend: false };
+      }
+      if (isCopperOrPour) {
+        const col = d.colorLin || [0.85, 0.68, 0.28];
+        if (activeIdx < 0 || d.layerIndex === activeIdx) {
+          return {
+            r: col[0] * shade, g: col[1] * shade, b: col[2] * shade, a: 1.0,
+            metallic: metalCu, roughness: roughCu, zScale: zScale, zShift: zShift, blend: false
+          };
+        }
+        if (!ghostOther) return null;
+        return {
+          r: col[0] * shade, g: col[1] * shade, b: col[2] * shade, a: 0.14,
+          metallic: 0.1, roughness: 0.6, zScale: zScale, zShift: zShift, blend: true
+        };
+      }
+      return null;
+    }
+
+    // Solo mode: ONLY activeIdx copper/pour (plus touching vias if showVias is on); everything else invisible (or ghosted)
+    if (layerMode === "solo") {
+      if (isCopperOrPour) {
+        const col = d.colorLin || [0.85, 0.68, 0.28];
+        if (d.layerIndex === activeIdx) {
+          return {
+            r: col[0] * shade, g: col[1] * shade, b: col[2] * shade, a: 1.0,
+            metallic: metalCu, roughness: roughCu, zScale: 1.0, zShift: 0.0, blend: false
+          };
+        }
+        if (!ghostOther) return null;
+        return {
+          r: col[0] * shade, g: col[1] * shade, b: col[2] * shade, a: 0.12,
+          metallic: 0.1, roughness: 0.6, zScale: 1.0, zShift: 0.0, blend: true
+        };
+      }
+      if (d.group === "via") {
+        if (showVias && d.startIdx <= activeIdx && activeIdx <= d.endIdx) {
+          return { r: 0.94, g: 0.79, b: 0.32, a: 1.0, metallic: 0.85, roughness: 0.24, zScale: 1.0, zShift: 0.0, blend: false };
+        }
+        return null;
+      }
+      if (d.group === "fr4") {
+        if (!ghostOther) return null;
+        return { r: 0.08, g: 0.32, b: 0.18, a: 0.09, metallic: 0.05, roughness: 0.6, zScale: 1.0, zShift: 0.0, blend: true };
+      }
+      if (d.group === "comp_top" || d.group === "comp_bot") {
+        if (!ghostOther) return null;
+        return {
+          r: d.baseColor[0], g: d.baseColor[1], b: d.baseColor[2], a: 0.10,
+          metallic: d.metallic, roughness: d.roughness, zScale: 1.0, zShift: 0.0, blend: true
+        };
+      }
+      return null;
+    }
+
+    // Peel mode: hide layers ABOVE activeIdx; show activeIdx brightly and deeper layers below it
+    if (d.group === "comp_top") {
+      if (!ghostOther) return null;
+      return {
+        r: d.baseColor[0], g: d.baseColor[1], b: d.baseColor[2], a: 0.09,
+        metallic: d.metallic, roughness: d.roughness, zScale: 1.0, zShift: 0.0, blend: true
+      };
+    }
+    if (d.group === "fr4") {
+      if (activeIdx === 0) {
+        return {
+          r: d.baseColor[0], g: d.baseColor[1], b: d.baseColor[2], a: 1.0,
+          metallic: d.metallic, roughness: d.roughness, zScale: 1.0, zShift: 0.0, blend: false
+        };
+      }
+      if (!ghostOther) return null;
+      return { r: 0.08, g: 0.32, b: 0.18, a: 0.08, metallic: 0.05, roughness: 0.6, zScale: 1.0, zShift: 0.0, blend: true };
+    }
+    if (d.group === "comp_bot") {
+      return {
+        r: d.baseColor[0], g: d.baseColor[1], b: d.baseColor[2], a: d.baseColor[3],
+        metallic: d.metallic, roughness: d.roughness, zScale: 1.0, zShift: 0.0, blend: d.isBlend
+      };
+    }
+    if (d.group === "via") {
+      if (!showVias || d.endIdx < activeIdx) return null;
+      return { r: 0.94, g: 0.79, b: 0.32, a: 1.0, metallic: 0.85, roughness: 0.24, zScale: 1.0, zShift: 0.0, blend: false };
+    }
+    if (isCopperOrPour) {
+      const col = d.colorLin || [0.85, 0.68, 0.28];
+      if (d.layerIndex < activeIdx) {
+        if (!ghostOther) return null;
+        return {
+          r: col[0] * shade, g: col[1] * shade, b: col[2] * shade, a: 0.11,
+          metallic: 0.1, roughness: 0.6, zScale: 1.0, zShift: 0.0, blend: true
+        };
+      }
+      const dim = d.layerIndex === activeIdx ? 1.0 : 0.65;
+      return {
+        r: col[0] * shade * dim, g: col[1] * shade * dim, b: col[2] * shade * dim, a: 1.0,
+        metallic: metalCu, roughness: roughCu, zScale: 1.0, zShift: 0.0, blend: false
+      };
+    }
+    return null;
+  }
+
+  function drawItems(items) {
     gl.uniform1f(uWireModeLoc, 0.0);
-    for (let i = 0; i < list.length; i++) {
-      const d = list[i];
-      if (!matVisible[d.matIdx]) continue;
-      gl.uniform4f(uBaseColorLoc, d.baseColor[0], d.baseColor[1], d.baseColor[2], d.baseColor[3]);
-      gl.uniform1f(uMetallicLoc, d.metallic);
-      gl.uniform1f(uRoughnessLoc, d.roughness);
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const d = item.d;
+      const st = item.st;
+      gl.uniform1f(uZScaleLoc, st.zScale);
+      gl.uniform1f(uZShiftLoc, st.zShift);
+      gl.uniform4f(uBaseColorLoc, st.r, st.g, st.b, st.a);
+      gl.uniform1f(uMetallicLoc, st.metallic);
+      gl.uniform1f(uRoughnessLoc, st.roughness);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, d.posBuf);
       gl.enableVertexAttribArray(aPosLoc);
@@ -1067,7 +1648,15 @@ html, body {
     }
     for (let i = 0; i < drawables.length; i++) {
       const d = drawables[i];
-      if (!matVisible[d.matIdx]) continue;
+      const st = evalDrawableState(d);
+      if (!st || st.a < 0.5) continue;
+      gl.uniform1f(uZScaleLoc, st.zScale);
+      gl.uniform1f(uZShiftLoc, st.zShift);
+      if (layerVal > 0 || layerMode === "stack") {
+        gl.uniform4f(uBaseColorLoc, Math.min(1, st.r * 1.4 + 0.15), Math.min(1, st.g * 1.4 + 0.15), Math.min(1, st.b * 1.4 + 0.15), 0.9);
+      } else {
+        gl.uniform4f(uBaseColorLoc, 0.36, 0.82, 1.0, 0.85);
+      }
       ensureWireBuffer(d);
       if (d.wireNonIndexed) {
         gl.bindBuffer(gl.ARRAY_BUFFER, d.wireBuf);
@@ -1083,9 +1672,6 @@ html, body {
       }
     }
   }
-
-  const opaqueList = drawables.filter(function (d) { return !d.isBlend; });
-  const blendList = drawables.filter(function (d) { return d.isBlend; });
 
   function renderFrame(ts) {
     rafId = 0;
@@ -1109,7 +1695,7 @@ html, body {
       const tgt = cam.tgt;
       const aspect = canvas.width / Math.max(1, canvas.height);
       const near = Math.max(radius * 0.02, cam.dist * 0.04);
-      const far = Math.max(near * 100.0, cam.dist + radius * 4.5);
+      const far = Math.max(near * 100.0, cam.dist + radius * 6.0);
       const proj = mat4Perspective((42 * Math.PI) / 180, aspect, near, far);
       const view = lookAt(eye, tgt, [0, 0, 1]);
       const mvp = mat4Mul(proj, view);
@@ -1123,14 +1709,24 @@ html, body {
         gl.depthMask(true);
         drawWireframe();
       } else {
+        const opaqueItems = [];
+        const blendItems = [];
+        for (let i = 0; i < drawables.length; i++) {
+          const d = drawables[i];
+          const st = evalDrawableState(d);
+          if (!st) continue;
+          if (st.blend) blendItems.push({ d: d, st: st });
+          else opaqueItems.push({ d: d, st: st });
+        }
+
         gl.disable(gl.BLEND);
         gl.depthMask(true);
-        drawSolidList(opaqueList);
-        if (blendList.length > 0) {
+        drawItems(opaqueItems);
+        if (blendItems.length > 0) {
           gl.enable(gl.BLEND);
           gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
           gl.depthMask(false);
-          drawSolidList(blendList);
+          drawItems(blendItems);
           gl.depthMask(true);
           gl.disable(gl.BLEND);
         }
@@ -1147,6 +1743,7 @@ html, body {
     if (!rafId) rafId = requestAnimationFrame(renderFrame);
   }
 
+  syncLayerUi();
   resizeCanvas();
   requestRender();
 })();

@@ -1613,4 +1613,143 @@ describe("tracera-plugin-3d", () => {
     expect(escapedJson).not.toContain("<!--");
     expect(escapedJson).toContain("<\\/script>");
   });
+
+  test("3d-html emits all 8 copper layers, inner pours, micro/blind/through via barrels, and interactive layer visibility slider (Solo/Peel/Stack/Ghost/Vias)", () => {
+    const board8L = makeRichTestBoard();
+    if (!board8L.outline) throw new Error("outline missing");
+    board8L.outline.layer_count = 8;
+    board8L.outline.stackup = "jlcpcb_8l";
+    board8L.outline.dielectrics = [
+      { thickness_nm: 100_000, er_x100: 410, is_core: false },
+      { thickness_nm: 200_000, er_x100: 450, is_core: true },
+      { thickness_nm: 150_000, er_x100: 410, is_core: false },
+      { thickness_nm: 300_000, er_x100: 450, is_core: true },
+      { thickness_nm: 150_000, er_x100: 410, is_core: false },
+      { thickness_nm: 200_000, er_x100: 450, is_core: true },
+      { thickness_nm: 100_000, er_x100: 410, is_core: false },
+    ];
+    board8L.tracks = [
+      ...(board8L.tracks ?? []),
+      { layer: "in1", a: [5_000_000, 5_000_000], b: [20_000_000, 5_000_000], width_nm: 150_000, net: "SIG1" },
+      { layer: "in3", a: [5_000_000, 10_000_000], b: [20_000_000, 10_000_000], width_nm: 150_000, net: "SIG2" },
+      { layer: "in4", a: [5_000_000, 15_000_000], b: [20_000_000, 15_000_000], width_nm: 150_000, net: "SIG3" },
+      { layer: "in6", a: [5_000_000, 20_000_000], b: [20_000_000, 20_000_000], width_nm: 150_000, net: "SIG4" },
+    ];
+    board8L.pours = [
+      {
+        net: "GND",
+        layer: "in2",
+        clearance_nm: 150_000,
+        shapes: [
+          {
+            outer: [
+              [2_000_000, 2_000_000],
+              [38_000_000, 2_000_000],
+              [38_000_000, 28_000_000],
+              [2_000_000, 28_000_000],
+            ],
+            holes: [
+              [
+                [10_000_000, 10_000_000],
+                [12_000_000, 10_000_000],
+                [12_000_000, 12_000_000],
+                [10_000_000, 12_000_000],
+              ],
+            ],
+          },
+        ],
+        spokes: [],
+      },
+      {
+        net: "3V3",
+        layer: "in5",
+        clearance_nm: 150_000,
+        shapes: [
+          {
+            outer: [
+              [4_000_000, 4_000_000],
+              [36_000_000, 4_000_000],
+              [36_000_000, 26_000_000],
+              [4_000_000, 26_000_000],
+            ],
+            holes: [],
+          },
+        ],
+        spokes: [],
+      },
+    ];
+    board8L.all_vias = [
+      { pos: [15_000_000, 15_000_000], drill_nm: 200_000, outer_dia_nm: 400_000, net: "GND", start_layer: "top", end_layer: "bottom", kind: "through" },
+      { pos: [18_000_000, 15_000_000], drill_nm: 100_000, outer_dia_nm: 220_000, net: "SIG1", start_layer: "top", end_layer: "in1", kind: "micro" },
+      { pos: [21_000_000, 15_000_000], drill_nm: 150_000, outer_dia_nm: 300_000, net: "3V3", start_layer: "top", end_layer: "in2", kind: "blind" },
+    ];
+
+    const res = exportDetailed3dHtml(board8L, { title: "8L HDI Layer Test" });
+    const html = res.html;
+
+    // 1. Slider spans 0..8 (0 = All, 1..8 = F.Cu..B.Cu) + Solo/Peel/Stack/Ghost/Vias controls
+    expect(html).toContain('id="layer-slider" min="0" max="8" step="1" value="0"');
+    expect(html).toContain('id="mode-solo"');
+    expect(html).toContain('id="mode-peel"');
+    expect(html).toContain('id="mode-stack"');
+    expect(html).toContain('id="btn-ghost"');
+    expect(html).toContain('id="btn-vias"');
+    expect(html).toContain("All Layers (8L)");
+
+    // 2. Embedded LAYERS metadata has all 8 physical layers top-to-bottom with strictly descending Z
+    const layersMatch = html.match(/const LAYERS = (\[[\s\S]*?\]);\n/);
+    expect(layersMatch).not.toBeNull();
+    const layers = JSON.parse(layersMatch![1]);
+    expect(layers.length).toBe(8);
+    expect(layers.map((l: { label: string }) => l.label)).toEqual([
+      "F.Cu",
+      "In1.Cu",
+      "In2.Cu",
+      "In3.Cu",
+      "In4.Cu",
+      "In5.Cu",
+      "In6.Cu",
+      "B.Cu",
+    ]);
+    for (let i = 1; i < layers.length; i++) {
+      expect(layers[i].zCenterM).toBeLessThan(layers[i - 1].zCenterM);
+    }
+    expect(layers[2].pourNets).toEqual(["GND"]);
+    expect(layers[5].pourNets).toEqual(["3V3"]);
+
+    // 3. Embedded glTF preserves 12 PBR materials while emitting layer-tagged copper, pour, and via-span primitives
+    const gltfMatch = html.match(/const GLTF = (\{[\s\S]*?\});\n/);
+    expect(gltfMatch).not.toBeNull();
+    const doc = JSON.parse(gltfMatch![1]);
+    expect(doc.materials.length).toBe(12);
+    const prims = doc.meshes[0].primitives;
+    const copperLabels = prims
+      .filter((p: { extras?: { group?: string } }) => p.extras?.group === "copper")
+      .map((p: { extras?: { label?: string } }) => p.extras?.label);
+    expect(copperLabels).toEqual([
+      "F.Cu",
+      "In1.Cu",
+      "In2.Cu",
+      "In3.Cu",
+      "In4.Cu",
+      "In5.Cu",
+      "In6.Cu",
+      "B.Cu",
+    ]);
+    const pourLabels = prims
+      .filter((p: { extras?: { group?: string } }) => p.extras?.group === "pour")
+      .map((p: { extras?: { label?: string } }) => p.extras?.label);
+    expect(pourLabels).toEqual(["In2.Cu Pour", "In5.Cu Pour"]);
+    const viaLabels = prims
+      .filter((p: { extras?: { group?: string } }) => p.extras?.group === "via")
+      .map((p: { extras?: { label?: string } }) => p.extras?.label);
+    expect(viaLabels).toContain("Vias F.Cu-In1.Cu");
+    expect(viaLabels).toContain("Vias F.Cu-In2.Cu");
+    expect(viaLabels).toContain("Vias F.Cu-B.Cu");
+
+    // 4. Inline script parses cleanly with zero JS syntax errors
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    expect(scripts.length).toBe(1);
+    expect(() => new Function(scripts[0][1])).not.toThrow();
+  });
 });

@@ -96,11 +96,24 @@ export interface PourSpokeIr {
   net?: string;
 }
 
+export interface PourShapeIr {
+  outer: Pt2[];
+  holes?: Pt2[][];
+}
+
 export interface PourIr {
   net: string;
   layer: string;
   clearance_nm: number;
+  shapes?: PourShapeIr[];
   spokes?: PourSpokeIr[];
+}
+
+export interface PlaneIntentIr {
+  net: string;
+  layer: string;
+  clearance_nm: number;
+  bounds?: RectNm | null;
 }
 
 export interface BoardIrV1 {
@@ -111,6 +124,188 @@ export interface BoardIrV1 {
   vias?: ViaIr[];
   all_vias?: ViaIr[];
   pours?: PourIr[];
+  plane_intents?: PlaneIntentIr[];
+}
+
+export type LayerKey =
+  | "top"
+  | "in1"
+  | "in2"
+  | "in3"
+  | "in4"
+  | "in5"
+  | "in6"
+  | "bottom";
+
+export interface StackupLayerInfo {
+  key: LayerKey;
+  label: string;
+  shortLabel: string;
+  index: number;
+  zCenterNm: number;
+  z0Nm: number;
+  z1Nm: number;
+  colorHex: string;
+  colorLin: [number, number, number];
+}
+
+export function normalizeLayerKey(layer?: string): LayerKey {
+  if (!layer) return "top";
+  const s = layer.toLowerCase().trim();
+  if (s === "top" || s === "f.cu") return "top";
+  if (s === "bottom" || s === "b.cu") return "bottom";
+  if (s === "in1" || s === "in1.cu") return "in1";
+  if (s === "in2" || s === "in2.cu") return "in2";
+  if (s === "in3" || s === "in3.cu") return "in3";
+  if (s === "in4" || s === "in4.cu") return "in4";
+  if (s === "in5" || s === "in5.cu") return "in5";
+  if (s === "in6" || s === "in6.cu") return "in6";
+  return "top";
+}
+
+function hexToLinRgb(hex: string): [number, number, number] {
+  const h = hex.replace("#", "");
+  const r = parseInt(h.slice(0, 2), 16) / 255;
+  const g = parseInt(h.slice(2, 4), 16) / 255;
+  const b = parseInt(h.slice(4, 6), 16) / 255;
+  return [
+    Math.round(Math.pow(r, 2.2) * 1000) / 1000,
+    Math.round(Math.pow(g, 2.2) * 1000) / 1000,
+    Math.round(Math.pow(b, 2.2) * 1000) / 1000,
+  ];
+}
+
+const LAYER_META: Record<LayerKey, { label: string; colorHex: string }> = {
+  top: { label: "F.Cu", colorHex: "#ff4d4f" },
+  in1: { label: "In1.Cu", colorHex: "#f59e0b" },
+  in2: { label: "In2.Cu", colorHex: "#10b981" },
+  in3: { label: "In3.Cu", colorHex: "#06b6d4" },
+  in4: { label: "In4.Cu", colorHex: "#a855f7" },
+  in5: { label: "In5.Cu", colorHex: "#ec4899" },
+  in6: { label: "In6.Cu", colorHex: "#eab308" },
+  bottom: { label: "B.Cu", colorHex: "#3b82f6" },
+};
+
+function layerKeyMinCount(key: LayerKey): number {
+  switch (key) {
+    case "in5":
+    case "in6":
+      return 8;
+    case "in3":
+    case "in4":
+      return 6;
+    case "in1":
+    case "in2":
+      return 4;
+    case "bottom":
+      return 2;
+    default:
+      return 1;
+  }
+}
+
+/**
+ * Compute physical top-to-bottom copper layer stackup and exact Z elevations in nm.
+ */
+export function computeStackupLayers(board: BoardIrV1): StackupLayerInfo[] {
+  const outline = board.outline;
+  const thicknessNm = Math.max(100_000, Math.round(outline?.thickness_nm || 1_600_000));
+  const halfT = Math.round(thicknessNm / 2);
+
+  let inferredCount = outline?.layer_count ?? 2;
+  if (inferredCount < 1) inferredCount = 2;
+
+  const bump = (layer?: string) => {
+    if (!layer) return;
+    const minC = layerKeyMinCount(normalizeLayerKey(layer));
+    if (minC > inferredCount) inferredCount = minC;
+  };
+  for (const t of board.tracks ?? []) bump(t.layer);
+  for (const p of board.pours ?? []) bump(p.layer);
+  for (const pi of board.plane_intents ?? []) bump(pi.layer);
+  for (const v of board.all_vias ?? board.vias ?? []) {
+    bump(v.start_layer);
+    bump(v.end_layer);
+  }
+  for (const c of board.components ?? []) {
+    if (isBottomSide(c.side) && inferredCount < 2) inferredCount = 2;
+  }
+
+  let keys: LayerKey[];
+  if (inferredCount >= 8) {
+    keys = ["top", "in1", "in2", "in3", "in4", "in5", "in6", "bottom"];
+  } else if (inferredCount >= 6) {
+    keys = ["top", "in1", "in2", "in3", "in4", "bottom"];
+  } else if (inferredCount >= 4) {
+    keys = ["top", "in1", "in2", "bottom"];
+  } else if (inferredCount === 1) {
+    keys = ["top"];
+  } else {
+    keys = ["top", "bottom"];
+  }
+
+  const n = keys.length;
+  const dielectrics = outline?.dielectrics;
+  let totalDiel = 0;
+  const useDiel =
+    Array.isArray(dielectrics) &&
+    dielectrics.length === n - 1 &&
+    dielectrics.every((d) => typeof d.thickness_nm === "number" && d.thickness_nm > 0);
+  if (useDiel && dielectrics) {
+    for (const d of dielectrics) totalDiel += d.thickness_nm;
+  }
+
+  const halfCu = Math.round(COPPER_THICKNESS_NM / 2);
+  const innerLimit = Math.max(20_000, halfT - 45_000);
+  const out: StackupLayerInfo[] = [];
+
+  let accDiel = 0;
+  for (let i = 0; i < n; i++) {
+    const key = keys[i];
+    const meta = LAYER_META[key];
+    let z0Nm: number;
+    let z1Nm: number;
+    let zCenterNm: number;
+
+    if (key === "top") {
+      z0Nm = halfT + 1_000;
+      z1Nm = halfT + COPPER_THICKNESS_NM;
+      zCenterNm = Math.round((z0Nm + z1Nm) / 2);
+    } else if (key === "bottom") {
+      z0Nm = -halfT - COPPER_THICKNESS_NM;
+      z1Nm = -halfT - 1_000;
+      zCenterNm = Math.round((z0Nm + z1Nm) / 2);
+    } else {
+      let frac: number;
+      if (useDiel && dielectrics && totalDiel > 0) {
+        frac = accDiel / totalDiel;
+      } else {
+        frac = i / Math.max(1, n - 1);
+      }
+      const rawZ = Math.round(halfT - frac * thicknessNm);
+      zCenterNm = Math.max(-innerLimit, Math.min(innerLimit, rawZ));
+      z0Nm = zCenterNm - halfCu;
+      z1Nm = zCenterNm + halfCu;
+    }
+
+    if (useDiel && dielectrics && i < dielectrics.length) {
+      accDiel += dielectrics[i].thickness_nm;
+    }
+
+    out.push({
+      key,
+      label: meta.label,
+      shortLabel: `L${i + 1} · ${meta.label}`,
+      index: i,
+      zCenterNm,
+      z0Nm,
+      z1Nm,
+      colorHex: meta.colorHex,
+      colorLin: hexToLinRgb(meta.colorHex),
+    });
+  }
+
+  return out;
 }
 
 export function isBottomSide(side?: string): boolean {
@@ -614,6 +809,160 @@ export function triangulateCcw(poly: readonly Pt2[]): [number, number, number][]
 
   if (idx.length === 3 && cross2Big(poly[idx[0]], poly[idx[1]], poly[idx[2]]) > 0n) {
     tris.push([idx[0], idx[1], idx[2]]);
+  }
+  return tris;
+}
+
+/**
+ * Remove consecutive duplicate, collinear, and sub-tolerance micro-chord vertices from a CCW
+ * polygon so curved KiCad copper pours triangulate fast and cleanly in 3D.
+ */
+export function stripCollinearCcw(poly: readonly Pt2[], tolNm = 0): Pt2[] {
+  const norm = normalizeCcw(poly);
+  const n = norm.length;
+  if (n <= 3) return norm;
+  const out: Pt2[] = [];
+  for (let i = 0; i < n; i++) {
+    const a = norm[(i + n - 1) % n];
+    const b = norm[i];
+    const c = norm[(i + 1) % n];
+    const cr =
+      (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if (cr === 0) continue;
+    if (tolNm > 0 && out.length > 0) {
+      const prev = out[out.length - 1];
+      const dx = b[0] - prev[0];
+      const dy = b[1] - prev[1];
+      if (dx * dx + dy * dy < tolNm * tolNm) continue;
+    }
+    out.push(b);
+  }
+  if (out.length < 3) return norm;
+  return out;
+}
+
+/**
+ * Fast AABB-culled doubly-linked ear-clipping triangulator for copper pour polygons.
+ * Maintains incremental reflex status (O(1) per ear clip) instead of rebuilding arrays.
+ */
+export function triangulateFastCcw(poly: readonly Pt2[]): [number, number, number][] {
+  const n = poly.length;
+  if (n < 3) return [];
+  if (n <= 48) return triangulateCcw(poly);
+
+  const crossF = (a: Pt2, b: Pt2, c: Pt2): number =>
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+
+  const prev = new Int32Array(n);
+  const next = new Int32Array(n);
+  const isReflex = new Uint8Array(n);
+  const alive = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    prev[i] = (i + n - 1) % n;
+    next[i] = (i + 1) % n;
+    alive[i] = 1;
+  }
+
+  const updateReflex = (v: number) => {
+    isReflex[v] = crossF(poly[prev[v]], poly[v], poly[next[v]]) <= 0 ? 1 : 0;
+  };
+  for (let i = 0; i < n; i++) updateReflex(i);
+
+  const tris: [number, number, number][] = [];
+  let remaining = n;
+  let curr = 0;
+  let guard = n * 4 + 32;
+  let stepsSinceClip = 0;
+
+  while (remaining > 3 && guard > 0) {
+    guard--;
+    const iPrev = prev[curr];
+    const iCurr = curr;
+    const iNext = next[curr];
+    const a = poly[iPrev];
+    const b = poly[iCurr];
+    const c = poly[iNext];
+
+    const degenerate = ptsEq(b, c) || ptsEq(a, c) || ptsEq(a, b);
+    let canClip = false;
+    const area = degenerate ? 0 : crossF(a, b, c);
+
+    if (degenerate) {
+      canClip = true;
+    } else if (area > 0) {
+      const minX = a[0] < b[0] ? (a[0] < c[0] ? a[0] : c[0]) : (b[0] < c[0] ? b[0] : c[0]);
+      const maxX = a[0] > b[0] ? (a[0] > c[0] ? a[0] : c[0]) : (b[0] > c[0] ? b[0] : c[0]);
+      const minY = a[1] < b[1] ? (a[1] < c[1] ? a[1] : c[1]) : (b[1] < c[1] ? b[1] : c[1]);
+      const maxY = a[1] > b[1] ? (a[1] > c[1] ? a[1] : c[1]) : (b[1] > c[1] ? b[1] : c[1]);
+
+      let blocked = false;
+      let k = next[iNext];
+      while (k !== iPrev) {
+        if (isReflex[k]) {
+          const p = poly[k];
+          if (p[0] >= minX && p[0] <= maxX && p[1] >= minY && p[1] <= maxY) {
+            if (!ptsEq(p, a) && !ptsEq(p, b) && !ptsEq(p, c)) {
+              if (crossF(a, b, p) >= 0 && crossF(b, c, p) >= 0 && crossF(c, a, p) >= 0) {
+                blocked = true;
+                break;
+              }
+            }
+          }
+        }
+        k = next[k];
+      }
+      if (!blocked) canClip = true;
+    }
+
+    if (canClip) {
+      if (!degenerate && area > 0) {
+        tris.push([iPrev, iCurr, iNext]);
+      }
+      alive[iCurr] = 0;
+      next[iPrev] = iNext;
+      prev[iNext] = iPrev;
+      updateReflex(iPrev);
+      updateReflex(iNext);
+      remaining--;
+      curr = iNext;
+      stepsSinceClip = 0;
+    } else {
+      curr = iNext;
+      stepsSinceClip++;
+      if (stepsSinceClip >= remaining) {
+        // Fallback: force-clip any non-negative corner to guarantee termination
+        let forced = false;
+        let v = curr;
+        for (let s = 0; s < remaining; s++) {
+          const vp = prev[v];
+          const vn = next[v];
+          const cr = crossF(poly[vp], poly[v], poly[vn]);
+          if (cr >= 0) {
+            if (cr > 0) tris.push([vp, v, vn]);
+            alive[v] = 0;
+            next[vp] = vn;
+            prev[vn] = vp;
+            updateReflex(vp);
+            updateReflex(vn);
+            remaining--;
+            curr = vn;
+            stepsSinceClip = 0;
+            forced = true;
+            break;
+          }
+          v = vn;
+        }
+        if (!forced) break;
+      }
+    }
+  }
+
+  if (remaining === 3) {
+    const iPrev = prev[curr];
+    const iNext = next[curr];
+    if (crossF(poly[iPrev], poly[curr], poly[iNext]) > 0) {
+      tris.push([iPrev, curr, iNext]);
+    }
   }
   return tris;
 }

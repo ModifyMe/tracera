@@ -12,7 +12,9 @@ import {
   normalizeCcw,
   polygonArea2x,
   Pt2,
+  stripCollinearCcw,
   triangulateCcw,
+  triangulateFastCcw,
 } from "./ir.ts";
 
 export type Vec3 = [number, number, number];
@@ -501,5 +503,130 @@ export class PrimMesh {
         );
       }
     }
+  }
+
+  /**
+   * Fast shared-vertex copper pour sheet with antipad cutouts for 3D layer inspection.
+   * Strips collinear & sub-35 um curve vertices and uses incremental AABB-culled ear-clipping
+   * so dense multi-hole KiCad pours triangulate in milliseconds and stay lean on mobile.
+   */
+  addWorldCopperPourSheet(
+    outerPoly: readonly Pt2[],
+    cutouts: readonly Pt2[][],
+    z0Nm: number,
+    z1Nm: number,
+  ): void {
+    const outer = stripCollinearCcw(outerPoly, 35_000);
+    if (outer.length < 3 || polygonArea2x(outer) === 0n) return;
+    const az0 = Math.min(z0Nm, z1Nm);
+    const az1 = Math.max(z0Nm, z1Nm);
+    if (az1 - az0 < 100) return;
+
+    const validCutouts: Pt2[][] = [];
+    for (const cut of cutouts) {
+      const c = stripCollinearCcw(cut, 35_000);
+      if (c.length >= 3 && polygonArea2x(c) > 0n) {
+        validCutouts.push(c);
+      }
+    }
+
+    // Cap extreme hole counts only on pathological imported planes (>200 holes)
+    const boundedCutouts =
+      validCutouts.length > 200
+        ? [...validCutouts]
+            .sort((a, b) => {
+              const aa = polygonArea2x(a);
+              const bb = polygonArea2x(b);
+              return bb > aa ? 1 : bb < aa ? -1 : 0;
+            })
+            .slice(0, 200)
+        : validCutouts;
+
+    const merged = joinHolesIntoOuter(outer, boundedCutouts);
+    const tris = triangulateFastCcw(merged);
+    if (tris.length === 0) return;
+
+    const zMid = nmToM(Math.round((az0 + az1) * 0.5));
+    const nVerts = merged.length;
+    const base = this.positions.length / 3;
+    for (let i = 0; i < nVerts; i++) {
+      const p = merged[i];
+      this.positions.push(nmToM(p[0]), nmToM(p[1]), zMid);
+      this.normals.push(0, 0, 1);
+    }
+
+    for (const [i0, i1, i2] of tris) {
+      this.indices.push(base + i0, base + i1, base + i2);
+    }
+  }
+
+  /**
+   * Compact shared-vertex circular copper pad disc (used for via annular pads
+   * across multi-layer 4L/6L/8L stackups to keep 3D HTML bundles lean and fast on mobile).
+   */
+  addWorldCopperDisc(
+    cxNm: number,
+    cyNm: number,
+    rNm: number,
+    zNm: number,
+    sides = 8,
+  ): void {
+    const r = Math.max(20_000, rNm);
+    const z = nmToM(zNm);
+    const base = this.positions.length / 3;
+    for (let i = 0; i < sides; i++) {
+      const ang = (i * 2 * Math.PI) / sides;
+      const x = nmToM(Math.round(cxNm + r * Math.cos(ang)));
+      const y = nmToM(Math.round(cyNm + r * Math.sin(ang)));
+      this.positions.push(x, y, z);
+      this.normals.push(0, 0, 1);
+    }
+    for (let i = 1; i < sides - 1; i++) {
+      this.indices.push(base, base + i, base + i + 1);
+    }
+  }
+
+  /**
+   * Compact 4-vertex / 2-triangle indexed copper track quad at exact elevation `zNm`.
+   */
+  addWorldCopperTrackQuad(
+    a: Pt2,
+    b: Pt2,
+    widthNm: number,
+    zNm: number,
+  ): void {
+    const hw = Math.max(25_000, Math.round(widthNm * 0.5));
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 100) {
+      this.addWorldCopperDisc(a[0], a[1], hw, zNm, 6);
+      return;
+    }
+    const ux = dx / len;
+    const uy = dy / len;
+    const px = Math.round(-uy * hw);
+    const py = Math.round(ux * hw);
+    const ex = Math.round(ux * hw * 0.45);
+    const ey = Math.round(uy * hw * 0.45);
+    const ax = a[0] - ex;
+    const ay = a[1] - ey;
+    const bx = b[0] + ex;
+    const by = b[1] + ey;
+    const z = nmToM(zNm);
+    const base = this.positions.length / 3;
+    this.positions.push(
+      nmToM(ax - px), nmToM(ay - py), z,
+      nmToM(bx - px), nmToM(by - py), z,
+      nmToM(bx + px), nmToM(by + py), z,
+      nmToM(ax + px), nmToM(ay + py), z,
+    );
+    this.normals.push(
+      0, 0, 1,
+      0, 0, 1,
+      0, 0, 1,
+      0, 0, 1,
+    );
+    this.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
   }
 }
