@@ -1048,16 +1048,17 @@ pub fn configure_thermal_vias(
         return Err(CoreError::new("thermal via outer diameter exceeds epad size"));
     }
 
+    let ep_center = comp.pads[ep_idx].pos;
     let mut vias = Vec::with_capacity(rows * cols);
     let mut drills = Vec::with_capacity(rows * cols);
     let x0 = -((cols as i64 - 1) * pitch_x) / 2;
     let y0 = -((rows as i64 - 1) * pitch_y) / 2;
     for r in 0..rows {
         for c in 0..cols {
-            let pos = Pt::new(x0 + (c as i64) * pitch_x, y0 + (r as i64) * pitch_y);
-            drills.push((pos, drill_nm));
+            let rel = Pt::new(x0 + (c as i64) * pitch_x, y0 + (r as i64) * pitch_y);
+            drills.push((rel, drill_nm));
             vias.push(LocalThermalVia {
-                local_pos: pos,
+                local_pos: Pt::new(ep_center.x + rel.x, ep_center.y + rel.y),
                 drill_nm,
                 outer_dia_nm: od,
                 net: net.to_string(),
@@ -2604,10 +2605,12 @@ pub(crate) mod tests {
     fn test_thermal_vias_matches_epad_pin_alias() {
         let rules = DesignRules::jlcpcb_2l();
         let mut comp = smd_chip("R", "1206", "MOD", &rules).unwrap();
-        // Add a large thermal pad with numeric id "41" and EPAD alias (like ESP32-S3-WROOM-1)
-        comp.pads.push(smd_pad("41", Pt::new(0, 0), 3_900_000, 3_900_000, false));
+        // Add an off-center thermal pad with numeric id "41" and EPAD alias (like ESP32-S3-WROOM-1)
+        comp.pads.push(smd_pad("41", Pt::new(0, -2_500_000), 3_900_000, 3_900_000, false));
         comp.pin_aliases.insert("EPAD".into(), vec!["41".into()]);
         configure_thermal_vias(&mut comp, 3, 3, 300_000, "GND", &rules).unwrap();
         assert_eq!(comp.thermal_vias.len(), 9);
+        // Center thermal via (index 4 of 3x3) must sit exactly on pad 41's offset center!
+        assert_eq!(comp.thermal_vias[4].local_pos, Pt::new(0, -2_500_000));
     }
 }
