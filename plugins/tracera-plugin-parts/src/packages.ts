@@ -23,6 +23,7 @@ import {
   thtPad,
   toInt,
 } from "./types.ts";
+import { resolveCatalogPackage } from "./ic_catalog.ts";
 
 export const EXTENDED_PACKAGE_NAMES = [
   "0201",
@@ -42,6 +43,28 @@ export const EXTENDED_PACKAGE_NAMES = [
   "rj45",
   "barrel_jack",
   "esp32_s3_wroom_1",
+  // Curated 80/20 catalog (src/ic_catalog.ts): wireless modules, MCUs, power/USB/comms ICs.
+  "esp32_wroom_32e",
+  "esp32_c3_wroom_02",
+  "esp32_c3_mini_1",
+  "esp32_c6_wroom_1",
+  "esp32_s3_mini_1",
+  "rak3172",
+  "rp2040",
+  "stm32f103c8t6",
+  "stm32f405rgt6",
+  "atmega328p",
+  "tps5430ddar",
+  "mp1584en",
+  "tp4056",
+  "ap2112k_3v3",
+  "ch340n",
+  "cp2102n",
+  "usblc6_2sc6",
+  "sn65hvd230",
+  "ws2812b_5050",
+  "drv8833",
+  "ina219",
 ] as const;
 
 export type ExtendedPackageName = (typeof EXTENDED_PACKAGE_NAMES)[number];
@@ -1066,9 +1089,12 @@ export function resolvePackageUri(
     case "esp32_s3_wroom_1_n8r8":
     case "esp32_s3_wroom_1_n16r8":
       return buildEsp32S3Wroom1Spec(value ?? "ESP32-S3-WROOM-1-N8R8");
-    default:
+    default: {
+      const cat = resolveCatalogPackage(pkgName, value);
+      if (cat) return cat;
       throw new Error(
         `unknown package '${pkgName}' (supported: ${EXTENDED_PACKAGE_NAMES.join(", ")})`
       );
+    }
   }
 }

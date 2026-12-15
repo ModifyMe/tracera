@@ -1813,3 +1813,56 @@ describe("tracera-plugin-3d", () => {
     expect(Math.abs(areaKeyhole / trueArea - 1)).toBeLessThan(1e-6);
   });
 });
+
+describe("80/20 parts catalog wireless modules render as silver RF shield modules", () => {
+  test("every pkg: wireless module from tracera-plugin-parts classifies as RfShieldModule and exports watertight glTF", async () => {
+    const { resolvePackageUri } = await import("../../tracera-plugin-parts/src/packages.ts");
+    const uris = [
+      "pkg:esp32_wroom_32e",
+      "pkg:esp32_c3_wroom_02",
+      "pkg:esp32_c3_mini_1",
+      "pkg:esp32_c6_wroom_1",
+      "pkg:esp32_s3_mini_1",
+      "pkg:rak3172",
+    ];
+    const comps: ComponentIr[] = uris.map((uri, i) => {
+      const spec = resolvePackageUri(uri);
+      return {
+        refdes: `U${i + 1}`,
+        footprint_name: spec.footprint_name,
+        value: spec.value,
+        mpn: spec.mpn,
+        mount_type: spec.mount_type,
+        dnp: false,
+        side: "top",
+        pos: [mm(20 + (i % 3) * 30), mm(20 + Math.floor(i / 3) * 35)],
+        rot_mdeg: 0,
+        height_nm: spec.height_nm,
+        body: spec.body,
+        courtyard: spec.courtyard,
+        pads: spec.pads.map((p) => ({ ...p, net: "GND" })) as unknown as PadIr[],
+        pin_aliases: spec.pin_aliases,
+      };
+    });
+    for (const c of comps) {
+      const cls = classifyComponent(c);
+      expect(cls.archetype).toBe("RfShieldModule");
+      expect(cls.hasThtPins).toBe(false);
+    }
+    const board: BoardIrV1 = {
+      ir_version: 1,
+      outline: {
+        width_nm: mm(100),
+        height_nm: mm(80),
+        thickness_nm: mm(1.6),
+        outer: [[0, 0], [mm(100), 0], [mm(100), mm(80)], [0, mm(80)]],
+        cutouts: [],
+      },
+      components: comps,
+    };
+    const out = exportGltfDetailed(board, { include_copper: false });
+    const { doc } = verifyGltfWatertightAndBounds(out.gltf);
+    expect(out.stats.archetypes["RfShieldModule"]).toBe(uris.length);
+    expect(doc.meshes[0].primitives.find((p: { material: number }) => p.material === 4)).toBeDefined();
+  });
+});

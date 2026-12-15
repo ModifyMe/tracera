@@ -14,6 +14,7 @@ import {
 import { handleJsonRpcLine } from "../src/index.ts";
 import { listBundledKicadSymbols, resolveKicadSymUri } from "../src/kicad_sym.ts";
 import { EXTENDED_PACKAGE_NAMES, resolvePackageUri } from "../src/packages.ts";
+import { IC_CATALOG_ALIASES, IC_CATALOG_NAMES, parseAliases } from "../src/ic_catalog.ts";
 import { listOfflineFixtures, resolvePartUri } from "../src/resolver.ts";
 import { canonicalJsonStringify, validateComponentSpec } from "../src/types.ts";
 
@@ -338,8 +339,8 @@ describe("kicad_sym: streaming KiCad 6/7/8/9 .kicad_sym parser", () => {
 });
 
 describe("pkg: parametric IPC-7351B extended packages", () => {
-  test("generates valid ComponentSpec for all 17 extended packages", () => {
-    expect(EXTENDED_PACKAGE_NAMES.length).toBe(17);
+  test("generates valid ComponentSpec for all 38 extended packages", () => {
+    expect(EXTENDED_PACKAGE_NAMES.length).toBe(38);
     for (const pkg of EXTENDED_PACKAGE_NAMES) {
       const spec = resolvePackageUri(`pkg:${pkg}`);
       validateComponentSpec(spec);
@@ -529,5 +530,204 @@ describe("Tier 1 .trc reusable modules", () => {
     expect(eTxt).toContain("def sot89(");
     expect(eTxt).toContain("def barrel_jack(");
     expect(eTxt).toContain("def electrolytic_smd(");
+  });
+});
+
+describe("pkg: 80/20 common wireless modules, MCUs & workhorse ICs catalog", () => {
+  // Datasheet / EasyEDA-verified expectations: [uri, pads, lcsc, mpn, voltage_rating_mv, footprint, key pins, nc pads, epad]
+  const CASES: {
+    uri: string;
+    pads: number;
+    lcsc: string;
+    mpn: string;
+    mv: number;
+    fp: string;
+    pins: Record<string, string[]>;
+    nc?: string[];
+    epad?: string;
+    edge?: boolean;
+  }[] = [
+    { uri: "pkg:esp32_wroom_32e", pads: 39, lcsc: "C701341", mpn: "ESP32-WROOM-32E-N4", mv: 3_600, fp: "ESP32-WROOM-32E",
+      pins: { GND: ["1", "15", "38", "39"], "3V3": ["2"], EN: ["3"], IO0: ["25"], BOOT: ["25"], RXD0: ["34"], TXD0: ["35"], SENSOR_VP: ["4"], IO2: ["24"] },
+      nc: ["17", "18", "19", "20", "21", "22", "32"], epad: "39", edge: true },
+    { uri: "pkg:esp32_c3_wroom_02", pads: 19, lcsc: "C2934560", mpn: "ESP32-C3-WROOM-02-N4", mv: 3_600, fp: "ESP32-C3-WROOM-02",
+      pins: { "3V3": ["1"], EN: ["2"], GND: ["9", "19"], USB_DN: ["13"], USB_DP: ["14"], RXD0: ["11"], TXD0: ["12"], IO9: ["8"], BOOT: ["8"] },
+      epad: "19", edge: true },
+    { uri: "pkg:esp32_c3_mini_1", pads: 53, lcsc: "C2838502", mpn: "ESP32-C3-MINI-1-N4", mv: 3_600, fp: "ESP32-C3-MINI-1",
+      pins: { "3V3": ["3"], EN: ["8"], IO9: ["23"], USB_DN: ["26"], USB_DP: ["27"], RXD0: ["30"], TXD0: ["31"] },
+      nc: ["4", "7", "9", "10", "15", "17", "24", "25", "28", "29", "32", "33", "34", "35"], epad: "49", edge: true },
+    { uri: "pkg:esp32_c6_wroom_1", pads: 29, lcsc: "C5366877", mpn: "ESP32-C6-WROOM-1-N8", mv: 3_600, fp: "ESP32-C6-WROOM-1",
+      pins: { GND: ["1", "28", "29"], "3V3": ["2"], EN: ["3"], IO9: ["15"], USB_DN: ["13"], USB_DP: ["14"], RXD0: ["24"], TXD0: ["25"], "37": ["29"] },
+      nc: ["22"], epad: "29", edge: true },
+    { uri: "pkg:esp32_s3_mini_1", pads: 65, lcsc: "C2913206", mpn: "ESP32-S3-MINI-1-N8", mv: 3_600, fp: "ESP32-S3-MINI-1",
+      pins: { "3V3": ["3"], IO0: ["4"], USB_DN: ["23"], USB_DP: ["24"], TXD0: ["39"], RXD0: ["40"], EN: ["45"] },
+      epad: "61", edge: true },
+    { uri: "pkg:rak3172", pads: 32, lcsc: "C5452091", mpn: "RAK3172-8-SM-NI", mv: 3_600, fp: "RAK3172_LoRa_Module",
+      pins: { GND: ["11", "17", "18", "23", "28"], VDD: ["24"], RF: ["12"], BOOT0: ["21"], NRST: ["22"], SWDIO: ["7"], SWCLK: ["8"], UART2_RX: ["1"], UART2_TX: ["2"] },
+      edge: true },
+    { uri: "pkg:rp2040", pads: 57, lcsc: "C2040", mpn: "RP2040", mv: 3_630, fp: "QFN-56-1EP_7x7mm_P0.4mm_EP3.2x3.2mm",
+      pins: { IOVDD: ["1", "10", "22", "33", "42", "49"], DVDD: ["23", "50"], SWCLK: ["24"], SWDIO: ["25"], NRST: ["26"], USB_DN: ["46"], USB_DP: ["47"], VDDA: ["43"], GPIO0: ["2"], GPIO29: ["41"], GND: ["57"] },
+      epad: "57" },
+    { uri: "pkg:stm32f103c8t6", pads: 48, lcsc: "C8734", mpn: "STM32F103C8T6", mv: 4_000, fp: "LQFP-48_7x7mm_P0.5mm",
+      pins: { VDD: ["24", "36", "48"], VDDA: ["9"], GND: ["8", "23", "35", "47"], NRST: ["7"], BOOT0: ["44"], SWDIO: ["34"], SWCLK: ["37"], USB_DN: ["32"], USB_DP: ["33"] } },
+    { uri: "pkg:stm32f405rgt6", pads: 64, lcsc: "C15742", mpn: "STM32F405RGT6", mv: 4_000, fp: "LQFP-64_10x10mm_P0.5mm",
+      pins: { VDD: ["19", "32", "48", "64"], VDDA: ["13"], GND: ["12", "18", "63"], NRST: ["7"], BOOT0: ["60"], SWDIO: ["46"], SWCLK: ["49"], USB_DN: ["44"], USB_DP: ["45"], VCAP_1: ["31"], VCAP_2: ["47"] } },
+    { uri: "pkg:atmega328p", pads: 32, lcsc: "C14877", mpn: "ATMEGA328P-AU", mv: 5_500, fp: "TQFP-32_7x7mm_P0.8mm",
+      pins: { VDD: ["4", "6"], VDDA: ["18"], GND: ["3", "5", "21"], NRST: ["29"], MOSI: ["15"], MISO: ["16"], SCK: ["17"], RXD: ["30"], TXD: ["31"], AREF: ["20"] } },
+    { uri: "pkg:tps5430ddar", pads: 9, lcsc: "C9864", mpn: "TPS5430DDAR", mv: 40_000, fp: "SOIC-8-1EP_3.9x4.9mm_P1.27mm_EP2.5x3.5mm",
+      pins: { BOOT: ["1"], VSENSE: ["4"], ENA: ["5"], GND: ["6", "9"], VIN: ["7"], PH: ["8"] }, nc: ["2", "3"], epad: "9" },
+    { uri: "pkg:mp1584en", pads: 9, lcsc: "C15051", mpn: "MP1584EN-LF-Z", mv: 28_000, fp: "SOIC-8-1EP_3.9x4.9mm_P1.27mm_EP2x2mm",
+      pins: { SW: ["1"], EN: ["2"], COMP: ["3"], FB: ["4"], GND: ["5", "9"], FREQ: ["6"], VIN: ["7"], BST: ["8"] }, epad: "9" },
+    { uri: "pkg:tp4056", pads: 9, lcsc: "C16581", mpn: "TP4056-42-ESOP8", mv: 8_000, fp: "SOIC-8-1EP_3.9x4.9mm_P1.27mm_EP2.4x3.3mm",
+      pins: { TEMP: ["1"], PROG: ["2"], GND: ["3", "9"], VCC: ["4"], BAT: ["5"], STDBY: ["6"], CHRG: ["7"], CE: ["8"] }, epad: "9" },
+    { uri: "pkg:ap2112k_3v3", pads: 5, lcsc: "C51118", mpn: "AP2112K-3.3TRG1", mv: 6_500, fp: "SOT-23-5",
+      pins: { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }, nc: ["4"] },
+    { uri: "pkg:ch340n", pads: 8, lcsc: "C2977777", mpn: "CH340N", mv: 6_000, fp: "SOIC-8_3.9x4.9mm_P1.27mm",
+      pins: { USB_DP: ["1"], USB_DN: ["2"], GND: ["3"], RTS: ["4"], VCC: ["5"], TXD: ["6"], RXD: ["7"], V3: ["8"] } },
+    { uri: "pkg:cp2102n", pads: 25, lcsc: "C969151", mpn: "CP2102N-A02-GQFN24R", mv: 5_800, fp: "QFN-24-1EP_4x4mm_P0.5mm_EP2.7x2.7mm",
+      pins: { GND: ["2", "25"], USB_DP: ["3"], USB_DN: ["4"], VIO: ["5"], VDD: ["6"], VREGIN: ["7"], VBUS: ["8"], NRST: ["9"], RXD: ["20"], TXD: ["21"] },
+      nc: ["10", "16"], epad: "25" },
+    { uri: "pkg:usblc6_2sc6", pads: 6, lcsc: "C7519", mpn: "USBLC6-2SC6", mv: 5_250, fp: "SOT-23-6",
+      pins: { IO1: ["1", "6"], GND: ["2"], IO2: ["3", "4"], VBUS: ["5"] } },
+    { uri: "pkg:sn65hvd230", pads: 8, lcsc: "C12084", mpn: "SN65HVD230DR", mv: 6_000, fp: "SOIC-8_3.9x4.9mm_P1.27mm",
+      pins: { D: ["1"], GND: ["2"], VCC: ["3"], R: ["4"], VREF: ["5"], CANL: ["6"], CANH: ["7"], RS: ["8"] } },
+    { uri: "pkg:ws2812b_5050", pads: 4, lcsc: "C114586", mpn: "WS2812B-B/W", mv: 5_300, fp: "LED_WS2812B_PLCC4_5.0x5.0mm_P3.3mm",
+      pins: { VDD: ["1"], DOUT: ["2"], VSS: ["3"], GND: ["3"], DIN: ["4"] } },
+    { uri: "pkg:drv8833", pads: 17, lcsc: "C50506", mpn: "DRV8833PWPR", mv: 11_800, fp: "HTSSOP-16-1EP_4.4x5mm_P0.65mm_EP2.74x2.74mm",
+      pins: { NSLEEP: ["1"], AOUT1: ["2"], AOUT2: ["4"], BOUT2: ["5"], BOUT1: ["7"], NFAULT: ["8"], VCP: ["11"], VM: ["12"], GND: ["13", "17"], VINT: ["14"], AIN1: ["16"] },
+      epad: "17" },
+    { uri: "pkg:ina219", pads: 8, lcsc: "C138706", mpn: "INA219AIDR", mv: 26_000, fp: "SOIC-8_3.9x4.9mm_P1.27mm",
+      pins: { A1: ["1"], A0: ["2"], SDA: ["3"], SCL: ["4"], VS: ["5"], GND: ["6"], "VIN-": ["7"], "VIN+": ["8"] } },
+  ];
+
+  const MIN_PAD_GAP_NM = 127_000;
+  const box = (p: { pos: [number, number]; size: [number, number]; rot_mdeg: number }) => {
+    const swap = p.rot_mdeg % 180_000 !== 0;
+    const w = swap ? p.size[1] : p.size[0];
+    const h = swap ? p.size[0] : p.size[1];
+    return [p.pos[0] - w / 2, p.pos[1] - h / 2, p.pos[0] + w / 2, p.pos[1] + h / 2];
+  };
+
+  test("catalog covers 21 canonical packages, all listed in EXTENDED_PACKAGE_NAMES", () => {
+    expect(IC_CATALOG_NAMES.length).toBe(21);
+    expect(CASES.map((c) => c.uri.slice(4)).sort()).toEqual([...IC_CATALOG_NAMES].sort());
+    for (const n of IC_CATALOG_NAMES) expect(EXTENDED_PACKAGE_NAMES as readonly string[]).toContain(n);
+  });
+
+  for (const c of CASES) {
+    test(`${c.uri}: verified pads, aliases, ratings, clearances`, () => {
+      const s = resolvePackageUri(c.uri);
+      validateComponentSpec(s);
+      assertNoFloatTokensInJson(canonicalJsonStringify(s));
+      expect(s.pads.length).toBe(c.pads);
+      expect(s.lcsc).toBe(c.lcsc);
+      expect(s.mpn).toBe(c.mpn);
+      expect(s.voltage_rating_mv).toBe(c.mv);
+      expect(s.footprint_name).toBe(c.fp);
+      expect(s.mount_type).toBe("smd");
+      expect(s.height_nm).toBeGreaterThan(0);
+      expect(Object.keys(s.pin_aliases).length).toBeGreaterThan(0);
+      expect(s.allow_edge_overhang).toBe(Boolean(c.edge));
+      for (const [name, pads] of Object.entries(c.pins)) {
+        expect([name, [...s.pin_aliases[name]].sort()]).toEqual([name, [...pads].sort()]);
+      }
+      // Every alias target exists; NC pads are never aliased and are typed nc.
+      const ids = new Set(s.pads.map((p) => p.id));
+      const aliased = new Set(Object.values(s.pin_aliases).flat());
+      for (const t of aliased) expect(ids.has(t)).toBe(true);
+      expect(s.nc_pads).toEqual([...(c.nc ?? [])].sort());
+      for (const nc of c.nc ?? []) {
+        expect(aliased.has(nc)).toBe(false);
+        expect(s.pads.find((p) => p.id === nc)?.pin_type).toBe("nc");
+      }
+      // Every non-NC pad is reachable by at least one alias (no orphan copper).
+      for (const p of s.pads) if (!(c.nc ?? []).includes(p.id)) expect([p.id, aliased.has(p.id)]).toEqual([p.id, true]);
+      // EPAD alias resolves to exactly one pad, as `| thermal_vias(...)` requires.
+      if (c.epad) {
+        expect(s.pin_aliases.EPAD).toEqual([c.epad]);
+        expect(s.pin_aliases.GND).toContain(c.epad);
+      } else {
+        expect(s.pin_aliases.EPAD).toBeUndefined();
+      }
+      // Zero pad overlaps: every pad pair keeps >= 0.127 mm copper clearance.
+      const boxes = s.pads.map(box);
+      for (let i = 0; i < boxes.length; i++) {
+        for (let j = i + 1; j < boxes.length; j++) {
+          const [a, b] = [boxes[i], boxes[j]];
+          const gap = Math.max(b[0] - a[2], a[0] - b[2], b[1] - a[3], a[1] - b[3]);
+          expect([s.pads[i].id, s.pads[j].id, gap >= MIN_PAD_GAP_NM]).toEqual([s.pads[i].id, s.pads[j].id, true]);
+        }
+      }
+      // Courtyard encloses every pad and the body.
+      for (const b of [...boxes, s.body]) {
+        expect(s.courtyard[0]).toBeLessThanOrEqual(b[0]);
+        expect(s.courtyard[1]).toBeLessThanOrEqual(b[1]);
+        expect(s.courtyard[2]).toBeGreaterThanOrEqual(b[2]);
+        expect(s.courtyard[3]).toBeGreaterThanOrEqual(b[3]);
+      }
+      // Byte-for-byte deterministic.
+      expect(canonicalJsonStringify(resolvePackageUri(c.uri))).toBe(canonicalJsonStringify(s));
+    });
+  }
+
+  test("every alias URI resolves (module/MCU/IC aliases incl. LQFP-48 / TQFP-32 normalisation)", () => {
+    for (const a of IC_CATALOG_ALIASES) validateComponentSpec(resolvePackageUri(`pkg:${a}`));
+    expect(resolvePackageUri("pkg:LQFP-48").mpn).toBe("STM32F103C8T6");
+    expect(resolvePackageUri("pkg:TQFP-32").mpn).toBe("ATMEGA328P-AU");
+    expect(resolvePackageUri("pkg:stm32f103cbt6").lcsc).toBe("C8304");
+    expect(resolvePackageUri("pkg:esp32_wroom_32e_n8").lcsc).toBe("C701342");
+    expect(resolvePackageUri("pkg:esp32_wroom_32").footprint_name).toBe("ESP32-WROOM-32E");
+    expect(resolvePackageUri("pkg:ws2812b", { value: "LED1" }).value).toBe("LED1");
+  });
+
+  test("castellated module geometry: pitch, off-center EPAD, antenna-up body", () => {
+    const w = resolvePackageUri("pkg:esp32_wroom_32e");
+    const pad = (s: typeof w, id: string) => s.pads.find((p) => p.id === id)!;
+    expect(pad(w, "1").pos[1] - pad(w, "2").pos[1]).toBe(1_270_000);
+    expect(pad(w, "39").pos).toEqual([-1_500_000, -2_405_000]); // off-center EPAD (EasyEDA C701341)
+    expect(pad(w, "39").paste_apertures.length).toBe(9);
+    expect(w.body).toEqual([-9_000_000, -12_750_000, 9_000_000, 12_750_000]);
+    const c3 = resolvePackageUri("pkg:esp32_c3_wroom_02");
+    expect(pad(c3, "2").pos[1] - pad(c3, "3").pos[1]).toBe(1_500_000);
+    expect(c3.body[2] - c3.body[0]).toBe(18_000_000);
+    expect(c3.body[3] - c3.body[1]).toBe(20_000_000);
+    const mini = resolvePackageUri("pkg:esp32_c3_mini_1");
+    expect([mini.body[2] - mini.body[0], mini.body[3] - mini.body[1]]).toEqual([13_200_000, 16_600_000]);
+    const s3m = resolvePackageUri("pkg:esp32_s3_mini_1");
+    expect([s3m.body[2] - s3m.body[0], s3m.body[3] - s3m.body[1]]).toEqual([15_400_000, 20_500_000]);
+    const c6 = resolvePackageUri("pkg:esp32_c6_wroom_1");
+    expect([c6.body[2] - c6.body[0], c6.body[3] - c6.body[1]]).toEqual([18_000_000, 25_500_000]);
+    const rak = resolvePackageUri("pkg:rak3172");
+    expect([rak.body[2] - rak.body[0], rak.body[3] - rak.body[1]]).toEqual([15_000_000, 15_500_000]);
+    // Pin 1 sits at the top of the west side on every module (antenna up).
+    for (const s of [w, c3, mini, s3m, c6, rak]) {
+      const p1 = pad(s, "1");
+      expect(p1.pos[0]).toBeLessThan(0);
+      expect(s.pads.filter((p) => p.pos[0] === p1.pos[0]).every((p) => p.pos[1] <= p1.pos[1])).toBe(true);
+    }
+  });
+
+  test("RP2040 / LQFP use datasheet recommended land patterns and CCW pin order", () => {
+    const rp = resolvePackageUri("pkg:rp2040");
+    const at = (id: string) => rp.pads.find((p) => p.id === id)!;
+    expect(at("1").pos).toEqual([-3_437_500, 2_600_000]);
+    expect(at("15").pos).toEqual([-2_600_000, -3_437_500]);
+    expect(at("29").pos).toEqual([3_437_500, -2_600_000]);
+    expect(at("43").pos).toEqual([2_600_000, 3_437_500]);
+    expect(at("1").size).toEqual([875_000, 200_000]);
+    expect(at("57").size).toEqual([3_200_000, 3_200_000]);
+    const f1 = resolvePackageUri("pkg:stm32f103c8t6");
+    expect(f1.pads.find((p) => p.id === "1")!.pos).toEqual([-4_250_000, 2_750_000]);
+    expect(f1.pads.find((p) => p.id === "1")!.size).toEqual([1_200_000, 300_000]);
+    const f4 = resolvePackageUri("pkg:stm32f405rgt6");
+    expect(f4.pads.find((p) => p.id === "64")!.pos).toEqual([-3_750_000, 5_750_000]);
+  });
+
+  test("WS2812B has a pin-1 chamfer silk line and parseAliases accumulates", () => {
+    const ws = resolvePackageUri("pkg:ws2812b_5050");
+    const diag = ws.silk.filter((s) => s.kind === "line" && s.a[0] !== s.b[0] && s.a[1] !== s.b[1]);
+    expect(diag.length).toBe(1);
+    expect(parseAliases("1:GND 2:VDD/3V3 5:GND")).toEqual({ GND: ["1", "5"], VDD: ["2"], "3V3": ["2"] });
+    expect(() => parseAliases("GND")).toThrow();
   });
 });
