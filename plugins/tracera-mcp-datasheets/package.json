@@ -1,0 +1,17 @@
+{
+  "name": "@tracera/mcp-datasheets",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Context7-style Datasheet MCP server for Tracera: resolve real parts, retrieve compact verified datasheet cards, and populate the Tracera LCSC part cache (zero API keys).",
+  "bin": {
+    "tracera-mcp-datasheets": "src/index.ts"
+  },
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "test": "bun test",
+    "smoke": "bun run scripts/smoke-live.ts"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

@@ -1,0 +1,38 @@
+{
+ "code": 200,
+ "result": {
+  "productCode": "C9864",
+  "productModel": "TPS5430DDAR",
+  "productNameEn": "3-A, Wide Input Range, Step-Down Converter",
+  "brandNameEn": "TI",
+  "encapStandard": "SOIC-8-EP",
+  "catalogName": "Voltage Regulators - DC DC Switching Regulators",
+  "stockNumber": 186388,
+  "pdfUrl": "https://datasheet.lcsc.com/datasheet/pdf/7850812068ea4d9ea7625566993d56e4.pdf?productCode=C9864",
+  "productIntroEn": "500kHz Step-down type Adjustable 1.221V~32.04V 3A SOIC-8-EP Voltage Regulators - DC DC Switching Regulators RoHS",
+  "productPriceList": [
+   {
+    "ladder": 1,
+    "productPrice": "0.5467",
+    "usdPrice": 0.5467,
+    "cnyProductPriceList": null,
+    "discountRate": "1",
+    "currencyPrice": 0.5467,
+    "currencySymbol": "$",
+    "isForeignDiscount": null,
+    "ladderLevel": null
+   },
+   {
+    "ladder": 10,
+    "productPrice": "0.4545",
+    "usdPrice": 0.4545,
+    "cnyProductPriceList": null,
+    "discountRate": "1",
+    "currencyPrice": 0.4545,
+    "currencySymbol": "$",
+    "isForeignDiscount": null,
+    "ladderLevel": null
+   }
+  ]
+ }
+}

@@ -1,0 +1,38 @@
+{
+ "code": 200,
+ "result": {
+  "productCode": "C2913201",
+  "productModel": "ESP32-S3-WROOM-1-N8R8",
+  "productNameEn": "2.4GHz Wi-Fi (802.11b/g/n) + Bluetooth 5 (LE) module",
+  "brandNameEn": "ESPRESSIF",
+  "encapStandard": "SMD,25.5x18mm",
+  "catalogName": "RF Transceiver Modules and Modems",
+  "stockNumber": 4586,
+  "pdfUrl": "https://datasheet.lcsc.com/datasheet/pdf/24a44651a4767a6582addcdaa9cab2ca.pdf?productCode=C2913201",
+  "productIntroEn": "2.4GHz ESP32-S3R8 On-board PCB Antenna -104.5dBm SMD,25.5x18mm RF Transceiver Modules and Modems RoHS",
+  "productPriceList": [
+   {
+    "ladder": 1,
+    "productPrice": "5.1390",
+    "usdPrice": 5.139,
+    "cnyProductPriceList": null,
+    "discountRate": "1",
+    "currencyPrice": 5.139,
+    "currencySymbol": "$",
+    "isForeignDiscount": null,
+    "ladderLevel": null
+   },
+   {
+    "ladder": 10,
+    "productPrice": "4.4770",
+    "usdPrice": 4.477,
+    "cnyProductPriceList": null,
+    "discountRate": "1",
+    "currencyPrice": 4.477,
+    "currencySymbol": "$",
+    "isForeignDiscount": null,
+    "ladderLevel": null
+   }
+  ]
+ }
+}

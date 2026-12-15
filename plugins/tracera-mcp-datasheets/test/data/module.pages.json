@@ -1,0 +1,9 @@
+{
+ "url": "https://datasheet.example.com/module.pdf",
+ "extractor": "fixture",
+ "pages": [
+  "3.2 Pin Description\nName     No.   Type    Function\nGND      1     P       Ground\n3V3      2     P       Power supply\nEN       3     I       High: chip enabled. Do not leave floating.\nIO15     8     I/O/T   RTC_GPIO15, GPIO15, U0RTS, ADC2_CH4, XTAL_32K_P\nIO16     9     I/O/T   RTC_GPIO16, GPIO16, U0CTS, ADC2_CH5, XTAL_32K_N\nIO0      27    I/O/T   RTC_GPIO0, GPIO0\n",
+  "3.3 Strapping Pins\nAt reset the strapping pins GPIO0, GPIO45, GPIO46 and GPIO3 are latched.\nBoot mode is selected by GPIO0 and GPIO46: GPIO0 = 1 selects SPI Boot, GPIO0 = 0 with\nGPIO46 = 0 selects Joint Download Boot.\n3.3.1 晶振\n外部 32.768 kHz 晶振连接到 XTAL_32K_P 和 XTAL_32K_N。\n",
+  "4.1 Absolute Maximum Ratings\n      VDD33   Power supply voltage     –0.3     3.6     V\n      TSTORE  Storage temperature      –40      105    °C\n4.1 绝对最大额定值\n      VDD33   电源管脚电压             –0.3     3.6     V\n"
+ ]
+}

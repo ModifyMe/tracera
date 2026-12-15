@@ -1,0 +1,38 @@
+{
+ "code": 200,
+ "result": {
+  "productCode": "C6186",
+  "productModel": "AMS1117-3.3",
+  "productNameEn": "1A Low Dropout (LDO) Regulator",
+  "brandNameEn": "Advanced Monolithic Systems",
+  "encapStandard": "SOT-223",
+  "catalogName": "Voltage Regulators - Linear, Low Drop Out (LDO) Regulators",
+  "stockNumber": 257975,
+  "pdfUrl": "https://datasheet.lcsc.com/datasheet/pdf/e6935943fc6b1bbf350a1a0f3e90dc4a.pdf?productCode=C6186",
+  "productIntroEn": "3.3V Positive Fixed SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators RoHS",
+  "productPriceList": [
+   {
+    "ladder": 5,
+    "productPrice": "0.2032",
+    "usdPrice": 0.2032,
+    "cnyProductPriceList": null,
+    "discountRate": "1",
+    "currencyPrice": 0.2032,
+    "currencySymbol": "$",
+    "isForeignDiscount": null,
+    "ladderLevel": null
+   },
+   {
+    "ladder": 50,
+    "productPrice": "0.1574",
+    "usdPrice": 0.1574,
+    "cnyProductPriceList": null,
+    "discountRate": "1",
+    "currencyPrice": 0.1574,
+    "currencySymbol": "$",
+    "isForeignDiscount": null,
+    "ladderLevel": null
+   }
+  ]
+ }
+}

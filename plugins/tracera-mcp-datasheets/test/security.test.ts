@@ -1,0 +1,171 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { assertSafeKey, atomicWrite, normalizeLcsc, safeJoin } from "../src/cache.ts";
+import { OfflineError, assertSafeUrl, isPrivateAddress, safeFetch, setNetworkHooks } from "../src/net.ts";
+import { PUBLIC_LOOKUP, type Sandbox, forbidNetwork, sandbox } from "./helpers.ts";
+
+let sb: Sandbox;
+beforeEach(() => {
+  sb = sandbox();
+});
+afterEach(() => sb.restore());
+
+describe("isPrivateAddress", () => {
+  test.each([
+    "127.0.0.1", "127.255.0.9", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+    "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255",
+    "::1", "::", "fe80::1", "fc00::1", "fd12:3456::1", "ff02::1", "::ffff:127.0.0.1",
+    "::ffff:10.0.0.1", "::ffff:7f00:1", "64:ff9b::a00:1", "2002:c0a8:0101::1", "not-an-ip",
+  ])("blocks %s", (ip) => expect(isPrivateAddress(ip)).toBe(true));
+
+  test.each(["93.184.216.34", "8.8.8.8", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8"])("allows %s", (ip) =>
+    expect(isPrivateAddress(ip)).toBe(false)
+  );
+});
+
+describe("assertSafeUrl", () => {
+  test("rejects non-HTTPS, credentials, odd ports, localhost, private literals", async () => {
+    setNetworkHooks({ lookup: PUBLIC_LOOKUP });
+    for (const u of [
+      "http://datasheet.lcsc.com/x.pdf",
+      "file:///etc/passwd",
+      "ftp://example.com/x",
+      "https://user:pw@example.com/x",
+      "https://example.com:8443/x",
+      "https://localhost/x",
+      "https://foo.localhost/x",
+      "https://127.0.0.1/x",
+      "https://[::1]/x",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::ffff:127.0.0.1]/x",
+      "not a url",
+    ]) {
+      await expect(assertSafeUrl(u)).rejects.toThrow(/blocked|unparseable/);
+    }
+  });
+
+  test("rejects hostnames that resolve to private addresses (any of them)", async () => {
+    setNetworkHooks({ lookup: async () => ["93.184.216.34", "10.0.0.7"] });
+    await expect(assertSafeUrl("https://evil.example.com/x.pdf")).rejects.toThrow(/private\/loopback address 10\.0\.0\.7/);
+  });
+
+  test("accepts public HTTPS", async () => {
+    setNetworkHooks({ lookup: PUBLIC_LOOKUP });
+    const u = await assertSafeUrl("https://datasheet.lcsc.com/a.pdf?productCode=C1");
+    expect(u.hostname).toBe("datasheet.lcsc.com");
+  });
+});
+
+describe("safeFetch", () => {
+  test("re-validates every redirect hop (redirect to internal host is blocked)", async () => {
+    const seen: string[] = [];
+    setNetworkHooks({
+      lookup: async (h) => (h === "internal.corp" ? ["192.168.0.10"] : ["93.184.216.34"]),
+      fetch: async (url) => {
+        seen.push(url);
+        return new Response(null, { status: 302, headers: { location: "https://internal.corp/admin" } });
+      },
+    });
+    await expect(safeFetch("https://public.example.com/x")).rejects.toThrow(/private\/loopback address 192\.168\.0\.10/);
+    expect(seen).toEqual(["https://public.example.com/x"]);
+  });
+
+  test("redirect to http:// is blocked", async () => {
+    setNetworkHooks({
+      lookup: PUBLIC_LOOKUP,
+      fetch: async () => new Response(null, { status: 301, headers: { location: "http://public.example.com/x" } }),
+    });
+    await expect(safeFetch("https://public.example.com/x")).rejects.toThrow(/HTTPS only/);
+  });
+
+  test("redirect loops are capped", async () => {
+    setNetworkHooks({
+      lookup: PUBLIC_LOOKUP,
+      fetch: async (url) => new Response(null, { status: 302, headers: { location: `${url}x` } }),
+    });
+    await expect(safeFetch("https://public.example.com/x")).rejects.toThrow(/too many redirects/);
+  });
+
+  test("streaming size cap is enforced without Content-Length", async () => {
+    setNetworkHooks({
+      lookup: PUBLIC_LOOKUP,
+      fetch: async () => {
+        let n = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(ctrl) {
+            if (n++ > 100) return ctrl.close();
+            ctrl.enqueue(new Uint8Array(1024));
+          },
+        });
+        return new Response(stream, { status: 200 });
+      },
+    });
+    await expect(safeFetch("https://public.example.com/big.pdf", { maxBytes: 10 * 1024 })).rejects.toThrow(/too large/);
+  });
+
+  test("declared oversize Content-Length is rejected early", async () => {
+    setNetworkHooks({
+      lookup: PUBLIC_LOOKUP,
+      fetch: async () => new Response("x", { status: 200, headers: { "content-length": String(16 * 1024 * 1024) } }),
+    });
+    await expect(safeFetch("https://public.example.com/big.pdf", { maxBytes: 15 * 1024 * 1024 })).rejects.toThrow(/too large/);
+  });
+
+  test("per-request timeout", async () => {
+    setNetworkHooks({
+      lookup: PUBLIC_LOOKUP,
+      fetch: (_url, init) =>
+        new Promise((_res, rej) => {
+          init.signal?.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "TimeoutError" })));
+        }),
+    });
+    await expect(safeFetch("https://public.example.com/slow", { timeoutMs: 50 })).rejects.toThrow(/timeout after 50 ms/);
+  });
+
+  test("TRACERA_OFFLINE=1 never touches the network", async () => {
+    process.env.TRACERA_OFFLINE = "1";
+    const net = forbidNetwork();
+    await expect(safeFetch("https://public.example.com/x")).rejects.toBeInstanceOf(OfflineError);
+    expect(net.calls).toEqual([]);
+  });
+
+  test("HTTP errors are surfaced", async () => {
+    setNetworkHooks({ lookup: PUBLIC_LOOKUP, fetch: async () => new Response("nope", { status: 404 }) });
+    await expect(safeFetch("https://public.example.com/x")).rejects.toThrow(/HTTP 404/);
+  });
+});
+
+describe("cache path safety", () => {
+  test("LCSC codes are strictly validated", () => {
+    expect(normalizeLcsc("lcsc:c9864")).toBe("C9864");
+    expect(normalizeLcsc(" C6186 ")).toBe("C6186");
+    for (const bad of ["../C1", "C1/../../x", "C", "C12345678901234", "X123", "C12a", "", "C1\u0000"]) {
+      expect(() => normalizeLcsc(bad)).toThrow(/invalid LCSC/);
+    }
+  });
+
+  test("safeJoin / assertSafeKey reject traversal", () => {
+    expect(() => assertSafeKey("..")).toThrow();
+    expect(() => assertSafeKey("../x")).toThrow();
+    expect(() => assertSafeKey(".hidden")).toThrow();
+    expect(() => assertSafeKey("a/b")).toThrow();
+    expect(() => safeJoin(sb.root, "lcsc", "..", "x")).toThrow();
+    expect(safeJoin(sb.root, "lcsc", "C1.json")).toBe(join(sb.root, "lcsc", "C1.json"));
+  });
+
+  test("atomicWrite leaves no temp files and refuses symlink targets", () => {
+    const p = join(sb.root, "a", "b", "file.json");
+    atomicWrite(p, "{}");
+    atomicWrite(p, '{"v":2}');
+    expect(readdirSync(join(sb.root, "a", "b"))).toEqual(["file.json"]);
+    const target = join(sb.root, "victim.txt");
+    writeFileSync(target, "keep");
+    mkdirSync(join(sb.root, "s"), { recursive: true });
+    const link = join(sb.root, "s", "link.json");
+    symlinkSync(target, link);
+    expect(() => atomicWrite(link, "pwned")).toThrow(/symlink/);
+    expect(existsSync(target)).toBe(true);
+  });
+});

@@ -1,0 +1,1068 @@
+{
+ "TPS5430DDAR": {
+  "components": [
+   {
+    "lcsc": 9864,
+    "mfr": "TPS5430DDAR",
+    "package": "SOIC-8-EP",
+    "is_basic": true,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(TJ) 1 1.221V~32.04V 3A 4.4mA 5.5V~36V 500kHz Adjustable Buck Buck Built-in No SOIC-8-EP DC-DC Converters ROHS",
+    "stock": 304821,
+    "price": 0.5934
+   }
+  ]
+ },
+ "ESP32-S3-WROOM-1-N8R8": {
+  "components": [
+   {
+    "lcsc": 2913201,
+    "mfr": "ESP32-S3-WROOM-1-N8R8",
+    "package": "SMD,25.5x18mm",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-104.5dBm -40℃~+65℃ 2.4GHz 20.5dBm 330mA 3V~3.6V 97mA Bluetooth5.0 ESP32-S3R8 On-board PCB Antenna UART、SPI、I2C、GPIO、I2S、USB SMD,25.5x18mm WiFi Modules ROHS",
+    "stock": 9936,
+    "price": 5.0452
+   }
+  ]
+ },
+ "AMS1117-3.3": {
+  "components": [
+   {
+    "lcsc": 6186,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223",
+    "is_basic": true,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.1V@(800mA) 15V 1A 3.3V 5mA 72dB@(120Hz) Fixed Over Current Protection、Short Circuit Protection、Thermal shutdown Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 771733,
+    "price": 0.2094
+   },
+   {
+    "lcsc": 347222,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.3V@(1A) 12V 1A 3.3V 5mA 60dB@(120Hz) Fixed Over Current Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 685139,
+    "price": 0.0536
+   },
+   {
+    "lcsc": 5120765,
+    "mfr": "AMS1117-3.3V",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "0℃~+125℃@(Ta) 1 1.4V@(1A) 12mA 15V 1A 3.3V Fixed Over Current Protection、Thermal shutdown Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 255956,
+    "price": 0.0524
+   },
+   {
+    "lcsc": 347256,
+    "mfr": "AMS1117-3.3S",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.3V@(1A) 18V 1A 3.3V 5mA 60dB@(120Hz) Fixed Over Current Protection Positive SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 222066,
+    "price": 0.0515
+   },
+   {
+    "lcsc": 5120796,
+    "mfr": "AMS1117-3.3V",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "0℃~+125℃@(Ta) 1 12mA 15V 1A 20mV@(1A) 3.3V Fixed Positive SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 186932,
+    "price": 0.0559
+   },
+   {
+    "lcsc": 347223,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.3V@(1A) 12V 1A 5V 5mA 60dB@(120Hz) Fixed Over Current Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 179129,
+    "price": 0.0528
+   },
+   {
+    "lcsc": 6187,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-223",
+    "is_basic": true,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.3V 15V 1A 5V 60dB Fixed Positive Short Circuit Protection、Thermal shutdown SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 150084,
+    "price": 0.2562
+   },
+   {
+    "lcsc": 5250992,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223-3L",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.4V@(1A) 12V 1A 3.3V 3mA 70dB@(120Hz) Fixed Over Temperature Protection Positive SOT-223-3L Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 139190,
+    "price": 0.0532
+   },
+   {
+    "lcsc": 347224,
+    "mfr": "AMS1117-ADJ",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.25V~10V 1.2V@(1A) 18V 1A 5mA 60dB@(120Hz) Adjustable Over Current Protection、Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 131727,
+    "price": 0.0494
+   },
+   {
+    "lcsc": 6067465,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 18V 1A 3.3V 3mA 70dB@(120Hz) Fixed Over Temperature Protection Positive SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 129404,
+    "price": 0.0518
+   },
+   {
+    "lcsc": 841796,
+    "mfr": "AMS1117CD-3.3",
+    "package": "TO-252",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.1V@(800mA) 15V 1A 3.3V 5mA 72dB@(120Hz) Fixed Over Current Protection、Short Circuit Protection、Thermal shutdown Positive TO-252 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 115574,
+    "price": 0.5311
+   },
+   {
+    "lcsc": 6068481,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 1 1.3V@(1A) 18V 1A 3.3V 3mA 70dB@(120Hz) Fixed Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 104441,
+    "price": 0.063
+   },
+   {
+    "lcsc": 50313803,
+    "mfr": "AMS1117-3.3OE",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 103998,
+    "price": 0.0373
+   },
+   {
+    "lcsc": 5205141,
+    "mfr": "AMS1117-3.3V",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-20℃~+85℃ 1 1.2A 1.5V@(800mA) 15V 3.3V 5mA Fixed Positive Thermal shutdown SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 101359,
+    "price": 0.0563
+   },
+   {
+    "lcsc": 917183,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-20℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(800mA) 15V 1A 2mA 3.3V 75dB@(120Hz) Fixed Over Temperature Protection Positive SOT-223-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 73131,
+    "price": 0.0597
+   },
+   {
+    "lcsc": 18190088,
+    "mfr": "AMS1117-3.3V-JSM",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-20℃~+85℃@(Ta) 1 1.2A 1.3V@(800mA) 15V 2mA 3.3V Fixed Positive Thermal shutdown SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 67646,
+    "price": 0.0571
+   },
+   {
+    "lcsc": 2992570,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Ta) 1 1.3V@(1A) 15V 1A 3.3V 4mA Fixed Over Current Protection、Over Temperature Protection Positive SOT-223-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 56619,
+    "price": 0.0405
+   },
+   {
+    "lcsc": 18212698,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-50℃~+140℃ 1 1.3V@(1A) 12V 1A 3.3V 4mA Fixed Over Current Protection、Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 41867,
+    "price": 0.0533
+   },
+   {
+    "lcsc": 347218,
+    "mfr": "AMS1117-1.2",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.2V 1.3V@(1A) 10mA 18V 1A 60dB@(120Hz) Fixed Over Current Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 41467,
+    "price": 0.0509
+   },
+   {
+    "lcsc": 7473143,
+    "mfr": "AMS1117-5.0V",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "0℃~+125℃@(Ta) 1 12mA 15V 1A 5V Fixed Over Temperature Protection Positive SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 39213,
+    "price": 0.0479
+   },
+   {
+    "lcsc": 347220,
+    "mfr": "AMS1117-1.8",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.3V@(1A) 1.8V 18V 1A 5mA 60dB@(120Hz) Fixed Over Current Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 38204,
+    "price": 0.0522
+   },
+   {
+    "lcsc": 369933,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223-4",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "1 1.3V@(800mA) 18V 1A 3.3V 8mA Fixed Over Temperature Protection Positive SOT-223-4 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 38170,
+    "price": 0.0581
+   },
+   {
+    "lcsc": 880752,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-89-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(800mA) 18V 3.3V 3mA 70dB@(120Hz) 800mA Fixed Over Temperature Protection Positive SOT-89-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 34109,
+    "price": 0.0499
+   },
+   {
+    "lcsc": 6068482,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(1A) 18V 1A 3mA 5V 70dB@(120Hz) Fixed Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 33874,
+    "price": 0.0589
+   },
+   {
+    "lcsc": 2688239,
+    "mfr": "AMS1117-3.3V",
+    "package": "SOT-223-3L",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.4V@(1A) 12V 1A 3.3V 5mA 70dB@(120Hz) Fixed Over Temperature Protection、Thermal Shutdown Positive SOT-223-3L Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 33726,
+    "price": 0.0654
+   },
+   {
+    "lcsc": 347221,
+    "mfr": "AMS1117-2.5",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.3V@(1A) 18V 1A 2.5V 5mA 60dB@(120Hz) Fixed Over Current Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 31331,
+    "price": 0.0492
+   },
+   {
+    "lcsc": 20628883,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-89-3L",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.1V@(1A) 15V 1A 2mA 3.3V Fixed Over Current Protection、Short Circuit Protection、Over Temperature Protection Positive SOT-89-3L Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 30913,
+    "price": 0.0491
+   },
+   {
+    "lcsc": 347249,
+    "mfr": "AMS1117CD-3.3",
+    "package": "TO-252-2",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(1A) 10mA 18V 1A 3.3V 75dB@(120Hz) Fixed Over Current Protection Positive TO-252-2 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 28865,
+    "price": 0.0932
+   },
+   {
+    "lcsc": 351450,
+    "mfr": "AMS1117-5.0S",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "1 1.3V@(1A) 12V 5V 60dB@(120Hz) Fixed Over Current Protection Positive SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 27411,
+    "price": 0.0515
+   },
+   {
+    "lcsc": 18164485,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "0.003%Vout 0℃~+150℃@(Tj) 1 1.2V@(1A) 15V 1A 3.3V 5mA 75dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 26612,
+    "price": 0.0397
+   },
+   {
+    "lcsc": 347250,
+    "mfr": "AMS1117CD-5.0",
+    "package": "TO-252-2",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(1A) 10mA 18V 1A 5V 75dB@(120Hz) Fixed Over Current Protection Positive TO-252-2 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 24225,
+    "price": 0.0909
+   },
+   {
+    "lcsc": 880753,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-89-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(1000mA) 18V 1A 3mA 5V 70dB@(120Hz) Fixed Over Temperature Protection Positive SOT-89-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 22969,
+    "price": 0.0496
+   },
+   {
+    "lcsc": 347219,
+    "mfr": "AMS1117-1.5",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.3V@(1A) 1.5V 18V 1A 5mA 60dB@(120Hz) Fixed Over Current Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 22221,
+    "price": 0.0541
+   },
+   {
+    "lcsc": 6188,
+    "mfr": "AMS1117-ADJ",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.1V@(800mA) 15V 1A 5mA 75dB@(120Hz) Adjustable Over Current Protection、Short Circuit Protection、Thermal shutdown Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 20528,
+    "price": 0.241
+   },
+   {
+    "lcsc": 50313806,
+    "mfr": "AMS1117-5.0OE",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.3V@(1A) 15V 1A 5V Fixed Over Current Protection、Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 18981,
+    "price": 0.0389
+   },
+   {
+    "lcsc": 2891839,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.005%Vout 1 1.3V@(1A) 10mA 18V 1A 3.3V 60dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection Positive SOT-223-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 18138,
+    "price": 0.0633
+   },
+   {
+    "lcsc": 7380514,
+    "mfr": "AMS1117-1.8V",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "0℃~+125℃@(Ta) 1 1.4V@(1A) 1.8V 15V 1A 2mA Fixed Positive Thermal shutdown SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 15293,
+    "price": 0.0527
+   },
+   {
+    "lcsc": 3014296,
+    "mfr": "AMS1117-ADJS",
+    "package": "SOT-89-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.231V~5.1V 1.2V@(1A) 18V 1A 5mA 75dB@(120Hz) Adjustable Over Current Protection、Over Temperature Protection Positive SOT-89-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 14669,
+    "price": 0.0497
+   },
+   {
+    "lcsc": 2904742,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-89-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "0.003%Vout 0℃~+125℃@(Tj) 1 1.25V@(1A) 15V 1A 3.3V 5mA 75dB@(120Hz) Fixed Over Temperature Protection Positive SOT-89-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 12274,
+    "price": 0.0673
+   },
+   {
+    "lcsc": 46473011,
+    "mfr": "AMS1117-1.2",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 12105,
+    "price": 0.0332
+   },
+   {
+    "lcsc": 46473005,
+    "mfr": "AMS1117-3.3S",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.2V@(1A) 12V 1A 3.3V 5mA 75dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection Positive SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 11858,
+    "price": 0.0466
+   },
+   {
+    "lcsc": 5354987,
+    "mfr": "AMS1117-1.2S",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.2V 1.2V@(1A) 18V 1A 5mA 75dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection Positive SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 11168,
+    "price": 0.048
+   },
+   {
+    "lcsc": 347248,
+    "mfr": "AMS1117CD-1.2",
+    "package": "TO-252-2",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 0.003%Vout 1 1.2V 1.2V@(1A) 18V 1A 5mA 60dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection Positive TO-252-2 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 9904,
+    "price": 0.0899
+   },
+   {
+    "lcsc": 50313805,
+    "mfr": "AMS1117-5.0TFB",
+    "package": "TO-252",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "TO-252 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 9901,
+    "price": 0.072
+   },
+   {
+    "lcsc": 18212701,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+150℃ 1 1.3V@(1A) 12V 1A 4mA 5V Fixed Over Current Protection、Thermal Shutdown Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 9887,
+    "price": 0.0448
+   },
+   {
+    "lcsc": 12087,
+    "mfr": "AMS1117-2.5",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 1 1.3V@(1A) 12V 1A 2.5V 5mA 72dB@(120Hz) 75uVrms Fixed Over Current Protection、Short Circuit Protection、Thermal shutdown Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 9865,
+    "price": 0.2403
+   },
+   {
+    "lcsc": 54899527,
+    "mfr": "AMS1117-5.0(AT)",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.3V@(1A) 15V 1A 4mA 5V Fixed Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 9374,
+    "price": 0.0484
+   },
+   {
+    "lcsc": 54899526,
+    "mfr": "AMS1117-3.3 (AT)",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.3V@(1A) 15V 1A 3.3V 4mA Fixed Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 9238,
+    "price": 0.0484
+   },
+   {
+    "lcsc": 2977152,
+    "mfr": "AMS1117-3.3RG",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(1A) 10mA 15V 1A 3.3V 75dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 8446,
+    "price": 0.053
+   },
+   {
+    "lcsc": 22461603,
+    "mfr": "AMS1117-3.3/TR",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.2V@(800mA) 12V 3.3V 5mA 75dB@(120Hz) 800mA Fixed Over Current Protection、Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 8144,
+    "price": 0.0561
+   },
+   {
+    "lcsc": 33960103,
+    "mfr": "AMS1117-5.0V-JSM",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "1 1.3V@(800mA) 15V 2mA 5V 800mA Fixed Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 7961,
+    "price": 0.0497
+   },
+   {
+    "lcsc": 50313802,
+    "mfr": "AMS1117-3.3OF",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 7954,
+    "price": 0.0343
+   },
+   {
+    "lcsc": 48998061,
+    "mfr": "AMS1117-3.3V (LX)",
+    "package": "SOT-89-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-89-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 7592,
+    "price": 0.0391
+   },
+   {
+    "lcsc": 41361595,
+    "mfr": "AMS1117-1.8V-JSM",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 7361,
+    "price": 0.0527
+   },
+   {
+    "lcsc": 54899528,
+    "mfr": "AMS1117-ADJ(AT)",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.3V@(1A) 15V 1A 4mA Adjustable Over Current Protection、Thermal shutdown Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 7258,
+    "price": 0.0484
+   },
+   {
+    "lcsc": 54899525,
+    "mfr": "AMS1117-1.8 (AT)",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.3V@(1A) 1.8V 15V 1A 4mA Fixed Over Current Protection、Thermal shutdown Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 7223,
+    "price": 0.0484
+   },
+   {
+    "lcsc": 50313804,
+    "mfr": "AMS1117-3.3TF",
+    "package": "TO-252",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.1V@(1A) 15V 1A 3.3V 4mA Fixed Over Current Protection、Over Temperature Protection Positive TO-252 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 7189,
+    "price": 0.07
+   },
+   {
+    "lcsc": 50313807,
+    "mfr": "AMS1117-5.0OF",
+    "package": "SOT-89",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-89 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 6635,
+    "price": 0.0346
+   },
+   {
+    "lcsc": 917152,
+    "mfr": "AMS1117S-3.3",
+    "package": "SOT-89-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1A 3.3V 30V 3mA 70dB@(120Hz) Fixed Over Temperature Protection Positive SOT-89-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 6553,
+    "price": 0.1133
+   },
+   {
+    "lcsc": 50313801,
+    "mfr": "AMS1117-2.5OEB",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 6435,
+    "price": 0.0379
+   },
+   {
+    "lcsc": 20538892,
+    "mfr": "AMS1117-5.0(MS)",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "0℃~+125℃@(Ta) 1 1.4V@(1A) 12mA 15V 1A 4.9V~5.1V Fixed Over Current Protection、Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 6284,
+    "price": 0.0525
+   },
+   {
+    "lcsc": 347251,
+    "mfr": "AMS1117CD-ADJ",
+    "package": "TO-252-2",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(1A) 10mA 18V 1A 75dB@(120Hz) Adjustable Over Current Protection Positive TO-252-2 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 6127,
+    "price": 0.0879
+   },
+   {
+    "lcsc": 5250991,
+    "mfr": "AMS1117-1.8",
+    "package": "SOT-223-3L",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.4V@(1A) 1.8V 12V 1A 3mA 70dB@(120Hz) Fixed Over Temperature Protection Positive SOT-223-3L Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 5950,
+    "price": 0.0422
+   },
+   {
+    "lcsc": 16172,
+    "mfr": "AMS1117-1.5",
+    "package": "SOT-223-4",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(0.8A) 1.5V 16V 1A 5mA 72dB@(120Hz) Fixed Over Current Protection、Thermal shutdown Positive SOT-223-4 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 5312,
+    "price": 0.0894
+   },
+   {
+    "lcsc": 963406,
+    "mfr": "AMS1117-ADJ",
+    "package": "SOT-223-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.1V@(1A) 1.25V~12V 12V 1A 5mA 75dB@(120Hz) Adjustable Over Current Protection、Over Temperature Protection Positive SOT-223-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 5207,
+    "price": 0.0541
+   },
+   {
+    "lcsc": 20611856,
+    "mfr": "AMS1117-3.3V",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-50℃~+140℃ 1 1.2V@(1A) 12V 1A 3.3V 8mA Fixed Over Current Protection、Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 5051,
+    "price": 0.0502
+   },
+   {
+    "lcsc": 2891836,
+    "mfr": "AMS1117-1.5",
+    "package": "SOT-223-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.005%Vout 1 1.3V@(1A) 1.5V 10mA 12V 1A 60dB Fixed Over Current Protection、Over Temperature Protection Positive SOT-223-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 4980,
+    "price": 0.0615
+   },
+   {
+    "lcsc": 351784,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-20℃~+125℃@(Ta) 1 1.4V@(1A) 10V 12mA 1A 3.3V Fixed Positive SOT-223-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 4886,
+    "price": 0.0632
+   },
+   {
+    "lcsc": 5250993,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-223-3L",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.4V@(1A) 10mA 12V 1A 5V 70dB@(120Hz) Fixed Over Temperature Protection Positive SOT-223-3L Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 4288,
+    "price": 0.0489
+   },
+   {
+    "lcsc": 2992571,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-223-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Ta) 1 1.3V@(1A) 15V 1A 4mA 5V Fixed Over Current Protection、Over Temperature Protection Positive SOT-223-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 4149,
+    "price": 0.0389
+   },
+   {
+    "lcsc": 917153,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-223-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.1V@(1A) 12V 1A 5V 5mA 75dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection Positive SOT-223-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 4079,
+    "price": 0.0589
+   },
+   {
+    "lcsc": 351787,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-20℃~+85℃ 1 1.4V@(500mA) 15V 5V 800mA 8mA Fixed Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 4040,
+    "price": 0.0582
+   },
+   {
+    "lcsc": 49274352,
+    "mfr": "AMS1117-1.5",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 1 1.3V@(1A) 1.5V 10mA 18V 1A 70dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection、Short Circuit Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3994,
+    "price": 0.0602
+   },
+   {
+    "lcsc": 46473009,
+    "mfr": "AMS1117-1.8V",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3970,
+    "price": ""
+   },
+   {
+    "lcsc": 2688238,
+    "mfr": "AMS1117-ADJ",
+    "package": "SOT-223-3L",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.4V@(1A) 10mA 1A 20V 70dB@(120Hz) Adjustable Over Current Protection、Over Temperature Protection Positive SOT-223-3L Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3899,
+    "price": 0.0766
+   },
+   {
+    "lcsc": 18164483,
+    "mfr": "AMS1117-1.8",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3897,
+    "price": 0.0404
+   },
+   {
+    "lcsc": 49274351,
+    "mfr": "AMS1117-1.2",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 1 1.2V 1.3V@(1A) 10mA 18V 1A 70dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection、Short Circuit Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3817,
+    "price": 0.0479
+   },
+   {
+    "lcsc": 14529,
+    "mfr": "AMS1117-1.2",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.25V 1.3V 12V 150uVrms 1A 63dB@(120Hz) Fixed Over Current Protection、Short Circuit Protection、Thermal shutdown Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3735,
+    "price": 0.1504
+   },
+   {
+    "lcsc": 963410,
+    "mfr": "AMS1117-ADJ",
+    "package": "SOT-89-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.1V@(1A) 12V 1A 5mA 75dB@(120Hz) Adjustable Over Current Protection、Over Temperature Protection Positive SOT-89-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3710,
+    "price": 0.1072
+   },
+   {
+    "lcsc": 2718490,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-89-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(1A) 12V 1A 5V 5mA 75dB@(120Hz) Fixed Over Current Protection、Over Temperature Protection Positive SOT-89-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3705,
+    "price": 0.1174
+   },
+   {
+    "lcsc": 5199435,
+    "mfr": "AMS1117-3.3",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-20℃~+85℃@(Ta) 1 1.3V@(1A) 15V 1A 2mA 3.3V Fixed Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3668,
+    "price": 0.0778
+   },
+   {
+    "lcsc": 41414107,
+    "mfr": "AMS1117-3.3",
+    "package": "TO-252",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(TJ) 0.003%Vout 1 1.25V@(1A) 15V 3.3V 75dB@(120Hz) 800mA Fixed Over Current Protection、Over Temperature Protection Positive TO-252 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3624,
+    "price": 0.121
+   },
+   {
+    "lcsc": 24833655,
+    "mfr": "AMS1117-5.0(LX)",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+85℃@(Ta) 1 1.45V@(1A) 18V 1A 5V 5mA 68dB@(120Hz) Fixed Over Temperature Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3496,
+    "price": 0.0404
+   },
+   {
+    "lcsc": 841797,
+    "mfr": "AMS1117CD-5.0",
+    "package": "TO-252",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.1V@(800mA) 16V 1A 5V 5mA 68dB@(120Hz) Fixed Over Current Protection、Short Circuit Protection、Thermal shutdown Positive TO-252 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3489,
+    "price": 0.4639
+   },
+   {
+    "lcsc": 50313799,
+    "mfr": "AMS1117-1.5OEC",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3295,
+    "price": 0.0358
+   },
+   {
+    "lcsc": 41361588,
+    "mfr": "AMS1117CD-3.3",
+    "package": "TO-252",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "TO-252 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3266,
+    "price": 0.0887
+   },
+   {
+    "lcsc": 6185,
+    "mfr": "AMS1117-1.8",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.3V@(1A) 1.8V 15V 1A 72dB@(120Hz) Fixed Positive Short Circuit Protection、Thermal shutdown SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3152,
+    "price": 0.2371
+   },
+   {
+    "lcsc": 42410722,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-89-3L",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-89-3L Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 3064,
+    "price": 0.0387
+   },
+   {
+    "lcsc": 5174623,
+    "mfr": "AMS1117CD-3.3",
+    "package": "TO-252",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-20℃~+125℃@(Ta) 1.4V@(1A) 12mA 15V 1A 3.3V Fixed Over Temperature Protection Positive TO-252 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2992,
+    "price": 0.1165
+   },
+   {
+    "lcsc": 50313797,
+    "mfr": "AMS1117-1.2OEB",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Ta) 1 1.2V 15V 1A 4mA Fixed Over Voltage Protection、Short Circuit Protection Positive SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2876,
+    "price": 0.042
+   },
+   {
+    "lcsc": 50313800,
+    "mfr": "AMS1117-1.8OE",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2835,
+    "price": 0.0361
+   },
+   {
+    "lcsc": 2977163,
+    "mfr": "AMS1117T-3.3G",
+    "package": "TO-220-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.2V@(800mA) 10mA 12V 3.3V 75dB@(120Hz) 800mA Fixed Over Current Protection、Over Temperature Protection Positive TO-220-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2761,
+    "price": 0.159
+   },
+   {
+    "lcsc": 2842296,
+    "mfr": "AMS1117-3.3S",
+    "package": "SOT-223-4",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.26V 15V 3.3V 800mA Fixed Over Current Protection、Over Temperature Protection Positive SOT-223-4 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2677,
+    "price": 0.0589
+   },
+   {
+    "lcsc": 489390,
+    "mfr": "AMS1117-5.0",
+    "package": "SOT-223-4",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "1 1.3V@(800mA) 18V 1A 5V 8mA Fixed Over Temperature Protection Positive SOT-223-4 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2640,
+    "price": 0.0568
+   },
+   {
+    "lcsc": 351432,
+    "mfr": "AMS1117-1.8",
+    "package": "SOT-223-4",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.4V@(1A) 1.8V 10mA 12V 1A 70dB@(120Hz) Fixed Over Temperature Protection、Thermal Shutdown Positive SOT-223-4 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2565,
+    "price": 0.095
+   },
+   {
+    "lcsc": 45369271,
+    "mfr": "AMS1117-5.0-CN",
+    "package": "SOT-223",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-20℃~+125℃@(Tj) 1 1.2A 1.3V@(800mA) 15V 2mA 5V Fixed Positive Thermal Shutdown SOT-223 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2564,
+    "price": 0.0468
+   },
+   {
+    "lcsc": 498436,
+    "mfr": "AMS1117-2.5",
+    "package": "SOT-223-3",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(Tj) 0.003%Vout 1 1.4V@(0.8A) 10mA 18V 2.5V 70dB@(120Hz) 800mA Fixed Over Temperature Protection Positive SOT-223-3 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2514,
+    "price": 0.0813
+   },
+   {
+    "lcsc": 3009901,
+    "mfr": "AMS1117-ADJ",
+    "package": "TO-252",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-20℃~+85℃@(Ta) 1 1.25V~12V 1.3V@(1A) 18V 1A 55uA Adjustable Over Temperature Protection Positive TO-252 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2502,
+    "price": 0.1231
+   },
+   {
+    "lcsc": 53368625,
+    "mfr": "AMS1117D-ADJRG",
+    "package": "SOP-8",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOP-8 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2500,
+    "price": 0.0574
+   },
+   {
+    "lcsc": 53368628,
+    "mfr": "AMS1117D-1.5RG",
+    "package": "SOP-8",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "SOP-8 Voltage Regulators - Linear, Low Drop Out (LDO) Regulators ROHS",
+    "stock": 2500,
+    "price": 0.0574
+   }
+  ]
+ },
+ "24V to 5V 3A buck SOIC-8": {
+  "components": [
+   {
+    "lcsc": 5153629,
+    "mfr": "SGM61431XPS8G/TR",
+    "package": "SOIC-8",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(TA) 1 390kHz 3A 4.5V~36V 800mV~24V Adjustable Buck Buck Built-in SOIC-8 DC-DC Converters ROHS",
+    "stock": 4589,
+    "price": 2.1849
+   },
+   {
+    "lcsc": 5153624,
+    "mfr": "SGM61430XPS8G/TR",
+    "package": "SOIC-8",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃@(TA) 1 390kHz 3A 4.5V~36V 64uA 800mV~24V Adjustable Buck Buck Built-in Yes SOIC-8 DC-DC Converters ROHS",
+    "stock": 2365,
+    "price": 2.1849
+   },
+   {
+    "lcsc": 16079,
+    "mfr": "RT8272GSP",
+    "package": "SOIC-8-EP",
+    "is_basic": false,
+    "is_preferred": false,
+    "description": "-40℃~+125℃ 1 1.2MHz 25uA 3A 4.75V~24V 920mV~15V Adjustable Buck Buck Built-in No SOIC-8-EP DC-DC Converters ROHS",
+    "stock": 148,
+    "price": 0.5164
+   }
+  ]
+ }
+}
