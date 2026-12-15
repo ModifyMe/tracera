@@ -78,7 +78,7 @@ F2 = fiducial(at=(43.5, 5.5))
 F3 = fiducial(at=(8.0, 27.5))
 
 # Nets & Controlled-Impedance / IPC-2152 Classes
-net("VBUS",     [J1.VBUS, U2.VIN, C1.1]) | class(current=2.0, voltage=24) | power_source()
+net("VBUS",     [J1.VBUS, U2.VIN, C1.1]) | class(current=2.0, voltage=5) | power_source()
 net("3V3",      [U2.VOUT, C2.1, U1.VDD1, U1.VDD2, C3.1, C4.1, U3.VCC, C5.1, J2["3V3"], R3.1, R4.1, R5.1, J3["3V3"]]) | class(current=1.0) | power_source()
 net("GND",      [J1.GND, J1.SHIELD, R1.2, R2.2, U2.GND, C1.2, C2.2, U1.GND, U1.GND1, U1.GND2, C3.2, C4.2, Y1.GND, C6.2, C7.2, U3.GND, C5.2, J2.GND, J3.GND, D1.K, R6.2])
 net("CC1",      [J1.CC1, R1.1])
