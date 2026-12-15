@@ -4874,8 +4874,7 @@ fn route_reversed_multi_terminal(
                 let bend_pen = match prev_dir {
                     Some((pdx, pdy)) if pdx == dx && pdy == dy => 0,
                     Some((pdx, pdy)) if pdx * dx + pdy * dy < 0 => 14, // discourage acute >90 deg turn
-                    Some((pdx, pdy)) if pdx * dx + pdy * dy > 0 => 2,  // prefer 45 deg bends
-                    Some(_) => 6,                                      // discourage 90 deg bends
+                    Some(_) => 2,                                      // gentle 45/90 bend preference (Pass B chamfers 90->45)
                     None => 0,
                 };
                 let b_cost = base_step * layer_mult + bend_pen;
@@ -5212,6 +5211,84 @@ fn smooth_path_drc_gated(
                     i += 2;
                     changed = true;
                     continue;
+                }
+            }
+            out.push(cur[i].clone());
+            i += 1;
+        }
+        cur = merge_collinear_segments(out);
+    }
+    // Pass A2: eliminate any acute (< 90°) hairline foldback a -> b -> c (e.g. pad-escape + A* first step)
+    // by replacing with a clean 2-segment octilinear obtuse (135°) elbow a -> m -> c when DRC-clear.
+    if cur.len() >= 2 {
+        let mut pinned_a2: Vec<Pt> = base_pinned.clone();
+        push_deg3_pts(&cur, &mut pinned_a2);
+        let mut out: Vec<TrackSegment> = Vec::with_capacity(cur.len());
+        let mut i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len()
+                && cur[i].layer == cur[i + 1].layer
+                && cur[i].width_nm == cur[i + 1].width_nm
+                && cur[i].b == cur[i + 1].a
+            {
+                let a = cur[i].a;
+                let b = cur[i].b;
+                let c = cur[i + 1].b;
+                let layer = cur[i].layer;
+                let w = cur[i].width_nm;
+                let b_is_pinned = pinned_a2.iter().any(|&p| dist_sq128(b, p) <= pin_tol2);
+                // Acute interior angle at b iff dot(a - b, c - b) > 0
+                if !b_is_pinned && a != c && dot128(a.x - b.x, a.y - b.y, c.x - b.x, c.y - b.y) > 0 {
+                    let dx = c.x - a.x;
+                    let dy = c.y - a.y;
+                    let adx = dx.abs();
+                    let ady = dy.abs();
+                    let diag = adx.min(ady);
+                    let m1 = if adx >= ady {
+                        Pt::new(a.x + dx.signum() * (adx - diag), a.y)
+                    } else {
+                        Pt::new(a.x, a.y + dy.signum() * (ady - diag))
+                    };
+                    let m2 = Pt::new(a.x + dx.signum() * diag, a.y + dy.signum() * diag);
+                    let mut fixed = false;
+                    for mid in [m1, m2] {
+                        if mid == a || mid == c {
+                            continue;
+                        }
+                        if dot128(a.x - mid.x, a.y - mid.y, c.x - mid.x, c.y - mid.y) > 0 {
+                            continue;
+                        }
+                        let prev_ok = out.last().is_none_or(|prev| {
+                            prev.layer != layer
+                                || prev.b != a
+                                || dot128(prev.a.x - a.x, prev.a.y - a.y, mid.x - a.x, mid.y - a.y) <= 0
+                        });
+                        let next_ok = if i + 2 < cur.len() && cur[i + 2].layer == layer && cur[i + 2].a == c {
+                            dot128(mid.x - c.x, mid.y - c.y, cur[i + 2].b.x - c.x, cur[i + 2].b.y - c.y) <= 0
+                        } else {
+                            true
+                        };
+                        if prev_ok
+                            && next_ok
+                            && is_octilinear(a, mid)
+                            && is_octilinear(mid, c)
+                            && ctx.seg_is_clear(grid, layer, a, mid, w, dyn_grid, dyn_vias, scratch)
+                            && ctx.seg_is_clear(grid, layer, mid, c, w, dyn_grid, dyn_vias, scratch)
+                        {
+                            let mut s0 = cur[i].clone();
+                            s0.b = mid;
+                            let mut s1 = cur[i + 1].clone();
+                            s1.a = mid;
+                            out.push(s0);
+                            out.push(s1);
+                            i += 2;
+                            fixed = true;
+                            break;
+                        }
+                    }
+                    if fixed {
+                        continue;
+                    }
                 }
             }
             out.push(cur[i].clone());
