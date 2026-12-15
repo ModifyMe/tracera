@@ -280,6 +280,9 @@ pub struct RouteConfig {
     pub nets: Option<Vec<String>>,
     /// Router wall-clock limit override (ms); `None` = `ROUTER_WATCHDOG_MS` scaled by board size.
     pub timeout_ms: Option<u64>,
+    /// Keep routed nets, route only unrouted ones (+ targeted rip-up of 1..=3 blocking nets),
+    /// roll back unless strictly better with no DRC regression.
+    pub incremental: bool,
 }
 
 impl Default for RouteConfig {
@@ -290,6 +293,7 @@ impl Default for RouteConfig {
             grid_nm: 125_000, // 0.125 mm
             nets: None,
             timeout_ms: None,
+            incremental: false,
         }
     }
 }

@@ -1,6 +1,7 @@
 //! 2-Layer Plane-Preserving Hybrid-EDF PathFinder Router, Octilinear Meandering,
 //! Drilled-Junction Teardrops & 4-Step i_overlay Copper Pours (§5.3, v2.1).
 
+mod incremental;
 pub mod meander;
 pub mod pours;
 pub mod router;

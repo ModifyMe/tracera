@@ -3019,6 +3019,9 @@ fn route_coupled_pairs_pass<'a>(
 
 /// Main 2L/4L plane-preserving 3-phase PathFinder router entry point (§5.3, v1.2b).
 pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<String, CoreError> {
+    if cfg.incremental {
+        return crate::incremental::autoroute_incremental(state, &cfg);
+    }
     let outline = state
         .outline
         .as_ref()

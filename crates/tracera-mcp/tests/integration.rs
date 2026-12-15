@@ -322,6 +322,64 @@ fn test_kicad_pcb_oracle_roundtrip_and_violation_detection() {
     assert!(r_bad.report.unrouted_count() >= 1, "expected unrouted airwire on net B");
 }
 
+/// `autoroute(incremental=true)`: an unlocked manual 3V3 ring on BOTH layers walls off the SDA
+/// pull-up pad R1.2 (no via-in-pad escape either), so a normal autoroute leaves SDA unrouted.
+/// The incremental pass must keep every other net's copper bit-identical, rip up ONLY the
+/// blocking 3V3 and finish ERC=0 DRC=0 UNROUTED=0. On an already-clean board it is a no-op.
+#[test]
+fn test_incremental_autoroute_rips_up_only_the_blocking_net() {
+    let ex03 = include_str!("../../../exercises/ex03_qwiic_i2c_eeprom.trc");
+    let ring = "(21.53, 11.82), (23.07, 11.82), (23.07, 10.18), (21.53, 10.18)";
+    let wall = format!(
+        "route(\"3V3\", layer=\"top\", width=0.25, pts=[R1.1, (21.53, 11.0), {ring}, (21.53, 11.0), R1.1, (20.7, 12.7), via(20.7, 12.7, to=\"bottom\"), {ring}, (21.53, 11.82)], lock=false)\n"
+    );
+    let base_src = ex03.replace("autoroute(ripup=25, via_cost=8)\n", &(wall + "autoroute(ripup=25, via_cost=8)\n"));
+    assert_ne!(base_src, ex03);
+    let inc_src = base_src.replace("label(\"QWIIC", "autoroute(incremental=true)\nlabel(\"QWIIC");
+
+    let mut sb = Session::new(None);
+    let rb = sb.eval(&base_src, false, &[], RenderView::Layers).unwrap();
+    assert_eq!(rb.report.drc_count(), 0, "{:?}", rb.report.drc_errors);
+    let walled: Vec<_> = rb.report.airwires.iter().map(|a| a.net.as_str()).collect();
+    assert_eq!(walled, ["SDA"], "the ring must wall off SDA: {:?}", rb.outcome.route_summary);
+
+    let mut si = Session::new(None);
+    let ri = si.eval(&inc_src, true, &[], RenderView::Layers).unwrap();
+    let summary = ri.outcome.route_summary.clone().unwrap_or_default();
+    assert_eq!(
+        ri.status,
+        EvalStatus::Ok,
+        "{summary}: ERC={:?} DRC={:?} UNROUTED={:?}",
+        ri.report.erc_errors,
+        ri.report.drc_errors,
+        ri.report.airwires
+    );
+    assert_eq!((ri.report.erc_count(), ri.report.drc_count(), ri.report.unrouted_count()), (0, 0, 0));
+    assert!(summary.contains("[SDA]") && summary.contains("ripped up 3V3;"), "{summary}");
+
+    // Untouched nets keep their exact copper; the manual 3V3 ring is gone.
+    for net in ["GND", "SCL"] {
+        let trk = |st: &tracera_core::BoardState| st.tracks.iter().filter(|t| t.net == net).cloned().collect::<Vec<_>>();
+        let via = |st: &tracera_core::BoardState| st.vias.iter().filter(|v| v.net == net).cloned().collect::<Vec<_>>();
+        assert!(!trk(&sb.state).is_empty(), "{net}");
+        assert_eq!(trk(&sb.state), trk(&si.state), "{net} tracks changed");
+        assert_eq!(via(&sb.state), via(&si.state), "{net} vias changed");
+    }
+    assert!(!si.state.tracks.iter().any(|t| t.net == "3V3" && matches!(t.origin, tracera_core::CopperOrigin::Manual(_))));
+    assert!(si.state.tracks.iter().any(|t| t.net == "SDA"));
+
+    // Fully routed board: nothing to do, copper untouched.
+    let mut s0 = Session::new(None);
+    s0.eval(ex03, true, &[], RenderView::Layers).unwrap();
+    let mut s1 = Session::new(None);
+    let r1 = s1
+        .eval(&ex03.replace("label(\"QWIIC", "autoroute(incremental=true)\nlabel(\"QWIIC"), true, &[], RenderView::Layers)
+        .unwrap();
+    assert!(r1.outcome.route_summary.as_deref().unwrap_or("").starts_with("incremental: nothing to route"));
+    assert_eq!(s0.state.tracks, s1.state.tracks);
+    assert_eq!(s0.state.vias, s1.state.vias);
+}
+
 /// KiCad export emits Tracera's materialized pours as pre-filled `(filled_polygon ...)` blocks
 /// (shapes ∪ thermal spokes, holes keyholed) at exact nm with the sheet Y-flip, on outer and
 /// inner layers; a re-import reads the same copper back without re-materializing.

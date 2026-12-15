@@ -2122,7 +2122,7 @@ impl<'a> Evaluator<'a> {
             "autoroute" => {
                 reject_unknown_kwargs(
                     kw,
-                    &["ripup", "via_cost", "grid", "nets", "timeout_ms"],
+                    &["ripup", "via_cost", "grid", "nets", "timeout_ms", "incremental"],
                     "autoroute",
                     line,
                 )?;
@@ -2177,6 +2177,7 @@ impl<'a> Evaluator<'a> {
                         grid_nm,
                         nets,
                         timeout_ms: timeout_ms.map(|t| t as u64),
+                        incremental: kw_opt_bool(kw, "incremental", line, false)?,
                     },
                 )?;
                 refresh_auto_refdes(self.state);
