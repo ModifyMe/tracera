@@ -1752,45 +1752,68 @@ fn nearest_pad_tag(state: &BoardState, net_name: &str, pt: tracera_core::Pt) -> 
 }
 
 pub fn core_spec_text() -> &'static str {
-    r#"# Tracera-Pipe Core (<750 tok, 2L/4L PCB DSL, mm, origin=bottom-left)
-board(w, h, rules="jlcpcb_2l"|"jlcpcb_4l", layers=2|4, stackup="7628"|"3313", thickness=1.6, copper_oz=1)
-  | corner_radius(r) | mount_holes(dia=2.2, head_dia=4.5, inset=2.8, corners=["nw","ne"]) | cutout(w,h,at=(x,y)) | teardrops()
-Parts: res|cap|ind|led|diode("0402".."1206", val) # led:.A/.K cap:.P/.N
-  sot23(3|5|6), sot223(), soic|ssop|tssop(n,pitch,body_w), lqfp(n), dpak(), header(r,c,pitch=2.54)
-  qfn|dfn(n, pitch=0.5, body=3.0, epad=1.6, unused="nc"), testpoint(dia), fiducial(at=(x,y)), hole(dia), custom_footprint(...)
-Presets (pre-aliased, no |pins): usb_c("16p_m12"), jst_sh(4), jst_ph(n), ch340c(), ams1117(), usblc6(), xtal_3225()
-Ops: | value(s) | lcsc(s) | mpn(s) | dnp() | lock() | side("top"|"bottom") | flip() | ref(name)
-  | pins(1="3V3", epad="GND") | nc([...]) | thermal_vias(grid=(1,1), drill=0.3, net="GND")
-  | at(x,y)|at("center") | rot(deg) | edge("north"|"south"|"east"|"west", inset=0, offset=0)
-  | near(U1.VDD, gap=0.8, side="west") | beside(R1, gap=0.8, dir="north") | align("x"|"y", to=U1) | cpl_rot(deg) | cpl_offset(x,y)
+    r#"# Tracera-Pipe Core (<750 tok, 2L-8L PCB+Sch DSL, mm, origin=bottom-left)
+# Topics: tracera spec --topic workflow|footprints|routing|plugins|schematic|rules|assembly
+board(w, h, rules="jlcpcb_2l".."jlcpcb_8l", layers=2|4|6|8, stackup="7628"|"3313", thickness=1.6, copper_oz=1)
+  | corner_radius(r) | mount_holes(dia=2.2,head_dia=4.5,inset=2.8,corners=["nw","ne"]) | cutout(w,h,at=(x,y)) | teardrops()
+Parts: res|cap|ind|led|diode("0402".."2512"|"SOD-123"|"SMA"|"SMB", val) # led/diode:.A/.K cap:.P/.N
+  sot23(3|5|6), sot223(), soic|ssop|tssop(n,pitch,body_w), lqfp(n), dpak(), bga(r,c,pitch), header(r,c,pitch=2.54), screw_terminal(n,pitch=5.08)
+  qfn|dfn(n, pitch=0.5, body=3.0, epad=1.6, unused="nc"), testpoint(dia), fiducial(at=(x,y)), hole(dia), part("pkg:..."|"lcsc:C...")
+Presets (pre-aliased, no |pins): usb_c("16p_m12"), jst_sh(n), jst_ph(n), ch340c(), ams1117(), usblc6(), xtal_3225(), tact_switch()
+Ops: | value(s) | lcsc(s) | mpn(s) | dnp() | lock() | side("top"|"bottom") | flip() | ref(name) | unused_nc() | model3d(path)
+  | pins(1="3V3", epad="GND") | nc([...]) | thermal_vias(grid=(3,3), drill=0.3, net="GND")
+  | at(x,y)|at("center") | rot(deg) | edge("north"|"south"|"east"|"west", inset=0, offset=0) # offset from edge CENTER
+  | near(U1.VDD, gap=0.8, side="west") | beside(R1, gap=0.8, dir="north") | align("x"|"y", to=U1)
 Nets: net("3V3",[J1["3V3"],U1.VDD]) | class(width=0.35,current=1.0,voltage=24) | power_source()
-  net_add(n,[...]), net_remove(n,[...]), diff_pair(p,n,max_skew=2.0), import_netlist(src)
-Pours/Route (pour BEFORE autoroute!; layers=top|in1|in2|bottom):
-  pour("GND", layer="bottom", clearance=0.25, thermal=true, rect=(x1,y1,x2,y2)?), unpour(net, layer)
-  panelize(cols=2, rows=2, rail=5.0, gap=2.0, style="vscore"|"mousebite")
-  legalize(), autoroute(ripup=25, via_cost=8, grid=0.125), stitch_vias("GND", pitch=5.0)
+  net_add(n,[...]), net_remove(n,[...]), diff_pair(p,n,max_skew=2.0), cluster([U1,C1,L1])
+Pours/Route (pour BEFORE autoroute! layers=top|in1..in6|bottom):
+  pour("GND", layer="bottom", clearance=0.25, thermal=true, rect=(x1,y1,x2,y2)?), unpour(net,layer)
+  autoplace(), legalize(), autoroute(ripup=30, via_cost=8, grid=0.25, incremental=false, timeout_ms=30000), stitch_vias("GND", pitch=5.0)
   route(net, layer="top", width=0.35, pts=[U1.VDD, via(x,y,to="in2"), C1.1], lock=true)
-  unroute(net?), remove(R1), keepout(w, h, at=(x,y)), label(text, at=(x,y), size=1.0)
+  keepout(w,h, at=(x,y), components=false) # copper-only RF antenna keepout
+  unroute(net?), remove(R1), label(text, at=(x,y), size=1.0), panelize(cols=2, rows=2)
 Helpers: def f(x)=..., range(n), str(x), mil(x), ipc_width(a), ipc_clearance(v), imp_width(z, diff=false)
-Ex: board(25,20)|corner_radius(1.5); J1=header(1,4)|pins(1="3V3",2="GND")|dnp()|edge("south",inset=2.5)
-  C1=cap("0603","100nF")|near(J1["3V3"],gap=0.8); net("3V3",[J1["3V3"],C1.1])|power_source(); net("GND",[J1.GND,C1.2]); pour("GND",layer="bottom"); legalize(); autoroute()
 "#
 }
 
 pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
     match topic {
         "core" => Ok(core_spec_text()),
+        "workflow" | "playbook" => Ok(
+            "Senior-EE AI PCB Workflow Playbook:\n\
+            1. NEVER guess IC pinouts: check built-in `pkg:` 80/20 catalog (`--topic footprints`) OR query `tracera-mcp-datasheets` (`resolve_part` -> `query_datasheet` -> `cache_for_tracera`) for verified pins, NC pins, and abs-max ratings before writing `pins(...)`.\n\
+            2. Layer & area discipline: default to compact 2L (`layers=2`, `copper_oz=2` for >=2A) for <60-part boards without BGA/impedance; use 4L/6L/8L for dense buses, BGA, or controlled impedance. Keep board area tight (avoid >50% empty FR4).\n\
+            3. Functional 2-zone floorplan: co-locate high-current power + MOSFETs + power connectors in one zone (short thick traces) and MCU + USB-C + crystal + UART in a separate quiet zone. Put PCB antennas on a board edge with `keepout(w,h,at=(x,y), components=false)` (copper-only!).\n\
+            4. Placement gotchas: `edge(..., offset=0)` is measured from the EDGE CENTER (not x=0!). Place `100nF` decoupling <=5mm from every IC power pin, `Y1`+load caps <=10mm from MCU XTAL pins, `>=3` asymmetric fiducials >=3.85mm from edges for fine-pitch PCBA, and `>=0805` MLCCs >=2mm from board edges.\n\
+            5. Grounding & pours: declare `pour(\"GND\", layer=\"bottom\")` BEFORE `autoroute()` on 2L (solid bottom GND plane; avoid top GND pour unless needed so small islands don't isolate SMD pads). Add `| thermal_vias(grid=(3,3), drill=0.3, net=\"GND\")` on grounded EPADs.\n\
+            6. Grid & incremental routing: use `grid=0.125` ONLY on compact <55mm boards; ALWAYS use `grid=0.25` (with `timeout_ms=45000` if >50 parts) on >=60mm boards — Tracera auto-generates off-grid fine-pitch (<=0.65mm) escapes on `grid=0.25`! To finish an already partially-routed `.kicad_pcb`, use `autoroute(incremental=true, grid=0.25, timeout_ms=45000)` instead of re-routing from scratch.\n\
+            7. Verify physics & DFM: run `tracera lint --plugin-dir ./plugins --allow-plugins parts,spice` to catch ERC, DRC, placement-span, hot-loop, ampacity, connector-recess, AND SPICE resistor wattage / FB-divider / reverse-polarity bugs.\n\
+            8. Human-reviewable outputs: export `--schematic sch.png`, `--render preview.png`, `--export 3d-html:<dir>`, `--export ibom:<dir>`, `--export spice-report:<dir>`, and `--kicad board.kicad_pcb` (zones are emitted pre-filled for direct `kicad-cli pcb drc`).",
+        ),
         "footprints" => Ok(
-            "Footprints: res/cap/ind/led/diode (0402|0603|0805|1206|1210|2512|SOD-123|SMA|SMB; pads 1,2), sot23(3|5|6), sot223 (pads 1..4), dpak(), soic/ssop/tssop, lqfp(n, pitch=, body=), qfn(n, pitch=, body=, epad=), dfn(n, pitch=, body=, epad=), bga(rows, cols, pitch=), header(rows, cols, pitch=2.54), screw_terminal(n, pitch=5.08), jst_ph(n) [max 2A], jst_sh(n) [max 1A — use screw_terminal() for >1A!], testpoint(dia), fiducial(), hole(dia).\nPre-aliased presets (DO NOT override with | pins(...)): usb_c(\"16p_m12\") [VBUS/GND/DP/DN/DM/CC1/CC2/SBU1/SBU2/SHIELD; use | unused_nc() for power-only], ams1117() [GND=1, VOUT=2/4, VIN=3; MAX VIN=15V — step >=16V rails down with a buck converter first!], dpak() [TO-252 MOSFET: 1=G/GATE, 2=D/DRAIN/TAB, 3=S/SOURCE], sot23(3) [1=G/GATE, 2=S/SOURCE, 3=D/DRAIN], usblc6() [1=IO1, 2=GND, 3=IO2, 4=IO3, 5=VBUS, 6=IO4], xtal_3225() [X1=1, GND=2/4, X2=3], tact_switch() [use SW1.A (pads 1/2) & SW1.B (pads 3/4)], ch340c() [C84681].\nPlugin parts (--allow-plugins parts): part(\"pkg:esp32_s3_wroom_1\") [41-pad 18x25.5mm ESP32-S3-WROOM-1 module w/ 3V3, GND(1/40/41), EN, IO0/BOOT, IO1..IO48, USB_DN(13), USB_DP(14), RXD0, TXD0; add | unused_nc()], part(\"pkg:d2pak\"), part(\"pkg:to220\"), part(\"pkg:inductor_shielded\"), part(\"pkg:electrolytic_smd\"), part(\"pkg:barrel_jack\").\nIC pin sides (CCW from pin 1): QFN/LQFP 1..N/4=west, N/4+1..N/2=south, N/2+1..3N/4=east, 3N/4+1..N=north — spread pins across all 4 sides facing their target connectors/ICs to avoid crossings! BGA pads use JEDEC row letters + col numbers (e.g. A1, B2, F6; skips I/O/Q/S/X/Z).\nRules: ONLY qfn(..., epad=...) and dfn(..., epad=...) have an 'epad' pad and support | thermal_vias(...). Add | unused_nc() on any component with intentional NC pins. Single-pad components (TP1 = testpoint(1.0)) can be placed directly in net([...]).",
+            "Footprints: res/cap/ind/led/diode (0402|0603|0805|1206|1210|2512|SOD-123|SMA|SMB; pads 1,2), sot23(3|5|6), sot223 (pads 1..4), dpak(), soic/ssop/tssop, lqfp(n, pitch=, body=), qfn(n, pitch=, body=, epad=), dfn(n, pitch=, body=, epad=), bga(rows, cols, pitch=), header(rows, cols, pitch=2.54), screw_terminal(n, pitch=5.08), jst_ph(n) [max 2A], jst_sh(n) [max 1A — use screw_terminal() for >1A!], testpoint(dia), fiducial(), hole(dia).\n\
+            Pre-aliased presets (DO NOT override with | pins(...)): usb_c(\"16p_m12\") [VBUS/GND/DP/DN/DM/CC1/CC2/SBU1/SBU2/SHIELD; use | unused_nc() for power-only], ams1117() [GND=1, VOUT=2/4, VIN=3; MAX VIN=15V — step >=16V rails down with a buck first!], dpak() [TO-252 MOSFET: 1=G/GATE, 2=D/DRAIN/TAB, 3=S/SOURCE], sot23(3) [1=G/GATE, 2=S/SOURCE, 3=D/DRAIN], usblc6() [1=IO1, 2=GND, 3=IO2, 4=IO3, 5=VBUS, 6=IO4], xtal_3225() [X1=1, GND=2/4, X2=3], tact_switch() [SW1.A (1/2) & SW1.B (3/4) — tie B to GND!], ch340c() [C84681].\n\
+            Plugin 80/20 verified IC catalog (--plugin-dir ./plugins --allow-plugins parts; ZERO pin guessing, pre-aliased + real voltage_rating_mv + EPAD):\n\
+            - Wireless (castellated, allow_edge_overhang, 3.6V, silver 3D RF shield): pkg:esp32_s3_wroom_1, pkg:esp32_wroom_32e, pkg:esp32_c3_wroom_02, pkg:esp32_c3_mini_1, pkg:esp32_c6_wroom_1, pkg:esp32_s3_mini_1, pkg:rak3172\n\
+            - Bare MCUs: pkg:rp2040 (QFN-56+EPAD), pkg:stm32f103c8t6 (LQFP-48), pkg:stm32f405rgt6 (LQFP-64), pkg:atmega328p (TQFP-32)\n\
+            - Power / USB / Comms / LED / Motor: pkg:tps5430ddar (36V/3A buck), pkg:mp1584en (28V/3A buck), pkg:tp4056 (LiPo 1A), pkg:ap2112k_3v3 (600mA LDO), pkg:ch340n (SOIC-8 USB-UART), pkg:cp2102n (QFN-24), pkg:usblc6_2sc6, pkg:sn65hvd230 (3.3V CAN), pkg:ws2812b_5050, pkg:drv8833 (dual H-bridge), pkg:ina219 (I2C current)\n\
+            - Extended packages: pkg:0201, pkg:smc, pkg:sod523, pkg:sot89, pkg:sot323, pkg:d2pak, pkg:to220, pkg:to92, pkg:dip:N, pkg:xtal_2pin, pkg:inductor_shielded, pkg:electrolytic_smd, pkg:electrolytic_radial, pkg:microsd, pkg:rj45, pkg:barrel_jack. Also part(\"lcsc:Cxxxx\") & part(\"basic:res:0603:10k\").\n\
+            IC pin sides (CCW from pin 1): QFN/LQFP 1..N/4=west, N/4+1..N/2=south, N/2+1..3N/4=east, 3N/4+1..N=north. BGA pads use JEDEC row letters + col numbers (A1..K10, skips I/O/Q/S/X/Z).\n\
+            Rules: | thermal_vias(grid=(r,c), drill=0.3, net=\"GND\") works on ANY component with an 'epad' pad or \"EPAD\" pin alias (QFN, DFN, ESP32 modules, SOIC-EP) and centers automatically on offset EPADs! Add | unused_nc() on parts with intentional NC pins. Attach external 3D models via | model3d(\"path.wrl|.stl|.obj|.step\").",
         ),
         "routing" => Ok(
-            "2L/4L/6L/8L Plane-Preserving & PathFinder Routing: Declare pours BEFORE autoroute() (2L: pour(\"GND\", layer=\"bottom\"); 4L: pour(\"GND\", layer=\"in1\") + pour(\"3V3\", layer=\"in2\")) so dedicated planes stay unbroken (only 1 full-board pour per layer; use disjoint rect=(x1,y1,x2,y2) split pours for HV/isolated domains!). On 0.8mm BGA 6L/8L boards, use clearance=0.15 on pours so inner-plane anti-pads never pinch off between 0.8mm vias. Milled isolation slots: board(...) | cutout(w=2.0, h=24.0, at=(x, y)). Through-vias tie solid to inner planes; THT keeps 4-spoke thermals; SMD pads never cut In1/In2. Placement: legalize() separates overlaps; autoplace() or legalize(optimize=true) runs topology-aware force relaxation + 90-deg HPWL rotation optimization before legalizing while honoring edge()/locked/center/keepouts. 3-phase router: Phase 1 fast strict-legal pass; Phase 2 PathFinder negotiated congestion; Phase 3 strict-legal DRC-clean finalization. Auto fine-pitch neckdown, BGA 45-deg dogbone escape + 6L/8L POFV via-in-pad & power via-sharing, 2/3-pad coupled diff_pair routing + meandering, teardrops, stitch_vias across >=2 poured layers. Manual HDI/layer jump: via(x, y, net=\"GND\", span=(\"top\",\"in1\"), kind=\"micro\"|\"blind\").",
+            "2L/4L/6L/8L Plane-Preserving, Incremental & PathFinder Routing:\n\
+            - Pours: Declare pours BEFORE autoroute() (2L: pour(\"GND\", layer=\"bottom\"); 4L: pour(\"GND\", layer=\"in1\") + pour(\"3V3\", layer=\"in2\")) so dedicated planes stay unbroken (1 full-board pour per layer; use disjoint rect=(x1,y1,x2,y2) split pours for HV/isolated domains). On 0.8mm BGA 6L/8L boards, use clearance=0.15. Exported KiCad `.kicad_pcb` zones include pre-filled `(filled_polygon ...)` copper for direct `kicad-cli pcb drc`.\n\
+            - Grid & Timeout Sizing: Use `grid=0.125` on small (<55mm) boards; ALWAYS use `grid=0.25` on large (>=60mm) or concave boards (`autoroute(ripup=35, via_cost=8, grid=0.25, timeout_ms=45000)`). On `grid=0.25`, fine-pitch (<=0.65mm) LGA/QFN/FPC pads automatically get off-grid necked fanout stubs + monotonic multi-pin FPC bus ordering, and poured plane nets get a reserved via-drop budget (never starved by watchdog).\n\
+            - Incremental Rip-Up & Reroute: `autoroute(incremental=true, grid=0.25, timeout_ms=45000)` preserves all already-routed DRC-clean nets (e.g. imported `.kicad_pcb` tracks) and selectively rips up ONLY blocking foreign nets to finish remaining airwires + auto-heal isolated 2L `GND` pour pockets.\n\
+            - Router Polish (automatic): single-ended `90° -> 45°` corner chamfering + acute-foldback elimination, multi-via parallel ampacity clusters on `current >= 1.5A` layer hops, via-pair ping-pong pruning, high-speed return-via stitching, BGA 45° dogbone + 6L/8L POFV escape, 2/3-pad coupled diff_pair + meandering, teardrops, and `stitch_vias(\"GND\", pitch=5.0)` across >=2 poured layers.\n\
+            - Placement & Keepouts: `autoplace()` or `cluster([...])` + `legalize(optimize=true)` runs weighted-HPWL force/SA clustering + 90° rotation optimization while honoring `edge()`/`lock()`/`keepout()`. Use `keepout(w, h, at=(x,y), components=false)` for copper-only RF antenna keepouts so `legalize()` never pushes the wireless module off its own antenna. Manual HDI via: `via(x, y, net=\"GND\", span=(\"top\",\"in1\"), kind=\"micro\"|\"blind\")`.",
         ),
         "assembly" => Ok(
-            "JLCPCB PCBA: Use lcsc(\"C14663\") for LCSC codes (distinct from mpn()). Mark THT headers/debug parts dnp() to omit from bom.csv/cpl.csv. Override pick-and-place orientation/centroid with cpl_rot(deg) and cpl_offset(x, y). Place >=3 asymmetric fiducials >=3.85mm from board edges on fine-pitch PCBA.",
+            "JLCPCB PCBA: Use lcsc(\"C14663\") for LCSC codes (distinct from mpn()). Mark THT headers/debug parts dnp() to omit from bom.csv/cpl.csv. Override pick-and-place orientation/centroid with cpl_rot(deg) and cpl_offset(x, y). Place >=3 asymmetric fiducials >=3.85mm from board edges on fine-pitch PCBA. Keep >=0805 MLCCs >=2.0mm from board edges (flex-crack lint) and outward-mating connectors flush with board edges (`LintConnectorAccess`).",
         ),
         "rules" => Ok(
-            "Fab Presets: jlcpcb_2l (0.15mm trace/space, 0.30/0.60mm via, 0.30mm edge), jlcpcb_2l_tight (0.127mm, 0.30/0.50mm via), pcbway_2l, oshpark_2l (0.152mm, 0.254/0.508mm via, 0.381mm edge). 4L Presets: jlcpcb_4l (JLC04161H-7628: 0.09/0.10mm trace/space, 0.20/0.45mm via, 50ohm=0.31mm, 90ohm diff=0.23/0.15mm) and jlcpcb_4l_3313 / stackup=\"3313\" (JLC04161H-3313: 50ohm=0.16mm, 90ohm diff=0.13/0.15mm). 6L/8L Presets: jlcpcb_6l (layers=6, pours/routes on top|in1|in2|in3|in4|bottom), jlcpcb_6l_2116, jlcpcb_8l (layers=8, in1..in6). copper_oz=2 bumps min trace/space to 0.20mm.\nIPC & Impedance Helpers: | class(current=2.0, temp_rise=10, voltage=48, coated=false) computes IPC-2152 width (oz^-0.65) and IPC-2221 clearance (Bare B2 default). Standalone: ipc_width(a, temp_rise=10, oz=1), ipc_clearance(v, coated=false), imp_width(z_ohm, diff=false).",
+            "Fab Presets: jlcpcb_2l (0.15mm trace/space, 0.30/0.60mm via, 0.30mm edge), jlcpcb_2l_tight (0.127mm, 0.30/0.50mm via), pcbway_2l, oshpark_2l (0.152mm, 0.254/0.508mm via, 0.381mm edge). 4L Presets: jlcpcb_4l (JLC04161H-7628: 0.09/0.10mm trace/space, 0.20/0.45mm via, 50ohm=0.31mm, 90ohm diff=0.23/0.15mm) and jlcpcb_4l_3313 / stackup=\"3313\" (JLC04161H-3313: 50ohm=0.16mm, 90ohm diff=0.13/0.15mm). 6L/8L Presets: jlcpcb_6l (layers=6, pours/routes on top|in1|in2|in3|in4|bottom), jlcpcb_6l_2116, jlcpcb_8l (layers=8, in1..in6). copper_oz=2 bumps min trace/space to 0.20mm.\nIPC & Impedance Helpers: | class(current=2.0, temp_rise=10, voltage=48, coated=false) computes IPC-2152 width (oz^-0.65) and IPC-2221 clearance (Bare B2 default). Standalone: ipc_width(a, temp_rise=10, oz=1), ipc_clearance(v, coated=false), imp_width(z_ohm, diff=false).\nSenior-EE Lints (automatic in `tracera lint`): hard ERC for regulator/IC abs-max overvoltage, JST overcurrent, forward-biased shunt diodes & MOSFET D-S rail shorts; layout lints for `LintPlacementSpan` (high-current/USB/XTAL/SW span), `LintViaAmpacity`, `LintPowerNeckdown`, `LintHotLoopArea`, `LintNoiseCoupling` (3W noisy-vs-sensitive), `LintThermalAdequacy`, `LintReturnVia`, `LintConnectorAccess`, `LintMlccEdgeStress`.",
         ),
         "schematic" | "sch" => Ok(
             "Schematics & Optional Phase-1 Circuit-Only Mode (on-demand; direct 1-shot PCB stays default):\n\
@@ -1798,17 +1821,21 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
             - DSL Ops: | rating(v=50, mw=250) (voltage/power derating), | group(\"power\") (schematic functional zone), | class(voltage=24, current=2.0) (persists rail voltage/current for derating & IPC-2152/2221).\n\
             - On-Demand Exports (never blocked by strict=true; work in Phase-1 & Phase-2 even when ERC>0): .sch.png (zero-GPU crisp PNG), .sch.svg (vector SVG), .kicad_sch (self-contained KiCad 8.0 schematic with PCB UUID parity), .cir (runnable SPICE3/ngspice netlist), bom.csv (works in Phase-1), or .png/.svg with view=\"schematic\"|\"sch\".\n\
             - Import: Pass raw (kicad_sch ...) directly to eval, call import_kicad_sch(src) in DSL, or import_kicad_sch_file(\"path.kicad_sch\") in MCP eval (sandboxed, 4 MiB cap).\n\
-            - Pre-Layout Circuit Lints: power domain shorts, regulator VIN/VOUT bypass, USB-C CC short/5.1k pulldown, LED current-limit/polarity, I2C pull-ups, crystal load caps & shield GND, passive/explicit voltage derating, IC decoupling presence, and switch rail shorts.",
+            - Pre-Layout Circuit Lints: power domain shorts, regulator VIN/VOUT bypass & abs-max overvoltage, forward-biased shunt diodes, MOSFET D-S rail shorts, JST overcurrent, USB-C CC short/5.1k pulldown, LED current-limit/polarity, I2C pull-ups, crystal load caps & shield GND, passive/explicit voltage derating, IC decoupling presence, and switch rail shorts.",
         ),
         "plugins" | "plugin" | "modules" => Ok(
-            "Tracera Modular Plugins & Library Modules (default-deny):\n\
-            - Tier 1 (.trc Modules): use(\"id\") loads from .tracera/modules, ./modules, --module-dir, $TRACERA_PATH, ~/.tracera/modules; import(\"rel.trc\") loads relative to file/workspace root (<=512 KiB, depth<=16). Built-in std/ sub-circuits: std/usbc_5v (J_USB+R_CC1/2+U_ESD -> VBUS/GND/USB_DP/USB_DM), std/ldo_3v3 (U_LDO+caps -> VBUS/3V3/GND), std/xtal_3225 (Y1+C_XL1/2 -> XTAL_IN/XTAL_OUT/GND), std/i2c_pullups (R_I2C_SDA/SCL), std/can_bus (U_CAN+C_CAN+R_CAN_TERM+J_CAN -> CAN_TX/RX/H/L), std/mosfet_lowside.\n\
-            - Tier 2 (JSON-RPC 2.0 Stdio Plugins): Opt-in via --plugin-dir <dir> --allow-plugins <csv> (add --trust-workspace-plugins for ./.tracera/plugins; --allow-plugin-net / --offline control network).\n\
-            - DSL Hooks: part(\"lcsc:C14663\") / part(\"basic:res:0603:10k\") resolves external footprints (offline fixtures: C14663 100nF, C25804 10k, C20917 AO3400A, C6186 AMS1117, C7519 USBLC6, C84681 CH340C, C165948 USB-C); plugin(\"bga_fanout\", ref=\"U1\"), plugin(\"bus_match\", nets=[\"D0\",\"D1\"], tol_mm=2.0), plugin(\"rf_via_fence\", net=\"RF\", gnd=\"GND\") apply sandboxed trc_delta transforms (call bus_match AFTER autoroute()!); enabled DRC plugins run during verify.\n\
-            - CLI: tracera plugin list|info|init|run|check; tracera eval --export <fmt>:<dir> (e.g. ipc356, fab-drawing, assembly-drawing, gltf-detailed, step-detailed, specctra-dsn).",
+            "Tracera 6 Official Plugins & MCPs (default-deny; opt-in via `--plugin-dir ./plugins --allow-plugins <csv>`):\n\
+            1. `tracera-mcp-datasheets` (Standalone Context7-style Datasheet MCP: `bun run plugins/tracera-mcp-datasheets/src/index.ts`): zero-API-key LCSC/EasyEDA/KiCad symbol lookup + on-demand PDF BM25 RAG (`resolve_part`, `query_datasheet`, `cache_for_tracera` -> populates `$TRACERA_CACHE_DIR/lcsc/<Cxxxx>.json` for `part(\"lcsc:Cxxxx\")`).\n\
+            2. `parts` (`--allow-plugins parts`): 38 `pkg:` footprints incl. 21-part datasheet-verified 80/20 IC catalog (ESP32/RAK3172, RP2040/STM32/ATmega, TPS5430/MP1584/TP4056/AP2112K/CH340N/CP2102N/USBLC6/SN65HVD230/WS2812B/DRV8833/INA219), ~130 `basic:` JLCPCB parts, `lcsc:Cxxxx`, `kicad_sym:`.\n\
+            3. `spice` (`--allow-plugins spice`, `--export spice-report:<dir>`): behavioral SPICE physics verifier (`ngspice -b` + built-in pure-TS MNA fallback) checking resistor/LED power stress, buck/LDO FB-divider regulation, reverse-polarity/`Vgs(max)`, and `.tran` RC/gate rise time; writes `spice_report.md`/`.json`/`.cir`.\n\
+            4. `3d` (`--allow-plugins 3d`, `--export 3d-html|gltf-detailed|step-detailed:<dir>`): interactive WebGL2 3D viewer with Solo/Peel/Stack/Ghost Layer Inspector, exact Earcut pours, and real `.wrl`/`.stl`/`.obj`/`.step` vendor model import (`| model3d(...)` + `TRACERA_3D_MODEL_DIRS` / `KICAD8_3DMODEL_DIR`).\n\
+            5. `manufacturing` (`--allow-plugins manufacturing`, `--export ibom|ipc356|fab-drawing|assembly-drawing:<dir>`): interactive HTML BOM (`board_ibom.html`), IPC-D-356A netlist, Fab/Assembly SVG drawings, industrial DFM checks.\n\
+            6. `advanced` (`--allow-plugins advanced`, `--export specctra-dsn:<dir>`): `plugin(\"bga_fanout\", ref=\"U1\")`, `plugin(\"bus_match\", nets=[...], tol_mm=2.0)` (call AFTER `autoroute()`), `plugin(\"rf_via_fence\", net=\"RF\", gnd=\"GND\")`.\n\
+            Tier 1 (.trc Modules): `use(\"std/usbc_5v\"|\"std/ldo_3v3\"|\"std/xtal_3225\"|\"std/i2c_pullups\"|\"std/can_bus\"|\"std/mosfet_lowside\")`, `import(\"rel.trc\")`.\n\
+            CLI: `tracera plugin list|info|init|run|check`.",
         ),
         other => Err(CoreError::new(format!(
-            "unknown spec topic '{}' (expected core|footprints|routing|assembly|rules|schematic|plugins)",
+            "unknown spec topic '{}' (expected core|workflow|footprints|routing|assembly|rules|schematic|plugins)",
             other
         ))),
     }
@@ -2313,6 +2340,9 @@ net("GND", [R1.2, R2.2])
         assert_eq!(p, try_topic_spec_text("plugin").unwrap());
         assert_eq!(p, try_topic_spec_text("modules").unwrap());
         assert!(p.contains("use(") && p.contains("--allow-plugins"));
+        let w = try_topic_spec_text("workflow").unwrap();
+        assert_eq!(w, try_topic_spec_text("playbook").unwrap());
+        assert!(w.contains("grid=0.25") && w.contains("incremental=true"));
     }
 
     #[cfg(feature = "native")]

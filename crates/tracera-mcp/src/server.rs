@@ -438,9 +438,9 @@ fn tool_schemas() -> Json {
     Json::Arr(vec![
         make_tool(
             "eval",
-            "Evaluate Tracera-Pipe PCB/circuit code transactionally, verify ERC/DRC/connectivity, and optionally write outputs.",
+            "Evaluate Tracera-Pipe 2L-8L PCB/circuit code (or raw KiCad .kicad_pcb/.kicad_sch) transactionally, verify ERC/DRC/lints, and optionally write outputs. Call inspect(topic=\"workflow\") + inspect(topic=\"core\") first.",
             vec![
-                ("code", prop("string", "Tracera-Pipe script")),
+                ("code", prop("string", "Tracera-Pipe script (or raw KiCad S-expression)")),
                 ("strict", prop("boolean", "Gate fab exports (.zip/.drl/.csv) on clean ERC/DRC (default true)")),
                 ("out", str_arr("Output paths (.zip, .kicad_pcb, .kicad_sch, .cir, bom.csv, cpl.csv, .png, .sch.png, .svg, .sch.svg, .gltf, .step)")),
                 ("view", prop("string", "View: both|layers|top|bottom|in1..in6|schematic")),
@@ -449,13 +449,13 @@ fn tool_schemas() -> Json {
         ),
         make_tool(
             "inspect",
-            "Read-only PCB/circuit inspection: bulk parts/nets tables, part/net drill-down, ERC/DRC lint, or DSL docs.",
+            "Read-only PCB/circuit inspection: bulk parts/nets tables, part/net drill-down, ERC/DRC/SPICE lints, or progressive DSL/plugin/workflow docs.",
             vec![
                 ("view", prop("string", "Bulk table: parts|nets")),
                 ("part", prop("string", "Component refdes (e.g. U1)")),
                 ("net", prop("string", "Net name (e.g. 3V3)")),
                 ("lint", prop("boolean", "Return ERC/DRC/lint diagnostics with coordinates")),
-                ("topic", prop("string", "Docs topic: core|footprints|routing|assembly|rules|schematic|plugins")),
+                ("topic", prop("string", "Docs topic: core|workflow|footprints|routing|assembly|rules|schematic|plugins")),
             ],
             &[],
         ),

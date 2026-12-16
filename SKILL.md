@@ -1,64 +1,107 @@
 ---
 name: tracera
-description: Design, place, route, verify (ERC/circuit-lint/DRC/SI/PI), render schematics & PCBs, panelize, and export fab-ready 2-layer & 4-layer PCBs, KiCad 8 schematics, SPICE3 netlists, and 3D glTF/STEP models in milliseconds using Tracera v1.4 (a ~2.47 MB pure-Rust headless engine — CLI, 4-tool MCP server, Bun/TS SDK, and WASM). Use whenever a task involves 2L/4L PCB layout, on-demand schematics, Gerber X2/RS-274X, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6/7/8/9 .kicad_sch/.kicad_pcb/.kicad_pro/.kicad_dru/.net import/export/decompile, SPICE3 .cir, 3D glTF/STEP, panelization, IPC-2152/2221 sizing, or zero-GPU rendering.
+description: Design, place, route, verify (ERC/DRC/SI/PI/SPICE), render schematics & PCBs, panelize, and export fab-ready 2L/4L/6L/8L PCBs, KiCad 8 schematics, SPICE physics reports, interactive 3D Layer Inspector HTML & iBOM, and glTF/STEP models in milliseconds using Tracera v2.5+ (~2.45 MiB pure-Rust headless engine — CLI, 4-tool MCP server, 6 official plugins/MCPs, Bun/TS SDK, and WASM). Use whenever a task involves PCB layout, incremental routing of partially routed KiCad boards, on-demand schematics, Gerber X2, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6-10 import/export/decompile, behavioral SPICE verification, datasheet lookup, or zero-GPU rendering.
 ---
 
-# Tracera v1.4 — Headless 2-Layer & 4-Layer PCB + On-Demand Schematic Skill
+# Tracera v2.5 — Headless 2L–8L PCB, Schematic, SPICE & 3D Skill
 
-Tracera is a single-binary pure-Rust **2-layer & 4-layer PCB + schematic** engine built for AI agents. Direct 1-shot PCB design stays the default; whenever requested, Tracera also generates crisp `8.0 px/mm` zero-GPU Schematic PNGs, vector Schematic SVGs, UUID-linked KiCad 8.0 `.kicad_sch` schematics (passing real `kicad-cli sch erc`), and runnable SPICE3/ngspice `.cir` netlists — or evaluates Phase-1 circuit-only `.trc` files (no `board(...)` required) with 10 pre-layout circuit lint rules. It also exports byte-deterministic 9-file 2L / 11-file 4L Gerber X2 ZIP, Excellon (`G85` slots), JLCPCB BOM/CPL, KiCad 8.0 `.kicad_pcb` + v3 `.kicad_pro`, V-score/mouse-bite panels, and zero-dep **glTF 2.0 + STEP AP214 3D** models in milliseconds.
+Tracera is a single-binary pure-Rust **2L / 4L / 6L / 8L PCB + on-demand schematic engine** (`~2.45 MiB`, zero GPU, zero external runtime dependencies) paired with **6 official zero-core-bloat plugins & MCPs** (`plugins/`).
 
-## 1. Interfaces
+Direct 1-shot PCB design stays the default. Whenever requested, Tracera also generates crisp `8.0 px/mm` zero-GPU Schematic PNGs, vector SVGs, UUID-linked KiCad 8.0 `.kicad_sch` schematics, behavioral **SPICE physics reports**, interactive **WebGL2 3D Layer Inspector HTML** (`board_3d.html`), interactive **iBOM HTML** (`board_ibom.html`), pre-filled KiCad `.kicad_pcb` + `.kicad_pro`, Gerber X2 ZIP, Excellon (`G85` slots), JLCPCB BOM/CPL, V-score/mouse-bite panels, and glTF/STEP 3D models.
 
-### Option A — MCP Server (`tracera mcp`)
+---
+
+## 1. The 8-Step Senior-EE AI PCB Playbook (Read This First!)
+
+Follow this exact workflow on every board so you avoid every common AI PCB mistake:
+
+1. **NEVER guess IC pinouts or abs-max ratings:**
+   - First check the **21-part datasheet-verified 80/20 `pkg:` catalog** (`--plugin-dir ./plugins --allow-plugins parts`, full list in `tracera spec --topic footprints` and Section 3 below).
+   - For any other IC, call **`tracera-mcp-datasheets`** (`resolve_part` → `query_datasheet(part_id, "pinout"|"abs_max"|"equations")` → `cache_for_tracera(lcsc_id)` → then use `part("lcsc:Cxxxx")`) so pins, NC pins, footprints, and abs-max ratings come from real EasyEDA/KiCad/PDF ground truth.
+2. **Choose layer count & board area honestly:**
+   - Default to **compact 2-layer (`layers=2, rules="jlcpcb_2l", copper_oz=2` for ≥ 2 A)** for `< 60`-part boards without BGA/controlled impedance.
+   - Use **4L (`jlcpcb_4l`) / 6L (`jlcpcb_6l`) / 8L (`jlcpcb_8l`)** for dense parallel buses, BGA, or impedance-controlled high-speed boards.
+   - Keep board dimensions tight (avoid leaving 50% empty FR4).
+3. **Partition into functional zones BEFORE placing:**
+   - **Power / high-current zone:** co-locate power input connectors, fuses, protection FETs, buck converters, load MOSFETs, and high-current output connectors together so thick traces stay `< 15–30 mm` (`LintPlacementSpan` enforces this automatically!).
+   - **Logic / USB / RF zone:** put the MCU, USB-C connector (directly adjacent to MCU USB pins), crystal + load caps (`<= 10 mm`), and UART/debug header together away from noisy switching loops.
+   - **RF / PCB antennas:** place wireless modules at a board edge and clear copper under the antenna with **`keepout(w, h, at=(x, y), components=false)`** — **ALWAYS pass `components=false`** on antenna keepouts so `legalize()` never pushes the wireless module off its own antenna!
+4. **Watch the top 4 DSL gotchas:**
+   - **`edge("north"|"south"|"east"|"west", inset=..., offset=...)` measures `offset` from the EDGE CENTER**, NOT `x=0` / `y=0`! (`offset=0.0` = dead center of that edge.)
+   - **Declare `pour(...)` BEFORE `autoroute()`** (on 2L, prefer solid `pour("GND", layer="bottom", clearance=0.25, thermal=true)` alone so top-layer GND islands don't isolate SMD pads; on 4L, `in1=GND` + `in2=power`).
+   - **Do NOT override preset pin aliases with `| pins(...)`** on `usb_c()`, `ams1117()`, `dpak()`, `sot23(3)`, `usblc6()`, `xtal_3225()`, `tact_switch()`, `ch340c()`, or `pkg:*` catalog parts. On `tact_switch()`, connect `SW.A` to the signal and `SW.B` to `GND` (never `nc(["3","4"])`!).
+   - **Use `| thermal_vias(grid=(3,3), drill=0.3, net="GND")`** on ANY grounded exposed pad (`epad` or `"EPAD"` alias on QFN, DFN, ESP32 modules, SOIC-EP — automatically centers on off-center EPADs!).
+5. **Choose `grid` and routing mode by board size:**
+   - Small boards (`< 55 mm`): `autoroute(ripup=25, via_cost=8, grid=0.125)`
+   - **Medium/large or concave boards (`>= 60 mm`):** **ALWAYS use `grid=0.25`** (e.g. `autoroute(ripup=35, via_cost=8, grid=0.25, timeout_ms=45000)`). Never use `grid=0.1` on a 100×100 mm board! Tracera automatically generates off-grid fine-pitch (`<= 0.65 mm`) LGA/QFN/FPC escapes and monotonic multi-pin FPC bus fanout on `grid=0.25`, reserves a dedicated plane-via budget for `GND`, chamfers single-ended `90° -> 45°` corners, emits parallel ampacity via clusters on high-current hops, and prunes redundant via ping-pongs.
+   - **Finishing an already partially-routed `.kicad_pcb`:** use **`autoroute(incremental=true, grid=0.25, timeout_ms=45000)`** — it keeps all existing clean tracks, selectively rips up only blocking foreign nets, and auto-heals isolated 2L `GND` pour pockets (never hand-write custom Python A* scripts!).
+6. **Use semantic placement & auto-clustering:**
+   - Use `autoplace()`, `cluster([U1, C1, L1, D3])`, `near()`, `beside()`, `align()`, and `legalize()` (or `legalize(optimize=true)`) to tighten wirelength and eliminate overlaps cleanly.
+7. **Verify both DRC/DFM AND SPICE physics:**
+   - Run `tracera lint --plugin-dir ./plugins --allow-plugins parts,spice board.trc`.
+   - Fix **all** `ERC`, `DRC`, `UNROUTED`, hard EE ERC (regulator/IC overvoltage, JST overcurrent, forward-biased shunt diodes, MOSFET D–S shorts), senior-EE layout lints (`LintPlacementSpan`, `LintViaAmpacity`, `LintHotLoopArea`, `LintNoiseCoupling`, `LintThermalAdequacy`, `LintReturnVia`, `LintConnectorAccess`, `LintMlccEdgeStress`), and SPICE physics checks (resistor wattage, LED current, buck FB-divider voltage, reverse-polarity `Vgs`).
+8. **Export complete human-reviewable bundles:**
+   - Export `--schematic sch.png`, `--render preview.png --view both`, `--export 3d-html:<dir>`, `--export ibom:<dir>`, `--export spice-report:<dir>`, `--kicad board.kicad_pcb` (zones are pre-filled with `(filled_polygon ...)` for direct `kicad-cli pcb drc`), `--kicad-sch circuit.kicad_sch`, `--bom bom.csv`, `--cpl cpl.csv`, and `--out board_gerbers.zip`.
+
+---
+
+## 2. Interfaces & CLI Reference
+
+### Option A — MCP Server (`tracera mcp`) + Datasheet MCP (`tracera-mcp-datasheets`)
 ```json
 {
   "mcpServers": {
     "tracera": {
       "command": "tracera",
-      "args": ["mcp", "--root", "."]
+      "args": ["mcp", "--root", ".", "--plugin-dir", "./plugins", "--allow-plugins", "parts,3d,spice,manufacturing"]
+    },
+    "tracera-datasheets": {
+      "command": "bun",
+      "args": ["run", "plugins/tracera-mcp-datasheets/src/index.ts"]
     }
   }
 }
 ```
-4 tools (`< 950 o200k` tokens total):
-- `eval(code, strict=true, out=[], view="both")` — Transactional eval + auto-verify + optional export. Parse/runtime/path errors genuinely roll back (`ERR_EVAL`). ERC/DRC/unrouted failures commit with an auto-undo snapshot (`FAIL_VERIFY`), still render debug `.png`/`.svg`/`.kicad_pcb`, and refuse fab exports (`.zip`/`.drl`/`.csv`) until clean. Turn 2+ emits `delta:` diffs and `sync: stale(...)` export warnings.
-- `inspect(view?, part?, net?, lint?, topic?)` — Bulk `parts`/`nets` tables, part/net drill-down, full ERC/DRC/lint coordinates, or progressive-disclosure docs (`core|footprints|routing|assembly|rules`).
+Tracera MCP exposes 4 tools (`< 950 o200k` tokens):
+- `eval(code, strict=true, out=[], view="both")` — Transactional eval + auto-verify + optional export (`ERR_EVAL` rolls back; `FAIL_VERIFY` commits with auto-undo and still renders debug visuals).
+- `inspect(view?, part?, net?, lint?, topic?)` — Bulk `parts`/`nets` tables, part/net drill-down, ERC/DRC/lint coordinates, or progressive docs (`core|workflow|footprints|routing|assembly|rules|schematic|plugins`).
 - `tx(action, tag?)` — Instant `Arc`-CoW `checkpoint`, `rollback`, `undo`, `reset`.
 - `export(paths, view?, strict=true)` — Batch sandboxed atomic export.
 
-### Option B — Native CLI (`tracera`) or Bun/npm Precompiled Launcher
+Datasheet MCP (`tracera-mcp-datasheets`) exposes 3 Context7-style tools (zero API keys):
+- `resolve_part(query, package_hint?, limit?)` — Search JLCPCB/LCSC + local KiCad symbols.
+- `query_datasheet(part_id, topic, max_tokens?)` — Returns compact verified pin table + verbatim datasheet excerpts (`summary|pinout|abs_max|typical_app|equations|strapping|layout`) + copy-paste Tracera snippet.
+- `cache_for_tracera(lcsc_id)` — Saves validated EasyEDA v6 JSON into `$TRACERA_CACHE_DIR/lcsc/<Cxxxx>.json` for `part("lcsc:Cxxxx")`.
+
+### Option B — Native CLI (`tracera`)
 ```bash
-tracera spec                                        # <750-token core DSL reference
-tracera spec --topic footprints|routing|assembly|rules
-tracera spec --gbnf                                 # Unambiguous GBNF grammar
-tracera eval --strict --critique \
-  --out board_gerbers.zip --kicad board.kicad_pcb \
-  --bom bom.csv --cpl cpl.csv \
-  --render preview.png --view both \
-  --draw blueprint.svg board.trc
-tracera lint --json board.trc                       # Machine-readable JSON report
+tracera spec [--topic core|workflow|footprints|routing|assembly|rules|schematic|plugins] [--gbnf]
+tracera plugin list --plugin-dir ./plugins
+tracera lint --plugin-dir ./plugins --allow-plugins parts,spice board.trc
+tracera eval --strict --critique --plugin-dir ./plugins --allow-plugins parts,3d,spice,manufacturing \
+  --out board_gerbers.zip --kicad board.kicad_pcb --kicad-sch circuit.kicad_sch \
+  --bom bom.csv --cpl cpl.csv --render preview.png --schematic sch.png \
+  --export 3d-html:./out --export ibom:./out --export spice-report:./out board.trc
+tracera decompile board.kicad_pcb -o board.trc   # KiCad 6/7/8/9/10 -> .trc
 ```
-Or via Bun (`packages/tracera`): `bun packages/tracera/bin/tracera.mjs ...` or `import { TraceraSession, lintKicadFile, renderKicadFile } from "tracera"`.
 
-### Option C — KiCad 6/7/8/9 `.kicad_pcb` DRC & Render Oracle
-Tracera natively reads KiCad `.kicad_pcb` boards (and automatically picks up sibling `.kicad_pro` design rules) so you can use it as a headless `< 50 ms` ERC/DRC/connectivity/SI/PI & PNG/SVG oracle on external KiCad projects:
-```bash
-# CLI: lint, inspect, or render any .kicad_pcb directly (optional --rules preset)
-tracera lint --json path/to/board.kicad_pcb
-tracera inspect path/to/board.kicad_pcb
-tracera render path/to/board.kicad_pcb preview.png --view layers
-tracera draw path/to/board.kicad_pcb blueprint.svg
-```
-- **MCP `eval`:** pass raw `(kicad_pcb ...)` S-expression text OR call `import_kicad_file("path/to/board.kicad_pcb")` (workspace-sandboxed, auto-loads sibling `.kicad_pro`), then run `inspect(lint=true)` / `export(["preview.png"], view="layers")`.
-- **DSL:** `import_kicad(kicad_pcb_string, rules="jlcpcb_2l")`.
-- **Bun/TS SDK:** `await lintKicadFile("board.kicad_pcb")` and `await renderKicadFile("board.kicad_pcb", "preview.png", "layers")`.
+### Option C — KiCad 6/7/8/9/10 Bidirectional Oracle & Incremental Router
+Pass any `.kicad_pcb` or `.kicad_sch` directly to `lint`, `inspect`, `render`, `draw`, `decompile`, or `eval` (auto-loads sibling `.kicad_pro` rules). Exported `.kicad_pcb` files include pre-filled `(filled_polygon ...)` zones so `kicad-cli pcb drc --schematic-parity` passes directly with zero manual zone-refill step.
 
-## 2. Best Practices for AI Agents (Aligned with `docs/PCB_DESIGN_NOTES.md`)
+---
 
-1. **Declare `pour("GND", layer="bottom")` BEFORE `autoroute()`** so the router preserves an unbroken bottom ground reference plane (`F.Cu` primary, short `B.Cu` jumpers only) and drops short fanout GND vias automatically (never via-in-pad on `0402`/`0603` passives). Only one full-board pour per layer is permitted.
-2. **Use IPC-2152 / IPC-2221 physics helpers on power & HV nets:** `| class(current=2.0, voltage=24)` auto-sizes width (`oz^-0.65`) and bare Column B2 clearance (avoid `coated=true` above `30 V` unless certified conformal coating is specified).
-3. **Use `diff_pair("USB_DP", "USB_DN", max_skew=2.0)` and `board(...) | teardrops()`:** Tracera automatically length-matches differential pairs with 45°-chamfered trombone meanders and adds DRC-gated drilled-junction teardrops on vias & solid PTH pads.
-4. **Place decoupling caps `< 5 mm` from every IC power pin** (`near(U1.VDD, gap=0.8)`), and add **`>= 3` asymmetric `fiducial(at=(x,y))`** with centers `>= 3.85 mm` from board edges whenever fine-pitch (`<= 0.5 mm`) ICs are populated.
-5. **Use verified presets & semantic placement** (`edge`, `near`, `beside`, `align`, `dfn`, `qfn`) + `legalize()` instead of fragile hardcoded coordinates. Use `def` macros (persisted across Turn 2!) and `[... | ref("D" + str(i)) for i in range(n)]` for repeated circuits.
-6. **Never invent LCSC codes:** put verified `C...` codes in `lcsc("C14663")` (distinct from `mpn()`), and mark THT headers/debug pins `dnp()` to exclude them from JLCPCB BOM/CPL.
-7. **Always visually verify** with `--view both` (`TOP` / `BOTTOM (MIRRORED)` realistic soldermask) and `--view layers` (`F.Cu` red + `B.Cu` blue + legend + mm ruler + courtyards + `1.0 mm` refdes + yellow airwires + magenta DRC markers) before shipping Gerbers.
+## 3. Built-In 6 Official Plugins & 21 Verified 80/20 `pkg:` Parts
+
+Enable with `--plugin-dir ./plugins --allow-plugins parts,3d,spice,manufacturing,advanced`:
+
+- **`parts` (38 `pkg:` footprints + ~130 `basic:` + `lcsc:Cxxxx` + `kicad_sym:`):**
+  - **Wireless (castellated, `allow_edge_overhang`, `3.6V`, silver 3D RF shield):** `pkg:esp32_s3_wroom_1`, `pkg:esp32_wroom_32e`, `pkg:esp32_c3_wroom_02`, `pkg:esp32_c3_mini_1`, `pkg:esp32_c6_wroom_1`, `pkg:esp32_s3_mini_1`, `pkg:rak3172`
+  - **Bare MCUs:** `pkg:rp2040`, `pkg:stm32f103c8t6`, `pkg:stm32f405rgt6`, `pkg:atmega328p`
+  - **Power / USB / Comms / LED / Motor / Sensor:** `pkg:tps5430ddar`, `pkg:mp1584en`, `pkg:tp4056`, `pkg:ap2112k_3v3`, `pkg:ch340n`, `pkg:cp2102n`, `pkg:usblc6_2sc6`, `pkg:sn65hvd230`, `pkg:ws2812b_5050`, `pkg:drv8833`, `pkg:ina219`
+  - **Extended passives/mechanical:** `pkg:0201`, `pkg:smc`, `pkg:sod523`, `pkg:sot89`, `pkg:sot323`, `pkg:d2pak`, `pkg:to220`, `pkg:to92`, `pkg:dip:N`, `pkg:xtal_2pin`, `pkg:inductor_shielded`, `pkg:electrolytic_smd`, `pkg:electrolytic_radial`, `pkg:microsd`, `pkg:rj45`, `pkg:barrel_jack`
+- **`spice`:** `ngspice -b` + built-in pure-TS MNA solver (`drc/check` + `--export spice-report:<dir>` → `spice_report.md`, `spice_report.json`, `spice_netlist.cir`).
+- **`3d`:** `--export 3d-html:<dir>` (WebGL2 viewer with Solo/Peel/Stack/Ghost Layer Inspector + exact Morton Earcut pours), `gltf-detailed`, `step-detailed`, plus real `.wrl`/`.stl`/`.obj`/`.step` model import via `| model3d(...)` and `TRACERA_3D_MODEL_DIRS` / `KICAD8_3DMODEL_DIR`.
+- **`manufacturing`:** `--export ibom:<dir>` (`board_ibom.html`), `ipc356`, `fab-drawing`, `assembly-drawing`, industrial DFM checks.
+- **`advanced`:** `plugin("bga_fanout", ...)`, `plugin("bus_match", ...)`, `plugin("rf_via_fence", ...)`, `--export specctra-dsn:<dir>`.
+- **`tracera-mcp-datasheets`:** Standalone Context7-style Datasheet MCP server.
+- **Tier-1 `.trc` reusable sub-circuits (`modules/std/`):** `use("std/usbc_5v")`, `std/ldo_3v3`, `std/xtal_3225`, `std/i2c_pullups`, `std/can_bus`, `std/mosfet_lowside`.
