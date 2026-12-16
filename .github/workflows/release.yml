@@ -29,17 +29,17 @@ jobs:
             archive: tar.gz
             cross: true
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             pkg_dir: tracera-darwin-arm64
             bin: tracera
             archive: tar.gz
-            cross: false
+            cross: true
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             pkg_dir: tracera-darwin-x64
             bin: tracera
             archive: tar.gz
-            cross: true
+            cross: false
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             pkg_dir: tracera-win32-x64
