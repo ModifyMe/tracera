@@ -4335,7 +4335,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     // 5. Split-plane pocket heal: stitch still-isolated pour islands to the opposite layer
     //    (plane islands are not part of `best_unrouted`, so the summary is unaffected).
     if !plane_nets.is_empty() {
-        crate::pours::heal_plane_pockets(state)?;
+        let heal: Vec<String> =
+            plane_nets.iter().map(|(n, _)| n.clone()).filter(|n| is_selected(n)).collect();
+        crate::pours::heal_plane_pockets(state, &heal)?;
     }
 
     if best_unrouted == 0 {

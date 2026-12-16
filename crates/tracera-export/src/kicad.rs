@@ -1164,8 +1164,16 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     // net & layer whose bounds contain it.
     let mut fills: Vec<String> = vec![String::new(); state.plane_intents.len()];
     if !state.pours_dirty {
-        for pour in state.pours.iter() {
+        // `materialize_pours` builds `pours[i]` from `plane_intents[i]`: map by index when that
+        // holds (overlapping same-net bounded zones stay apart); otherwise (e.g. an imported
+        // board) use the first same-net & layer zone whose bounds contain the shape.
+        let by_index = state.pours.len() == state.plane_intents.len()
+            && state.pours.iter().zip(state.plane_intents.iter()).all(|(p, it)| p.net == it.net && p.layer == it.layer);
+        for (pi, pour) in state.pours.iter().enumerate() {
             let owner = |c: Pt| {
+                if by_index {
+                    return Some(pi);
+                }
                 state.plane_intents.iter().position(|it| {
                     it.net == pour.net
                         && it.layer == pour.layer

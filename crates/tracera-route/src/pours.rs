@@ -957,26 +957,37 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
     Ok(count)
 }
 
-/// Split-plane pocket heal (after pours materialize): while a poured net is still split into
-/// islands, drop ONE DRC-clear through via (exact `via_site_clear` gate: inside that net's pours
-/// on `>= 2` layers) at the site nearest an island airwire endpoint (0.125 mm square rings out
-/// to 3 mm), kept only if the island count drops. Each pour-shape pair is tried once. Returns
-/// the number of vias added (0 and no change on boards whose planes are already whole).
+/// Split-plane pocket heal (after pours materialize): while a poured net of `nets` is still
+/// split into islands, drop ONE DRC-clear through via (exact `via_site_clear` gate: inside that
+/// net's pours on `>= 2` layers) at the site nearest an island airwire endpoint (0.125 mm square
+/// rings out to 3 mm). A via is kept only if that net's island count drops AND no other poured
+/// net gets more split (its antipads must not cut a foreign plane); each pour-shape pair is
+/// tried once per round. Returns the number of vias added (0 and no change on boards whose
+/// planes are already whole).
 #[inline(never)]
-pub(crate) fn heal_plane_pockets(state: &mut BoardState) -> Result<usize, CoreError> {
-    let mut nets: Vec<String> = state.plane_intents.iter().map(|p| p.net.clone()).collect();
-    tracera_core::compact_sort(&mut nets);
-    nets.dedup();
+pub(crate) fn heal_plane_pockets(state: &mut BoardState, nets: &[String]) -> Result<usize, CoreError> {
+    let mut all: Vec<String> = state.plane_intents.iter().map(|p| p.net.clone()).collect();
+    tracera_core::compact_sort(&mut all);
+    all.dedup();
+    let splits = |st: &BoardState| -> Vec<usize> {
+        all.iter().map(|n| tracera_drc::net_connected_components(st, n).0).collect()
+    };
     let step = 125_000i64;
     let mut added = 0;
-    for net in &nets {
+    let mut before: Option<Vec<usize>> = None;
+    for (ni, net) in all.iter().enumerate() {
+        if !nets.contains(net) {
+            continue;
+        }
         let mut tried: Vec<Vec<(usize, usize)>> = Vec::new();
-        for _ in 0..8 {
+        // Every kept via lowers this net's island count, so this terminates.
+        loop {
             let (n0, wires) = tracera_drc::net_connected_components(state, net);
             let layer_pours = net_layer_pours(state, net);
             if n0 <= 1 || layer_pours.len() < 2 {
                 break;
             }
+            let base = before.get_or_insert_with(|| splits(state)).clone();
             let existing = state.all_vias();
             let (drill, od) = state.net_via_spec(net);
             let mut healed = false;
@@ -1003,7 +1014,9 @@ pub(crate) fn heal_plane_pockets(state: &mut BoardState) -> Result<usize, CoreEr
                             Arc::make_mut(&mut state.vias).push(Via::through(pt, drill, od, net.clone(), CopperOrigin::Auto));
                             state.pours_dirty = true;
                             materialize_pours(state)?;
-                            if tracera_drc::net_connected_components(state, net).0 < n0 {
+                            let after = splits(state);
+                            if after[ni] < base[ni] && after.iter().zip(&base).all(|(a, b)| a <= b) {
+                                before = Some(after);
                                 added += 1;
                                 healed = true;
                                 break 'site;
@@ -1018,6 +1031,8 @@ pub(crate) fn heal_plane_pockets(state: &mut BoardState) -> Result<usize, CoreEr
             if !healed {
                 break;
             }
+            // Shape indices change after a successful re-materialize.
+            tried.clear();
         }
     }
     Ok(added)

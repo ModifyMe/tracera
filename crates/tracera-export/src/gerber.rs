@@ -920,7 +920,7 @@ impl<'a> SilkExclusions<'a> {
         width_nm: i64,
         min_len: (i64, i64),
         excluded: &mut Vec<(f64, f64)>,
-        mut emit: impl FnMut(Pt, Pt),
+        emit: &mut dyn FnMut(Pt, Pt),
     ) {
         let (a, b) = seg;
         let (min_len_nm, unclipped_min_len_nm) = min_len;
@@ -1134,7 +1134,7 @@ fn export_silk(state: &BoardState, layer: Layer) -> String {
                         width_nm,
                         (min_line_len, min_line_len),
                         &mut excluded_buf,
-                        |pa, pb| stroke(&mut ap, &mut ops, &mut cur_d, pa, pb, width_nm),
+                        &mut |pa, pb| stroke(&mut ap, &mut ops, &mut cur_d, pa, pb, width_nm),
                     );
                 }
                 SilkPrimitive::Circle {
@@ -1176,7 +1176,7 @@ fn export_silk(state: &BoardState, layer: Layer) -> String {
                                 width_nm,
                                 (min_line_len, 1),
                                 &mut excluded_buf,
-                                |pa, pb| stroke(&mut ap, &mut ops, &mut cur_d, pa, pb, width_nm),
+                                &mut |pa, pb| stroke(&mut ap, &mut ops, &mut cur_d, pa, pb, width_nm),
                             );
                         }
                     }
@@ -1214,7 +1214,7 @@ fn export_silk(state: &BoardState, layer: Layer) -> String {
                 lbl.stroke_nm,
                 (min_text_len, min_text_len),
                 &mut excluded_buf,
-                |pa, pb| stroke(&mut ap, &mut ops, &mut cur_d, pa, pb, lbl.stroke_nm),
+                &mut |pa, pb| stroke(&mut ap, &mut ops, &mut cur_d, pa, pb, lbl.stroke_nm),
             );
         }
     }

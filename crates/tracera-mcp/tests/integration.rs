@@ -425,6 +425,58 @@ fn test_isolated_gnd_pocket_is_stitched_to_opposite_plane() {
     );
 }
 
+/// Review regressions for the pocket heal / incremental / zone-fill paths:
+/// - a heal via must never cut ANOTHER net's plane (4L: VREF strip on In1 under the GND pocket;
+///   the pocket stays unhealed rather than splitting VREF);
+/// - more than 8 pockets of one net all heal;
+/// - `autoroute(incremental=true)` keeps `stitch_vias()` copper of the nets it reroutes;
+/// - overlapping same-net bounded pours each get their own fill in their own KiCad zone.
+#[test]
+fn test_heal_incremental_and_zone_fill_review_regressions() {
+    let eval = |src: &str| {
+        let mut s = Session::new(None);
+        let r = s.eval(src, false, &[], RenderView::Layers).unwrap();
+        (s, r)
+    };
+    let (s, r) = eval(include_str!("data/heal_vs_foreign_plane.trc"));
+    assert_eq!(r.report.drc_count(), 0, "{:?}", r.report.drc_errors);
+    assert!(r.report.airwires.iter().all(|a| a.net == "GND"), "VREF plane was cut: {:?}", r.report.airwires);
+    assert_eq!(tracera_drc::net_connected_components(&s.state, "VREF").0, 1);
+
+    let (_, r) = eval(include_str!("data/many_gnd_pockets.trc"));
+    assert_eq!(
+        (r.report.drc_count(), r.report.unrouted_count()),
+        (0, 0),
+        "{:?} {:?}",
+        r.report.drc_errors,
+        r.report.airwires
+    );
+
+    let (s, r) = eval(include_str!("data/incremental_keeps_stitch.trc"));
+    assert_eq!(r.status, EvalStatus::Ok, "{:?} {:?}", r.outcome.route_summary, r.report.airwires);
+    let stitch: Vec<_> = s.state.vias.iter().filter(|v| v.origin == tracera_core::CopperOrigin::Stitch).collect();
+    assert_eq!(stitch.len(), 11, "stitch vias lost: {:?}", s.state.vias);
+    assert!(stitch.iter().all(|v| !v.locked), "temporary pin leaked");
+
+    let (s, _) = eval(include_str!("data/overlapping_gnd_zones.trc"));
+    let pcb = export_kicad_pcb(&s.state).unwrap();
+    let zones: Vec<&str> = pcb.split("\n  (zone (net ").skip(1).filter(|z| z.contains("\"GND\"")).collect();
+    assert_eq!(zones.len(), 2);
+    let xs = |txt: &str, tag: &str| -> Vec<f64> {
+        txt.lines()
+            .filter(|l| l.contains(tag))
+            .flat_map(|l| l.split("(xy ").skip(1).map(|t| t.split(' ').next().unwrap().parse::<f64>().unwrap()).collect::<Vec<_>>())
+            .collect()
+    };
+    for z in zones {
+        let outline = xs(z, "(polygon (pts");
+        let fill = xs(z, "(filled_polygon");
+        assert!(!fill.is_empty(), "zone left unfilled: {}", &z[..80]);
+        let (lo, hi) = outline.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!(fill.iter().all(|&x| x >= lo - 1e-6 && x <= hi + 1e-6), "fill outside its zone [{lo}, {hi}]");
+    }
+}
+
 /// KiCad export emits Tracera's materialized pours as pre-filled `(filled_polygon ...)` blocks
 /// (shapes ∪ thermal spokes, holes keyholed) at exact nm with the sheet Y-flip, on outer and
 /// inner layers; a re-import reads the same copper back without re-materializing.

@@ -42,6 +42,20 @@ fn unrouted_nets(rep: &VerifyReport) -> Vec<String> {
     v
 }
 
+/// Add the other half of every diff pair with a member in `v` (a pair is only coupled when both
+/// halves are routed together); sorted, de-duplicated.
+fn with_pair_partners(state: &BoardState, v: &mut Vec<String>) {
+    for dp in state.diff_pairs.iter() {
+        for (a, b) in [(&dp.net_p, &dp.net_n), (&dp.net_n, &dp.net_p)] {
+            if v.contains(a) && !v.contains(b) {
+                v.push(b.clone());
+            }
+        }
+    }
+    tracera_core::compact_sort(v);
+    v.dedup();
+}
+
 /// Copper that incremental rip-up may move: unlocked router / manual tracks & vias.
 fn movable(origin: &CopperOrigin, locked: bool) -> bool {
     !locked && matches!(origin, CopperOrigin::Auto | CopperOrigin::Manual(_))
@@ -77,22 +91,34 @@ pub(crate) fn autoroute_incremental(
             let wires: Vec<(String, Pt, Pt)> = base
                 .airwires
                 .iter()
-                .filter(|a| still.contains(&a.net))
+                .filter(|a| still.contains(&a.net) && targets.contains(&a.net))
                 .map(|a| (a.net.clone(), a.a, a.b))
                 .collect();
             ripped = find_blockers(&snapshot, &wires, &targets);
             if ripped.is_empty() {
                 break;
             }
+            with_pair_partners(&snapshot, &mut ripped);
         }
         let mut st = snapshot.clone();
         let hit = |n: &String| ripped.contains(n);
         Arc::make_mut(&mut st.tracks).retain(|t| !(hit(&t.net) && movable(&t.origin, t.locked)));
         Arc::make_mut(&mut st.vias).retain(|v| !(hit(&v.net) && movable(&v.origin, v.locked)));
+        // The router strips unlocked Stitch vias of every selected net: pin user stitching /
+        // return vias for this pass so "untouched" really means untouched.
+        let pinned: Vec<Pt> = st.vias.iter().filter(|v| !v.locked && v.origin == CopperOrigin::Stitch).map(|v| v.pos).collect();
+        let pin = |st: &mut BoardState, lock: bool| {
+            for v in Arc::make_mut(&mut st.vias).iter_mut() {
+                if v.origin == CopperOrigin::Stitch && v.locked != lock && pinned.contains(&v.pos) {
+                    v.locked = lock;
+                }
+            }
+        };
+        pin(&mut st, true);
         let mut nets = targets.clone();
         nets.extend(ripped.iter().cloned());
-        tracera_core::compact_sort(&mut nets);
-        autoroute_board(
+        with_pair_partners(&snapshot, &mut nets);
+        let routed = autoroute_board(
             &mut st,
             RouteConfig {
                 ripup: if attempt == 0 { cfg.ripup } else { (cfg.ripup * 2).min(MAX_RIPUP) },
@@ -102,7 +128,15 @@ pub(crate) fn autoroute_incremental(
                 timeout_ms: cfg.timeout_ms,
                 incremental: false,
             },
-        )?;
+        );
+        if let Err(e) = routed {
+            // Keep an admissible earlier attempt rather than losing it to a later failure.
+            if best.is_some() {
+                break;
+            }
+            return Err(e);
+        }
+        pin(&mut st, false);
         let rep = tracera_drc::verify_board(&st);
         let k = key_of(&rep);
         // Admissible iff nothing regresses: DRC / ERC not worse and every net still unrouted
