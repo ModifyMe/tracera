@@ -1203,3 +1203,130 @@ describe("JSON-RPC 2.0 stdio transport", () => {
     expect(await proc.exited).toBe(0);
   });
 });
+
+describe("Round 1 adversarial hardening fixes (D3 - manufacturing)", () => {
+  test("P1: ipc356 switches to CUST 0 when pad X or Y dimension exceeds 9.999 mm (e.g. D2PAK 10.6 mm tab)", () => {
+    const board = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "Q1",
+          footprint_name: "TO-263-2_D2PAK",
+          pads: [
+            makePad({
+              id: "2",
+              world_pos: [20_000_000, 20_000_000],
+              size: [10_600_000, 8_800_000],
+              shape: "rect",
+              hole_type: "none",
+              net: "VIN",
+            }),
+          ],
+        }),
+      ],
+    });
+    const ipc = generateIpc356(board);
+    expect(ipc).toContain("P  UNITS CUST 0");
+    expect(ipc).not.toContain("P  UNITS CUST 1");
+    // 10.6 mm = 0.4173 in -> X4173 (not clamped to 9999!)
+    const dataLine = ipc.split("\n").find((l) => l.startsWith("327"))!;
+    expect(dataLine.length).toBe(80);
+    expect(dataLine.slice(57, 62)).toBe("X4173");
+  });
+
+  test("P1: ipc356 emits warning comment for slotted PTH dimensions", () => {
+    const board = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "J1",
+          footprint_name: "USB_C_16P",
+          pads: [
+            makePad({
+              id: "SH1",
+              world_pos: [15_000_000, 15_000_000],
+              size: [1_200_000, 2_400_000],
+              shape: "obround",
+              hole_type: "pth",
+              drill_nm: 600_000,
+              slot_nm: [600_000, 1_800_000],
+              net: "GND",
+            }),
+          ],
+        }),
+      ],
+    });
+    const ipc = generateIpc356(board);
+    expect(ipc).toContain("C  WARNING: SLOTTED PTH J1-SH1 SLOT 0.600x1.800MM");
+  });
+
+  test("P1: ipc356 escapes literal 'N/C' net name so it never collides with unnetted 327N/C", () => {
+    const board = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "U1",
+          pads: [
+            makePad({ id: "1", world_pos: [10_000_000, 10_000_000], net: "N/C" }),
+            makePad({ id: "2", world_pos: [12_000_000, 10_000_000], net: "N/C" }),
+            makePad({ id: "3", world_pos: [14_000_000, 10_000_000], net: null }),
+          ],
+        }),
+      ],
+    });
+    const ipc = generateIpc356(board);
+    // Literal "N/C" net must be aliased via P  NNAME so it stays distinct from unnetted 327N/C
+    expect(ipc).toMatch(/^P  NNAME NNAME0001 N\/C$/m);
+    const dataLines = ipc.split("\n").filter((l) => l.startsWith("327"));
+    expect(dataLines.length).toBe(3);
+    const aliasedLines = dataLines.filter((l) => l.slice(3, 17).trim() === "NNAME0001");
+    const unnettedLines = dataLines.filter((l) => l.slice(3, 17).trim() === "N/C");
+    expect(aliasedLines.length).toBe(2);
+    expect(unnettedLines.length).toBe(1);
+    expect(unnettedLines[0]!.slice(27, 31).trim()).toBe("3");
+  });
+
+  test("P1: dfm checkCopperBalance uses per-axis stepX/stepY so boards > 500 mm are not clipped", () => {
+    // 1000 mm x 20 mm board: top copper pour ONLY on [520..990 mm] (100% past the old 500 mm clipping cutoff!),
+    // bottom copper pour empty -> ~42.3% top vs 0% bottom (> 35% max, > 25% diff) must flag dfm.copper_balance!
+    const W = 1_000_000_000; // 1000 mm
+    const H = 20_000_000;    // 20 mm
+    const board = makeBaseBoard({
+      outline: {
+        width_nm: W,
+        height_nm: H,
+        corner_radius_nm: 0,
+        thickness_nm: 1_600_000,
+        copper_oz: 1,
+        layer_count: 2,
+        stackup: "2L",
+        dielectrics: [{ thickness_nm: 1_500_000, er_x100: 450, is_core: true }],
+        outer: [[0, 0], [W, 0], [W, H], [0, H]],
+        cutouts: [],
+        vscore_lines: [],
+      },
+      components: [],
+      pours: [
+        {
+          id: "pour_right",
+          net: "GND",
+          layer: "top",
+          priority: 0,
+          shapes: [
+            {
+              outer: [
+                [520_000_000, 1_000_000],
+                [990_000_000, 1_000_000],
+                [990_000_000, 19_000_000],
+                [520_000_000, 19_000_000],
+              ],
+              holes: [],
+            },
+          ],
+          spokes: [],
+        },
+      ],
+    });
+    const bal = runDfmChecks(board).filter((v) => v.code === "dfm.copper_balance");
+    expect(bal.length).toBe(1);
+    expect(bal[0]!.message).toContain("top");
+    expect(bal[0]!.message).toContain("bottom");
+  });
+});

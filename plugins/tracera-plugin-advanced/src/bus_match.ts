@@ -486,6 +486,7 @@ function formatPreservedVia(v: ViaIr): string {
     filledCapped: v.filled_capped,
     tentedTop: v.tented_top,
     tentedBottom: v.tented_bottom,
+    lock: v.locked,
   });
 }
 

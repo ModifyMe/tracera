@@ -4,7 +4,7 @@
 
 use std::fmt::Write;
 
-use tracera_core::{expand_panel, fmt_nm_mm, BoardState, HoleType, Pt};
+use tracera_core::{expand_panel, fmt_nm_mm, BoardState, CoreError, HoleType, Pt};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum DrillHit {
@@ -138,16 +138,16 @@ fn collect_plated_by_span(st: &BoardState) -> SpanHits {
 }
 
 #[inline(never)]
-fn maybe_expand_panel(state: &BoardState) -> Option<BoardState> {
+fn maybe_expand_panel(state: &BoardState) -> Result<Option<BoardState>, CoreError> {
     if state.panel.is_some() {
-        expand_panel(state).ok()
+        Ok(Some(expand_panel(state)?))
     } else {
-        None
+        Ok(None)
     }
 }
 
-pub fn export_excellon_pth(state: &BoardState) -> String {
-    let expanded = maybe_expand_panel(state);
+pub fn export_excellon_pth(state: &BoardState) -> Result<String, CoreError> {
+    let expanded = maybe_expand_panel(state)?;
     let st = expanded.as_ref().unwrap_or(state);
     let lc = st.layer_count();
     let mut hits = Vec::new();
@@ -157,7 +157,7 @@ pub fn export_excellon_pth(state: &BoardState) -> String {
             break;
         }
     }
-    export_drl(hits, true, 1, lc, lc)
+    Ok(export_drl(hits, true, 1, lc, lc))
 }
 
 /// Export all plated Excellon drill files grouped by physical `(p_min, p_max)` drill span:
@@ -166,8 +166,11 @@ pub fn export_excellon_pth(state: &BoardState) -> String {
 ///
 /// Omits an empty `-PTH.drl` ONLY if at least one non-through span `.drl` exists.
 #[inline(never)]
-pub fn export_excellon_span_files(state: &BoardState, base_name: &str) -> Vec<(String, String)> {
-    let expanded = maybe_expand_panel(state);
+pub fn export_excellon_span_files(
+    state: &BoardState,
+    base_name: &str,
+) -> Result<Vec<(String, String)>, CoreError> {
+    let expanded = maybe_expand_panel(state)?;
     let st = expanded.as_ref().unwrap_or(state);
     let lc = st.layer_count();
     let mut thru = None;
@@ -195,24 +198,24 @@ pub fn export_excellon_span_files(state: &BoardState, base_name: &str) -> Vec<(S
             export_drl(hits, true, lo, hi, lc),
         ));
     }
-    files
+    Ok(files)
 }
 
-pub fn has_npth_drills(state: &BoardState) -> bool {
-    let expanded = maybe_expand_panel(state);
+pub fn has_npth_drills(state: &BoardState) -> Result<bool, CoreError> {
+    let expanded = maybe_expand_panel(state)?;
     let st = expanded.as_ref().unwrap_or(state);
     for comp in st.components.values() {
         for pad in &comp.pads {
             if pad.hole_type == HoleType::Npth && comp.pad_slot_capsule(pad).is_some() {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
-pub fn export_excellon_npth(state: &BoardState) -> String {
-    let expanded = maybe_expand_panel(state);
+pub fn export_excellon_npth(state: &BoardState) -> Result<String, CoreError> {
+    let expanded = maybe_expand_panel(state)?;
     let st = expanded.as_ref().unwrap_or(state);
     let mut hits_by_dia: DiaHits = Vec::new();
     for comp in st.components.values() {
@@ -231,7 +234,7 @@ pub fn export_excellon_npth(state: &BoardState) -> String {
         }
     }
     let lc = st.layer_count();
-    export_drl(hits_by_dia, false, 1, lc, lc)
+    Ok(export_drl(hits_by_dia, false, 1, lc, lc))
 }
 
 #[cfg(test)]

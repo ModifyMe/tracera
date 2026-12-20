@@ -865,6 +865,7 @@ export function formatViaCmd(opts: {
   filledCapped?: boolean;
   tentedTop?: boolean;
   tentedBottom?: boolean;
+  lock?: boolean;
 }): string {
   const parts = [
     fmtMm(opts.pos[0]),
@@ -887,6 +888,9 @@ export function formatViaCmd(opts: {
   }
   if (opts.tentedBottom !== undefined) {
     parts.push(`tented_bottom=${opts.tentedBottom ? "true" : "false"}`);
+  }
+  if (opts.lock !== undefined) {
+    parts.push(`lock=${opts.lock ? "true" : "false"}`);
   }
   return `via(${parts.join(", ")})`;
 }

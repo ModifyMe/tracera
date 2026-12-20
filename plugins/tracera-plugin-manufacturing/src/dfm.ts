@@ -350,6 +350,9 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
   const spanY = Math.max(STEP_NM, maxY - minY);
   const cols = Math.max(1, Math.min(1000, Math.ceil(spanX / STEP_NM)));
   const rows = Math.max(1, Math.min(1000, Math.ceil(spanY / STEP_NM)));
+  const stepX = spanX / cols;
+  const stepY = spanY / rows;
+  const minHalfStep = Math.max(stepX, stepY) * 0.25;
   const totalGrid = cols * rows;
   const byteLen = Math.ceil(totalGrid / 8);
 
@@ -365,9 +368,9 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
   let boardCells = 0;
   const hasPolyOuter = outline.outer.length >= 3;
   for (let r = 0; r < rows; r++) {
-    const cy = minY + (r + 0.5) * STEP_NM;
+    const cy = minY + (r + 0.5) * stepY;
     for (let c = 0; c < cols; c++) {
-      const cx = minX + (c + 0.5) * STEP_NM;
+      const cx = minX + (c + 0.5) * stepX;
       if (hasPolyOuter && !pointInPolygon(cx, cy, outline.outer)) continue;
       let inCutout = false;
       for (const co of outline.cutouts) {
@@ -421,17 +424,17 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
       if (p[0] > pMaxX) pMaxX = p[0];
       if (p[1] > pMaxY) pMaxY = p[1];
     }
-    const c0 = Math.max(0, Math.floor((pMinX - minX) / STEP_NM));
-    const c1 = Math.min(cols - 1, Math.floor((pMaxX - minX) / STEP_NM));
-    const r0 = Math.max(0, Math.floor((pMinY - minY) / STEP_NM));
-    const r1 = Math.min(rows - 1, Math.floor((pMaxY - minY) / STEP_NM));
+    const c0 = Math.max(0, Math.floor((pMinX - minX) / stepX));
+    const c1 = Math.min(cols - 1, Math.floor((pMaxX - minX) / stepX));
+    const r0 = Math.max(0, Math.floor((pMinY - minY) / stepY));
+    const r1 = Math.min(rows - 1, Math.floor((pMaxY - minY) / stepY));
     for (let r = r0; r <= r1; r++) {
-      const cy = minY + (r + 0.5) * STEP_NM;
+      const cy = minY + (r + 0.5) * stepY;
       const rowOff = r * cols;
       for (let c = c0; c <= c1; c++) {
         const idx = rowOff + c;
         if (!getBit(boardMask, idx) || getBit(buf, idx)) continue;
-        const cx = minX + (c + 0.5) * STEP_NM;
+        const cx = minX + (c + 0.5) * stepX;
         if (!pointInPolygon(cx, cy, outer)) continue;
         let inHole = false;
         for (const h of holes) {
@@ -446,23 +449,23 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
   };
 
   const markSegment = (buf: Uint8Array, a: Pt, b: Pt, widthNm: number): void => {
-    const halfW = Math.max(widthNm / 2, STEP_NM * 0.25);
+    const halfW = Math.max(widthNm / 2, minHalfStep);
     const halfWSq = halfW * halfW;
     const sMinX = Math.min(a[0], b[0]) - halfW;
     const sMaxX = Math.max(a[0], b[0]) + halfW;
     const sMinY = Math.min(a[1], b[1]) - halfW;
     const sMaxY = Math.max(a[1], b[1]) + halfW;
-    const c0 = Math.max(0, Math.floor((sMinX - minX) / STEP_NM));
-    const c1 = Math.min(cols - 1, Math.floor((sMaxX - minX) / STEP_NM));
-    const r0 = Math.max(0, Math.floor((sMinY - minY) / STEP_NM));
-    const r1 = Math.min(rows - 1, Math.floor((sMaxY - minY) / STEP_NM));
+    const c0 = Math.max(0, Math.floor((sMinX - minX) / stepX));
+    const c1 = Math.min(cols - 1, Math.floor((sMaxX - minX) / stepX));
+    const r0 = Math.max(0, Math.floor((sMinY - minY) / stepY));
+    const r1 = Math.min(rows - 1, Math.floor((sMaxY - minY) / stepY));
     for (let r = r0; r <= r1; r++) {
-      const cy = minY + (r + 0.5) * STEP_NM;
+      const cy = minY + (r + 0.5) * stepY;
       const rowOff = r * cols;
       for (let c = c0; c <= c1; c++) {
         const idx = rowOff + c;
         if (!getBit(boardMask, idx) || getBit(buf, idx)) continue;
-        const cx = minX + (c + 0.5) * STEP_NM;
+        const cx = minX + (c + 0.5) * stepX;
         if (pointToSegmentDistSq(cx, cy, a, b) <= halfWSq) {
           setBit(buf, idx);
         }
@@ -471,20 +474,20 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
   };
 
   const markCircle = (buf: Uint8Array, center: Pt, radiusNm: number): void => {
-    const effR = Math.max(radiusNm, STEP_NM * 0.25);
+    const effR = Math.max(radiusNm, minHalfStep);
     const rSq = effR * effR;
-    const c0 = Math.max(0, Math.floor((center[0] - effR - minX) / STEP_NM));
-    const c1 = Math.min(cols - 1, Math.floor((center[0] + effR - minX) / STEP_NM));
-    const r0 = Math.max(0, Math.floor((center[1] - effR - minY) / STEP_NM));
-    const r1 = Math.min(rows - 1, Math.floor((center[1] + effR - minY) / STEP_NM));
+    const c0 = Math.max(0, Math.floor((center[0] - effR - minX) / stepX));
+    const c1 = Math.min(cols - 1, Math.floor((center[0] + effR - minX) / stepX));
+    const r0 = Math.max(0, Math.floor((center[1] - effR - minY) / stepY));
+    const r1 = Math.min(rows - 1, Math.floor((center[1] + effR - minY) / stepY));
     for (let r = r0; r <= r1; r++) {
-      const cy = minY + (r + 0.5) * STEP_NM;
+      const cy = minY + (r + 0.5) * stepY;
       const dy = cy - center[1];
       const rowOff = r * cols;
       for (let c = c0; c <= c1; c++) {
         const idx = rowOff + c;
         if (!getBit(boardMask, idx) || getBit(buf, idx)) continue;
-        const dx = minX + (c + 0.5) * STEP_NM - center[0];
+        const dx = minX + (c + 0.5) * stepX - center[0];
         if (dx * dx + dy * dy <= rSq) setBit(buf, idx);
       }
     }

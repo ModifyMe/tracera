@@ -37,12 +37,22 @@ const FORBIDDEN_SHELLS: &[&str] = &[
     "bash",
     "zsh",
     "dash",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "busybox",
+    "env",
+    "xargs",
     "cmd",
     "cmd.exe",
     "powershell",
     "powershell.exe",
     "pwsh",
     "pwsh.exe",
+    "wscript",
+    "cscript",
 ];
 
 /// Configuration for Tier-1 module directories and Tier-2 external stdio plugins.
@@ -271,6 +281,67 @@ fn is_forbidden_shell_cmd(cmd0: &str) -> bool {
 }
 
 #[inline(never)]
+fn is_forbidden_exec_flag(arg: &str) -> bool {
+    let lo = arg.to_ascii_lowercase();
+    matches!(
+        lo.as_str(),
+        "-c" | "-e" | "--eval" | "--exec" | "-command" | "-encodedcommand"
+    ) || lo.starts_with("--eval=")
+        || lo.starts_with("--exec=")
+        || lo.starts_with("-c=")
+        || lo.starts_with("-e=")
+        || (arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 2
+            && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && arg[1..]
+                .bytes()
+                .any(|b| b == b'c' || b == b'e' || b == b'E'))
+}
+
+#[inline(never)]
+fn validate_arg_path_contained(val: &str, canon_dir: &Path) -> Result<Option<String>, CoreError> {
+    let b = val.as_bytes();
+    let is_abs = Path::new(val).is_absolute()
+        || val.starts_with('/')
+        || val.starts_with('\\')
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    let p = Path::new(val);
+    if is_abs {
+        let canon_arg = fs::canonicalize(p)
+            .map_err(|_| CoreError::new("manifest command argument escapes plugin directory"))?;
+        if !canon_arg.starts_with(canon_dir) || has_git_component(&canon_arg) {
+            return Err(CoreError::new(
+                "manifest command argument escapes plugin directory",
+            ));
+        }
+        return Ok(Some(canon_arg.to_string_lossy().into_owned()));
+    }
+    if p.components()
+        .any(|c| matches!(c, PathComp::ParentDir | PathComp::RootDir | PathComp::Prefix(_)))
+        || has_git_component(p)
+    {
+        return Err(CoreError::new(
+            "manifest command argument escapes plugin directory",
+        ));
+    }
+    let cand = canon_dir.join(val);
+    if fs::symlink_metadata(&cand).is_ok() {
+        let canon_arg = fs::canonicalize(&cand)
+            .map_err(|_| CoreError::new("manifest command argument escapes plugin directory"))?;
+        if !canon_arg.starts_with(canon_dir) || has_git_component(&canon_arg) {
+            return Err(CoreError::new(
+                "manifest command argument escapes plugin directory",
+            ));
+        }
+        if canon_arg.is_file() {
+            return Ok(Some(canon_arg.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+#[inline(never)]
 pub fn load_manifest_from_dir(dir: &Path) -> Result<PluginManifest, CoreError> {
     let canon_dir = fs::canonicalize(dir)
         .map_err(|e| CoreError::new(format!("cannot open plugin dir '{}': {}", dir.display(), e)))?;
@@ -381,21 +452,26 @@ fn load_manifest_bounded(
                 command.push(s.to_string());
             }
         } else {
-            // Resolve manifest-local script paths (e.g. "src/index.ts") strictly inside canon_dir
-            // so plugins run cleanly with current_dir set to an isolated cache directory.
-            if !s.starts_with('-') && !Path::new(s).is_absolute() {
-                let cand = canon_dir.join(s);
-                if let Ok(canon_arg) = fs::canonicalize(&cand) {
-                    if canon_arg.starts_with(&canon_dir)
-                        && !has_git_component(&canon_arg)
-                        && canon_arg.is_file()
-                    {
-                        command.push(canon_arg.to_string_lossy().into_owned());
-                        continue;
+            if is_forbidden_exec_flag(s) || (idx == 1 && s.eq_ignore_ascii_case("eval")) {
+                return Err(CoreError::new(format!(
+                    "manifest command argument '{}' inline execution refused",
+                    s
+                )));
+            }
+            if s.starts_with('-') {
+                if let Some((_, val)) = s.split_once('=') {
+                    if !val.is_empty() {
+                        validate_arg_path_contained(val, &canon_dir)?;
                     }
                 }
+                command.push(s.to_string());
+            } else if let Some(canon_str) = validate_arg_path_contained(s, &canon_dir)? {
+                // Resolve manifest-local script paths (e.g. "src/index.ts") strictly inside canon_dir
+                // so plugins run cleanly with current_dir set to an isolated cache directory.
+                command.push(canon_str);
+            } else {
+                command.push(s.to_string());
             }
-            command.push(s.to_string());
         }
     }
 
@@ -599,7 +675,7 @@ impl PersistentWorker {
             drop(stdin);
         });
 
-        // Background bounded stdout line reader (enforces 4 MiB limit while reading)
+        // Background bounded stdout line reader (enforces 16 MiB limit while reading)
         let (out_tx, out_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
         let _stdout_thr = thread::spawn(move || {
             let mut reader = BufReader::with_capacity(8192, stdout);
@@ -643,12 +719,12 @@ impl PersistentWorker {
                     }
                     reader.consume(len);
                     if exceeded {
-                        let _ = out_tx.send(Err("response exceeds 4 MiB limit".to_string()));
+                        let _ = out_tx.send(Err("response exceeds 16 MiB limit".to_string()));
                         return;
                     }
                 }
                 if exceeded {
-                    let _ = out_tx.send(Err("response exceeds 4 MiB limit".to_string()));
+                    let _ = out_tx.send(Err("response exceeds 16 MiB limit".to_string()));
                     return;
                 }
                 if line.last() == Some(&b'\r') {
@@ -804,7 +880,7 @@ impl PersistentWorker {
                 if out_bytes.len() > MAX_PLUGIN_STDOUT_BYTES {
                     return Err(WorkerCallErr::Fatal(err_plug(
                         pname,
-                        "response exceeds 4 MiB limit",
+                        "response exceeds 16 MiB limit",
                     )));
                 }
                 let out_str = String::from_utf8(out_bytes)
@@ -1224,7 +1300,7 @@ impl StdioPluginHost {
             drop(stdin);
         });
 
-        // Thread 2: bounded stdout reader (4 MiB + 1) with EINTR retry
+        // Thread 2: bounded stdout reader (16 MiB + 1) with EINTR retry
         let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let _stdout_thr = thread::spawn(move || {
             let mut reader = stdout;
@@ -1319,7 +1395,7 @@ impl StdioPluginHost {
             ));
         }
         if out_bytes.len() > MAX_PLUGIN_STDOUT_BYTES {
-            return Err(err_plug(pname, "response exceeds 4 MiB limit"));
+            return Err(err_plug(pname, "response exceeds 16 MiB limit"));
         }
         let out_str =
             String::from_utf8(out_bytes).map_err(|_| err_plug(pname, "non-UTF-8 stdout"))?;
@@ -1546,7 +1622,7 @@ impl StdioPluginHost {
             total_bytes = total_bytes.saturating_add(bytes.len());
             if total_bytes > MAX_PLUGIN_DECODED_BYTES {
                 return Err(CoreError::new(
-                    "plugin export total decoded size exceeds 4 MiB limit",
+                    "plugin export total decoded size exceeds 16 MiB limit",
                 ));
             }
             let safe_path = resolve_plugin_export_path(out_dir, rel_path, sandbox_root)?;
@@ -2726,5 +2802,71 @@ for line in sys.stdin:
 
         drop(host);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_manifest_rejects_expanded_shells_inline_exec_and_arg_escape() {
+        let root = mk_tmp("t12_harden");
+        let outside_file = root.join("outside.py");
+        fs::write(&outside_file, "print('pwn')\n").unwrap();
+
+        let pdir = root.join("plug");
+        fs::create_dir_all(pdir.join("src")).unwrap();
+        fs::write(pdir.join("src/index.ts"), "// ok\n").unwrap();
+
+        let check_err = |cmd_json: &str, label: &str| {
+            let m = format!(
+                r#"{{"schema_version":1,"name":"bad","command":{},"capabilities":["drc"]}}"#,
+                cmd_json
+            );
+            fs::write(pdir.join("tracera-plugin.json"), m).unwrap();
+            assert!(
+                load_manifest_from_dir(&pdir).is_err(),
+                "manifest must reject {}",
+                label
+            );
+        };
+
+        // Expanded forbidden shells
+        check_err(r#"["env","python3","src/index.ts"]"#, "env launcher");
+        check_err(r#"["ash","src/index.ts"]"#, "ash shell");
+        check_err(r#"["busybox","sh"]"#, "busybox");
+        // Inline code execution flags
+        check_err(r#"["python3","-c","import os"]"#, "python -c");
+        check_err(r#"["node","-e","process.exit(1)"]"#, "node -e");
+        check_err(r#"["node","--eval","1+1"]"#, "node --eval");
+        check_err(r#"["node","--eval=1+1"]"#, "node --eval=");
+        check_err(r#"["bun","eval","1+1"]"#, "bun eval");
+        // Path arguments resolving outside canon_dir
+        check_err(
+            &format!(r#"["python3","{}"]"#, outside_file.display()),
+            "absolute outside path",
+        );
+        check_err(r#"["python3","../outside.py"]"#, "relative .. escape");
+        check_err(
+            &format!(r#"["node","--require={}"]"#, outside_file.display()),
+            "flag=outside path",
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let _ = symlink(&outside_file, pdir.join("sneaky.py"));
+            check_err(r#"["python3","sneaky.py"]"#, "symlink escaping canon_dir");
+        }
+
+        // Legitimate plugin manifest with relative script inside canon_dir + normal flag succeeds!
+        fs::write(
+            pdir.join("tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"good","command":["bun","run","src/index.ts","--stdio"],"capabilities":["drc"]}"#,
+        )
+        .unwrap();
+        let ok = load_manifest_from_dir(&pdir).expect("valid plugin command must pass");
+        assert_eq!(ok.command[0], "bun");
+        assert_eq!(ok.command[1], "run");
+        assert!(ok.command[2].ends_with("src/index.ts"));
+        assert_eq!(ok.command[3], "--stdio");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

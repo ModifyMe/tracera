@@ -326,8 +326,10 @@ export function parseEasyEdaFootprint(
       const shapeCode = (fields[1] ?? "RECT").toUpperCase();
       const cx = easyedaXToNm(num(fields[2], originX), originX);
       const cy = easyedaYToNm(num(fields[3], originY), originY);
-      let wNm = Math.max(1, toInt(Math.abs(num(fields[4], 0)) * EASYEDA_UNIT_NM));
-      let hNm = Math.max(1, toInt(Math.abs(num(fields[5], 0)) * EASYEDA_UNIT_NM));
+      const rawW = Math.abs(num(fields[4], 0));
+      const rawH = Math.abs(num(fields[5], 0));
+      let wNm = Math.max(1, toInt(rawW * EASYEDA_UNIT_NM));
+      let hNm = Math.max(1, toInt(rawH * EASYEDA_UNIT_NM));
       const layerId = (fields[6] ?? "1").trim();
       const rawNumber = fields[8] ?? "";
       const holeRadiusUnits = Math.max(0, num(fields[9], 0));
@@ -337,8 +339,8 @@ export function parseEasyEdaFootprint(
       const holePointsStr = fields[14] ?? "";
       const platedFlag = (fields[15] ?? "Y").trim().toUpperCase();
 
-      // If POLYGON with missing width/height, compute bbox from polygon points
-      if (shapeCode === "POLYGON" && polyStr.trim().length > 0) {
+      // If POLYGON with missing width/height, compute bbox from polygon points without overwriting explicit w/h
+      if (shapeCode === "POLYGON" && (rawW <= 0 || rawH <= 0) && polyStr.trim().length > 0) {
         const pts = parsePointPairs(polyStr);
         if (pts.length >= 3) {
           let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -348,8 +350,8 @@ export function parseEasyEdaFootprint(
             minY = Math.min(minY, py);
             maxY = Math.max(maxY, py);
           }
-          wNm = Math.max(1, toInt((maxX - minX) * EASYEDA_UNIT_NM));
-          hNm = Math.max(1, toInt((maxY - minY) * EASYEDA_UNIT_NM));
+          if (rawW <= 0) wNm = Math.max(1, toInt((maxX - minX) * EASYEDA_UNIT_NM));
+          if (rawH <= 0) hNm = Math.max(1, toInt((maxY - minY) * EASYEDA_UNIT_NM));
         }
       }
 
@@ -364,17 +366,30 @@ export function parseEasyEdaFootprint(
         const baseDrill = Math.max(1, drillNm || Math.min(wNm, hNm));
         let sx = baseDrill;
         let sy = baseDrill;
+        let slotRotMdeg = rotMdeg;
+        let padW = wNm;
+        let padH = hNm;
         const hPts = parsePointPairs(holePointsStr);
         if (hPts.length >= 2) {
-          const dx = Math.abs(hPts[1][0] - hPts[0][0]) * EASYEDA_UNIT_NM;
-          const dy = Math.abs(hPts[1][1] - hPts[0][1]) * EASYEDA_UNIT_NM;
-          const totalLen = Math.max(baseDrill, toInt(Math.hypot(dx, dy) + baseDrill));
-          if (dx >= dy) {
+          // Convert EasyEDA Y-down vector to Tracera Y-up vector
+          const dxNm = (hPts[1][0] - hPts[0][0]) * EASYEDA_UNIT_NM;
+          const dyNm = -(hPts[1][1] - hPts[0][1]) * EASYEDA_UNIT_NM;
+          const absDx = Math.abs(dxNm);
+          const absDy = Math.abs(dyNm);
+          const totalLen = Math.max(baseDrill, toInt(Math.hypot(dxNm, dyNm) + baseDrill));
+          if (absDy < 1e-6) {
             sx = totalLen;
             sy = baseDrill;
-          } else {
+          } else if (absDx < 1e-6) {
             sx = baseDrill;
             sy = totalLen;
+          } else {
+            // Diagonal slot: align major axis along X and store exact angle in rot_mdeg
+            sx = totalLen;
+            sy = baseDrill;
+            slotRotMdeg = normMdeg(toInt((Math.atan2(dyNm, dxNm) * 180_000) / Math.PI));
+            padW = Math.max(wNm, hNm, sx);
+            padH = Math.max(Math.min(wNm, hNm), sy);
           }
         } else {
           const lenNm = toInt(holeLenUnits * EASYEDA_UNIT_NM);
@@ -387,9 +402,9 @@ export function parseEasyEdaFootprint(
             sy = Math.max(baseDrill, totalLen);
           }
         }
-        const pad = slotPad(id, cx, cy, Math.max(wNm, sx), Math.max(hNm, sy), sx, sy, {
+        const pad = slotPad(id, cx, cy, Math.max(padW, sx), Math.max(padH, sy), sx, sy, {
           hole_type: isPlated ? "pth" : "npth",
-          rot_mdeg: rotMdeg,
+          rot_mdeg: slotRotMdeg,
         });
         if (!isPlated) ncPads.push(id);
         pads.push(pad);
@@ -414,7 +429,12 @@ export function parseEasyEdaFootprint(
           );
         }
       } else {
-        // SMD pad
+        // SMD pad — reject bottom-layer SMD pads explicitly instead of silently flattening to top copper
+        if (layerId === "2") {
+          throw new Error(
+            `EasyEDA footprint contains bottom-layer SMD pad '${id}' (layerId="2"); bottom/double-sided SMD pads cannot be represented on a single-sided ComponentSpec`
+          );
+        }
         const shape: PadShape =
           shapeCode === "ELLIPSE"
             ? wNm === hNm

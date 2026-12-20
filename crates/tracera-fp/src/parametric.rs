@@ -312,6 +312,7 @@ pub fn smd_chip(
         comp.courtyard.max_x = comp.courtyard.max_x.max(bar_x + SILK_W / 2);
     }
     if is_diode {
+        comp.cpl_rot_offset_mdeg = 180_000;
         comp.pin_aliases.insert("A".into(), vec!["1".into()]);
         comp.pin_aliases.insert("K".into(), vec!["2".into()]);
     } else if kind == "cap" {
@@ -1670,6 +1671,7 @@ pub fn diode_pkg(pkg: &str, val: &str, rules: &DesignRules) -> Result<Component,
     if let Some(sbb) = silk_bbox(&comp.silk) {
         comp.courtyard = comp.courtyard.union(&sbb);
     }
+    comp.cpl_rot_offset_mdeg = 180_000;
     comp.pin_aliases.insert("A".into(), vec!["1".into()]);
     comp.pin_aliases.insert("K".into(), vec!["2".into()]);
     Ok(comp)
@@ -2614,5 +2616,24 @@ pub(crate) mod tests {
         assert_eq!(comp.thermal_vias.len(), 9);
         // Center thermal via (index 4 of 3x3) must sit exactly on pad 41's offset center!
         assert_eq!(comp.thermal_vias[4].local_pos, Pt::new(0, -2_500_000));
+    }
+
+    #[test]
+    fn test_polarized_diode_led_cpl_rot_offset_180() {
+        let rules = DesignRules::jlcpcb_2l();
+        assert_eq!(smd_chip("led", "0603", "RED", &rules).unwrap().cpl_rot_offset_mdeg, 180_000);
+        assert_eq!(smd_chip("diode", "SOD-123", "1N4148", &rules).unwrap().cpl_rot_offset_mdeg, 180_000);
+        assert_eq!(smd_chip("res", "0603", "10k", &rules).unwrap().cpl_rot_offset_mdeg, 0);
+        for pkg in ["SMA", "SMB", "SOD-123", "SOD-323"] {
+            assert_eq!(
+                diode_pkg(pkg, "SS34", &rules).unwrap().cpl_rot_offset_mdeg,
+                180_000,
+                "{pkg} must have 180 deg JLCPCB CPL offset"
+            );
+        }
+        assert_eq!(sot23(3, &rules).unwrap().cpl_rot_offset_mdeg, 0);
+        assert_eq!(sot223(&rules).cpl_rot_offset_mdeg, 0);
+        assert_eq!(gullwing_ic("soic", 8, 1_270_000, 3_900_000, &rules).unwrap().cpl_rot_offset_mdeg, 0);
+        assert_eq!(qfn(16, 500_000, 3_000_000, 1_600_000, &rules).unwrap().cpl_rot_offset_mdeg, 0);
     }
 }

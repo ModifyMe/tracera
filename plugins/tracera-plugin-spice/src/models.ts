@@ -180,13 +180,19 @@ function diodePackageLimits(footprint: string): { ifMax: number; pMaxW: number }
   return { ifMax: 1, pMaxW: 0.5 };
 }
 
-const LED_BLUE_WHITE = /BLUE|WHITE|\bWH\b|\bBL\b|UV|PINK|PURPLE|VIOLET|COOL|WARM|RGBW|W\d{4}K/;
+const LED_BLUE_WHITE = /\b(BLUE|BLU|WHITE|WHT|WH|BL|UV|PINK|PURPLE|VIOLET|COOL|WARM|CYAN)\b|RGBW|W\d{4}K/;
+const LED_COLOR_KW = /\b(RED|GREEN|GRN|BLUE|BLU|WHITE|WHT|YELLOW|YEL|AMBER|AMB|ORANGE|ORG|WARM_?WHITE|COOL_?WHITE|CYAN|PINK|PURPLE|IR|UV)\b/;
+const SMD_CHIP_LED_FP = /(?:^|[^0-9])(0402|0603|0805|1206)(?![0-9])/;
 
 export function diodeModelFor(comp: ComponentIr, name: string): { model: DiodeModel; bidirectional: boolean } {
   const t = partText(comp);
   const fp = comp.footprint_name.toUpperCase();
   const lim = diodePackageLimits(fp);
-  const isLed = /^LED/.test(fp) || /\bLED\b|^LED|_LED/.test(t) || /^(LED|D_LED)/i.test(comp.refdes);
+  const isLed =
+    /^LED/.test(fp) ||
+    /\bLED\b|^LED|_LED/.test(t) ||
+    /^(LED|D_LED)/i.test(comp.refdes) ||
+    (SMD_CHIP_LED_FP.test(fp) && LED_COLOR_KW.test(t));
   if (isLed) {
     const blue = LED_BLUE_WHITE.test(t);
     // 0805/0603 indicator LEDs: 20-30 mA abs max; Vf(20 mA) 2.0 V red/green/amber, 3.0 V blue/white.
@@ -246,6 +252,8 @@ export interface LdoSpec {
   vrefAdj: number;
   vdrop: number;
   iq: number;
+  vinMaxV?: number;
+  iOutMaxA?: number;
   label: string;
 }
 
@@ -256,31 +264,42 @@ export interface BuckSpec {
   eff: number;
   iq: number;
   uvlo: number;
+  vinMaxV?: number;
+  iOutMaxA?: number;
   fixedOut: number | null;
   label: string;
 }
 
 const BUCK_TABLE: { re: RegExp; spec: Omit<BuckSpec, "kind" | "fixedOut"> }[] = [
-  { re: /TPS5430|TPS5431/, spec: { vref: 1.221, dmax: 0.87, eff: 0.88, iq: 3e-3, uvlo: 5.3, label: "TI TPS5430 3A buck (Vref 1.221 V, Dmax 87%)" } },
-  { re: /TPS54331|TPS54332/, spec: { vref: 0.8, dmax: 0.9, eff: 0.88, iq: 0.11e-3, uvlo: 3.5, label: "TI TPS54331 buck (Vref 0.8 V)" } },
-  { re: /MP1584/, spec: { vref: 0.8, dmax: 0.9, eff: 0.88, iq: 0.1e-3, uvlo: 3.3, label: "MPS MP1584 3A buck (Vref 0.8 V)" } },
-  { re: /MP2315|MP2307|MP2359/, spec: { vref: 0.8, dmax: 0.9, eff: 0.9, iq: 0.4e-3, uvlo: 4.0, label: "MPS synchronous buck (Vref 0.8 V)" } },
-  { re: /LM2596|LM2576|LM2575/, spec: { vref: 1.23, dmax: 0.95, eff: 0.8, iq: 5e-3, uvlo: 4.5, label: "TI LM2596/LM2576 buck (Vref 1.23 V)" } },
-  { re: /XL4015|XL4016|XL4005/, spec: { vref: 1.25, dmax: 1.0, eff: 0.88, iq: 2e-3, uvlo: 8, label: "XLSEMI XL4015 buck (Vref 1.25 V)" } },
-  { re: /SY8205|SY8113|SY8089/, spec: { vref: 0.6, dmax: 0.9, eff: 0.9, iq: 0.25e-3, uvlo: 4, label: "Silergy SY8xxx buck (Vref 0.6 V)" } },
-  { re: /AOZ12\d\d|RT8259|ME3116|MT3608X/, spec: { vref: 0.8, dmax: 0.9, eff: 0.88, iq: 0.5e-3, uvlo: 4, label: "buck (Vref 0.8 V)" } },
+  { re: /TPS5430|TPS5431/, spec: { vref: 1.221, dmax: 0.87, eff: 0.88, iq: 3e-3, uvlo: 5.3, vinMaxV: 36, iOutMaxA: 3.0, label: "TI TPS5430 3A buck (Vref 1.221 V, Dmax 87%)" } },
+  { re: /TPS54331|TPS54332/, spec: { vref: 0.8, dmax: 0.9, eff: 0.88, iq: 0.11e-3, uvlo: 3.5, vinMaxV: 28, iOutMaxA: 3.0, label: "TI TPS54331 buck (Vref 0.8 V)" } },
+  { re: /MP1584/, spec: { vref: 0.8, dmax: 0.9, eff: 0.88, iq: 0.1e-3, uvlo: 3.3, vinMaxV: 28, iOutMaxA: 3.0, label: "MPS MP1584 3A buck (Vref 0.8 V)" } },
+  { re: /MP2315|MP2307|MP2359/, spec: { vref: 0.8, dmax: 0.9, eff: 0.9, iq: 0.4e-3, uvlo: 4.0, vinMaxV: 24, iOutMaxA: 3.0, label: "MPS synchronous buck (Vref 0.8 V)" } },
+  { re: /LM2596|LM2576|LM2575/, spec: { vref: 1.23, dmax: 0.95, eff: 0.8, iq: 5e-3, uvlo: 4.5, vinMaxV: 40, iOutMaxA: 3.0, label: "TI LM2596/LM2576 buck (Vref 1.23 V)" } },
+  { re: /XL4015|XL4016|XL4005/, spec: { vref: 1.25, dmax: 1.0, eff: 0.88, iq: 2e-3, uvlo: 8, vinMaxV: 36, iOutMaxA: 5.0, label: "XLSEMI XL4015 buck (Vref 1.25 V)" } },
+  { re: /SY8089/, spec: { vref: 0.6, dmax: 0.9, eff: 0.9, iq: 0.25e-3, uvlo: 2.7, vinMaxV: 5.5, iOutMaxA: 2.0, label: "Silergy SY8089 2A buck (Vref 0.6 V)" } },
+  { re: /SY8113/, spec: { vref: 0.6, dmax: 0.9, eff: 0.9, iq: 0.25e-3, uvlo: 4.2, vinMaxV: 18, iOutMaxA: 3.0, label: "Silergy SY8113 3A buck (Vref 0.6 V)" } },
+  { re: /SY8205/, spec: { vref: 0.6, dmax: 0.9, eff: 0.9, iq: 0.25e-3, uvlo: 4.5, vinMaxV: 30, iOutMaxA: 5.0, label: "Silergy SY8205 5A buck (Vref 0.6 V)" } },
+  { re: /AOZ12\d\d|RT8259|ME3116|MT3608X/, spec: { vref: 0.8, dmax: 0.9, eff: 0.88, iq: 0.5e-3, uvlo: 4, vinMaxV: 28, iOutMaxA: 3.0, label: "buck (Vref 0.8 V)" } },
 ];
 
-const LDO_TABLE: { re: RegExp; vdrop: number; iq: number; label: string }[] = [
-  { re: /AMS1117|LM1117|LD1117|TLV1117|AZ1117|SPX1117/, vdrop: 1.1, iq: 5e-3, label: "1117-class LDO (Vdrop 1.1 V, Iq 5 mA)" },
-  { re: /AP2112|AP2125|AP2127/, vdrop: 0.25, iq: 55e-6, label: "Diodes AP2112 LDO (Vdrop 250 mV @ 600 mA, Iq 55 µA)" },
-  { re: /AP2210|AP7361|AP7365/, vdrop: 0.3, iq: 60e-6, label: "Diodes AP7xxx LDO" },
-  { re: /XC6206|XC6220|XC6210/, vdrop: 0.25, iq: 1e-6, label: "Torex XC62xx LDO" },
-  { re: /MCP1700|MCP1702|MCP1703/, vdrop: 0.18, iq: 1.6e-6, label: "Microchip MCP1700 LDO" },
-  { re: /HT7[0-9]33|HT7[0-9]50|HT75/, vdrop: 0.1, iq: 4e-6, label: "Holtek HT73xx LDO" },
-  { re: /RT9013|RT9080|ME6211|SGM2019|TLV7\d{2}/, vdrop: 0.25, iq: 25e-6, label: "low-dropout CMOS LDO" },
-  { re: /L?78(?:M|L)?\d\d|LM78\d\d|L78\d\d|MC78\d\d/, vdrop: 2.0, iq: 5e-3, label: "78xx linear regulator (Vdrop 2 V)" },
-  { re: /LM317|LM1086|LT1086/, vdrop: 1.3, iq: 5e-3, label: "adjustable linear regulator (Vref 1.25 V)" },
+const LDO_TABLE: { re: RegExp; vdrop: number; iq: number; vinMaxV: number; iOutMaxA: number; label: string }[] = [
+  { re: /AMS1117|LM1117|LD1117|TLV1117|AZ1117|SPX1117/, vdrop: 1.1, iq: 5e-3, vinMaxV: 15, iOutMaxA: 1.0, label: "1117-class LDO (Vdrop 1.1 V, Iq 5 mA)" },
+  { re: /AP2112|AP2125|AP2127/, vdrop: 0.25, iq: 55e-6, vinMaxV: 6.0, iOutMaxA: 0.6, label: "Diodes AP2112 LDO (Vdrop 250 mV @ 600 mA, Iq 55 µA)" },
+  { re: /AP2210/, vdrop: 0.3, iq: 60e-6, vinMaxV: 13.2, iOutMaxA: 0.3, label: "Diodes AP2210 LDO" },
+  { re: /AP7361|AP7365/, vdrop: 0.3, iq: 60e-6, vinMaxV: 6.0, iOutMaxA: 1.0, label: "Diodes AP7xxx LDO" },
+  { re: /XC6206/, vdrop: 0.25, iq: 1e-6, vinMaxV: 6.0, iOutMaxA: 0.25, label: "Torex XC6206 LDO (6 V / 250 mA)" },
+  { re: /XC6220|XC6210/, vdrop: 0.25, iq: 1e-6, vinMaxV: 6.0, iOutMaxA: 1.0, label: "Torex XC62xx LDO" },
+  { re: /MCP1700/, vdrop: 0.18, iq: 1.6e-6, vinMaxV: 6.0, iOutMaxA: 0.25, label: "Microchip MCP1700 LDO" },
+  { re: /MCP1702|MCP1703/, vdrop: 0.18, iq: 2e-6, vinMaxV: 13.2, iOutMaxA: 0.25, label: "Microchip MCP1702/1703 LDO" },
+  { re: /HT73\d\d/, vdrop: 0.1, iq: 4e-6, vinMaxV: 12.0, iOutMaxA: 0.25, label: "Holtek HT73xx LDO" },
+  { re: /HT7[0-9]33|HT7[0-9]50|HT75/, vdrop: 0.1, iq: 4e-6, vinMaxV: 24.0, iOutMaxA: 0.1, label: "Holtek HT75xx LDO" },
+  { re: /ME6211/, vdrop: 0.25, iq: 40e-6, vinMaxV: 6.0, iOutMaxA: 0.5, label: "Microne ME6211 LDO (6 V / 500 mA)" },
+  { re: /RT9013|RT9080|SGM2019|TLV7\d{2}/, vdrop: 0.25, iq: 25e-6, vinMaxV: 5.5, iOutMaxA: 0.5, label: "low-dropout CMOS LDO" },
+  { re: /L?78L\d\d|LM78L\d\d/, vdrop: 2.0, iq: 5e-3, vinMaxV: 30, iOutMaxA: 0.1, label: "78Lxx linear regulator (Vdrop 2 V)" },
+  { re: /L?78M\d\d|LM78M\d\d/, vdrop: 2.0, iq: 5e-3, vinMaxV: 35, iOutMaxA: 0.5, label: "78Mxx linear regulator (Vdrop 2 V)" },
+  { re: /L?78\d\d|LM78\d\d|MC78\d\d/, vdrop: 2.0, iq: 5e-3, vinMaxV: 35, iOutMaxA: 1.5, label: "78xx linear regulator (Vdrop 2 V)" },
+  { re: /LM317|LM1086|LT1086/, vdrop: 1.3, iq: 5e-3, vinMaxV: 40, iOutMaxA: 1.5, label: "adjustable linear regulator (Vref 1.25 V)" },
 ];
 
 /** Fixed output voltage from an LDO MPN / value (`AMS1117-3.3`, `AP2112K-3.3TRG1`, `78M05`, `XC6206P332`, `MCP1700-3302`, `HT7333`). */
@@ -305,20 +324,21 @@ export function ldoFixedVoltage(text: string): number | null {
 export function regulatorSpecFor(comp: ComponentIr): LdoSpec | BuckSpec | null {
   if (!/^(U|IC|VR|REG|PS)\d/i.test(comp.refdes)) return null;
   const t = partText(comp);
+  const ratedV = comp.voltage_rating_mv && comp.voltage_rating_mv > 0 ? comp.voltage_rating_mv / 1000 : undefined;
   const buck = BUCK_TABLE.find((b) => b.re.test(t));
   if (buck) {
     const fixed = /LM2596S?-(\d+(?:\.\d)?)/.exec(t);
-    return { kind: "buck", ...buck.spec, fixedOut: fixed ? Number(fixed[1]) : null };
+    return { kind: "buck", ...buck.spec, vinMaxV: buck.spec.vinMaxV ?? ratedV, fixedOut: fixed ? Number(fixed[1]) : null };
   }
   const ldo = LDO_TABLE.find((l) => l.re.test(t));
   if (ldo) {
-    return { kind: "ldo", vset: ldoFixedVoltage(t), vrefAdj: 1.25, vdrop: ldo.vdrop, iq: ldo.iq, label: ldo.label };
+    return { kind: "ldo", vset: ldoFixedVoltage(t), vrefAdj: 1.25, vdrop: ldo.vdrop, iq: ldo.iq, vinMaxV: ldo.vinMaxV ?? ratedV, iOutMaxA: ldo.iOutMaxA, label: ldo.label };
   }
   if (/\bBUCK\b|STEP-?DOWN|DC-?DC/.test(t) && aliasPads(comp, "FB", "VSENSE").length > 0) {
-    return { kind: "buck", vref: 0.8, dmax: 0.9, eff: 0.88, iq: 1e-3, uvlo: 4, fixedOut: null, label: "generic buck (Vref 0.8 V assumed)" };
+    return { kind: "buck", vref: 0.8, dmax: 0.9, eff: 0.88, iq: 1e-3, uvlo: 4, vinMaxV: ratedV, fixedOut: null, label: "generic buck (Vref 0.8 V assumed)" };
   }
   if (/\bLDO\b|REGULATOR/.test(t) && aliasPads(comp, "VIN", "IN").length > 0 && aliasPads(comp, "VOUT", "OUT").length > 0) {
-    return { kind: "ldo", vset: ldoFixedVoltage(t), vrefAdj: 1.25, vdrop: 0.4, iq: 1e-3, label: "generic LDO (Vdrop 0.4 V assumed)" };
+    return { kind: "ldo", vset: ldoFixedVoltage(t), vrefAdj: 1.25, vdrop: 0.4, iq: 1e-3, vinMaxV: ratedV, label: "generic LDO (Vdrop 0.4 V assumed)" };
   }
   return null;
 }
@@ -406,15 +426,20 @@ export interface RegulatorInfo {
   type: "ldo" | "buck";
   label: string;
   vinNet: string;
+  gndNet: string;
   outNet: string;
   /** Output rail net (after the buck inductor), used for target comparison. */
   railNet: string;
   fbNet: string | null;
   rTop: { refdes: string; r: number } | null;
+  rTopNet: string | null;
   rBot: { refdes: string; r: number } | null;
+  fbUnknown: string[];
   vref: number;
   vsetExpected: number | null;
   targetFromName: number | null;
+  vinMaxV?: number;
+  iOutMaxA?: number;
   setpointBasis: string;
 }
 
@@ -424,6 +449,9 @@ export interface Circuit {
   netToNode: Map<string, string>;
   nodeToNet: Map<string, string>;
   groundNets: string[];
+  isolatedGrounds: { net: string; primary: string }[];
+  floatingGrounds: { net: string; reason: string }[];
+  railShorts: { netA: string; voltsA: number; netB: string; voltsB: number }[];
   sources: SourceInfo[];
   regulators: RegulatorInfo[];
   parts: Map<string, PartInfo>;
@@ -435,11 +463,24 @@ export interface Circuit {
 }
 
 const GROUND_RE = /^(GND|AGND|DGND|PGND|SGND|GNDA|GNDD|GNDPWR|VSS|GROUND|0|EARTH|CHASSIS|GND_?\d+)$/i;
+const GROUND_PIN_ALIAS_RE = /^(GND|AGND|DGND|PGND|SGND|GNDA|GNDD|GNDPWR|VSS|AVSS|DVSS|EPAD|GND_EP|GROUND)$/i;
 const CONNECTOR_REF = /^(J|P|CN|CON|X|BT|BAT|USB|PWR)\d/i;
 const CONNECTOR_FP = /TERMINAL|BARREL|JACK|CONN|USB|HEADER|PINHEADER|JST|SCREW|BATTERY|BATT|LIPO|XT30|XT60|MOLEX|PHOENIX|DC_?JACK/i;
+const UNKEYED_FP = /TERMINAL|SCREW|PINHEADER|PIN_HEADER|HEADER|BARREL|DC_?JACK|TESTPOINT|PAD|WIRE|SOLDER|JST/i;
+const KEYED_FP = /USB|TYPE[-_]?C|MICRO[-_]?USB|MINI[-_]?USB|XT30|XT60|XT90|HDMI|RJ45|RJ11/i;
 
 export function isGroundNet(name: string): boolean {
   return GROUND_RE.test(name.trim());
+}
+
+/** Non-GROUND_RE net names that look like ground typos (e.g. `GMD`) or unbonded compound grounds (`MOTOR_GND`, `AVSS`). */
+export function looksLikeGroundTypo(name: string): boolean {
+  if (isGroundNet(name)) return false;
+  const u = name.trim().toUpperCase();
+  if (/^(GMD|GNB|GNF|GNS|GNC|GNV|GRND|GNND|GDN|NGD)(?:_?\d+)?$/.test(u)) return true;
+  if (/(?:^|_)(?:GND|GMD|GRND|VSS)(?:_|$)/.test(u)) return true;
+  if (/^[ADPS]?VSS(?:_?\d+)?$/.test(u)) return true;
+  return false;
 }
 
 function sanitizeNode(net: string): string {
@@ -461,7 +502,9 @@ function isConnector(c: ComponentIr): boolean {
 }
 
 function connectorKeyed(c: ComponentIr): boolean {
-  return /USB/i.test(`${c.footprint_name} ${c.value ?? ""} ${c.mpn ?? ""}`);
+  const fp = c.footprint_name;
+  if (UNKEYED_FP.test(fp)) return false;
+  return KEYED_FP.test(fp);
 }
 
 export interface BuildOptions {
@@ -479,11 +522,88 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
   // Nets referenced only via pads (older IR) still count.
   for (const c of board.components) for (const p of c.pads) if (p.net && !netByName.has(p.net)) netByName.set(p.net, { name: p.net });
 
+  const comps = [...board.components].filter((c) => !c.dnp).sort((a, b) => (a.refdes < b.refdes ? -1 : a.refdes > b.refdes ? 1 : 0));
+  const twoPads = (c: ComponentIr): [string | null, string | null] | null => {
+    const cu = c.pads.filter((p) => p.hole_type !== "npth");
+    if (cu.length !== 2) {
+      // Multi-pad passives (e.g. 4-terminal Kelvin) use their first two distinct nets.
+      const netsSeen = [...new Set(cu.map((p) => p.net).filter((n): n is string => !!n))];
+      return netsSeen.length === 2 ? [netsSeen[0], netsSeen[1]] : cu.length >= 2 ? [cu[0].net ?? null, cu[1].net ?? null] : null;
+    }
+    return [cu[0].net ?? null, cu[1].net ?? null];
+  };
+
+  // Detect low-Z ground bonding paths (0R / low-R <= 10 Ω resistor, ferrite bead, fuse, inductor, net-tie / jumper)
+  // so only secondary grounds physically bonded to primary GND are merged into node "0".
+  const bondAdj = new Map<string, string[]>();
+  const addBond = (a: string, b: string) => {
+    if (a === b) return;
+    bondAdj.set(a, [...(bondAdj.get(a) ?? []), b]);
+    bondAdj.set(b, [...(bondAdj.get(b) ?? []), a]);
+  };
+  for (const c of comps) {
+    const ref = c.refdes.toUpperCase();
+    const fp = c.footprint_name.toUpperCase();
+    const text = partText(c);
+    const pref = /^[A-Z]+/.exec(ref)?.[0] ?? "";
+    const isNetTie = pref === "NT" || pref === "JP" || /NET.?TIE|STAR.?TIE|SOLDER.?JUMPER/.test(`${fp} ${text}`);
+    if (isNetTie) {
+      const cuNets = [...new Set(c.pads.filter((p) => p.hole_type !== "npth" && p.net).map((p) => p.net!))];
+      for (let i = 1; i < cuNets.length; i++) addBond(cuNets[0], cuNets[i]);
+      continue;
+    }
+    if (pref === "R" || pref === "F" || pref === "FB" || pref === "PTC" || /^(RES|R)_/.test(fp)) {
+      const pn = twoPads(c);
+      if (!pn || !pn[0] || !pn[1]) continue;
+      const isFuse = pref === "F" || pref === "PTC" || /PTC|FUSE|POLY/.test(text);
+      const isBead = pref === "FB" || /FERRITE|BEAD|@\s*100\s*MHZ/.test(text);
+      const r = parsePassiveValue(c.value, "R");
+      if (isFuse || isBead || (r !== null && r <= 10)) addBond(pn[0], pn[1]);
+      continue;
+    }
+    if (pref === "L" || /^(IND|L)_/.test(fp)) {
+      const pn = twoPads(c);
+      if (pn && pn[0] && pn[1]) addBond(pn[0], pn[1]);
+    }
+  }
+
   const groundNets = [...netByName.keys()].filter(isGroundNet).sort();
+  const primaryGround =
+    groundNets.find((g) => g.toUpperCase() === "GND") ??
+    groundNets.find((g) => g.toUpperCase() === "GROUND") ??
+    groundNets.find((g) => g === "0") ??
+    groundNets.find((g) => g.toUpperCase() === "VSS") ??
+    groundNets[0] ??
+    null;
+
+  const bondedToPrimary = new Set<string>();
+  if (primaryGround) {
+    bondedToPrimary.add(primaryGround);
+    const st = [primaryGround];
+    while (st.length) {
+      const cur = st.pop()!;
+      for (const nb of bondAdj.get(cur) ?? []) {
+        if (!bondedToPrimary.has(nb)) {
+          bondedToPrimary.add(nb);
+          st.push(nb);
+        }
+      }
+    }
+  }
+
   const netToNode = new Map<string, string>();
   const nodeToNet = new Map<string, string>();
   const used = new Set<string>(["0"]);
-  for (const g of groundNets) netToNode.set(g, "0");
+  const bondedGrounds: string[] = [];
+  const isolatedGrounds: Circuit["isolatedGrounds"] = [];
+  for (const g of groundNets) {
+    if (g === primaryGround || bondedToPrimary.has(g)) {
+      netToNode.set(g, "0");
+      bondedGrounds.push(g);
+    } else if (primaryGround) {
+      isolatedGrounds.push({ net: g, primary: primaryGround });
+    }
+  }
   for (const name of [...netByName.keys()].sort()) {
     if (netToNode.has(name)) continue;
     let node = sanitizeNode(name);
@@ -492,7 +612,7 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     netToNode.set(name, node);
     nodeToNet.set(node, name);
   }
-  nodeToNet.set("0", groundNets[0] ?? "GND");
+  nodeToNet.set("0", primaryGround ?? "GND");
 
   const elements: Element[] = [];
   const parts = new Map<string, PartInfo>();
@@ -508,17 +628,6 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     used.add(n);
     extraNodes.push(n);
     return n;
-  };
-
-  const comps = [...board.components].filter((c) => !c.dnp).sort((a, b) => (a.refdes < b.refdes ? -1 : a.refdes > b.refdes ? 1 : 0));
-  const twoPads = (c: ComponentIr): [string | null, string | null] | null => {
-    const cu = c.pads.filter((p) => p.hole_type !== "npth");
-    if (cu.length !== 2) {
-      // Multi-pad passives (e.g. 4-terminal Kelvin) use their first two distinct nets.
-      const netsSeen = [...new Set(cu.map((p) => p.net).filter((n): n is string => !!n))];
-      return netsSeen.length === 2 ? [netsSeen[0], netsSeen[1]] : cu.length >= 2 ? [cu[0].net ?? null, cu[1].net ?? null] : null;
-    }
-    return [cu[0].net ?? null, cu[1].net ?? null];
   };
 
   const regComps: { comp: ComponentIr; spec: LdoSpec | BuckSpec }[] = [];
@@ -699,16 +808,23 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
       if (ind) railNet = (ind.nets.a === outNet ? ind.nets.b : ind.nets.a) ?? outNet;
     }
     const targetFromName = netNameVoltage(railNet);
-    // Feedback divider: R_top FB <-> rail (or any non-ground net), R_bot FB <-> GND
+    // Feedback divider: R_top FB <-> railNet (preferring railNet/outNet, flagging if miswired), R_bot FB <-> GND
     let rTop: RegulatorInfo["rTop"] = null;
+    let rTopNet: string | null = null;
     let rBot: RegulatorInfo["rBot"] = null;
     const fbUnknown: string[] = [];
     if (fbNet && !(spec.kind === "ldo" && spec.vset !== null)) {
+      const nonGndTops: { refdes: string; r: number; other: string }[] = [];
       for (const p of resistorsOn(fbNet)) {
         const other = p.nets.a === fbNet ? p.nets.b : p.nets.a;
         if (!other) continue;
         if (isGroundNet(other)) rBot = rBot ?? { refdes: p.refdes, r: p.value! };
-        else rTop = rTop ?? { refdes: p.refdes, r: p.value! };
+        else nonGndTops.push({ refdes: p.refdes, r: p.value!, other });
+      }
+      const exactTop = nonGndTops.find((x) => x.other === railNet || x.other === outNet) ?? nonGndTops[0] ?? null;
+      if (exactTop) {
+        rTop = { refdes: exactTop.refdes, r: exactTop.r };
+        rTopNet = exactTop.other;
       }
       for (const u of unknownValues) {
         const comp = comps.find((x) => x.refdes === u.refdes);
@@ -774,14 +890,19 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
       type: spec.kind,
       label: spec.label,
       vinNet,
+      gndNet: gndNet!,
       outNet,
       railNet,
       fbNet,
       rTop,
+      rTopNet,
       rBot,
+      fbUnknown,
       vref,
       vsetExpected,
       targetFromName,
+      vinMaxV: spec.vinMaxV,
+      iOutMaxA: spec.iOutMaxA,
       setpointBasis: basis,
     });
   }
@@ -790,17 +911,31 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
   // Downstream of a regulator = reachable from its output via R/L/fuse/FET edges or forward diodes.
   // Candidates = connector / power_source() nets with a known voltage that are not downstream;
   // roots are picked by score and each root "covers" everything it feeds (fuse -> FET -> rail chain).
+  // Conflicting power_source rails sharing a low-Z path are NEVER silently dropped — both are instantiated
+  // and flagged in `railShorts`.
   const regOutNets = new Set<string>();
+  const regOutVolts = new Map<string, number>();
   for (const r of regulators) {
     regOutNets.add(r.outNet);
     regOutNets.add(r.railNet);
+    const rv = r.vsetExpected ?? r.targetFromName;
+    if (rv !== null) {
+      regOutVolts.set(r.outNet, rv);
+      regOutVolts.set(r.railNet, rv);
+    }
   }
   const fwd = new Map<string, string[]>();
   const addArc = (a: string, b: string) => fwd.set(a, [...(fwd.get(a) ?? []), b]);
+  const lowZAdj = new Map<string, string[]>();
+  const addLowZ = (a: string, b: string) => {
+    lowZAdj.set(a, [...(lowZAdj.get(a) ?? []), b]);
+    lowZAdj.set(b, [...(lowZAdj.get(b) ?? []), a]);
+  };
   for (const e of seriesEdges) {
     if (isGroundNet(e.a) || isGroundNet(e.b)) continue;
     addArc(e.a, e.b);
     if (e.dir === "bi") addArc(e.b, e.a);
+    if (!e.protective && e.dir === "bi") addLowZ(e.a, e.b);
   }
   const reach = (starts: Iterable<string>): Set<string> => {
     const seen = new Set<string>(starts);
@@ -811,16 +946,33 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     }
     return seen;
   };
+  const lowZReach = (start: string): Set<string> => {
+    const seen = new Set<string>([start]);
+    const stack = [start];
+    while (stack.length) {
+      const cur = stack.pop()!;
+      for (const nb of lowZAdj.get(cur) ?? []) if (!seen.has(nb)) (seen.add(nb), stack.push(nb));
+    }
+    return seen;
+  };
   const downstream = reach(regOutNets);
   const connectorsOn = new Map<string, ComponentIr[]>();
   for (const c of comps) {
     if (!isConnector(c)) continue;
     for (const p of c.pads) if (p.net) connectorsOn.set(p.net, [...(connectorsOn.get(p.net) ?? []), c]);
   }
-  type Cand = { net: string; volts: number; score: number; basis: string; conn: ComponentIr | null };
+  type Cand = { net: string; volts: number; score: number; basis: string; conn: ComponentIr | null; isPowerSource: boolean };
   const cands: Cand[] = [];
+  const railShorts: Circuit["railShorts"] = [];
+  const seenShortPairs = new Set<string>();
+  const recordRailShort = (netA: string, voltsA: number, netB: string, voltsB: number) => {
+    const key = netA < netB ? `${netA}\0${netB}` : `${netB}\0${netA}`;
+    if (seenShortPairs.has(key)) return;
+    seenShortPairs.add(key);
+    railShorts.push(netA < netB ? { netA, voltsA, netB, voltsB } : { netA: netB, voltsA: voltsB, netB: netA, voltsB: voltsA });
+  };
   for (const [name, net] of [...netByName.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-    if (isGroundNet(name) || downstream.has(name)) continue;
+    if (isGroundNet(name)) continue;
     const conns = connectorsOn.get(name) ?? [];
     if (conns.length === 0 && !net.power_source && opts.sourceVolts?.[name] === undefined) continue;
     const isBatRail = isBatteryNetName(name);
@@ -832,6 +984,22 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     const fromBatDefault = isBatRail ? DEFAULT_BATTERY_VOLTS : null;
     const volts = opts.sourceVolts?.[name] ?? explicitName ?? fromClass ?? fromBatDefault;
     if (volts === null || !(volts > 0)) continue;
+    if (downstream.has(name)) {
+      // Do NOT let a 0R/low-Z short from a regulator output swallow an independent power_source of a different voltage.
+      let shortWithReg = false;
+      if (!regOutNets.has(name) && (net.power_source || conns.length > 0)) {
+        const lz = lowZReach(name);
+        for (const ro of regOutNets) {
+          if (!lz.has(ro)) continue;
+          const rv = regOutVolts.get(ro);
+          if (rv !== undefined && Math.abs(volts - rv) > 0.25) {
+            recordRailShort(name, volts, ro, rv);
+            shortWithReg = true;
+          }
+        }
+      }
+      if (!shortWithReg) continue;
+    }
     let score = 0;
     if (/^(VIN|V_IN|IN|INPUT|VEXT|DCIN|DC_IN|VBAT|V_BAT|VBATT|BATT|BAT|LIPO|VSUP|VSUPPLY|PWR_IN|VPWR|VCC_IN)/i.test(name)) score += 4;
     const conn = conns.find((c) => !/OUT/i.test(c.value ?? "")) ?? conns[0] ?? null;
@@ -847,22 +1015,77 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
           : fromClass !== null
             ? `net class voltage ${fromClass} V`
             : `battery rail '${name}' (default 1S LiPo ${DEFAULT_BATTERY_VOLTS} V)`;
-    cands.push({ net: name, volts, score, basis, conn });
+    cands.push({ net: name, volts, score, basis, conn, isPowerSource: Boolean(net.power_source) });
   }
   cands.sort((a, b) => b.score - a.score || b.volts - a.volts || (a.net < b.net ? -1 : 1));
-  const covered = new Set<string>();
+  const coveredBy = new Map<string, Cand>();
   const sources: SourceInfo[] = [];
   for (const best of cands) {
-    if (covered.has(best.net)) continue;
-    for (const n of reach([best.net])) covered.add(n);
+    const prev = coveredBy.get(best.net);
+    if (prev) {
+      const diffVolts = Math.abs(best.volts - prev.volts) > 0.25;
+      const bothPowerSources = best.isPowerSource && prev.isPowerSource;
+      const sharesLowZ = lowZReach(best.net).has(prev.net);
+      if (diffVolts && sharesLowZ) {
+        recordRailShort(prev.net, prev.volts, best.net, best.volts);
+      }
+      if (!bothPowerSources && !diffVolts) continue;
+    }
+    for (const n of reach([best.net])) {
+      if (!coveredBy.has(n)) coveredBy.set(n, best);
+    }
     const node = netToNode.get(best.net)!;
     const name = `VIN_${best.net.replace(/[^A-Za-z0-9_]/g, "_")}`.toUpperCase();
     elements.push({ kind: "V", name, p: node, n: "0", v: best.volts });
     sources.push({ name, net: best.net, node, volts: best.volts, keyed: best.conn ? connectorKeyed(best.conn) : false, connector: best.conn?.refdes ?? null, basis: best.basis });
     assumptions.push(`${best.volts} V DC source on ${best.net} (${best.basis}${best.conn ? `, connector ${best.conn.refdes}` : ", power_source()"})`);
   }
+  // Also check any instantiated sources of different voltages that share a low-Z path (in case one wasn't covered via reach)
+  for (let i = 0; i < sources.length; i++) {
+    const lz = lowZReach(sources[i].net);
+    for (let j = i + 1; j < sources.length; j++) {
+      if (lz.has(sources[j].net) && Math.abs(sources[i].volts - sources[j].volts) > 0.25) {
+        recordRailShort(sources[i].net, sources[i].volts, sources[j].net, sources[j].volts);
+      }
+    }
+  }
   sources.sort((a, b) => (a.name < b.name ? -1 : 1));
-  if (groundNets.length > 1) assumptions.push(`ground nets ${groundNets.join(", ")} all mapped to node 0`);
+  if (bondedGrounds.length > 1) assumptions.push(`ground nets ${bondedGrounds.join(", ")} bonded to primary ${primaryGround} and mapped to node 0`);
+
+  // Detect floating non-GROUND_RE ground nets (e.g. typo `GMD` or unbonded `GND`-alias pins tied only via GLEAK)
+  const floatingGrounds: Circuit["floatingGrounds"] = [];
+  const isolatedSet = new Set(isolatedGrounds.map((g) => g.net));
+  const groundPinNets = new Map<string, string[]>();
+  for (const c of comps) {
+    for (const [alias, padIds] of Object.entries(c.pin_aliases ?? {})) {
+      if (!GROUND_PIN_ALIAS_RE.test(alias)) continue;
+      for (const pid of padIds) {
+        const net = padNet(c, pid);
+        if (net && !isGroundNet(net)) {
+          groundPinNets.set(net, [...(groundPinNets.get(net) ?? []), `${c.refdes}.${alias}`]);
+        }
+      }
+    }
+  }
+  for (const name of [...netByName.keys()].sort()) {
+    if (netToNode.get(name) === "0" || isolatedSet.has(name) || bondedToPrimary.has(name)) continue;
+    const pinRefs = groundPinNets.get(name);
+    const typo = looksLikeGroundTypo(name);
+    if (typo || (pinRefs && pinRefs.length > 0)) {
+      const why = typo && pinRefs?.length
+        ? `net '${name}' looks like a ground typo/island and feeds ground pin(s) ${pinRefs.join(", ")} without a DC bond to ${primaryGround ?? "GND"} (only tied via 1 GΩ GLEAK)`
+        : typo
+          ? `net '${name}' looks like a ground typo/island (not in primary ground set) with no DC bond to ${primaryGround ?? "GND"} (only tied via 1 GΩ GLEAK)`
+          : `net '${name}' feeds ground pin(s) ${pinRefs!.join(", ")} with no DC bond to ${primaryGround ?? "GND"} (only tied via 1 GΩ GLEAK)`;
+      floatingGrounds.push({ net: name, reason: why });
+    }
+  }
+  if (groundNets.length === 0 && sources.length > 0 && floatingGrounds.length === 0) {
+    floatingGrounds.push({
+      net: "GND",
+      reason: "no reference ground net (GND/VSS) found on the board; return paths are floating (tied only via 1 GΩ GLEAK)",
+    });
+  }
 
   const nodeList = [...new Set([...[...netToNode.values()].filter((n) => n !== "0"), ...extraNodes])].sort();
   return {
@@ -871,6 +1094,9 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     netToNode,
     nodeToNet,
     groundNets,
+    isolatedGrounds,
+    floatingGrounds,
+    railShorts,
     sources,
     regulators,
     parts,

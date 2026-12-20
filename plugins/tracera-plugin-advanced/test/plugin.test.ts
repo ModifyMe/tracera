@@ -1247,3 +1247,95 @@ describe("determinism and JSON-RPC 2.0 stdio transport", () => {
     expect(await proc.exited).toBe(0);
   });
 });
+
+describe("Round 1 adversarial hardening fixes (D3 - advanced)", () => {
+  test("P0/P1: assertSafeTrcDelta enforces strict statement allowlist and blocks mutations/pipes", () => {
+    // Allowed declarative routing/annotation statements
+    const safeDelta = [
+      "# comment",
+      "",
+      'route("SPI_CLK", layer="top", width=0.2, pts=[(0, 0), (10, 0)], lock=true)',
+      'via(5, 5, net="GND", drill=0.3, od=0.6, lock=true)',
+      'unroute("SPI_CLK", include_locked=false)',
+      'label("TEST|OK", x=1, y=2)',
+      'keepout(rect=(0, 0, 5, 5), layers="top")',
+      'stitch_vias(net="GND", pitch=2.0)',
+      'teardrops(net="SPI_CLK")',
+    ].join("\n");
+    expect(() => assertSafeTrcDelta(safeDelta)).not.toThrow();
+
+    // Forbidden statements & bypass attempts
+    const forbidden = [
+      'board_poly([(0, 0), (50, 0), (50, 50), (0, 50)])',
+      'board (50, 50)',
+      'remove("U1")',
+      'net("VCC", "U1.1", "U2.1")',
+      'R1 | value("0R")',
+      'R1 | dnp',
+      'route("A", layer="top", width=0.2, pts=[(0,0),(1,0)]) | dnp',
+      'route("A", layer="top", width=0.2, pts=[(0,0),(1,0)]); remove("U1")',
+      'part("U9", "basic:ic:ne555")',
+      'use("evil.trc")',
+    ];
+    for (const bad of forbidden) {
+      expect(() => assertSafeTrcDelta(bad)).toThrow();
+    }
+  });
+
+  test("P1: bus_match formatPreservedVia preserves lock=true/false on vias", () => {
+    const board = makeBaseBoard(50, 30, 2, "2l");
+    board.tracks.push(
+      {
+        layer: "top",
+        a: [5_000_000, 15_000_000],
+        b: [25_000_000, 15_000_000],
+        width_nm: 200_000,
+        net: "BUS_L",
+        origin: "manual",
+        locked: false,
+      },
+      {
+        layer: "bottom",
+        a: [25_000_000, 15_000_000],
+        b: [30_000_000, 15_000_000],
+        width_nm: 200_000,
+        net: "BUS_L",
+        origin: "manual",
+        locked: false,
+      },
+    );
+    board.vias.push({
+      pos: [25_000_000, 15_000_000],
+      drill_nm: 300_000,
+      outer_dia_nm: 600_000,
+      net: "BUS_L",
+      origin: "manual",
+      tented_top: false,
+      tented_bottom: false,
+      locked: true,
+      start_layer: "top",
+      end_layer: "bottom",
+      kind: "through",
+      filled_capped: false,
+    });
+    const res = applyBusMatch(board, { nets: ["BUS_L"], target_mm: 30.0, tol_mm: 0.5 });
+    assertSafeTrcDelta(res.trc_delta);
+    const viaLine = res.trc_delta.split("\n").find((l) => l.startsWith("via("));
+    expect(viaLine).toBeDefined();
+    expect(viaLine).toContain("lock=true");
+  });
+
+  test("P1: specctra iterative parser enforces depth cap (2048) instead of throwing RangeError stack overflow", () => {
+    const board = makeBaseBoard(40, 30, 2, "2l");
+    const deep = "(".repeat(10_000) + "a" + ")".repeat(10_000);
+    let caught: unknown = null;
+    try {
+      applyFreeroutingImport(board, { ses: deep });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(RangeError);
+    expect((caught as Error).message).toMatch(/nesting depth exceeds maximum/i);
+  });
+});

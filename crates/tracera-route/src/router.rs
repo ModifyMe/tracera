@@ -15,7 +15,7 @@
 //! - Pipeline: route/commit -> `meander::match_diff_pair_lengths` -> `teardrops::materialize_teardrops` -> `pours::materialize_pours`.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use tracera_core::{
@@ -1080,7 +1080,7 @@ fn seed_existing_connectivity(
         let shw = s.width_nm / 2;
         for (pi, term) in terms.iter().enumerate() {
             if (term.layer_mask & sbit) != 0
-                && segment_to_oriented_roundrect_dist(s.a, s.b, &term.rect) <= shw
+                && segment_to_oriented_roundrect_dist(s.a, s.b, &term.rect) < shw
             {
                 unite(&mut par, pi, off_s + si);
             }
@@ -1089,7 +1089,7 @@ fn seed_existing_connectivity(
             let s2 = &existing_tracks[tj_trk];
             if s.layer == s2.layer {
                 let r = shw + s2.width_nm / 2;
-                if segment_to_segment_dist_sq(s.a, s.b, s2.a, s2.b) <= (r as i128) * (r as i128) {
+                if segment_to_segment_dist_sq(s.a, s.b, s2.a, s2.b) < (r as i128) * (r as i128) {
                     unite(&mut par, off_s + si, off_s + si + 1 + sj);
                 }
             }
@@ -1101,7 +1101,7 @@ fn seed_existing_connectivity(
         let vr = v.outer_dia_nm / 2;
         for (pi, term) in terms.iter().enumerate() {
             if (term.layer_mask & vm) != 0
-                && point_to_oriented_roundrect_dist(v.pos, &term.rect) <= vr
+                && point_to_oriented_roundrect_dist(v.pos, &term.rect) < vr
             {
                 unite(&mut par, pi, off_v + vi);
             }
@@ -1110,7 +1110,7 @@ fn seed_existing_connectivity(
             let s = &existing_tracks[ti_trk];
             if v.spans_layer(s.layer, lc) {
                 let r = vr + s.width_nm / 2;
-                if point_to_segment_dist_sq(v.pos, s.a, s.b) <= (r as i128) * (r as i128) {
+                if point_to_segment_dist_sq(v.pos, s.a, s.b) < (r as i128) * (r as i128) {
                     unite(&mut par, off_s + si, off_v + vi);
                 }
             }
@@ -1119,7 +1119,7 @@ fn seed_existing_connectivity(
             let v2 = &existing_vias[v2_idx];
             if (vm & v2.layer_mask(lc)) != 0 {
                 let r = vr + v2.outer_dia_nm / 2;
-                if dist_sq128(v.pos, v2.pos) <= (r as i128) * (r as i128) {
+                if dist_sq128(v.pos, v2.pos) < (r as i128) * (r as i128) {
                     unite(&mut par, off_v + vi, off_v + vi + 1 + vj);
                 }
             }
@@ -1131,6 +1131,22 @@ fn seed_existing_connectivity(
         for (ti, term) in terms.iter().enumerate() {
             if (term.layer_mask & pbit) != 0 && crate::pours::point_in_pour_shape(term.pos, shape) {
                 unite(&mut par, ti, off_p + pk);
+            }
+        }
+        for sp in &existing_pours[pi].spokes {
+            if sp.layer != pl
+                || !(crate::pours::point_in_pour_shape(sp.a, shape)
+                    || crate::pours::point_in_pour_shape(sp.b, shape))
+            {
+                continue;
+            }
+            let sphw = sp.width_nm / 2;
+            for (ti, term) in terms.iter().enumerate() {
+                if (term.layer_mask & pbit) != 0
+                    && segment_to_oriented_roundrect_dist(sp.a, sp.b, &term.rect) < sphw
+                {
+                    unite(&mut par, ti, off_p + pk);
+                }
             }
         }
         for (sk, &t_idx) in t_idxs.iter().enumerate() {
@@ -1516,12 +1532,19 @@ fn route_single_net(
         let mut order: Vec<usize> = Vec::with_capacity(rem_comps.len());
         let mut planned_pts: Vec<Pt> = net_pads_done.iter().map(|t| t.pos).collect();
         while !rem_comps.is_empty() {
+            let spine_rem = ctx.is_high_current
+                && rem_comps.iter().any(|&rc| {
+                    sd.term_comp
+                        .iter()
+                        .enumerate()
+                        .any(|(ti, &tc)| tc == rc && !terms[ti].fine_pitch)
+                });
             let mut best_d2 = i128::MAX;
             let mut best_ri = 0usize;
             let mut best_ti = 0usize;
             for (ri, &rc) in rem_comps.iter().enumerate() {
                 for (ti, &tc) in sd.term_comp.iter().enumerate() {
-                    if tc != rc {
+                    if tc != rc || (spine_rem && terms[ti].fine_pitch) {
                         continue;
                     }
                     let d2 = planned_pts
@@ -1548,7 +1571,7 @@ fn route_single_net(
         let _ = done_comps;
         target_indices = order;
     } else {
-        let ordered_pairs = mst_terminal_order(terms);
+        let ordered_pairs = mst_terminal_order(terms, ctx.is_high_current);
         net_pads_done.push(terms[ordered_pairs[0].0]);
         target_indices = ordered_pairs.into_iter().map(|(_, dst)| dst).collect();
     }
@@ -1923,6 +1946,7 @@ fn add_via_cluster(
         let vp = vias[vi].pos;
         let mut lmask = 0u8;
         let mut cands: Vec<Pt> = Vec::new();
+        let mut far_cands: Vec<Pt> = Vec::new();
         for t in tracks.iter() {
             if t.a != vp && t.b != vp {
                 continue;
@@ -1932,10 +1956,15 @@ fn add_via_cluster(
             let len = isqrt128(dist_sq128(vp, o));
             for k in 1..n_total as i64 {
                 if len >= k * pitch {
-                    cands.push(Pt::new(
+                    let pt = Pt::new(
                         vp.x + (o.x - vp.x) * k * pitch / len,
                         vp.y + (o.y - vp.y) * k * pitch / len,
-                    ));
+                    );
+                    if k <= 2 {
+                        cands.push(pt);
+                    } else {
+                        far_cands.push(pt);
+                    }
                 }
             }
         }
@@ -1947,9 +1976,12 @@ fn add_via_cluster(
         if lmask.count_ones() < 2 {
             continue;
         }
+        // Pack tight cluster rings 1..=2 inside the 1.5 mm ampacity window first, then widen to ring 3.
         for k in 1..=2 {
             cands.extend(crate::pours::ring8(vp, k * pitch));
         }
+        cands.extend(far_cands);
+        cands.extend(crate::pours::ring8(vp, 3 * pitch));
         let mut got = 1usize;
         for p in cands {
             if got >= n_total {
@@ -2017,11 +2049,11 @@ fn add_via_cluster(
     added
 }
 
-/// High-current via cluster size: `ceil(ma / via_rating_ma(drill))` clamped to `2..=6`
+/// High-current via cluster size: `ceil(ma / via_rating_ma(drill))` clamped to `2..=16`
 /// (same per-via rating as `LintViaAmpacity`).
 fn cluster_vias(ma: i64, drill_nm: i64) -> usize {
     let r = tracera_core::via_rating_ma(drill_nm);
-    ((ma + r - 1) / r).clamp(2, 6) as usize
+    ((ma + r - 1) / r).clamp(2, 16) as usize
 }
 
 /// Total same-net track length on `layer` (conservative upper bound of any connected run, so
@@ -3597,7 +3629,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     let mut via_keepouts: Vec<Keepout> = Vec::new();
     // Per-component fine-pitch flags (O(P^2) once) + world pad-bbox centre (fanout axis origin;
     // footprints with a pin-1 origin must not get inward necks).
-    let mut comp_fan: BTreeMap<&str, (Vec<bool>, Pt)> = BTreeMap::new();
+    let mut comp_fan: Vec<(&str, Vec<bool>, Pt)> = Vec::with_capacity(state.components.len());
 
     for comp in state.components.values() {
         let fine_flags = comp_fine_flags(comp);
@@ -3608,7 +3640,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             pbb = Some(pbb.map_or(r, |b| b.union(&r)));
         }
         let centre = pbb.map_or(comp.pos, |b| b.center());
-        comp_fan.insert(comp.refdes.as_str(), (fine_flags.clone(), centre));
+        comp_fan.push((comp.refdes.as_str(), fine_flags.clone(), centre));
         for pad in comp.pads.iter() {
             let net = state.pad_net(&comp.refdes, &pad.id).unwrap_or("");
             let net_id = interner.get(net);
@@ -3927,8 +3959,12 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 // makes the pad eligible for neck fanout, so already-routable boards are untouched.
                 let fine = pad.fine_pitch;
                 let (sib, centre) = comp_fan
-                    .get(comp.refdes.as_str())
-                    .map_or((fine, comp.pos), |(f, c)| (f.get(pi).copied().unwrap_or(fine), *c));
+                    .binary_search_by_key(&comp.refdes.as_str(), |e| e.0)
+                    .ok()
+                    .map_or((fine, comp.pos), |idx| {
+                        let (_, f, c) = &comp_fan[idx];
+                        (f.get(pi).copied().unwrap_or(fine), *c)
+                    });
                 let rect = comp.pad_world_oriented(pad);
                 let (out_dir, out_half) = pad_out_dir(centre, &rect, sib);
                 terms.push(PadTerminal {
@@ -4006,9 +4042,18 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             .map(|t| (t.layer_mask, t.pos))
             .collect();
         // High-current power nets NEVER silently neck down outside their own fine-pitch pads;
-        // if a power net has no fine-pitch pads of its own, disable neckdown completely!
-        let neck_w = if is_high_current && fine_pads.is_empty() {
-            full_w
+        // if a power net has no fine-pitch pads of its own, disable neckdown completely, and
+        // otherwise cap neckdown to the fine-pitch pad's minimum dimension (never thinner than needed).
+        let neck_w = if is_high_current {
+            match terms
+                .iter()
+                .filter(|t| t.fine_pitch)
+                .map(|t| t.pad_w.min(t.pad_h))
+                .min()
+            {
+                Some(pad_min_dim) => pad_min_dim.clamp(rules.min_trace_nm.min(full_w), full_w),
+                None => full_w,
+            }
         } else {
             full_w.min(rules.min_trace_nm)
         };
@@ -4990,15 +5035,7 @@ impl<'a> RouteCtx<'a> {
         if self.neck_w < self.full_w && !self.fine_pads.is_empty() {
             let p1 = grid.cell_pt(ci1 % grid.cols, ci1 / grid.cols);
             let p2 = grid.cell_pt(ci2 % grid.cols, ci2 / grid.cols);
-            let in_zone = if self.is_high_current {
-                let mid = Pt::new((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
-                self.in_own_fine_zone(layer, mid)
-            } else {
-                self.in_own_fine_zone(layer, p1) || self.in_own_fine_zone(layer, p2)
-            };
-            if in_zone {
-                return self.neck_w;
-            }
+            return self.seg_width_pts(layer, p1, p2);
         }
         self.full_w
     }
@@ -5007,8 +5044,10 @@ impl<'a> RouteCtx<'a> {
     fn seg_width_pts(&self, layer: Layer, a: Pt, b: Pt) -> i64 {
         if self.neck_w < self.full_w && !self.fine_pads.is_empty() {
             let in_zone = if self.is_high_current {
-                let mid = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
-                self.in_own_fine_zone(layer, mid)
+                let r2 = (self.fine_r as i128) * (self.fine_r as i128);
+                dist_sq128(a, b) <= r2
+                    && self.in_own_fine_zone(layer, a)
+                    && self.in_own_fine_zone(layer, b)
             } else {
                 self.in_own_fine_zone(layer, a) || self.in_own_fine_zone(layer, b)
             };
@@ -6916,22 +6955,32 @@ fn octile_h(cx: usize, cy: usize, tx: isize, ty: isize) -> u32 {
     10 * (mx - mn) + 14 * mn
 }
 
-fn mst_terminal_order(terms: &[PadTerminal]) -> Vec<(usize, usize)> {
+fn mst_terminal_order(terms: &[PadTerminal], spine_first: bool) -> Vec<(usize, usize)> {
     let n = terms.len();
     if n < 2 {
         return Vec::new();
     }
+    let root = if spine_first {
+        terms.iter().position(|t| !t.fine_pitch).unwrap_or(0)
+    } else {
+        0
+    };
     let mut in_tree = vec![false; n];
-    in_tree[0] = true;
+    in_tree[root] = true;
     let mut edges = Vec::with_capacity(n - 1);
     for _ in 1..n {
+        let spine_rem = spine_first
+            && terms
+                .iter()
+                .enumerate()
+                .any(|(j, t)| !in_tree[j] && !t.fine_pitch);
         let mut best: Option<(i128, usize, usize)> = None;
         for i in 0..n {
             if !in_tree[i] {
                 continue;
             }
             for j in 0..n {
-                if in_tree[j] {
+                if in_tree[j] || (spine_rem && terms[j].fine_pitch) {
                     continue;
                 }
                 let d2 = dist_sq128(terms[i].pos, terms[j].pos);
@@ -7348,6 +7397,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 300_000,
             bounds: None,
+            polygon: Vec::new(),
         });
 
         autoroute_board(&mut st, RouteConfig::default()).unwrap();
@@ -7570,6 +7620,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 300_000,
             bounds: None,
+            polygon: Vec::new(),
         });
 
         materialize_pours(&mut st).unwrap();
@@ -7642,6 +7693,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 300_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
             net: "GND".into(),
@@ -7650,6 +7702,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 300_000,
             bounds: None,
+            polygon: Vec::new(),
         });
 
         materialize_pours(&mut st).unwrap();
@@ -7788,6 +7841,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 300_000,
             bounds: Some(b_left),
+            polygon: Vec::new(),
         });
         Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
             net: "GND".into(),
@@ -7796,6 +7850,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 300_000,
             bounds: Some(b_right),
+            polygon: Vec::new(),
         });
 
         autoroute_board(&mut st, RouteConfig::default()).unwrap();
@@ -8046,6 +8101,7 @@ mod tests {
             thermal: false,
             spoke_width_nm: 300_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         materialize_pours(&mut st).unwrap();
         assert_eq!(st.pours[0].clearance_nm, 1_200_000);
@@ -8094,6 +8150,7 @@ mod tests {
             thermal: false,
             spoke_width_nm: 300_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         Arc::make_mut(&mut st2.plane_intents).push(PlaneIntent {
             net: "GND".into(),
@@ -8102,6 +8159,7 @@ mod tests {
             thermal: false,
             spoke_width_nm: 300_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         materialize_pours(&mut st2).unwrap();
         // Probe point at (15.0 + 1.15, 10.0) = 0.55mm from pad copper edge (pad radius 0.6mm):
@@ -8180,7 +8238,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 300_000,
                 bounds: None,
-            });
+            polygon: Vec::new(),
+        });
         }
         Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
             net: "3V3".into(),
@@ -8189,6 +8248,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 300_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         materialize_pours(&mut st).unwrap();
 
@@ -8264,7 +8324,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 250_000,
                 bounds: None,
-            });
+            polygon: Vec::new(),
+        });
         }
         autoroute_board(&mut st, RouteConfig::default()).unwrap();
         assert!(
@@ -8332,6 +8393,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 250_000,
             bounds: Some(bounds),
+            polygon: Vec::new(),
         });
         autoroute_board(&mut st, RouteConfig::default()).unwrap();
         let (_, v_od) = st.net_via_spec("GND");
@@ -8503,6 +8565,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 250_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         autoroute_board(&mut st, RouteConfig { timeout_ms: Some(0), ..Default::default() }).unwrap();
         let rep = tracera_drc::verify_board(&st);
@@ -8626,6 +8689,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 250_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         autoroute_board(&mut st, RouteConfig::default()).unwrap();
         let rep = tracera_drc::verify_board(&st);
@@ -8650,7 +8714,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 250_000,
                 bounds: None,
-            });
+            polygon: Vec::new(),
+        });
         }
         Arc::make_mut(&mut st.components).insert(
             "U1".into(),
@@ -8843,6 +8908,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 250_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         autoroute_board(&mut st, RouteConfig::default()).unwrap();
         let rep = tracera_drc::verify_board(&st);
@@ -8917,6 +8983,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 300_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         autoroute_board(&mut st, RouteConfig::default()).unwrap();
         let (gnd_comps, gnd_aws) = tracera_drc::net_connected_components(&st, "GND");
@@ -9004,7 +9071,8 @@ mod tests {
                     thermal: true,
                     spoke_width_nm: 250_000,
                     bounds: None,
-                });
+            polygon: Vec::new(),
+        });
             }
 
             let res = autoroute_board(&mut st, RouteConfig::default()).unwrap();
@@ -9128,6 +9196,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 250_000,
             bounds: None,
+            polygon: Vec::new(),
         });
 
         let res = autoroute_board(&mut st, RouteConfig::default()).unwrap();
@@ -9579,6 +9648,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 250_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         let res = autoroute_board(
             &mut st,
@@ -9670,7 +9740,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 250_000,
                 bounds: None,
-            });
+            polygon: Vec::new(),
+        });
         }
         let res = autoroute_board(
             &mut st,
@@ -9794,7 +9865,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 250_000,
                 bounds: None,
-            });
+            polygon: Vec::new(),
+        });
         }
         let res = autoroute_board(
             &mut st,
@@ -9886,7 +9958,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 200_000,
                 bounds: None,
-            });
+            polygon: Vec::new(),
+        });
         }
         let res = autoroute_board(
             &mut st,
@@ -10221,7 +10294,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 300_000,
                 bounds: None,
-            });
+            polygon: Vec::new(),
+        });
         }
         autoroute_board(&mut st, RouteConfig::default()).unwrap();
         let sig: Vec<Pt> = st
@@ -10323,8 +10397,9 @@ mod tests {
         assert_eq!(cluster_vias(1_500, 300_000), 3);
         assert_eq!(cluster_vias(4_000, 300_000), 6);
         assert_eq!(cluster_vias(2_000, 200_000), 5); // ex07 VIN_24V on 0.2 mm drill
+        assert_eq!(cluster_vias(3_000, 200_000), 7); // 3A on 0.2 mm drill (> old cap 6)
         assert_eq!(cluster_vias(1_500, 600_000), 2);
-        assert_eq!(cluster_vias(20_000, 200_000), 6);
+        assert_eq!(cluster_vias(20_000, 200_000), 16);
     }
 
     #[test]
@@ -10645,5 +10720,119 @@ mod tests {
         let rep = tracera_drc::verify_board(&st);
         assert_eq!(rep.unrouted_count(), 0);
         assert_eq!(rep.drc_count(), 0);
+    }
+
+    #[test]
+    fn test_high_current_3a_qfn_spine_no_trunk_neckdown_and_via_ampacity() {
+        let mut st = base_board(36, 24);
+        Arc::make_mut(st.outline.as_mut().unwrap()).layer_count = 4;
+        {
+            let r = Arc::make_mut(&mut st.rules);
+            r.min_trace_nm = 90_000;
+            r.min_clearance_nm = 90_000;
+            r.min_via_drill_nm = 200_000;
+            r.min_via_od_nm = 400_000;
+            r.min_via_annular_nm = 100_000;
+            r.min_drill_to_drill_same_nm = 250_000;
+        }
+        // J1 (heavy power input on Top) -> U1 (QFN-16 fine-pitch in the middle) -> R1 (heavy load on Bottom)
+        s1_comp(&mut st, "J1", Layer::Top, 6, 12, 2_000_000);
+        s1_comp(&mut st, "R1", Layer::Bottom, 30, 12, 2_000_000);
+        // QFN-16 style 0.50 mm pitch pads (0.25 x 0.70 mm) placed directly between J1 and R1
+        let mut qfn_pads = Vec::new();
+        for i in 0..4 {
+            let off = (-750_000 + i * 500_000) as i64;
+            let mut p = make_smd_pad(&format!("{}", i + 1), Pt::new(-1_600_000, off), 700_000, 250_000);
+            p.fine_pitch = true;
+            qfn_pads.push(p);
+        }
+        Arc::make_mut(&mut st.components).insert(
+            "U1".into(),
+            make_comp("U1", Layer::Top, Pt::new(18 * NM_PER_MM, 12 * NM_PER_MM), qfn_pads),
+        );
+        // Via ban around R1 forces a mid-route Top->Bottom cluster transition
+        Arc::make_mut(&mut st.keepouts).push(Keepout {
+            label: "VIA_BAN".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                27 * NM_PER_MM,
+                7 * NM_PER_MM,
+                34 * NM_PER_MM,
+                17 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Both,
+            block_copper: false,
+            block_vias: true,
+            block_components: false,
+        });
+        Arc::make_mut(&mut st.nets).insert(
+            "PWR_3A".into(),
+            Net {
+                name: "PWR_3A".into(),
+                pads: vec![
+                    PadRef::new("J1", "1"),
+                    PadRef::new("U1", "2"),
+                    PadRef::new("R1", "1"),
+                ],
+                class: NetClass {
+                    width_nm: Some(1_200_000),
+                    current_ma: Some(3_000),
+                    ..Default::default()
+                },
+                power_source: true,
+            },
+        );
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0, "unrouted: {:?}", rep.airwires);
+        assert_eq!(rep.drc_count(), 0, "drc: {:?}", rep.drc_errors);
+        assert!(
+            !rep.lint_warnings
+                .iter()
+                .any(|w| matches!(w.kind, tracera_core::ViolationKind::LintViaAmpacity)),
+            "3A layer hop must not trip LintViaAmpacity: {:?}",
+            rep.lint_warnings
+        );
+        assert!(
+            !rep.lint_warnings
+                .iter()
+                .any(|w| matches!(w.kind, tracera_core::ViolationKind::LintPowerNeckdown)),
+            "3A trunk must not trip LintPowerNeckdown: {:?}",
+            rep.lint_warnings
+        );
+        let u1_pad = st.components["U1"].pad_world_pos(&st.components["U1"].pads[1]);
+        let pwr_tracks: Vec<&TrackSegment> =
+            st.tracks.iter().filter(|t| t.net == "PWR_3A").collect();
+        assert!(!pwr_tracks.is_empty());
+        for t in &pwr_tracks {
+            // Even inside U1's fine-pitch zone, neckdown must be capped to pad_min_dim (250 um), not 90 um!
+            assert!(
+                t.width_nm >= 250_000,
+                "3A track necked below fine-pitch pad width (250 um): {:?}",
+                t
+            );
+            // Outside 1.5 mm of U1's fine-pitch pad, every segment must stay full 1.2 mm width!
+            let da = isqrt128(dist_sq128(t.a, u1_pad));
+            let db = isqrt128(dist_sq128(t.b, u1_pad));
+            if da > 1_500_000 || db > 1_500_000 {
+                assert!(
+                    t.width_nm >= 1_200_000,
+                    "3A trunk segment outside fine-pitch zone necked to {} nm: {:?}",
+                    t.width_nm,
+                    t
+                );
+            }
+        }
+        let via_cap_ma: i64 = st
+            .vias
+            .iter()
+            .filter(|v| v.net == "PWR_3A")
+            .map(|v| tracera_core::via_rating_ma(v.drill_nm))
+            .sum();
+        assert!(
+            via_cap_ma >= 3_000,
+            "3A net parallel vias must carry >= 3000 mA (got {} mA across {} vias)",
+            via_cap_ma,
+            st.vias.iter().filter(|v| v.net == "PWR_3A").count()
+        );
     }
 }

@@ -1078,6 +1078,8 @@ pub struct PlaneIntent {
     pub spoke_width_nm: i64,
     /// Optional bounding rectangle (nm) for regional split copper pours (`None` = full board).
     pub bounds: Option<RectNm>,
+    /// Optional non-rectangular clip polygon (nm) for imported/custom zones (empty = use bounds or full board).
+    pub polygon: Vec<Pt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

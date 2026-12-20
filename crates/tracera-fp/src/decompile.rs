@@ -1192,6 +1192,7 @@ mod tests {
                 25 * NM_PER_MM,
                 35 * NM_PER_MM,
             )),
+            polygon: Vec::new(),
         });
         Arc::make_mut(&mut st.vias).push(Via {
             pos: Pt::new(20 * NM_PER_MM, 25 * NM_PER_MM),

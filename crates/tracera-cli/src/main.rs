@@ -107,11 +107,18 @@ fn parse_plugin_flags(pargs: &mut pico_args::Arguments) -> Result<PluginHostConf
         .opt_value_from_str::<_, String>("--allow-plugins")
         .map_err(|e| e.to_string())?
     {
+        let mut added_any = false;
         for part in csv.split(',') {
             let t = part.trim();
-            if !t.is_empty() && !cfg.allow_plugins.iter().any(|x| x == t) {
-                cfg.allow_plugins.push(t.to_string());
+            if !t.is_empty() {
+                added_any = true;
+                if !cfg.allow_plugins.iter().any(|x| x == t) {
+                    cfg.allow_plugins.push(t.to_string());
+                }
             }
+        }
+        if !added_any {
+            return Err("--allow-plugins requires at least one non-empty plugin name".to_string());
         }
     }
     while let Some(d) = pargs
@@ -331,8 +338,8 @@ fn print_usage() {
     println!("tracera v2.6 — pure-Rust AI-native 2L-8L PCB & schematic engine, modular plugins, SPICE & KiCad oracle");
     println!("Usage:");
     println!("  tracera spec [--topic core|workflow|footprints|routing|assembly|rules|schematic|plugins] [--gbnf]");
-    println!("  tracera eval [--strict] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
-    println!("               # NOTE: pass --strict to gate manufacturing exports & exit non-zero on ERC/DRC/UNROUTED");
+    println!("  tracera eval [--strict] [--force-export] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
+    println!("               # NOTE: fab outputs (.zip/.drl/Gerbers/.cpl/ipc356) are refused on failing boards unless --force-export is passed; --strict also exits non-zero on ERC/DRC/UNROUTED");
     println!("               [--kicad-sch circuit.kicad_sch] [--spice circuit.cir] [--schematic out.svg|out.png]");
     println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom|in1..in6|schematic]");
     println!("               [--draw blueprint.svg] [--gltf board.gltf] [--step board.step] [--export <fmt>:<dir>]");
@@ -544,6 +551,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
         }
         "eval" | "render" | "draw" => {
             let strict = pargs.contains("--strict");
+            let force_export = pargs.contains("--force-export");
             let critique = pargs.contains("--critique");
             let rules_preset: Option<String> = pargs
                 .opt_value_from_str("--rules")
@@ -633,24 +641,25 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             }
             let input = read_input_source(script_path)?;
 
+            let gate_fab = strict || !force_export;
             let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
             let mut res = eval_input(
                 &mut session,
                 &input,
                 rules_preset.as_deref(),
-                strict,
+                gate_fab,
                 &targets,
                 view,
             )?;
             for (fmt, out_dir) in plugin_exports {
                 let pe = session
-                    .export_plugin_format(&fmt, Path::new(&out_dir), strict)
+                    .export_plugin_format(&fmt, Path::new(&out_dir), gate_fab)
                     .map_err(|e| e.msg)?;
                 res.exports.wrote.extend(pe.wrote);
                 res.exports.refused.extend(pe.refused);
             }
             println!("{}", session.format_eval_summary(&res, critique));
-            if strict && res.status != EvalStatus::Ok {
+            if (strict && res.status != EvalStatus::Ok) || !res.exports.refused.is_empty() {
                 Ok(ExitCode::from(2))
             } else {
                 Ok(ExitCode::SUCCESS)
@@ -988,6 +997,79 @@ net("GND", [J1.GND, C1.2, R1.2])
         );
         assert_eq!(&fs::read(&in6_png).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
         assert!(run_with_args(os_args(&["eval", "--export", "nocolon", main_trc.to_str().unwrap()])).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_allow_plugins_empty_and_unclean_fab_export_gating() {
+        let dir = std::env::temp_dir().join(format!("tracera_cli_c3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let shorted_trc = dir.join("shorted.trc");
+        fs::write(
+            &shorted_trc,
+            r#"
+board(20, 15)
+R1 = res("0603", "10k") | at(6, 7.5)
+R2 = res("0603", "10k") | at(14, 7.5)
+net("A", [R1.1, R2.1])
+net("B", [R1.2, R2.2])
+route("A", layer="top", width=0.25, pts=[R1.1, (10, 7.5), R2.1])
+route("B", layer="top", width=0.25, pts=[R1.2, (10, 7.5), R2.2])
+"#,
+        )
+        .unwrap();
+        let trc_s = shorted_trc.to_str().unwrap();
+
+        // 1. Empty --allow-plugins must fail loudly instead of silently skipping plugins
+        assert!(run_with_args(os_args(&["eval", "--allow-plugins", "", trc_s])).is_err());
+        assert!(run_with_args(os_args(&["lint", "--allow-plugins", " , ", trc_s])).is_err());
+
+        // 2. Without --strict AND without --force-export: fab ZIP on shorted board MUST be refused!
+        let bad_zip = dir.join("bad.zip");
+        assert_eq!(
+            run_with_args(os_args(&["eval", "--out", bad_zip.to_str().unwrap(), trc_s])).unwrap(),
+            ExitCode::from(2)
+        );
+        assert!(
+            !bad_zip.exists(),
+            "shorted board must NOT write Gerber ZIP without --force-export"
+        );
+
+        // 3. Visual/KiCad debug outputs remain writable on failing boards without --strict
+        let dbg_png = dir.join("debug.png");
+        let dbg_pcb = dir.join("debug.kicad_pcb");
+        assert_eq!(
+            run_with_args(os_args(&[
+                "eval",
+                "--render",
+                dbg_png.to_str().unwrap(),
+                "--kicad",
+                dbg_pcb.to_str().unwrap(),
+                trc_s,
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(dbg_png.is_file());
+        assert!(dbg_pcb.is_file());
+
+        // 4. Explicit --force-export allows writing fab ZIP on failing board (without --strict)
+        let forced_zip = dir.join("forced.zip");
+        assert_eq!(
+            run_with_args(os_args(&[
+                "eval",
+                "--force-export",
+                "--out",
+                forced_zip.to_str().unwrap(),
+                trc_s,
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(forced_zip.is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

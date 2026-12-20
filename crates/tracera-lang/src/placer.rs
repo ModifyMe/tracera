@@ -158,7 +158,7 @@ pub fn resolve_placement(state: &mut BoardState, force_all: bool) -> Result<(), 
         if !comps.contains_key(&refdes) {
             continue;
         }
-        let new_pos = solve_single(&refdes, constraint, comps, bbox, &nets_snapshot)?;
+        let new_pos = solve_single(&refdes, constraint, comps, bbox, &outline.outer, &nets_snapshot)?;
         if let Some(comp) = comps.get_mut(&refdes) {
             comp.pos = new_pos;
         }
@@ -168,11 +168,19 @@ pub fn resolve_placement(state: &mut BoardState, force_all: bool) -> Result<(), 
     Ok(())
 }
 
+fn is_axis_aligned_rect(outer: &[Pt], bb: RectNm) -> bool {
+    outer.len() == 4
+        && outer
+            .iter()
+            .all(|p| (p.x == bb.min_x || p.x == bb.max_x) && (p.y == bb.min_y || p.y == bb.max_y))
+}
+
 fn solve_single(
     refdes: &str,
     constraint: &PlacementConstraint,
     comps: &mut BTreeMap<String, Component>,
     board_bbox: RectNm,
+    outline_outer: &[Pt],
     nets: &BTreeMap<String, tracera_core::Net>,
 ) -> Result<Pt, CoreError> {
     match constraint {
@@ -213,6 +221,26 @@ fn solve_single(
                 CardinalDir::West => Pt::new(board_bbox.min_x + *inset_nm, cy + *offset_nm),
                 CardinalDir::East => Pt::new(board_bbox.max_x - *inset_nm, cy + *offset_nm),
             };
+            if outline_outer.len() >= 3 && !is_axis_aligned_rect(outline_outer, board_bbox) {
+                let probe = match side {
+                    CardinalDir::South => Pt::new(datum_target.x, datum_target.y + 100_000),
+                    CardinalDir::North => Pt::new(datum_target.x, datum_target.y - 100_000),
+                    CardinalDir::West => Pt::new(datum_target.x + 100_000, datum_target.y),
+                    CardinalDir::East => Pt::new(datum_target.x - 100_000, datum_target.y),
+                };
+                if !tracera_core::point_in_polygon(probe, outline_outer) {
+                    let side_name = match side {
+                        CardinalDir::North => "north",
+                        CardinalDir::South => "south",
+                        CardinalDir::East => "east",
+                        CardinalDir::West => "west",
+                    };
+                    return Err(CoreError::new(format!(
+                        "edge(\"{}\") target for '{}' falls outside non-rectangular board outline (e.g. concave notch/cutout); use explicit at(x, y) or adjust offset=",
+                        side_name, refdes
+                    )));
+                }
+            }
             // Shift so local edge_datum_local maps to datum_target
             let datum_off = tracera_core::local_to_board(
                 comp.edge_datum_local,
@@ -319,7 +347,7 @@ fn solve_single(
             target_ref,
             base,
         } => {
-            let mut pos = solve_single(refdes, base, comps, board_bbox, nets)?;
+            let mut pos = solve_single(refdes, base, comps, board_bbox, outline_outer, nets)?;
             let target = comps.get(target_ref).ok_or_else(|| {
                 CoreError::new(format!(
                     "align() target component '{}' not found",
@@ -416,6 +444,98 @@ fn keepout_applies_to_comp(k: &tracera_core::Keepout, c: &Component) -> bool {
             && (k.layers.applies_to(Layer::Top) || k.layers.applies_to(Layer::Bottom)))
 }
 
+fn nearest_poly_edge_proj(p: Pt, outer: &[Pt], ccw: bool, edge_margin: i64) -> (i128, i64, i64) {
+    let mut best_d2 = i128::MAX;
+    let mut best_dx = 0_i64;
+    let mut best_dy = 0_i64;
+    for k in 0..outer.len() {
+        let a = outer[k];
+        let b2 = outer[(k + 1) % outer.len()];
+        let ex = (b2.x - a.x) as f64;
+        let ey = (b2.y - a.y) as f64;
+        let len2 = ex * ex + ey * ey;
+        let t = if len2 > 0.0 {
+            (((p.x - a.x) as f64 * ex + (p.y - a.y) as f64 * ey) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let qx = a.x + (ex * t).round() as i64;
+        let qy = a.y + (ey * t).round() as i64;
+        let dx = qx - p.x;
+        let dy = qy - p.y;
+        let d2 = (dx as i128) * (dx as i128) + (dy as i128) * (dy as i128);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            let len = len2.sqrt().max(1.0);
+            // Inward unit normal for CCW polygon is (-ey, ex)/len (opposite for CW)
+            let (nx, ny) = if ccw {
+                (-ey / len, ex / len)
+            } else {
+                (ey / len, -ex / len)
+            };
+            best_dx = dx + (nx * edge_margin as f64).round() as i64;
+            best_dy = dy + (ny * edge_margin as f64).round() as i64;
+        }
+    }
+    (best_d2, best_dx, best_dy)
+}
+
+fn eval_poly_outside(
+    pos: Pt,
+    rel: RectNm,
+    outer: &[Pt],
+    ccw: bool,
+    edge_margin: i64,
+) -> (usize, f64, Option<(i128, i64, i64)>) {
+    let cb = shifted(rel, pos);
+    let pts = [
+        pos,
+        Pt::new(cb.min_x, cb.min_y),
+        Pt::new(cb.max_x, cb.min_y),
+        Pt::new(cb.max_x, cb.max_y),
+        Pt::new(cb.min_x, cb.max_y),
+    ];
+    let mut out_count = 0usize;
+    let mut total_dist = 0.0_f64;
+    let mut worst: Option<(i128, i64, i64)> = None;
+    for p in pts {
+        if tracera_core::point_in_polygon(p, outer) {
+            continue;
+        }
+        out_count += 1;
+        let (d2, dx, dy) = nearest_poly_edge_proj(p, outer, ccw, edge_margin);
+        total_dist += (d2 as f64).sqrt();
+        if worst.is_none_or(|(wd2, _, _)| d2 > wd2) {
+            worst = Some((d2, dx, dy));
+        }
+    }
+    (out_count, total_dist, worst)
+}
+
+fn polygon_interior_hub(outer: &[Pt], bb: RectNm, ccw: bool) -> Pt {
+    let mut best = bb.center();
+    let mut best_d2: i128 = if tracera_core::point_in_polygon(best, outer) {
+        nearest_poly_edge_proj(best, outer, ccw, 0).0
+    } else {
+        -1
+    };
+    for gx in 1..=7 {
+        let x = bb.min_x + (bb.width() as i128 * gx as i128 / 8) as i64;
+        for gy in 1..=7 {
+            let y = bb.min_y + (bb.height() as i128 * gy as i128 / 8) as i64;
+            let p = Pt::new(x, y);
+            if tracera_core::point_in_polygon(p, outer) {
+                let d2 = nearest_poly_edge_proj(p, outer, ccw, 0).0;
+                if d2 > best_d2 {
+                    best_d2 = d2;
+                    best = p;
+                }
+            }
+        }
+    }
+    best
+}
+
 #[inline(never)]
 fn clamp_comp_to_board(
     comp: &mut Component,
@@ -443,69 +563,72 @@ fn clamp_comp_to_board(
     if overhang_dir != Some(CardinalDir::North) && b.max_y > board_bbox.max_y - edge_margin {
         comp.pos.y -= b.max_y - (board_bbox.max_y - edge_margin);
     }
-    // Concave / non-rectangular polygon outline: project any courtyard corner (or center)
-    // outside `outer` back inside across the nearest polygon edge.
-    if outer.len() > 4 && overhang_dir.is_none() {
+    // Concave / non-rectangular polygon outline (including triangles, diamonds, trapezoids,
+    // rounded boards, L/U notches): project outside courtyard corners back inside while
+    // preserving edge_lock axis and preventing narrow-arm oscillation.
+    if outer.len() >= 3 && !is_axis_aligned_rect(outer, board_bbox) && overhang_dir.is_none() {
         let ccw = tracera_core::polygon_area_2x(outer) > 0;
-        for _ in 0..4 {
-            let cb = comp.world_courtyard_bbox();
-            let pts = [
-                comp.pos,
-                Pt::new(cb.min_x, cb.min_y),
-                Pt::new(cb.max_x, cb.min_y),
-                Pt::new(cb.max_x, cb.max_y),
-                Pt::new(cb.min_x, cb.max_y),
-            ];
-            let mut worst: Option<(i128, i64, i64)> = None;
-            for p in pts {
-                if tracera_core::point_in_polygon(p, outer) {
-                    continue;
-                }
-                let mut best_d2 = i128::MAX;
-                let mut best_dx = 0_i64;
-                let mut best_dy = 0_i64;
-                for k in 0..outer.len() {
-                    let a = outer[k];
-                    let b2 = outer[(k + 1) % outer.len()];
-                    let ex = (b2.x - a.x) as f64;
-                    let ey = (b2.y - a.y) as f64;
-                    let len2 = ex * ex + ey * ey;
-                    let t = if len2 > 0.0 {
-                        (((p.x - a.x) as f64 * ex + (p.y - a.y) as f64 * ey) / len2)
-                            .clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let qx = a.x + (ex * t).round() as i64;
-                    let qy = a.y + (ey * t).round() as i64;
-                    let dx = qx - p.x;
-                    let dy = qy - p.y;
-                    let d2 = (dx as i128) * (dx as i128) + (dy as i128) * (dy as i128);
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        let len = len2.sqrt().max(1.0);
-                        // Inward unit normal for CCW polygon is (-ey, ex)/len (opposite for CW)
-                        let (nx, ny) = if ccw {
-                            (-ey / len, ex / len)
-                        } else {
-                            (ey / len, -ex / len)
-                        };
-                        best_dx = dx + (nx * edge_margin as f64).round() as i64;
-                        best_dy = dy + (ny * edge_margin as f64).round() as i64;
-                    }
-                }
-                if worst.is_none_or(|(wd2, _, _)| best_d2 > wd2) {
-                    worst = Some((best_d2, best_dx, best_dy));
+        let rel = rel_box(comp);
+        let mut hub: Option<Pt> = None;
+        let lock_step = |mut dx: i64, mut dy: i64| -> (i64, i64) {
+            if let Some(edir) = edge_lock {
+                match edir {
+                    CardinalDir::West | CardinalDir::East => dx = 0,
+                    CardinalDir::North | CardinalDir::South => dy = 0,
                 }
             }
-            if let Some((_, dx, dy)) = worst {
-                if dx == 0 && dy == 0 {
+            (dx, dy)
+        };
+        let improves = |cc: usize, cd: f64, cur_c: usize, cur_d: f64| -> bool {
+            cc < cur_c || (cc == cur_c && cd + 1.0 < cur_d)
+        };
+        for _ in 0..8 {
+            let (cur_c, cur_d, worst) = eval_poly_outside(comp.pos, rel, outer, ccw, edge_margin);
+            let Some((_, raw_dx, raw_dy)) = worst else {
+                break;
+            };
+            let (dx, dy) = lock_step(raw_dx, raw_dy);
+            let mut accepted = false;
+            for (sdx, sdy) in [(dx, dy), (dx / 2, dy / 2)] {
+                if sdx == 0 && sdy == 0 {
+                    continue;
+                }
+                let cand = Pt::new(comp.pos.x + sdx, comp.pos.y + sdy);
+                let (cc, cd, _) = eval_poly_outside(cand, rel, outer, ccw, edge_margin);
+                if improves(cc, cd, cur_c, cur_d) {
+                    comp.pos = cand;
+                    accepted = true;
                     break;
                 }
-                comp.pos.x += dx;
-                comp.pos.y += dy;
-            } else {
+            }
+            if accepted {
+                continue;
+            }
+            let h = *hub.get_or_insert_with(|| polygon_interior_hub(outer, board_bbox, ccw));
+            let (hx, hy) = lock_step(h.x - comp.pos.x, h.y - comp.pos.y);
+            if hx == 0 && hy == 0 {
                 break;
+            }
+            let mut moved_hub = false;
+            for div in [4_i64, 2, 1] {
+                let cand = Pt::new(comp.pos.x + hx / div, comp.pos.y + hy / div);
+                if cand == comp.pos {
+                    continue;
+                }
+                let (cc, cd, _) = eval_poly_outside(cand, rel, outer, ccw, edge_margin);
+                if improves(cc, cd, cur_c, cur_d) {
+                    comp.pos = cand;
+                    moved_hub = true;
+                    break;
+                }
+            }
+            if !moved_hub {
+                let cand = Pt::new(comp.pos.x + hx / 2, comp.pos.y + hy / 2);
+                if cand != comp.pos && cur_c == 5 {
+                    comp.pos = cand;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -1925,5 +2048,54 @@ mod tests {
             Pt::new(15_000_000, 10_000_000),
             "at() kept"
         );
+    }
+
+    #[test]
+    fn b4_polygon_clamping_rounded_edge_axis_and_concave_notch_edge() {
+        // 1. Triangle (3 verts) and Diamond (4 verts, non-axis-aligned) clamp components inside
+        let tri = run(
+            "board_poly([(0,0),(40,0),(20,30)])\nR1 = res(\"0603\", \"1k\") | at(35, 25)\nlegalize()\n",
+        );
+        assert_eq!(outside(&tri), Vec::<String>::new(), "triangle clamp failed");
+
+        let dia = run(
+            "board_poly([(20,0),(40,20),(20,40),(0,20)])\nR1 = res(\"0603\", \"1k\") | at(36, 36)\nlegalize()\n",
+        );
+        assert_eq!(outside(&dia), Vec::<String>::new(), "diamond clamp failed");
+
+        // 2. edge("west", inset=2.5) on rounded board preserves x=2.5mm inset axis while clearing corner arc
+        let rounded = run(
+            "board(30, 20) | corner_radius(4.0)\nJ1 = header(1, 3, pitch=2.54) | edge(\"west\", inset=2.5, offset=5.0)\nlegalize()\n",
+        );
+        assert_eq!(
+            rounded.components["J1"].pos.x, 2_500_000,
+            "edge(west) must preserve inset axis on rounded board, got {:?}",
+            rounded.components["J1"].pos
+        );
+        assert_eq!(outside(&rounded), Vec::<String>::new(), "J1 must clear rounded corner");
+
+        // 3. Concave U-notch edge("north") midpoint in void errors clearly; arm offset succeeds
+        let mut st_u = BoardState::new();
+        let err = eval_script(
+            &mut st_u,
+            "board_poly([(0,0),(50,0),(50,40),(28,40),(28,10),(22,10),(22,40),(0,40)])\nJ1 = usb_c() | edge(\"north\")\n",
+            &mut NoopHooks,
+        )
+        .unwrap_err();
+        assert!(
+            err.msg.contains("non-rectangular") && err.msg.contains("at(x, y)"),
+            "unexpected U-notch edge err: {}",
+            err.msg
+        );
+        let ok_arm = run(
+            "board_poly([(0,0),(50,0),(50,40),(28,40),(28,10),(22,10),(22,40),(0,40)])\nJ1 = header(1, 2) | edge(\"north\", inset=2.5, offset=-14.0)\nlegalize()\n",
+        );
+        assert_eq!(outside(&ok_arm), Vec::<String>::new());
+
+        // 4. Narrow concave arm does not oscillate and lands cleanly inside the polygon
+        let narrow = run(
+            "board_poly([(0,0),(30,0),(30,14),(5,14),(5,30),(0,30)])\nU1 = soic(8) | at(2.0, 24.0)\nlegalize()\n",
+        );
+        assert_eq!(outside(&narrow), Vec::<String>::new(), "narrow concave arm must converge inside");
     }
 }

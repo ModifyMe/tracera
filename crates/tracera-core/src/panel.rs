@@ -1033,6 +1033,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 300_000,
             bounds: Some(RectNm::new(100 * NM_PER_MM, 0, 110 * NM_PER_MM, 10 * NM_PER_MM)),
+            polygon: Vec::new(),
         });
         st.panel = Some(PanelConfig {
             cols: 2,

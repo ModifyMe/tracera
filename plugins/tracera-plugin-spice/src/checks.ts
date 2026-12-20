@@ -146,7 +146,33 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
     reverse.push({ name: scen.name, op, ops: elementOps(circ, op, scen) });
   }
 
-  // ---- Power rails table
+  // ---- Power rails table & IC supply map (for reverse-polarity protection coverage)
+  const IC_SUPPLY_ALIAS = /^(VIN|VCC|VDD|VM|VMOT|V_M|VS|VBUS|VPWR|AVDD|DVDD|IOVDD|VDDIO|3V3|5V|VBAT|V_BAT)$/i;
+  const icSupplyNets = new Map<string, string[]>();
+  for (const c of board.components) {
+    if (c.dnp) continue;
+    const isIc =
+      /^(U|IC|MOD|DRV|AMP|OP)\d/i.test(c.refdes) ||
+      /MODULE|WROOM|MINI-1|SOIC|TSSOP|HTSSOP|QFN|QFP|LQFP|TQFP|BGA|DIP-\d|MSOP|SSOP/i.test(c.footprint_name);
+    if (!isIc) continue;
+    const seenForComp = new Set<string>();
+    for (const p of c.pads) {
+      if (p.pin_type === "pwr_in" && p.net && !isGroundNet(p.net)) seenForComp.add(p.net);
+    }
+    if ((c.voltage_rating_mv != null && c.voltage_rating_mv > 0) || seenForComp.size === 0) {
+      for (const [alias, padIds] of Object.entries(c.pin_aliases ?? {})) {
+        if (!IC_SUPPLY_ALIAS.test(alias)) continue;
+        for (const pid of padIds) {
+          const net = c.pads.find((p) => p.id === pid)?.net;
+          if (net && !isGroundNet(net)) seenForComp.add(net);
+        }
+      }
+    }
+    for (const net of seenForComp) {
+      icSupplyNets.set(net, [...(icSupplyNets.get(net) ?? []), c.refdes]);
+    }
+  }
+
   const regNets = new Set<string>();
   for (const r of circ.regulators) [r.vinNet, r.outNet, r.railNet].forEach((n) => regNets.add(n));
   const rails: RailRow[] = [];
@@ -154,6 +180,7 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
   for (const s of circ.sources) railNets.add(s.net);
   for (const n of board.nets ?? []) if (n.power_source && !isGroundNet(n.name)) railNets.add(n.name);
   for (const n of regNets) railNets.add(n);
+  for (const n of icSupplyNets.keys()) railNets.add(n);
   for (const p of circ.parts.values()) if (p.role === "load" && p.nets.vdd) railNets.add(p.nets.vdd);
   for (const e of circ.seriesEdges) {
     if (railNets.has(e.a) || railNets.has(e.b)) {
@@ -172,10 +199,40 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
   const opOf = (sr: ScenarioResult, name: string) => sr.ops.get(name);
 
   // =========================================================================================
-  // Check 1: power stress / LED current / short circuit
+  // Check 1: power stress / LED current / short circuit / ground & rail topology
   // =========================================================================================
   {
     const f: Finding[] = [];
+    for (const g of circ.isolatedGrounds) {
+      f.push({
+        check: 1,
+        status: "FAIL",
+        code: "spice.split_ground",
+        net: g.net,
+        message: `secondary ground net '${g.net}' is completely isolated from primary ground '${g.primary}' (no 0R resistor, ferrite bead, inductor, or star-tie bond)`,
+        hint: `bond '${g.net}' to '${g.primary}' via a 0R resistor, ferrite bead, or single-point star-tie (or merge into '${g.primary}')`,
+      });
+    }
+    for (const fg of circ.floatingGrounds) {
+      f.push({
+        check: 1,
+        status: "FAIL",
+        code: "spice.floating_ground",
+        net: fg.net,
+        message: `floating ground/return net '${fg.net}': ${fg.reason}`,
+        hint: `rename '${fg.net}' to 'GND' if it is a typo, or bond it to primary ground via a low-impedance return path`,
+      });
+    }
+    for (const rs of circ.railShorts) {
+      f.push({
+        check: 1,
+        status: "FAIL",
+        code: "spice.rail_short",
+        net: rs.netA,
+        message: `conflicting power rails '${rs.netA}' (${V(rs.voltsA)}) and '${rs.netB}' (${V(rs.voltsB)}) share a DC low-impedance path`,
+        hint: `remove the 0R/low-Z link between '${rs.netA}' and '${rs.netB}' or insert an OR-ing diode / power mux`,
+      });
+    }
     if (!nomOp.converged) {
       f.push({
         check: 1,
@@ -191,7 +248,11 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
         const eop = opOf(nominal, p.elements[0])!;
         const pw = Math.abs(eop.p);
         if (p.powerRatingW === undefined) {
-          if (pw > 0.25) f.push({ check: 1, status: "WARN", code: "spice.power_stress", refdes: p.refdes, message: `${p.refdes} dissipates ${mW(pw)} but its package rating is unknown`, hint: "set power_rating_mw or use a sized footprint (0603/0805/1206/2512)" });
+          if (pw > 1.0) {
+            f.push({ check: 1, status: "FAIL", code: "spice.power_stress", refdes: p.refdes, message: `${p.refdes} dissipates ${mW(pw)} (> 1 W) with unknown package rating — exceeds standard SMD resistor limits`, hint: "set power_rating_mw for a power resistor or raise R to reduce dissipation" });
+          } else if (pw > 0.25) {
+            f.push({ check: 1, status: "WARN", code: "spice.power_stress", refdes: p.refdes, message: `${p.refdes} dissipates ${mW(pw)} but its package rating is unknown`, hint: "set power_rating_mw or use a sized footprint (0603/0805/1206/2512)" });
+          }
           continue;
         }
         const ratio = pw / p.powerRatingW;
@@ -211,12 +272,34 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
           f.push({ check: 1, status: "SKIP", code: "spice.led_current", refdes: p.refdes, message: `${p.refdes} LED current not evaluated: series network has unknown value(s) ${t}` });
           continue;
         }
+        const m = p.diode!;
         const i = eop.i;
-        const msg = `${p.refdes} ${p.diode!.label}: I = ${mA(i)}, Vf = ${V(eop.v)}, P = ${mW(eop.p)}`;
-        if (i < 1e-6) f.push({ check: 1, status: "INFO", code: "spice.led_current", refdes: p.refdes, message: `${msg} — off at the DC operating point (switched or unpowered)` });
-        else if (i < 0.5e-3) f.push({ check: 1, status: "WARN", code: "spice.led_current", refdes: p.refdes, message: `${msg} — too dim (< 0.5 mA)`, hint: "lower the series resistor" });
-        else if (i > 0.025) f.push({ check: 1, status: "FAIL", code: "spice.led_current", refdes: p.refdes, message: `${msg} — overdriven (> 25 mA)`, hint: "raise the series resistor (target 1-10 mA for indicators)" });
-        else f.push({ check: 1, status: "PASS", code: "spice.led_current", refdes: p.refdes, message: msg });
+        const vReverse = -eop.v;
+        const iReverse = -i;
+        const pw = Math.abs(eop.p);
+        const msg = `${p.refdes} ${m.label}: I = ${mA(i)}, Vf = ${V(eop.v)}, P = ${mW(pw)}`;
+        if (
+          (m.bv !== undefined && vReverse > m.bv * 0.95) ||
+          iReverse > 1e-5 ||
+          (i < 0 && pw > m.pMaxW)
+        ) {
+          f.push({
+            check: 1,
+            status: "FAIL",
+            code: "spice.led_current",
+            refdes: p.refdes,
+            message: `${msg} — reverse breakdown (Vr = ${V(vReverse)} vs Vr(max) ${V(m.bv ?? 5)}, Ir = ${mA(iReverse)})`,
+            hint: "LED is backwards or exposed to reverse voltage > Vr(max); swap anode/cathode or add a series protection diode",
+          });
+        } else if (i < 1e-6) {
+          f.push({ check: 1, status: "INFO", code: "spice.led_current", refdes: p.refdes, message: `${msg} — off at the DC operating point (switched or unpowered)` });
+        } else if (i < 0.5e-3) {
+          f.push({ check: 1, status: "WARN", code: "spice.led_current", refdes: p.refdes, message: `${msg} — too dim (< 0.5 mA)`, hint: "lower the series resistor" });
+        } else if (i > 0.025) {
+          f.push({ check: 1, status: "FAIL", code: "spice.led_current", refdes: p.refdes, message: `${msg} — overdriven (> 25 mA)`, hint: "raise the series resistor (target 1-10 mA for indicators)" });
+        } else {
+          f.push({ check: 1, status: "PASS", code: "spice.led_current", refdes: p.refdes, message: msg });
+        }
       } else if (p.role === "diode" || p.role === "schottky" || p.role === "zener" || p.role === "tvs") {
         const m = p.diode!;
         let iF = 0;
@@ -246,22 +329,80 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
         if (pw > pm) f.push({ check: 1, status: "FAIL", code: "spice.power_stress", refdes: p.refdes, message: `${desc} — overheats` });
         else if (pw > 0.8 * pm) f.push({ check: 1, status: "WARN", code: "spice.power_stress", refdes: p.refdes, message: `${desc} — above 80 %` });
         else if (Math.abs(o.i) > 1e-3) f.push({ check: 1, status: "PASS", code: "spice.power_stress", refdes: p.refdes, message: desc });
-      } else if (p.role === "ldo") {
+      } else if (p.role === "ldo" || p.role === "buck") {
         const reg = circ.regulators.find((r) => r.refdes === p.refdes)!;
         const o = opOf(nominal, reg.element)!;
         const comp = compByRef.get(p.refdes)!;
-        const pm = LDO_PKG_W.find(([re]) => re.test(comp.footprint_name))?.[1] ?? 0.5;
-        const desc = `${p.refdes} LDO: ${V(nodeV(nomOp, reg.vinNet))} -> ${V(o.v)} at ${mA(o.i)} -> ${mW(o.p)} vs ~${mW(pm)} (${comp.footprint_name})`;
-        if (o.p > pm) f.push({ check: 1, status: "FAIL", code: "spice.power_stress", refdes: p.refdes, message: `${desc} — thermal overload`, hint: "use a buck, lower the input voltage, or a larger package" });
-        else if (o.p > 0.8 * pm) f.push({ check: 1, status: "WARN", code: "spice.power_stress", refdes: p.refdes, message: `${desc} — above 80 %` });
-        else f.push({ check: 1, status: "PASS", code: "spice.power_stress", refdes: p.refdes, message: desc });
+        const vin = nodeV(nomOp, reg.vinNet) - nodeV(nomOp, reg.gndNet);
+        const iOut = Math.abs(o.i);
+        let ratingFailed = false;
+        if (reg.vinMaxV !== undefined && vin > reg.vinMaxV * 1.001) {
+          ratingFailed = true;
+          f.push({
+            check: 1,
+            status: "FAIL",
+            code: "spice.power_stress",
+            refdes: p.refdes,
+            net: reg.vinNet,
+            message: `${p.refdes} (${reg.label}): Vin = ${V(vin)} exceeds max input voltage rating ${V(reg.vinMaxV)}`,
+            hint: `lower ${reg.vinNet} below ${V(reg.vinMaxV)} or use a higher-voltage regulator`,
+          });
+        }
+        if (reg.iOutMaxA !== undefined && iOut > reg.iOutMaxA * 1.001) {
+          ratingFailed = true;
+          f.push({
+            check: 1,
+            status: "FAIL",
+            code: "spice.power_stress",
+            refdes: p.refdes,
+            net: reg.railNet,
+            message: `${p.refdes} (${reg.label}): Iout = ${mA(iOut)} exceeds max output current rating ${mA(reg.iOutMaxA)}`,
+            hint: `reduce load current below ${mA(reg.iOutMaxA)} or use a higher-current regulator`,
+          });
+        }
+        if (p.role === "ldo") {
+          const pm = LDO_PKG_W.find(([re]) => re.test(comp.footprint_name))?.[1] ?? 0.5;
+          const desc = `${p.refdes} LDO: ${V(vin)} -> ${V(o.v)} at ${mA(o.i)} -> ${mW(o.p)} vs ~${mW(pm)} (${comp.footprint_name})`;
+          if (o.p > pm) f.push({ check: 1, status: "FAIL", code: "spice.power_stress", refdes: p.refdes, message: `${desc} — thermal overload`, hint: "use a buck, lower the input voltage, or a larger package" });
+          else if (o.p > 0.8 * pm) f.push({ check: 1, status: "WARN", code: "spice.power_stress", refdes: p.refdes, message: `${desc} — above 80 %` });
+          else if (!ratingFailed) f.push({ check: 1, status: "PASS", code: "spice.power_stress", refdes: p.refdes, message: desc });
+        } else if (!ratingFailed) {
+          const desc = `${p.refdes} buck: ${V(vin)} -> ${V(nodeV(nomOp, reg.railNet))} at ${mA(iOut)} (Vin max ${reg.vinMaxV !== undefined ? V(reg.vinMaxV) : "n/a"}, Iout max ${reg.iOutMaxA !== undefined ? mA(reg.iOutMaxA) : "n/a"})`;
+          f.push({ check: 1, status: "PASS", code: "spice.power_stress", refdes: p.refdes, message: desc });
+        }
       }
     }
     for (const s of circ.sources) {
       const o = opOf(nominal, s.name);
       if (!o || !nomOp.converged) continue;
-      if (o.i > 10) f.push({ check: 1, status: "FAIL", code: "spice.short_circuit", net: s.net, message: `input ${s.net} (${s.volts} V) sources ${eng(o.i, "A")} at the operating point — short circuit`, hint: "a low-impedance path from the rail to ground exists (see diode/resistor findings)" });
-      else f.push({ check: 1, status: "INFO", code: "spice.supply", net: s.net, message: `input ${s.net}: ${s.volts} V x ${mA(o.i)} = ${mW(o.p)}` });
+      const netIr = (board.nets ?? []).find((n) => n.name === s.net);
+      const isUsb = s.keyed || (/^(VBUS|USB)/i.test(s.net) && s.volts <= 5.5);
+      const classCurrentA = netIr?.class?.current_ma && netIr.class.current_ma > 0 ? netIr.class.current_ma / 1000 : null;
+      const iThreshA = classCurrentA !== null ? classCurrentA * 1.5 : isUsb ? 3.0 : 5.0;
+      const iAbs = Math.abs(o.i);
+      const pAbs = Math.abs(o.p);
+      const declaresHighPower = classCurrentA !== null && s.volts * classCurrentA * 1.5 >= pAbs;
+      if (iAbs > iThreshA) {
+        f.push({
+          check: 1,
+          status: "FAIL",
+          code: "spice.short_circuit",
+          net: s.net,
+          message: `input ${s.net} (${s.volts} V) sources ${eng(iAbs, "A")} (> ${eng(iThreshA, "A")} ${classCurrentA !== null ? `1.5x net class ${eng(classCurrentA, "A")}` : isUsb ? "USB 5 V budget" : "default rail budget"}) at the operating point — short circuit`,
+          hint: "a low-impedance path from the rail to ground or another rail exists (see diode/resistor/rail findings)",
+        });
+      } else if (!declaresHighPower && pAbs > 50) {
+        f.push({
+          check: 1,
+          status: "FAIL",
+          code: "spice.short_circuit",
+          net: s.net,
+          message: `input ${s.net} (${s.volts} V) draws ${mW(pAbs)} (${eng(iAbs, "A")}) > 50 W undeclared rail power limit — excessive load or partial short`,
+          hint: "check for low-impedance faults or declare net class current_ma if this is an intentional high-power rail",
+        });
+      } else {
+        f.push({ check: 1, status: "INFO", code: "spice.supply", net: s.net, message: `input ${s.net}: ${s.volts} V x ${mA(o.i)} = ${mW(o.p)}` });
+      }
     }
     checks.push({ id: 1, title: "Power stress, LED current and short circuits", status: worst(f), findings: f });
   }
@@ -273,6 +414,41 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
     const f: Finding[] = [];
     for (const r of circ.regulators) {
       const el = circ.elements.find((e) => e.name === r.element) as Extract<Element, { kind: "REG" }>;
+      if (r.fbUnknown.length > 0) {
+        f.push({
+          check: 2,
+          status: "FAIL",
+          code: "spice.rail_regulation",
+          refdes: r.refdes,
+          net: r.railNet,
+          message: `${r.refdes} output not verified (critical feedback resistor values unknown): ${r.setpointBasis}`,
+          hint: `set numeric resistance values on feedback divider resistor(s): ${r.fbUnknown.join(", ")}`,
+        });
+        continue;
+      }
+      if (r.rTop && r.rTopNet && r.rTopNet !== r.railNet && r.rTopNet !== r.outNet) {
+        f.push({
+          check: 2,
+          status: "FAIL",
+          code: "spice.rail_regulation",
+          refdes: r.refdes,
+          net: r.railNet,
+          message: `${r.refdes} feedback top resistor ${r.rTop.refdes} connects to '${r.rTopNet}' instead of output rail '${r.railNet}'`,
+          hint: `reconnect ${r.rTop.refdes} from '${r.rTopNet}' to '${r.railNet}'`,
+        });
+        if (!nomOp.converged) {
+          f.push({
+            check: 2,
+            status: "FAIL",
+            code: "spice.convergence",
+            refdes: r.refdes,
+            net: r.railNet,
+            message: `${r.refdes}: nominal operating point did not converge — rail regulation could not be verified`,
+            hint: "verify regulator feedback (FB/VSENSE) divider connectivity and input supply",
+          });
+        }
+        continue;
+      }
       if (r.setpointBasis.startsWith("ASSUMED")) {
         f.push({ check: 2, status: "SKIP", code: "spice.rail_regulation", refdes: r.refdes, net: r.railNet, message: `${r.refdes} output not verified: ${r.setpointBasis}` });
         continue;
@@ -354,8 +530,12 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
       }
       const up = upstreamOf(src.net);
       // Everything behind the protection element, plus every regulator input / IC supply even if it sits
-      // directly on the input (an unprotected regulator VIN is exactly what this check must catch).
-      const mustProtect = new Set<string>([...circ.regulators.map((r) => r.vinNet), ...[...circ.parts.values()].filter((p) => p.role === "load").map((p) => p.nets.vdd!)]);
+      // directly on the input (an unprotected regulator VIN or IC supply such as DRV8833 VM is exactly what this check must catch).
+      const mustProtect = new Set<string>([
+        ...circ.regulators.map((r) => r.vinNet),
+        ...[...circ.parts.values()].filter((p) => p.role === "load").map((p) => p.nets.vdd!),
+        ...icSupplyNets.keys(),
+      ]);
       const protectedNets = [...railNets].filter((n) => !isGroundNet(n) && (!up.has(n) || mustProtect.has(n))).sort();
       if (protectedNets.length === 0) {
         f.push({ check: 3, status: "SKIP", code: "spice.reverse_polarity", net: src.net, message: `${src.net}: no downstream rails to protect` });
@@ -365,7 +545,21 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
       const vw = nodeV(sr.op, worstNet);
       const isrc = Math.abs(opOf(sr, src.name)?.i ?? 0);
       const victims: string[] = [];
-      for (const r of circ.regulators) if (nodeV(sr.op, r.vinNet) < -0.5) victims.push(`${r.refdes} VIN ${V(nodeV(sr.op, r.vinNet))}`);
+      const regVictimRefs = new Set<string>();
+      for (const r of circ.regulators) {
+        if (nodeV(sr.op, r.vinNet) < -0.5) {
+          victims.push(`${r.refdes} VIN ${V(nodeV(sr.op, r.vinNet))}`);
+          regVictimRefs.add(r.refdes);
+        }
+      }
+      for (const [net, refs] of icSupplyNets.entries()) {
+        const vn = nodeV(sr.op, net);
+        if (vn < -0.5) {
+          for (const ref of refs) {
+            if (!regVictimRefs.has(ref)) victims.push(`${ref} ${net} ${V(vn)}`);
+          }
+        }
+      }
       const hot = [...sr.ops.values()].filter((o) => o.kind === "D" && o.i > 0.5).map((o) => `${o.ref} ${mA(o.i)}`);
       const tag = `${src.net} reversed (${V(-src.volts)}, others off)`;
       if (vw < -0.5) {

@@ -2,7 +2,7 @@
 //! vias, materialized i_overlay pour polygons, and accepted penetrating thermal spokes (§5.4).
 
 use tracera_core::{
-    dist_sq128, dot128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
+    cross128, dist_sq128, dot128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
     point_to_segment_dist_sq, segment_to_oriented_roundrect_dist, segment_to_segment_dist_sq,
     Airwire, BoardState, Layer, OrientedRoundRect, PourShape, Pt,
 };
@@ -65,8 +65,26 @@ fn layer_idx(l: Layer) -> usize {
     l.idx()
 }
 
+fn point_on_ring(p: Pt, ring: &[Pt]) -> bool {
+    let n = ring.len();
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if cross128(b.x - a.x, b.y - a.y, p.x - a.x, p.y - a.y) == 0
+            && p.x >= a.x.min(b.x)
+            && p.x <= a.x.max(b.x)
+            && p.y >= a.y.min(b.y)
+            && p.y <= a.y.max(b.y)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly interior to `shape.outer` and strictly outside every hole (boundary-exclusive).
 fn point_in_pour(p: Pt, shape: &PourShape) -> bool {
-    if !point_in_polygon(p, &shape.outer) {
+    if !point_in_polygon(p, &shape.outer) || point_on_ring(p, &shape.outer) {
         return false;
     }
     for hole in &shape.holes {
@@ -78,11 +96,14 @@ fn point_in_pour(p: Pt, shape: &PourShape) -> bool {
 }
 
 fn segment_touches_pour(a: Pt, b: Pt, half_w: i64, shape: &PourShape) -> bool {
+    if half_w <= 0 {
+        return false;
+    }
     let mid = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
     if point_in_pour(a, shape) || point_in_pour(b, shape) || point_in_pour(mid, shape) {
         return true;
     }
-    // Check if segment crosses or touches outer polygon boundary or any hole boundary within half_w
+    // Check if segment strictly overlaps outer polygon boundary or any hole boundary (< half_w)
     let n = shape.outer.len();
     if n < 3 {
         return false;
@@ -91,7 +112,7 @@ fn segment_touches_pour(a: Pt, b: Pt, half_w: i64, shape: &PourShape) -> bool {
     for i in 0..n {
         let p0 = shape.outer[i];
         let p1 = shape.outer[(i + 1) % n];
-        if segment_to_segment_dist_sq(a, b, p0, p1) <= hw2 {
+        if segment_to_segment_dist_sq(a, b, p0, p1) < hw2 {
             return true;
         }
     }
@@ -103,7 +124,7 @@ fn segment_touches_pour(a: Pt, b: Pt, half_w: i64, shape: &PourShape) -> bool {
         for i in 0..hn {
             let p0 = hole[i];
             let p1 = hole[(i + 1) % hn];
-            if segment_to_segment_dist_sq(a, b, p0, p1) <= hw2 {
+            if segment_to_segment_dist_sq(a, b, p0, p1) < hw2 {
                 return true;
             }
         }
@@ -112,63 +133,82 @@ fn segment_touches_pour(a: Pt, b: Pt, half_w: i64, shape: &PourShape) -> bool {
 }
 
 fn pad_touches_pour(pos: Pt, rect: &OrientedRoundRect, shape: &PourShape) -> bool {
+    if rect.half_w <= 0 || rect.half_h <= 0 {
+        return false;
+    }
     if point_in_pour(pos, shape) {
         return true;
     }
-    // Check perimeter sample points (4 cardinal midpoints + 4 rounded-corner points)
-    // so a solid pad whose center sits in a hole still connects if its copper touches the pour.
-    // Note: thermal-relieved pads have a >= min_clearance isolation gap outside copper, so
-    // perimeter points on the pad copper remain strictly inside the thermal relief hole.
-    let hw = rect.half_w;
-    let hh = rect.half_h;
-    let r = rect.corner_r;
-    let cx = hw - r + (r * 707) / 1000;
-    let cy = hh - r + (r * 707) / 1000;
-    let perimeter = [
-        Pt::new(hw, 0),
-        Pt::new(-hw, 0),
-        Pt::new(0, hh),
-        Pt::new(0, -hh),
-        Pt::new(cx, cy),
-        Pt::new(-cx, cy),
-        Pt::new(cx, -cy),
-        Pt::new(-cx, -cy),
-    ];
-    for lp in perimeter {
-        if point_in_pour(rect.local_to_world(lp), shape) {
-            return true;
+    // Inset pad by 1 nm so zero-overlap tangency is rejected, while any pour boundary (outer or
+    // hole) penetrating >= 1 nm into the pad interior (including narrow fingers between cardinal
+    // probes) is detected reliably.
+    let mut inset = *rect;
+    inset.half_w = (inset.half_w - 1).max(0);
+    inset.half_h = (inset.half_h - 1).max(0);
+    inset.corner_r = (inset.corner_r - 1).max(0);
+    let ring_hits = |ring: &[Pt]| -> bool {
+        let n = ring.len();
+        if n < 3 {
+            return false;
         }
-    }
-    false
+        for i in 0..n {
+            if segment_to_oriented_roundrect_dist(ring[i], ring[(i + 1) % n], &inset) == 0 {
+                return true;
+            }
+        }
+        false
+    };
+    ring_hits(&shape.outer) || shape.holes.iter().any(|h| ring_hits(h))
 }
 
 fn via_touches_pour(pos: Pt, r: i64, shape: &PourShape) -> bool {
+    if r <= 0 {
+        return false;
+    }
     if point_in_pour(pos, shape) {
         return true;
     }
-    let rd = (r * 707) / 1000;
-    let perimeter = [
-        Pt::new(pos.x + r, pos.y),
-        Pt::new(pos.x - r, pos.y),
-        Pt::new(pos.x, pos.y + r),
-        Pt::new(pos.x, pos.y - r),
-        Pt::new(pos.x + rd, pos.y + rd),
-        Pt::new(pos.x - rd, pos.y + rd),
-        Pt::new(pos.x + rd, pos.y - rd),
-        Pt::new(pos.x - rd, pos.y - rd),
-    ];
-    for pt in perimeter {
-        if point_in_pour(pt, shape) {
-            return true;
+    let r2 = (r as i128) * (r as i128);
+    let ring_hits = |ring: &[Pt]| -> bool {
+        let n = ring.len();
+        if n < 3 {
+            return false;
         }
-    }
-    false
+        for i in 0..n {
+            if point_to_segment_dist_sq(pos, ring[i], ring[(i + 1) % n]) < r2 {
+                return true;
+            }
+        }
+        false
+    };
+    ring_hits(&shape.outer) || shape.holes.iter().any(|h| ring_hits(h))
 }
 
 /// Touch tolerance (0 nm — require physical copper contact/overlap; never bridge open gaps).
 const TOUCH_TOL_NM: i64 = 0;
 
-fn rings_touch(r1: &[Pt], r2: &[Pt], tol2: i128) -> bool {
+/// True iff segments strictly cross OR share positive-length collinear overlap (never 0-length vertex tangency).
+fn segs_strict_cross_or_overlap(a1: Pt, b1: Pt, a2: Pt, b2: Pt) -> bool {
+    let d1 = cross128(b1.x - a1.x, b1.y - a1.y, a2.x - a1.x, a2.y - a1.y);
+    let d2 = cross128(b1.x - a1.x, b1.y - a1.y, b2.x - a1.x, b2.y - a1.y);
+    let d3 = cross128(b2.x - a2.x, b2.y - a2.y, a1.x - a2.x, a1.y - a2.y);
+    let d4 = cross128(b2.x - a2.x, b2.y - a2.y, b1.x - a2.x, b1.y - a2.y);
+    if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+        && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+    {
+        return true;
+    }
+    if d1 == 0 && d2 == 0 {
+        let ox = a1.x.max(b1.x).min(a2.x.max(b2.x)) - a1.x.min(b1.x).max(a2.x.min(b2.x));
+        let oy = a1.y.max(b1.y).min(a2.y.max(b2.y)) - a1.y.min(b1.y).max(a2.y.min(b2.y));
+        if ox > 0 || oy > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn rings_touch(r1: &[Pt], r2: &[Pt]) -> bool {
     let n1 = r1.len();
     let n2 = r2.len();
     if n1 < 3 || n2 < 3 {
@@ -178,7 +218,7 @@ fn rings_touch(r1: &[Pt], r2: &[Pt], tol2: i128) -> bool {
         let a1 = r1[i];
         let b1 = r1[(i + 1) % n1];
         for j in 0..n2 {
-            if segment_to_segment_dist_sq(a1, b1, r2[j], r2[(j + 1) % n2]) <= tol2 {
+            if segs_strict_cross_or_overlap(a1, b1, r2[j], r2[(j + 1) % n2]) {
                 return true;
             }
         }
@@ -188,31 +228,38 @@ fn rings_touch(r1: &[Pt], r2: &[Pt], tol2: i128) -> bool {
 
 #[inline(never)]
 fn pours_touch(s1: &PourShape, s2: &PourShape) -> bool {
+    let ring_in = |ring: &[Pt], dst: &PourShape| -> bool {
+        let n = ring.len();
+        for i in 0..n {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            let m = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+            if point_in_pour(a, dst) || point_in_pour(m, dst) {
+                return true;
+            }
+        }
+        false
+    };
     let any_in = |src: &PourShape, dst: &PourShape| -> bool {
-        src.outer.iter().any(|&p| point_in_pour(p, dst))
-            || src
-                .holes
-                .iter()
-                .any(|h| h.iter().any(|&p| point_in_pour(p, dst)))
+        ring_in(&src.outer, dst) || src.holes.iter().any(|h| ring_in(h, dst))
     };
     if any_in(s1, s2) || any_in(s2, s1) {
         return true;
     }
-    let tol2 = (TOUCH_TOL_NM as i128) * (TOUCH_TOL_NM as i128);
-    if rings_touch(&s1.outer, &s2.outer, tol2) {
+    if rings_touch(&s1.outer, &s2.outer) {
         return true;
     }
     for h2 in &s2.holes {
-        if rings_touch(&s1.outer, h2, tol2) {
+        if rings_touch(&s1.outer, h2) {
             return true;
         }
     }
     for h1 in &s1.holes {
-        if rings_touch(h1, &s2.outer, tol2) {
+        if rings_touch(h1, &s2.outer) {
             return true;
         }
         for h2 in &s2.holes {
-            if rings_touch(h1, h2, tol2) {
+            if rings_touch(h1, h2) {
                 return true;
             }
         }
@@ -235,10 +282,15 @@ fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
                 ..
             },
         ) => {
-            if (ma & mb) == 0 {
+            if (ma & mb) == 0 || ra.half_w <= 0 || ra.half_h <= 0 || rb.half_w <= 0 || rb.half_h <= 0
+            {
                 return false;
             }
-            tracera_core::oriented_roundrect_dist(ra, rb) <= TOUCH_TOL_NM
+            let mut ia = *ra;
+            ia.half_w = (ia.half_w - 1).max(0);
+            ia.half_h = (ia.half_h - 1).max(0);
+            ia.corner_r = (ia.corner_r - 1).max(0);
+            tracera_core::oriented_roundrect_dist(&ia, rb) == 0
         }
         (
             CopperNode::Pad {

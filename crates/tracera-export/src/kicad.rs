@@ -1177,7 +1177,11 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 state.plane_intents.iter().position(|it| {
                     it.net == pour.net
                         && it.layer == pour.layer
-                        && it.bounds.is_none_or(|b| b.contains_pt(c))
+                        && if !it.polygon.is_empty() {
+                            tracera_core::point_in_polygon(c, &it.polygon)
+                        } else {
+                            it.bounds.is_none_or(|b| b.contains_pt(c))
+                        }
                 })
             };
             let ln = pour.layer.kicad_name();
@@ -1196,9 +1200,13 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         } else {
             format!(" (connect_pads yes (clearance {}))", clr_s)
         };
-        let zone_poly: Vec<Pt> = match intent.bounds {
-            Some(b) => clip_poly_to_rect(&outline.outer, b),
-            None => outline.outer.clone(),
+        let zone_poly: Vec<Pt> = if !intent.polygon.is_empty() {
+            intent.polygon.clone()
+        } else {
+            match intent.bounds {
+                Some(b) => clip_poly_to_rect(&outline.outer, b),
+                None => outline.outer.clone(),
+            }
         };
         if zone_poly.len() < 3 || tracera_core::polygon_area_2x(&zone_poly) == 0 {
             continue;
@@ -1456,7 +1464,7 @@ pub fn export_kicad_pro(state: &BoardState) -> String {
         if allow_microvias { "true" } else { "false" },
         fmt_nm_mm(r.min_copper_to_edge_nm, 4),
         fmt_nm_mm(r.min_pth_to_copper_nm, 4),
-        fmt_nm_mm(r.min_drill_to_drill_same_nm, 4),
+        fmt_nm_mm(r.min_drill_to_drill_diff_nm, 4),
         fmt_nm_mm(r.min_microvia_od_nm, 4),
         fmt_nm_mm(r.min_microvia_drill_nm, 4),
         fmt_nm_mm(r.min_silk_to_mask_nm, 4),

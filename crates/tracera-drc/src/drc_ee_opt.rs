@@ -10,7 +10,7 @@ use tracera_core::{
     cross128, dist_sq128, ipc2152_width_nm, isqrt128, oriented_roundrect_dist, point_in_polygon,
     point_to_oriented_roundrect_dist, point_to_segment_dist_sq, segment_to_oriented_roundrect_dist,
     segment_to_segment_dist_sq, via_rating_ma, BoardState, Component, Layer, MountType,
-    OrientedRoundRect, Pad, PinType, Pt, Severity, VerifyReport, ViolationKind,
+    OrientedRoundRect, Pad, PinType, PourShape, Pt, Severity, VerifyReport, ViolationKind,
 };
 
 use crate::drc::{is_power_rail_net, push_viol_target, NmMm};
@@ -192,24 +192,41 @@ fn loop_mm2(a: Pt, b: Pt, c: Pt, d: Pt) -> i64 {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-enum G {
+enum G<'a> {
     Pad(OrientedRoundRect),
     Seg(Pt, Pt, i64),
     Circ(Pt, i64),
+    Pour(&'a PourShape),
 }
 
-struct Node {
+struct Node<'a> {
     mask: u8,
-    g: G,
+    g: G<'a>,
     /// 1 / 2 = pad of heavy terminal component X / Y, 0 otherwise.
     hc: u8,
     /// Track width / via drill (0 otherwise).
     w: i64,
 }
 
-#[inline(always)]
-fn touch(a: &G, b: &G) -> bool {
+fn in_pour(p: Pt, s: &PourShape) -> bool {
+    point_in_polygon(p, &s.outer) && !s.holes.iter().any(|h| point_in_polygon(p, h))
+}
+
+#[inline(never)]
+fn touch(a: &G<'_>, b: &G<'_>) -> bool {
     const T: i64 = 2_000;
+    let ring_seg = |ring: &[Pt], p: Pt, q: Pt, tol2: i128| -> bool {
+        let n = ring.len();
+        n >= 3 && (0..n).any(|i| segment_to_segment_dist_sq(p, q, ring[i], ring[(i + 1) % n]) <= tol2)
+    };
+    let ring_pt = |ring: &[Pt], c: Pt, tol2: i128| -> bool {
+        let n = ring.len();
+        n >= 3 && (0..n).any(|i| point_to_segment_dist_sq(c, ring[i], ring[(i + 1) % n]) <= tol2)
+    };
+    let ring_pad = |ring: &[Pt], r: &OrientedRoundRect| -> bool {
+        let n = ring.len();
+        n >= 3 && (0..n).any(|i| segment_to_oriented_roundrect_dist(ring[i], ring[(i + 1) % n], r) <= T)
+    };
     match (a, b) {
         (G::Pad(r1), G::Pad(r2)) => oriented_roundrect_dist(r1, r2) <= T,
         (G::Pad(r), G::Seg(p, q, h)) | (G::Seg(p, q, h), G::Pad(r)) => {
@@ -225,6 +242,23 @@ fn touch(a: &G, b: &G) -> bool {
             point_to_segment_dist_sq(*c, *p, *q) <= sq(h + r + T)
         }
         (G::Circ(c, r), G::Circ(d, s)) => dist_sq128(*c, *d) <= sq(r + s + T),
+        (G::Pour(s), G::Pad(r)) | (G::Pad(r), G::Pour(s)) => {
+            in_pour(r.center, s) || ring_pad(&s.outer, r) || s.holes.iter().any(|h| ring_pad(h, r))
+        }
+        (G::Pour(s), G::Seg(p, q, hw)) | (G::Seg(p, q, hw), G::Pour(s)) => {
+            let t2 = sq(hw + T);
+            in_pour(*p, s)
+                || in_pour(*q, s)
+                || ring_seg(&s.outer, *p, *q, t2)
+                || s.holes.iter().any(|h| ring_seg(h, *p, *q, t2))
+        }
+        (G::Pour(s), G::Circ(c, r)) | (G::Circ(c, r), G::Pour(s)) => {
+            let t2 = sq(r + T);
+            in_pour(*c, s) || ring_pt(&s.outer, *c, t2) || s.holes.iter().any(|h| ring_pt(h, *c, t2))
+        }
+        (G::Pour(s1), G::Pour(s2)) => {
+            s1.outer.iter().any(|&p| in_pour(p, s2)) || s2.outer.iter().any(|&p| in_pour(p, s1))
+        }
     }
 }
 
@@ -250,14 +284,37 @@ fn is_heavy(t: &[P<'_>], e: &P<'_>) -> bool {
     }
 }
 
-/// Parts that hang off a power path without sinking its current: caps, resistors and non-LED,
-/// non-series diodes (TVS / zener / ESD clamps).
+/// Parts that hang off a power path without sinking its current: caps, resistors, testpoints,
+/// and non-LED, non-series diodes (TVS / zener / ESD clamps).
 fn is_shunt(c: &Component) -> bool {
+    if has_any(&c.refdes, "TP", true) || has_any(&c.footprint_name, "TESTPOINT|TP_", true) {
+        return true;
+    }
     match c.refdes.as_bytes().first() {
         Some(b'C' | b'R') => true,
         Some(b'D') => !has_any(&c.footprint_name, "LED", false),
         _ => false,
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn emit_power(
+    rep: &mut VerifyReport,
+    is_err: bool,
+    kind: ViolationKind,
+    pos: Pt,
+    msg: std::fmt::Arguments<'_>,
+    hint: &str,
+    refdes: Option<&str>,
+    net: &str,
+) {
+    let (out, sev) = if is_err {
+        (&mut rep.drc_errors, Severity::Error)
+    } else {
+        (&mut rep.lint_warnings, Severity::Warning)
+    };
+    push_viol_target(out, sev, kind, None, Some(pos), msg, Some(hint), refdes, None, Some(net));
 }
 
 #[inline(never)]
@@ -271,7 +328,7 @@ fn uf_find(p: &mut [usize], mut x: usize) -> usize {
 
 /// True if terminal X is still copper-connected to terminal Y with `dead` nodes removed.
 #[inline(never)]
-fn xy_connected(nodes: &[Node], edges: &[(usize, usize)], dead: &[bool]) -> bool {
+fn xy_connected(nodes: &[Node<'_>], edges: &[(usize, usize)], dead: &[bool]) -> bool {
     let mut p: Vec<usize> = (0..nodes.len()).collect();
     for &(a, b) in edges {
         if !dead[a] && !dead[b] {
@@ -296,13 +353,12 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
     let vias = state.all_vias();
     for (net_name, net) in state.nets.iter() {
         let cur_ma = net.class.current_ma.unwrap_or(0);
-        // Same-net pours carry current in parallel (not modelled): skip poured nets entirely.
-        if cur_ma <= 0 || is_gnd(net_name) || state.pours.iter().any(|c| c.net == *net_name) {
+        if cur_ma <= 0 || is_gnd(net_name) {
             continue;
         }
-        // Exactly two heavy terminal components and every other part a shunt (C/R/clamp) =>
-        // a genuine series path carrying the full net current X <-> Y. Any other load (IC
-        // pin, LED, header branch) may take part of it: when in doubt, don't fire.
+        // Exactly two heavy terminal components (including J <-> J power pass-through!) and
+        // every other part a shunt (C/R/clamp/TP*/high-Z sense Input) => a genuine series path
+        // carrying the full net current X <-> Y.
         let mut xy: Vec<&Component> = Vec::new();
         for e in t {
             if e.net == net_name && is_heavy(t, e) && !xy.iter().any(|c| ptr::eq(*c, e.c)) {
@@ -310,14 +366,16 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
             }
         }
         if xy.len() != 2
-            || xy.iter().all(|c| c.refdes.starts_with('J'))
             || t.iter().any(|e| {
-                e.net == net_name && !xy.iter().any(|c| ptr::eq(*c, e.c)) && !is_shunt(e.c)
+                e.net == net_name
+                    && !xy.iter().any(|c| ptr::eq(*c, e.c))
+                    && !is_shunt(e.c)
+                    && e.p.pin_type != PinType::In
             })
         {
             continue;
         }
-        let mut nodes: Vec<Node> = Vec::new();
+        let mut nodes: Vec<Node<'_>> = Vec::new();
         for e in t {
             if e.net == net_name {
                 let h = is_heavy(t, e) as u8;
@@ -352,7 +410,31 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                 });
             }
         }
-        let n_end = nodes.len();
+        let n_via_end = nodes.len();
+        // Model same-net pours & thermal spokes directly in the connectivity graph:
+        // a pour that genuinely bridges X <-> Y in parallel protects the path, while a
+        // disconnected island or unused-layer pour NEVER suppresses bottleneck checks!
+        for pour in state.pours.iter() {
+            if pour.net == *net_name {
+                let pm = bit(pour.layer);
+                for sh in &pour.shapes {
+                    nodes.push(Node {
+                        mask: pm,
+                        g: G::Pour(sh),
+                        hc: 0,
+                        w: i64::MAX,
+                    });
+                }
+                for sp in &pour.spokes {
+                    nodes.push(Node {
+                        mask: bit(sp.layer),
+                        g: G::Seg(sp.a, sp.b, sp.width_nm / 2),
+                        hc: 0,
+                        w: i64::MAX,
+                    });
+                }
+            }
+        }
         let mut edges: Vec<(usize, usize)> = Vec::new();
         for i in 0..nodes.len() {
             for j in (i + 1)..nodes.len() {
@@ -367,11 +449,11 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
         }
 
         // (1a) LintViaAmpacity: vias within 1.5 mm of a via whose removal splits X from Y.
-        for i in n_via0..n_end {
+        for i in n_via0..n_via_end {
             let G::Circ(pi, _) = nodes[i].g else { continue };
             let mut cap_ma = 0_i64;
             let mut n = 0;
-            for j in n_via0..n_end {
+            for j in n_via0..n_via_end {
                 if let G::Circ(pj, _) = nodes[j].g {
                     dead[j] = dist_sq128(pi, pj) <= sq(3 * MM / 2);
                     if dead[j] {
@@ -381,10 +463,11 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                 }
             }
             if cap_ma < cur_ma && !xy_connected(&nodes, &edges, &dead) {
-                warn(
+                let is_err = n == 1 && cap_ma * 2 < cur_ma;
+                emit_power(
                     rep,
+                    is_err,
                     ViolationKind::LintViaAmpacity,
-                    None,
                     pi,
                     format_args!(
                         "net '{}' ({}mA) changes layer through {} via(s) rated ~{}mA",
@@ -399,7 +482,7 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
         }
         dead.fill(false);
 
-        // (1b) LintPowerNeckdown: under-width X-Y bridge tracks away from pad escapes, total > 3 mm.
+        // (1b) LintPowerNeckdown: under-width X-Y bridge tracks away from pad escapes, total > 1 mm.
         let ipc = ipc2152_width_nm(cur_ma as f64 / 1000.0, oz, 10.0).unwrap_or(0);
         let req = net.class.width_nm.map_or(ipc, |w| w.min(ipc));
         let mut len = 0_i64;
@@ -410,9 +493,15 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                 continue;
             };
             let m = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+            // Exempt ONLY short pad-escape stubs where BOTH endpoints sit within 1.5 mm of a pad.
             if nodes[i].w >= req
                 || nodes[..n_trk0].iter().any(|n| {
-                    matches!(n.g, G::Pad(r) if point_to_oriented_roundrect_dist(m, &r) <= 3 * MM / 2)
+                    matches!(
+                        n.g,
+                        G::Pad(r)
+                            if point_to_oriented_roundrect_dist(a, &r) <= 3 * MM / 2
+                                && point_to_oriented_roundrect_dist(b, &r) <= 3 * MM / 2
+                    )
                 })
             {
                 continue;
@@ -425,11 +514,12 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
             }
             dead[i] = false;
         }
-        if len > 3 * MM {
-            warn(
+        if len > MM {
+            let is_err = cur_ma >= 1_500 && minw * 5 < req * 2;
+            emit_power(
                 rep,
+                is_err,
                 ViolationKind::LintPowerNeckdown,
-                None,
                 at,
                 format_args!(
                     "net '{}' ({}mA) necks to {}mm for {}mm in series (IPC-2152: {}mm)",
@@ -1085,15 +1175,30 @@ mod tests {
     fn lint(st: &BoardState, kind: ViolationKind) -> Vec<String> {
         let mut rep = VerifyReport::default();
         run_ee_opt_lints(st, &mut rep);
-        assert!(rep.drc_errors.is_empty() && rep.erc_errors.is_empty());
+        assert!(rep.erc_errors.is_empty());
         assert!(rep
             .lint_warnings
             .iter()
             .all(|w| w.severity == Severity::Warning));
-        rep.lint_warnings
+        assert!(rep
+            .drc_errors
+            .iter()
+            .all(|e| e.severity == Severity::Error));
+        rep.drc_errors
             .into_iter()
+            .chain(rep.lint_warnings)
             .filter(|w| w.kind == kind)
             .map(|w| w.message)
+            .collect()
+    }
+
+    fn drc_errs(st: &BoardState, kind: ViolationKind) -> Vec<String> {
+        let mut rep = VerifyReport::default();
+        run_ee_opt_lints(st, &mut rep);
+        rep.drc_errors
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.message)
             .collect()
     }
 
@@ -1198,7 +1303,7 @@ mod tests {
         let mut st = thin();
         add(&mut st, two("D6", "LED_0603", 40.0, 50.0), &[("1", "VPWR")]);
         assert_eq!(fires(&st), (0, 0));
-        // J <-> J pass-through is not modelled
+        // J <-> J power pass-through IS checked (must NOT be skipped!)
         let mut st = thin();
         let l = Arc::make_mut(&mut st.components).remove("L1").unwrap();
         add(
@@ -1210,7 +1315,15 @@ mod tests {
             &[],
         );
         Arc::make_mut(&mut st.nets).get_mut("VPWR").unwrap().pads[1] = PadRef::new("J2", "1");
-        assert_eq!(fires(&st), (0, 0));
+        assert_eq!(fires(&st), (1, 1));
+        // TP* testpoint on power net must NOT abort via ampacity / neckdown checks!
+        let mut st_tp = thin();
+        add(
+            &mut st_tp,
+            comp("TP1", "TP_1MM", 40.0, 40.0, vec![pad("1", 0.0, 0.0, 1.0, 1.0)]),
+            &[("1", "VPWR")],
+        );
+        assert_eq!(fires(&st_tp), (1, 1));
         // FET gate (pad 1 of a 3-pad SOT-23) is no terminal; the drain is
         let fet = |id: &str, n: usize| {
             let mut st = thin();
@@ -1299,14 +1412,48 @@ mod tests {
             1.0,
         );
         assert!(lint(&esc, ViolationKind::LintPowerNeckdown).is_empty());
-        // same-net pour -> skipped; full-width run -> clean
+        // Extreme neckdown (>= 1.5 A, < 0.4 * req, > 1 mm) promotes to hard Severity::Error!
+        assert_eq!(drc_errs(&st, ViolationKind::LintPowerNeckdown).len(), 1);
+        // Disconnected pour on Bottom (no vias!) must NOT suppress Top neckdown!
         pour(&mut st, "VPWR", Layer::Bottom);
+        assert_eq!(lint(&st, ViolationKind::LintPowerNeckdown).len(), 1);
+        // Connected pour on Top carrying current in parallel -> clean!
+        pour(&mut st, "VPWR", Layer::Top);
         assert!(lint(&st, ViolationKind::LintPowerNeckdown).is_empty());
         assert!(lint(
             &series_board(0.3, 2_000, 1.0),
             ViolationKind::LintPowerNeckdown
         )
         .is_empty());
+        // Extreme single-via ampacity (700mA * 2 < 2000mA) promotes to hard Severity::Error!
+        assert_eq!(
+            drc_errs(&series_board(0.3, 2_000, 1.0), ViolationKind::LintViaAmpacity).len(),
+            1
+        );
+        // Long neck whose midpoint passes near a shunt pad must NOT be exempted as a pad escape!
+        let mut mid_bypass = board(vec![
+            two("J1", "CONN", 10.0, 10.0),
+            two("L1", "IND_1210", 30.0, 10.0),
+            two("C9", "CAP_0805", 21.0, 10.5),
+        ]);
+        net(
+            &mut mid_bypass,
+            "VPWR",
+            &[("J1", "2"), ("L1", "1"), ("C9", "1")],
+            Some(2_000),
+        );
+        trk(&mut mid_bypass, "VPWR", Layer::Top, p(11.0, 10.0), p(29.0, 10.0), 0.2);
+        assert_eq!(drc_errs(&mid_bypass, ViolationKind::LintPowerNeckdown).len(), 1);
+        // 1.5 mm series neck (> 1.0 mm threshold, previously ignored under 3.0 mm) MUST fire!
+        let mut short_neck = board(vec![
+            two("J1", "CONN", 10.0, 10.0),
+            two("L1", "IND_1210", 30.0, 10.0),
+        ]);
+        net(&mut short_neck, "VPWR", &[("J1", "2"), ("L1", "1")], Some(2_000));
+        trk(&mut short_neck, "VPWR", Layer::Top, p(11.0, 10.0), p(18.0, 10.0), 1.0);
+        trk(&mut short_neck, "VPWR", Layer::Top, p(18.0, 10.0), p(19.5, 10.0), 0.2);
+        trk(&mut short_neck, "VPWR", Layer::Top, p(19.5, 10.0), p(29.0, 10.0), 1.0);
+        assert_eq!(drc_errs(&short_neck, ViolationKind::LintPowerNeckdown).len(), 1);
     }
 
     /// Buck: U1 (1=VIN, 2=SW, 3=GND, 4=HG), L1 SW->VOUT, D1 SW->GND, C1 VIN->GND at (cx, cy).

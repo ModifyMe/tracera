@@ -23,6 +23,8 @@ struct CopperItem {
     bbox: RectNm,
     geom: CopperGeom,
     is_pad: bool,
+    is_fine_pitch: bool,
+    comp_idx: Option<usize>,
     allow_edge_overhang: bool,
     clearance_nm: i64,
     owner_drill_idx: Option<usize>,
@@ -196,6 +198,8 @@ fn push_copper(
     bbox: RectNm,
     geom: CopperGeom,
     is_pad: bool,
+    is_fine_pitch: bool,
+    comp_idx: Option<usize>,
     allow_edge_overhang: bool,
     clearance_nm: i64,
     owner_drill_idx: Option<usize>,
@@ -207,6 +211,8 @@ fn push_copper(
         bbox,
         geom,
         is_pad,
+        is_fine_pitch,
+        comp_idx,
         allow_edge_overhang,
         clearance_nm,
         owner_drill_idx,
@@ -700,7 +706,7 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
     let mut drills: Vec<DrillItem> = Vec::new();
 
     // 1. Collect pads & drills (using shared pad_slot_capsule)
-    for comp in state.components.values() {
+    for (ci, comp) in state.components.values().enumerate() {
         for pad in &comp.pads {
             let pos = comp.pad_world_pos(pad);
             let net = state
@@ -815,6 +821,8 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                             bbox,
                             CopperGeom::Pad(rect),
                             true,
+                            pad.fine_pitch,
+                            Some(ci),
                             comp.allow_edge_overhang,
                             pad_clr,
                             drill_idx,
@@ -862,6 +870,8 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 half_w: hw,
             },
             false,
+            false,
+            None,
             false,
             state.net_clearance(&trk.net),
             None,
@@ -1004,6 +1014,8 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 CopperGeom::Circle { center: v.pos, r },
                 false,
                 false,
+                None,
+                false,
                 clr,
                 Some(drill_idx),
             );
@@ -1033,6 +1045,8 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 },
                 false,
                 false,
+                None,
+                false,
                 state.net_clearance(&sp.net),
                 None,
             );
@@ -1048,6 +1062,8 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             bbox,
             CopperGeom::Poly(td.poly),
             false,
+            false,
+            None,
             false,
             state.net_clearance(&td.net),
             None,
@@ -1103,17 +1119,15 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 .max(rules.min_clearance_nm);
             // Same-footprint pad-to-pad: NEVER skip shorts or sub-fab copper gaps!
             // Fine-pitch standard packages (>= 0.10 mm gap) are permitted on coarser 2L presets,
-            // while HV net classes (> rules.min_clearance_nm) enforce full HV clearance.
+            // while non-fine-pitch pads enforce rules.min_clearance_nm and HV net classes enforce full HV clearance.
             let mut same_fp_hv = false;
-            if a.is_pad && b.is_pad {
-                let ca = a.label.split('.').next().unwrap_or("");
-                let cb = b.label.split('.').next().unwrap_or("");
-                if ca == cb {
-                    if req <= rules.min_clearance_nm {
+            if a.is_pad && b.is_pad && a.comp_idx.is_some() && a.comp_idx == b.comp_idx {
+                if req <= rules.min_clearance_nm {
+                    if a.is_fine_pitch && b.is_fine_pitch {
                         req = rules.min_clearance_nm.min(100_000);
-                    } else {
-                        same_fp_hv = true;
                     }
+                } else {
+                    same_fp_hv = true;
                 }
             }
             if !a.bbox.expand(req).intersects(&b.bbox) {
@@ -1231,10 +1245,11 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         }
 
         for it in &items {
+            let req = rules.min_copper_to_edge_nm;
             if it.allow_edge_overhang {
                 // Overhanging edge connectors (e.g., USB-C) may place mounting tabs close to the
-                // edge, but copper pad centers must still lie inside the board outline (catching
-                // backwards-rotated edge() connectors).
+                // outer edge, but copper pad centers must still lie inside the board outline
+                // (catching backwards-rotated edge() connectors), and internal cutouts are NEVER exempted!
                 let c = geom_center(&it.geom);
                 if !point_in_polygon(c, &outline.outer) {
                     push_viol(
@@ -1249,10 +1264,40 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                         ),
                         Some("edge() auto-orients overhanging connectors like usb_c(); remove explicit rot()"),
                     );
+                } else if outline.cutouts.iter().any(|cut| point_in_polygon(c, cut)) {
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcEdgeClearance,
+                        Some(it.layer),
+                        Some(c),
+                        format_args!("{} lies inside a board cutout", it.label),
+                        Some("move copper clear of board cutouts"),
+                    );
+                } else if !outline.cutouts.is_empty() {
+                    let mut min_cut_d = i64::MAX;
+                    for cut in &outline.cutouts {
+                        geom_to_ring_dist_nm(&it.geom, cut, &mut min_cut_d);
+                    }
+                    if min_cut_d < req {
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcEdgeClearance,
+                            Some(it.layer),
+                            Some(c),
+                            format_args!(
+                                "cutout clearance {}mm < {}mm on {}",
+                                NmMm(min_cut_d, 3),
+                                NmMm(req, 3),
+                                it.label
+                            ),
+                            Some("move copper clear of board cutouts"),
+                        );
+                    }
                 }
                 continue;
             }
-            let req = rules.min_copper_to_edge_nm;
             if is_simple_rect
                 && it.bbox.min_x >= board_bb.min_x + req
                 && it.bbox.max_x <= board_bb.max_x - req
@@ -1346,17 +1391,14 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 b: drill.p1,
                 half_w: dr,
             };
-            let mut min_edge_d = i64::MAX;
-            geom_to_ring_dist_nm(&drill_geom, &outline.outer, &mut min_edge_d);
-            for cut in &outline.cutouts {
-                geom_to_ring_dist_nm(&drill_geom, cut, &mut min_edge_d);
-            }
-            let req = if drill.allow_edge_overhang {
-                1 // Allow overhanging connectors' inset drills, but NEVER allow drill breakout (0 mm)!
+            let mut min_outer_d = i64::MAX;
+            geom_to_ring_dist_nm(&drill_geom, &outline.outer, &mut min_outer_d);
+            let req_outer = if drill.allow_edge_overhang && !drill.is_npth {
+                1 // Allow overhanging connectors' inset PTH drills, NEVER NPTH or drill breakout (0 mm)!
             } else {
                 req_hole_edge
             };
-            if min_edge_d < req {
+            if min_outer_d < req_outer {
                 push_viol(
                     &mut rep.drc_errors,
                     Severity::Error,
@@ -1365,12 +1407,136 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     Some(c),
                     format_args!(
                         "hole-to-edge clearance {}mm < {}mm on {}",
-                        NmMm(min_edge_d, 3),
-                        NmMm(req_hole_edge, 3),
+                        NmMm(min_outer_d, 3),
+                        NmMm(req_outer, 3),
                         drill.label
                     ),
                     Some("increase hole inset or reduce drill diameter so hole clears board edge"),
                 );
+            }
+            if !outline.cutouts.is_empty() {
+                let mut min_cut_d = i64::MAX;
+                for cut in &outline.cutouts {
+                    geom_to_ring_dist_nm(&drill_geom, cut, &mut min_cut_d);
+                }
+                if min_cut_d < req_hole_edge {
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcEdgeClearance,
+                        None,
+                        Some(c),
+                        format_args!(
+                            "hole-to-cutout clearance {}mm < {}mm on {}",
+                            NmMm(min_cut_d, 3),
+                            NmMm(req_hole_edge, 3),
+                            drill.label
+                        ),
+                        Some("increase hole inset clear of board cutouts"),
+                    );
+                }
+            }
+        }
+
+        // 5c. Copper pours vs board outer outline & cutouts (10 um rounding slack on generated pours)
+        let req_pour_edge = (rules.min_copper_to_edge_nm - 10_000).max(0);
+        for pour in state.pours.iter() {
+            for shape in &pour.shapes {
+                let ring = &shape.outer;
+                if ring.len() < 3 {
+                    continue;
+                }
+                let sbb = polygon_bbox(ring);
+                if is_simple_rect
+                    && sbb.min_x >= board_bb.min_x + req_pour_edge
+                    && sbb.max_x <= board_bb.max_x - req_pour_edge
+                    && sbb.min_y >= board_bb.min_y + req_pour_edge
+                    && sbb.max_y <= board_bb.max_y - req_pour_edge
+                {
+                    continue;
+                }
+                let bad_v = ring.iter().copied().find(|&p| {
+                    !point_in_polygon(p, &outline.outer)
+                        || outline.cutouts.iter().any(|cut| point_in_polygon(p, cut))
+                });
+                if let Some(p) = bad_v {
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcEdgeClearance,
+                        Some(pour.layer),
+                        Some(p),
+                        format_args!(
+                            "'{}' pour extends outside board outline or into a cutout",
+                            pour.net
+                        ),
+                        Some("clip or rebuild pours inside board outline and clear of cutouts"),
+                    );
+                    continue;
+                }
+                let outer_d = ring_pair_min_d(ring, &outline.outer);
+                if outer_d < req_pour_edge {
+                    push_viol(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcEdgeClearance,
+                        Some(pour.layer),
+                        Some(sbb.center()),
+                        format_args!(
+                            "pour edge clearance {}mm < {}mm on '{}' pour",
+                            NmMm(outer_d, 3),
+                            NmMm(rules.min_copper_to_edge_nm, 3),
+                            pour.net
+                        ),
+                        Some("inset pour >= min_copper_to_edge from board outline"),
+                    );
+                    continue;
+                }
+                for cut in &outline.cutouts {
+                    if cut.len() < 3 {
+                        continue;
+                    }
+                    let cbb = polygon_bbox(cut);
+                    if !sbb.expand(req_pour_edge).intersects(&cbb) {
+                        continue;
+                    }
+                    if point_in_pour(cut[0], shape) {
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcEdgeClearance,
+                            Some(pour.layer),
+                            Some(cbb.center()),
+                            format_args!("'{}' pour covers a board cutout", pour.net),
+                            Some("subtract board cutouts from copper pours"),
+                        );
+                        break;
+                    }
+                    let mut cut_d = ring_pair_min_d(ring, cut);
+                    for hole in &shape.holes {
+                        if hole.len() >= 3 && polygon_bbox(hole).expand(req_pour_edge).intersects(&cbb)
+                        {
+                            cut_d = cut_d.min(ring_pair_min_d(hole, cut));
+                        }
+                    }
+                    if cut_d < req_pour_edge {
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcEdgeClearance,
+                            Some(pour.layer),
+                            Some(cbb.center()),
+                            format_args!(
+                                "pour cutout clearance {}mm < {}mm on '{}' pour",
+                                NmMm(cut_d, 3),
+                                NmMm(rules.min_copper_to_edge_nm, 3),
+                                pour.net
+                            ),
+                            Some("keep copper pours >= min_copper_to_edge clear of board cutouts"),
+                        );
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1380,23 +1546,48 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         for j in (i + 1)..drills.len() {
             let d1 = &drills[i];
             let d2 = &drills[j];
-            // Skip same-footprint component drills (verified by datasheet preset)
-            if d1.comp_ref.is_some() && d1.comp_ref == d2.comp_ref {
-                continue;
-            }
             let (a0, a1) = d1.span;
             let (b0, b1) = d2.span;
             let diel_overlap = a0 < b1 && b0 < a1;
-            if !diel_overlap {
-                // Stacked microvia policy: adjacent-layer microvias sharing a landing layer (a1 == b0 || b1 == a0)
-                if d1.is_micro
-                    && d2.is_micro
-                    && !rules.allow_stacked_microvias
-                    && (a1 == b0 || b1 == a0)
-                {
+            // Same-footprint component drills: allow verified datasheet spacing,
+            // but NEVER skip overlapping or zero-wall drills (wall <= 0)!
+            if d1.comp_ref.is_some() && d1.comp_ref == d2.comp_ref {
+                if diel_overlap {
                     let center_d = isqrt128(segment_to_segment_dist_sq(d1.p0, d1.p1, d2.p0, d2.p1));
-                    let req_center =
-                        d1.dia_nm / 2 + d2.dia_nm / 2 + rules.min_microvia_drill_to_drill_nm;
+                    let wall_raw = center_d - d1.dia_nm / 2 - d2.dia_nm / 2;
+                    if wall_raw <= 0 {
+                        let c1 = Pt::new((d1.p0.x + d1.p1.x) / 2, (d1.p0.y + d1.p1.y) / 2);
+                        let c2 = Pt::new((d2.p0.x + d2.p1.x) / 2, (d2.p0.y + d2.p1.y) / 2);
+                        push_viol(
+                            &mut rep.drc_errors,
+                            Severity::Error,
+                            ViolationKind::DrcDrillToDrill,
+                            None,
+                            Some(Pt::new((c1.x + c2.x) / 2, (c1.y + c2.y) / 2)),
+                            format_args!(
+                                "overlapping/zero-wall drills {} and {} (wall {}mm)",
+                                d1.label,
+                                d2.label,
+                                NmMm(wall_raw.max(0), 3)
+                            ),
+                            Some("separate overlapping component drills or merge into a single slot"),
+                        );
+                    }
+                }
+                continue;
+            }
+            if !diel_overlap {
+                // Stacked microvia / blind+buried via policy: adjacent-span non-overlapping vias
+                // sharing a landing layer (a1 == b0 || b1 == a0)
+                if !rules.allow_stacked_microvias && (a1 == b0 || b1 == a0) {
+                    let center_d = isqrt128(segment_to_segment_dist_sq(d1.p0, d1.p1, d2.p0, d2.p1));
+                    let req_stagger = if d1.is_micro && d2.is_micro {
+                        rules.min_microvia_drill_to_drill_nm
+                    } else {
+                        // Flag stacked mechanical blind/buried vias at same/overlapping XY
+                        1
+                    };
+                    let req_center = d1.dia_nm / 2 + d2.dia_nm / 2 + req_stagger;
                     if center_d < req_center {
                         let c1 = Pt::new((d1.p0.x + d1.p1.x) / 2, (d1.p0.y + d1.p1.y) / 2);
                         let c2 = Pt::new((d2.p0.x + d2.p1.x) / 2, (d2.p0.y + d2.p1.y) / 2);
@@ -1408,13 +1599,14 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                             None,
                             Some(Pt::new((c1.x + c2.x) / 2, (c1.y + c2.y) / 2)),
                             format_args!(
-                                "stacked microvias {} and {} disallowed (wall {}mm < {}mm stagger clearance)",
+                                "stacked {} {} and {} disallowed (wall {}mm < {}mm stagger clearance)",
+                                if d1.is_micro && d2.is_micro { "microvias" } else { "blind/buried vias" },
                                 d1.label,
                                 d2.label,
                                 NmMm(wall_d, 3),
                                 NmMm(rules.min_microvia_drill_to_drill_nm, 3)
                             ),
-                            Some("stagger adjacent-layer microvias or enable allow_stacked_microvias"),
+                            Some("stagger adjacent-layer vias or enable allow_stacked_microvias"),
                         );
                     }
                 }
@@ -1782,7 +1974,7 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         let ca = comps[i];
         let boxes: Vec<RectNm> = ca.world_courtyard_pieces().iter().map(|r| r.bbox()).collect();
         for k in state.keepouts.iter() {
-            if !k.block_components || ca.refdes.starts_with("H_") {
+            if !k.block_components || ca.mount_type == MountType::Mech {
                 continue;
             }
             let applies = k.layers.applies_to(ca.side)
@@ -1814,9 +2006,12 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         }
     }
 
-    // 9. Fine-pitch solder mask bridge check (within each component). Same-net pad pairs (USB-C A1/B12
-    // GND, split thermal pads, `1`/`1_2`) may legally share one gang mask opening (dam = 0), so they are
-    // skipped; different-net and unassigned pairs are still checked. Nets resolved once per pad.
+    // 9. Solder mask opening & bridge check (within each component, both SMD and PTH copper pads).
+    //    - Reject any copper pad completely sealed by negative solder mask margin.
+    //    - Clamp negative mask expansion to >= 0 when measuring mask dam so negative `mask=` cannot
+    //      artificially inflate `dam` to hide a real solder-mask bridge.
+    //    - Same-net pad pairs (USB-C A1/B12 GND, split thermal pads, `1`/`1_2`) may legally share one
+    //      gang mask opening (dam = 0), so they are skipped; different-net and unassigned pairs are checked.
     for comp in &comps {
         let pad_nets: Vec<Option<&str>> = comp
             .pads
@@ -1825,21 +2020,41 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             .collect();
         for i in 0..comp.pads.len() {
             let pa = &comp.pads[i];
-            if !pa.has_copper() || pa.hole_type != HoleType::None {
+            if !pa.has_copper() || pa.hole_type == HoleType::Npth {
                 continue;
             }
+            let ea_raw = pa.mask_expansion_nm.unwrap_or(rules.mask_expansion_nm);
+            if pa.size.0 + 2 * ea_raw <= 0 || pa.size.1 + 2 * ea_raw <= 0 {
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcMaskBridge,
+                    Some(comp.side),
+                    Some(comp.pad_world_pos(pa)),
+                    format_args!(
+                        "pad {}.{} is sealed by negative solder mask margin ({}mm)",
+                        comp.refdes,
+                        pa.id,
+                        NmMm(ea_raw, 3)
+                    ),
+                    Some("increase solder mask margin so pad opening width and height are > 0 mm"),
+                );
+            }
             let ra = comp.pad_world_oriented(pa);
-            let ea = pa.mask_expansion_nm.unwrap_or(rules.mask_expansion_nm);
+            let ea = ea_raw.max(0);
             for j in (i + 1)..comp.pads.len() {
                 let pb = &comp.pads[j];
-                if !pb.has_copper() || pb.hole_type != HoleType::None {
+                if !pb.has_copper() || pb.hole_type == HoleType::Npth {
                     continue;
                 }
                 if pad_nets[i].is_some() && pad_nets[i] == pad_nets[j] {
                     continue;
                 }
                 let rb = comp.pad_world_oriented(pb);
-                let eb = pb.mask_expansion_nm.unwrap_or(rules.mask_expansion_nm);
+                let eb = pb
+                    .mask_expansion_nm
+                    .unwrap_or(rules.mask_expansion_nm)
+                    .max(0);
                 let cu_gap = oriented_roundrect_dist(&ra, &rb);
                 let dam = cu_gap - ea - eb;
                 if dam < rules.min_mask_bridge_nm {
@@ -2263,6 +2478,17 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
             );
         }
         let ink_bb = label_ink_bbox(&lbl.text, lbl.pos, lbl.size_nm, lbl.stroke_nm, lbl.rot_mdeg);
+        if outline.outer.len() >= 3 && !point_in_polygon(lbl.pos, &outline.outer) {
+            push_viol(
+                &mut rep.lint_warnings,
+                Severity::Warning,
+                ViolationKind::DrcSilkscreen,
+                Some(lbl.layer),
+                Some(lbl.pos),
+                format_args!("silkscreen {} lies outside board outline", slbl),
+                Some("move silkscreen label inside board outline"),
+            );
+        }
         let geom = CopperGeom::Pad(OrientedRoundRect::new(
             ink_bb.center(),
             ink_bb.width(),
@@ -3948,7 +4174,7 @@ mod tests {
         assert_eq!(len, 10 * NM_PER_MM);
 
         // And also verify DiffPair + PlaneIntent types compile cleanly
-        let _ = (DiffPair { net_p: "USB_DP".into(), net_n: "USB_DN".into(), max_skew_nm: 500_000, gap_nm: None, impedance_ohm: None }, PlaneIntent { net: "GND".into(), layer: Layer::Bottom, clearance_nm: 200_000, thermal: true, spoke_width_nm: 250_000, bounds: None });
+        let _ = (DiffPair { net_p: "USB_DP".into(), net_n: "USB_DN".into(), max_skew_nm: 500_000, gap_nm: None, impedance_ohm: None }, PlaneIntent { net: "GND".into(), layer: Layer::Bottom, clearance_nm: 200_000, thermal: true, spoke_width_nm: 250_000, bounds: None, polygon: Vec::new() });
     }
 
     #[test]
@@ -4037,6 +4263,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 250_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         // 4-pad fine-pitch SMD IC with 3V3 power pin and NO nearby cap (> 9mm)
         let mut fp_pad = make_smd_pad("1", Pt::new(-1_000_000, 0), 300_000, 600_000);
@@ -4219,6 +4446,7 @@ mod tests {
                 16 * NM_PER_MM,
                 38 * NM_PER_MM,
             )),
+            polygon: Vec::new(),
         });
         Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
             net: "VCC".into(),
@@ -4232,6 +4460,7 @@ mod tests {
                 38 * NM_PER_MM,
                 38 * NM_PER_MM,
             )),
+            polygon: Vec::new(),
         });
         // 12mm SIG track in the UNPOURED gap x=20 -> must NOT trigger LintPlaneSplit
         Arc::make_mut(&mut st.tracks).push(TrackSegment {
@@ -4679,6 +4908,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 250_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         Arc::make_mut(&mut st.diff_pairs).push(DiffPair {
             net_p: "DP".into(),
@@ -5548,6 +5778,396 @@ mod tests {
                 .any(|e| e.kind == ViolationKind::DrcEdgeClearance && e.message.contains("H_NOTCH")),
             "hole outside concave polygon outline must fail DRC: {:?}",
             rep_poly.drc_errors
+        );
+    }
+
+    #[test]
+    fn test_hardening_r1_a1_a2_a3_a4_a5() {
+        let make_pad = make_smd_pad;
+        // --- A1: Negative mask sealing pad & negative mask clamping in DrcMaskBridge ---
+        let mut st = base_board(30, 20);
+        let mut p1 = make_pad("1", Pt::new(0, 0), 500_000, 500_000);
+        p1.mask_expansion_nm = Some(-250_000); // 500 + 2*(-250) = 0 -> sealed!
+        let mut p2 = make_pad("2", Pt::new(550_000, 0), 500_000, 500_000); // 0.05 mm cu_gap < 0.08 mm dam
+        p2.mask_expansion_nm = Some(-100_000); // negative mask must NOT inflate dam!
+        Arc::make_mut(&mut st.components).insert(
+            "U1".into(),
+            make_comp("U1", Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM), vec![p1, p2]),
+        );
+        let rep = verify_board(&st);
+        assert!(
+            rep.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcMaskBridge && e.message.contains("sealed")),
+            "sealed pad must emit DrcMaskBridge error: {:?}",
+            rep.drc_errors
+        );
+        assert!(
+            rep.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcMaskBridge && e.message.contains("dam")),
+            "negative mask must not hide mask bridge: {:?}",
+            rep.drc_errors
+        );
+
+        // --- A2: allow_edge_overhang still enforces cutouts & NPTH outer clearance ---
+        let mut st2 = base_board(30, 20);
+        let mut ol = (*st2.outline.as_ref().unwrap().as_ref()).clone();
+        ol.cutouts.push(vec![
+            Pt::new(12 * NM_PER_MM, 8 * NM_PER_MM),
+            Pt::new(18 * NM_PER_MM, 8 * NM_PER_MM),
+            Pt::new(18 * NM_PER_MM, 12 * NM_PER_MM),
+            Pt::new(12 * NM_PER_MM, 12 * NM_PER_MM),
+        ]);
+        st2.outline = Some(Arc::new(ol));
+        let mut npth = make_pad("PEG", Pt::new(-14_500_000, 0), 0, 0);
+        npth.hole_type = HoleType::Npth;
+        npth.drill_nm = 600_000; // center at x=0.5mm, r=0.3mm -> 0.2mm < 0.3mm edge clearance!
+        let pad_in_cut = make_pad("1", Pt::new(0, 0), 500_000, 500_000); // sits at (15, 10) inside cutout!
+        let mut j = make_comp(
+            "J1",
+            Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![pad_in_cut, npth],
+        );
+        j.allow_edge_overhang = true;
+        Arc::make_mut(&mut st2.components).insert("J1".into(), j);
+        let rep2 = verify_board(&st2);
+        assert!(
+            rep2.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcEdgeClearance && e.message.contains("J1.1")),
+            "overhanging connector pad inside cutout must fail DRC: {:?}",
+            rep2.drc_errors
+        );
+        assert!(
+            rep2.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcEdgeClearance && e.message.contains("J1.PEG")),
+            "overhanging connector NPTH close to edge must fail DRC: {:?}",
+            rep2.drc_errors
+        );
+
+        // --- A3: Pour vs outline.outer and outline.cutouts ---
+        let mut st3 = base_board(30, 20);
+        let mut ol3 = (*st3.outline.as_ref().unwrap().as_ref()).clone();
+        ol3.cutouts.push(vec![
+            Pt::new(12 * NM_PER_MM, 8 * NM_PER_MM),
+            Pt::new(18 * NM_PER_MM, 8 * NM_PER_MM),
+            Pt::new(18 * NM_PER_MM, 12 * NM_PER_MM),
+            Pt::new(12 * NM_PER_MM, 12 * NM_PER_MM),
+        ]);
+        st3.outline = Some(Arc::new(ol3));
+        // Pour too close to outer edge (0.1 mm < 0.3 mm) and covering cutout
+        Arc::make_mut(&mut st3.pours).push(tracera_core::CopperPour {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            shapes: vec![PourShape {
+                outer: vec![
+                    Pt::new(100_000, 100_000),
+                    Pt::new(29_900_000, 100_000),
+                    Pt::new(29_900_000, 19_900_000),
+                    Pt::new(100_000, 19_900_000),
+                ],
+                holes: vec![],
+            }],
+            spokes: vec![],
+        });
+        let rep3 = verify_board(&st3);
+        assert!(
+            rep3.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcEdgeClearance && e.message.contains("pour")),
+            "pour violating edge clearance must fail DRC: {:?}",
+            rep3.drc_errors
+        );
+        // Properly inset from outer edge, but still covering the cutout
+        Arc::make_mut(&mut st3.pours)[0].shapes[0].outer = vec![
+            Pt::new(1_000_000, 1_000_000),
+            Pt::new(29_000_000, 1_000_000),
+            Pt::new(29_000_000, 19_000_000),
+            Pt::new(1_000_000, 19_000_000),
+        ];
+        let rep3b = verify_board(&st3);
+        assert!(
+            rep3b
+                .drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcEdgeClearance && e.message.contains("cutout")),
+            "pour covering cutout must fail DRC: {:?}",
+            rep3b.drc_errors
+        );
+
+        // --- A4: Strict overlap connectivity (zero-overlap tangency rejected; narrow pour finger detected) ---
+        // (1) Pad-Pad zero-overlap tangency vs 10um overlap
+        let mut st4 = base_board(30, 20);
+        Arc::make_mut(&mut st4.components).insert(
+            "A".into(),
+            make_comp(
+                "A",
+                Pt::new(10_000_000, 10_000_000),
+                vec![make_pad("1", Pt::new(0, 0), 1_000_000, 1_000_000)],
+            ),
+        );
+        Arc::make_mut(&mut st4.components).insert(
+            "B".into(),
+            make_comp(
+                "B",
+                Pt::new(11_000_000, 10_000_000),
+                vec![make_pad("1", Pt::new(0, 0), 1_000_000, 1_000_000)],
+            ),
+        );
+        Arc::make_mut(&mut st4.nets).insert(
+            "N1".into(),
+            Net {
+                name: "N1".into(),
+                pads: vec![PadRef::new("A", "1"), PadRef::new("B", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        assert_eq!(compute_airwires(&st4).len(), 1, "zero-overlap tangent pads must stay unrouted");
+        // (2) Track kissing pour outer edge at exact half_w -> unrouted
+        let mut st4t = base_board(30, 20);
+        Arc::make_mut(&mut st4t.components).insert(
+            "A".into(),
+            make_comp(
+                "A",
+                Pt::new(5_000_000, 10_000_000),
+                vec![make_pad("1", Pt::new(0, 0), 1_000_000, 1_000_000)],
+            ),
+        );
+        Arc::make_mut(&mut st4t.components).insert(
+            "B".into(),
+            make_comp(
+                "B",
+                Pt::new(20_000_000, 10_000_000),
+                vec![make_pad("1", Pt::new(0, 0), 1_000_000, 1_000_000)],
+            ),
+        );
+        Arc::make_mut(&mut st4t.nets).insert(
+            "N1".into(),
+            Net {
+                name: "N1".into(),
+                pads: vec![PadRef::new("A", "1"), PadRef::new("B", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st4t.pours).push(tracera_core::CopperPour {
+            net: "N1".into(),
+            layer: Layer::Top,
+            clearance_nm: 200_000,
+            shapes: vec![PourShape {
+                outer: vec![
+                    Pt::new(15_000_000, 8_000_000),
+                    Pt::new(22_000_000, 8_000_000),
+                    Pt::new(22_000_000, 12_000_000),
+                    Pt::new(15_000_000, 12_000_000),
+                ],
+                holes: vec![],
+            }],
+            spokes: vec![],
+        });
+        // Track width 0.2mm (half_w=0.1mm) ending at x=14.9mm -> distance to pour x=15.0mm is exact 0.1mm!
+        Arc::make_mut(&mut st4t.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(5_000_000, 10_000_000),
+            b: Pt::new(14_900_000, 10_000_000),
+            width_nm: 200_000,
+            net: "N1".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+        assert_eq!(compute_airwires(&st4t).len(), 1, "track tangent to pour at dist==half_w must stay unrouted");
+        // (3) Two pours touching only at a single corner vertex (checkerboard) -> unrouted
+        Arc::make_mut(&mut st4t.tracks).clear();
+        Arc::make_mut(&mut st4t.pours)[0].shapes = vec![
+            PourShape {
+                outer: vec![
+                    Pt::new(4_000_000, 9_000_000),
+                    Pt::new(12_000_000, 9_000_000),
+                    Pt::new(12_000_000, 11_000_000),
+                    Pt::new(4_000_000, 11_000_000),
+                ],
+                holes: vec![],
+            },
+            PourShape {
+                outer: vec![
+                    Pt::new(12_000_000, 11_000_000),
+                    Pt::new(22_000_000, 11_000_000),
+                    Pt::new(22_000_000, 13_000_000),
+                    Pt::new(12_000_000, 13_000_000),
+                ],
+                holes: vec![],
+            },
+        ];
+        Arc::make_mut(&mut st4t.components).get_mut("B").unwrap().pos = Pt::new(20_000_000, 12_000_000);
+        assert_eq!(compute_airwires(&st4t).len(), 1, "corner-tangent pours must stay unrouted");
+        // (4) Narrow pour finger entering pad between the 8 cardinal/corner perimeter probes -> CONNECTED!
+        let mut st4n = base_board(30, 20);
+        Arc::make_mut(&mut st4n.components).insert(
+            "A".into(),
+            make_comp(
+                "A",
+                Pt::new(10_000_000, 10_000_000),
+                vec![make_pad("1", Pt::new(0, 0), 2_000_000, 2_000_000)],
+            ),
+        );
+        Arc::make_mut(&mut st4n.components).insert(
+            "B".into(),
+            make_comp(
+                "B",
+                Pt::new(20_000_000, 10_000_000),
+                vec![make_pad("1", Pt::new(0, 0), 1_000_000, 1_000_000)],
+            ),
+        );
+        Arc::make_mut(&mut st4n.nets).insert(
+            "N1".into(),
+            Net {
+                name: "N1".into(),
+                pads: vec![PadRef::new("A", "1"), PadRef::new("B", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        // Pad A spans [9..11] x [9..11]; narrow finger enters at y=[10.35..10.45] (between y=10 and y=11!)
+        Arc::make_mut(&mut st4n.pours).push(tracera_core::CopperPour {
+            net: "N1".into(),
+            layer: Layer::Top,
+            clearance_nm: 200_000,
+            shapes: vec![PourShape {
+                outer: vec![
+                    Pt::new(10_800_000, 10_350_000),
+                    Pt::new(21_000_000, 10_350_000),
+                    Pt::new(21_000_000, 10_450_000),
+                    Pt::new(10_800_000, 10_450_000),
+                ],
+                holes: vec![],
+            }],
+            spokes: vec![],
+        });
+        assert!(compute_airwires(&st4n).is_empty(), "narrow pour finger overlapping pad must connect");
+
+        // --- A5: Same-fp drill overlap, dot-in-refdes, non-fine-pitch 0.11mm, H_ keepout, stacked blind+buried, THT mask bridge, off-board label ---
+        let mut st5 = base_board(30, 20);
+        // Overlapping drills in same footprint + adjacent THT mask bridge
+        let mut th1 = make_pad("1", Pt::new(0, 0), 1_400_000, 1_400_000);
+        th1.hole_type = HoleType::Pth;
+        th1.drill_nm = 1_000_000;
+        let mut th2 = make_pad("2", Pt::new(800_000, 0), 1_400_000, 1_400_000);
+        th2.hole_type = HoleType::Pth;
+        th2.drill_nm = 1_000_000; // center dist 0.8mm < r1+r2=1.0mm -> overlapping!
+        Arc::make_mut(&mut st5.components).insert(
+            "J_OV".into(),
+            make_comp("J_OV", Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM), vec![th1, th2]),
+        );
+        // Dot-in-refdes U1.A vs U1.B and non-fine-pitch 0.11mm clearance
+        let pa = make_pad("1", Pt::new(0, 0), 500_000, 500_000);
+        let pb = make_pad("1", Pt::new(0, 0), 500_000, 500_000);
+        Arc::make_mut(&mut st5.components).insert(
+            "U1.A".into(),
+            make_comp("U1.A", Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM), vec![pa]),
+        );
+        Arc::make_mut(&mut st5.components).insert(
+            "U1.B".into(),
+            make_comp("U1.B", Pt::new(20_610_000, 10 * NM_PER_MM), vec![pb]),
+        ); // gap = 0.11mm < 0.127mm!
+        // H_U1 SMD part inside component keepout
+        let hu = make_comp(
+            "H_U1",
+            Pt::new(25 * NM_PER_MM, 15 * NM_PER_MM),
+            vec![make_pad("1", Pt::new(0, 0), 500_000, 500_000)],
+        );
+        Arc::make_mut(&mut st5.components).insert("H_U1".into(), hu);
+        Arc::make_mut(&mut st5.keepouts).push(tracera_core::Keepout {
+            label: "KO1".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                23 * NM_PER_MM,
+                13 * NM_PER_MM,
+                27 * NM_PER_MM,
+                17 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Both,
+            block_copper: false,
+            block_vias: false,
+            block_components: true,
+        });
+        // Off-board silk label
+        Arc::make_mut(&mut st5.labels).push(tracera_core::SilkLabel {
+            text: "OFFBOARD".into(),
+            pos: Pt::new(35 * NM_PER_MM, 10 * NM_PER_MM),
+            layer: Layer::Top,
+            size_nm: 1_000_000,
+            stroke_nm: 150_000,
+            rot_mdeg: 0,
+            auto_refdes: None,
+        });
+        let rep5 = verify_board(&st5);
+        assert!(
+            rep5.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcDrillToDrill && e.message.contains("J_OV")),
+            "overlapping same-fp drills must fail DRC: {:?}",
+            rep5.drc_errors
+        );
+        assert!(
+            rep5.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcMaskBridge && e.message.contains("J_OV")),
+            "THT zero mask dam must fail DRC: {:?}",
+            rep5.drc_errors
+        );
+        assert!(
+            rep5.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcClearance && e.message.contains("U1.A")),
+            "dot-in-refdes / non-fine-pitch 0.11mm gap must fail DRC: {:?}",
+            rep5.drc_errors
+        );
+        assert!(
+            rep5.drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcCourtyardOverlap && e.message.contains("H_U1")),
+            "SMD component named H_U1 must not bypass component keepout: {:?}",
+            rep5.drc_errors
+        );
+        assert!(
+            rep5.lint_warnings
+                .iter()
+                .any(|w| w.kind == ViolationKind::DrcSilkscreen && w.message.contains("OFFBOARD")),
+            "off-board silk label must be flagged: {:?}",
+            rep5.lint_warnings
+        );
+
+        // Stacked mechanical blind (Top->In1) + buried (In1->In2) vias at same XY
+        let mut st_bb = base_board_6l(30, 30, tracera_core::StackupKind::Jlc06161h3313);
+        Arc::make_mut(&mut st_bb.vias).push(make_via(
+            Pt::new(15 * NM_PER_MM, 15 * NM_PER_MM),
+            300_000,
+            600_000,
+            "NET_A",
+            Layer::Top,
+            Layer::In1,
+            ViaKind::Blind,
+        ));
+        Arc::make_mut(&mut st_bb.vias).push(make_via(
+            Pt::new(15 * NM_PER_MM, 15 * NM_PER_MM),
+            300_000,
+            600_000,
+            "NET_A",
+            Layer::In1,
+            Layer::In2,
+            ViaKind::Buried,
+        ));
+        let rep_bb = verify_board(&st_bb);
+        assert!(
+            rep_bb
+                .drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcDrillToDrill && e.message.contains("stacked")),
+            "stacked mechanical blind+buried vias must fail DRC when !allow_stacked_microvias: {:?}",
+            rep_bb.drc_errors
         );
     }
 }

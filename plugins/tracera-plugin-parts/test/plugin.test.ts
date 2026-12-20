@@ -900,3 +900,91 @@ describe("pkg: 80/20 common wireless modules, MCUs & workhorse ICs catalog", () 
     expect(() => parseAliases("GND")).toThrow();
   });
 });
+
+describe("Round 1 adversarial hardening fixes (D1)", () => {
+  test("CP2102N-A02-GQFN24R maps pin 15 to SUSPEND and pin 17 to SUSPENDB per Silicon Labs datasheet", () => {
+    const cp = resolvePackageUri("pkg:cp2102n");
+    expect(cp.pin_aliases.SUSPEND).toEqual(["15"]);
+    expect(cp.pin_aliases.SUSPENDB).toEqual(["17"]);
+  });
+
+  test("bundled ATmega328P DIP-28 symbol does not carry mismatched TQFP-32 LCSC C14877", () => {
+    const dip = resolveKicadSymUri("kicad_sym:ATmega328P");
+    expect(dip.footprint_name).toContain("DIP-28");
+    expect(dip.mpn).toBe("ATMEGA328P-PU");
+    expect(dip.lcsc).toBeNull();
+    expect(dip.lcsc).not.toBe("C14877");
+  });
+
+  test("every basic:ic:* entry resolves with an accurate non-null voltage_rating_mv", () => {
+    const icEntries = BASIC_PARTS_TABLE.filter((e) => e.kind === "ic");
+    expect(icEntries.length).toBeGreaterThanOrEqual(8);
+    for (const entry of icEntries) {
+      const spec = resolveBasicPart(`basic:ic:${entry.val}`);
+      expect(spec.voltage_rating_mv).not.toBeNull();
+      expect(spec.voltage_rating_mv!).toBeGreaterThan(0);
+    }
+    expect(resolveBasicPart("basic:ic:xc6206-3.3").voltage_rating_mv).toBe(6_000);
+    expect(resolveBasicPart("basic:ic:me6211-3.3").voltage_rating_mv).toBe(6_000);
+    expect(resolveBasicPart("basic:ic:ams1117-3.3").voltage_rating_mv).toBe(15_000);
+    expect(resolveBasicPart("basic:ic:ams1117-5.0").voltage_rating_mv).toBe(15_000);
+    expect(resolveBasicPart("basic:ic:ch340c").voltage_rating_mv).toBe(5_500);
+    expect(resolveBasicPart("basic:ic:usblc6").voltage_rating_mv).toBe(5_500);
+    expect(resolveBasicPart("basic:ic:lm358").voltage_rating_mv).toBe(32_000);
+    expect(resolveBasicPart("basic:ic:ne555").voltage_rating_mv).toBe(16_000);
+  });
+
+  test("EasyEDA rejects bottom-layer SMD pads (layerId=2) explicitly instead of flattening to top copper", () => {
+    const bottomSmd = {
+      dataStr: {
+        head: { x: 4000, y: 3000, c_para: { package: "BOT_TEST" } },
+        shape: [
+          "PAD~RECT~4000~3000~4~2~1~~1~0~~0~gge1~0~~Y~0",
+          "PAD~RECT~4010~3000~4~2~2~~2~0~~0~gge2~0~~Y~0",
+        ],
+      },
+    };
+    expect(() => parseEasyEdaFootprint(bottomSmd)).toThrow(/bottom-layer SMD|layerId="2"/i);
+  });
+
+  test("EasyEDA preserves explicit POLYGON pad w/h and falls back to bbox only when missing", () => {
+    const polyExplicit = {
+      dataStr: {
+        head: { x: 4000, y: 3000, c_para: { package: "POLY_TEST" } },
+        shape: [
+          // Explicit w=10, h=4 (2.54mm x 1.016mm) despite wider polygon points
+          "PAD~POLYGON~4000~3000~10~4~1~~1~0~3990 2990 4010 2990 4010 3010 3990 3010~0~gge1~0~~Y~0",
+          // Missing w=0, h=0 -> computed from polygon points (6x8 units = 1.524mm x 2.032mm)
+          "PAD~POLYGON~4010~3000~0~0~1~~2~0~4007 2996 4013 2996 4013 3004 4007 3004~0~gge2~0~~Y~0",
+        ],
+      },
+    };
+    const spec = parseEasyEdaFootprint(polyExplicit);
+    validateComponentSpec(spec);
+    const p1 = spec.pads.find((p) => p.id === "1")!;
+    const p2 = spec.pads.find((p) => p.id === "2")!;
+    expect(p1.size).toEqual([10 * EASYEDA_UNIT_NM, 4 * EASYEDA_UNIT_NM]);
+    expect(p2.size).toEqual([6 * EASYEDA_UNIT_NM, 8 * EASYEDA_UNIT_NM]);
+  });
+
+  test("EasyEDA computes diagonal slot angle atan2(dy, dx) into rot_mdeg instead of snapping to 0", () => {
+    const diagSlot = {
+      dataStr: {
+        head: { x: 4000, y: 3000, c_para: { package: "DIAG_SLOT" } },
+        shape: [
+          // +45 deg CCW in Y-up: EasyEDA (4000, 3000) -> (4004, 2996) has dx=+4, dy_yup=+4
+          "PAD~OVAL~4002~2998~10~4~11~~S1~1~~0~gge1~0~4000 3000 4004 2996~Y~0",
+          // -45 deg CCW (315 deg) in Y-up: EasyEDA (4000, 3000) -> (4004, 3004) has dx=+4, dy_yup=-4
+          "PAD~OVAL~4002~3002~10~4~11~~S2~1~~0~gge2~0~4000 3000 4004 3004~Y~0",
+        ],
+      },
+    };
+    const spec = parseEasyEdaFootprint(diagSlot);
+    validateComponentSpec(spec);
+    const s1 = spec.pads.find((p) => p.id === "S1")!;
+    const s2 = spec.pads.find((p) => p.id === "S2")!;
+    expect(s1.rot_mdeg).toBe(45_000);
+    expect(s2.rot_mdeg).toBe(315_000);
+    expect(s1.slot_nm![0]).toBeGreaterThan(s1.slot_nm![1]);
+  });
+});

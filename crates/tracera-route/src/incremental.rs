@@ -109,7 +109,7 @@ pub(crate) fn autoroute_incremental(
         // - On attempt 0, also pin existing Auto tracks/vias of `targets` so already-connected
         //   pairs on partially routed nets are preserved & seeded rather than ripped up!
         let preserve_targets = attempt == 0;
-        let pinned_vias: Vec<(Pt, CopperOrigin)> = st
+        let pinned_vias: Vec<(String, Pt, CopperOrigin)> = st
             .vias
             .iter()
             .filter(|v| {
@@ -119,20 +119,24 @@ pub(crate) fn autoroute_incremental(
                             && v.origin == CopperOrigin::Auto
                             && targets.contains(&v.net)))
             })
-            .map(|v| (v.pos, v.origin.clone()))
+            .map(|v| (v.net.clone(), v.pos, v.origin.clone()))
             .collect();
-        let pinned_tracks: Vec<(tracera_core::Layer, Pt, Pt)> = if preserve_targets {
+        let pinned_tracks: Vec<(String, tracera_core::Layer, Pt, Pt)> = if preserve_targets {
             st.tracks
                 .iter()
                 .filter(|t| !t.locked && t.origin == CopperOrigin::Auto && targets.contains(&t.net))
-                .map(|t| (t.layer, t.a, t.b))
+                .map(|t| (t.net.clone(), t.layer, t.a, t.b))
                 .collect()
         } else {
             Vec::new()
         };
         let pin = |st: &mut BoardState, lock: bool| {
             for v in Arc::make_mut(&mut st.vias).iter_mut() {
-                if v.locked != lock && pinned_vias.contains(&(v.pos, v.origin.clone())) {
+                if v.locked != lock
+                    && pinned_vias
+                        .iter()
+                        .any(|(n, p, o)| *n == v.net && *p == v.pos && *o == v.origin)
+                {
                     v.locked = lock;
                 }
             }
@@ -140,7 +144,9 @@ pub(crate) fn autoroute_incremental(
                 for t in Arc::make_mut(&mut st.tracks).iter_mut() {
                     if t.origin == CopperOrigin::Auto
                         && t.locked != lock
-                        && pinned_tracks.contains(&(t.layer, t.a, t.b))
+                        && pinned_tracks
+                            .iter()
+                            .any(|(n, l, a, b)| *n == t.net && *l == t.layer && *a == t.a && *b == t.b)
                     {
                         t.locked = lock;
                     }

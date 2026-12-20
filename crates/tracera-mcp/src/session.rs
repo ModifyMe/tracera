@@ -22,7 +22,7 @@ use tracera_export::{
     export_excellon_span_files, export_gerber_set, export_gerber_zip, export_gltf,
     export_kicad_pcb, export_kicad_pro, export_kicad_sch, export_spice, export_step,
 };
-use tracera_lang::{eval_script, EvalOutcome};
+use tracera_lang::{eval_script_with_forced_rules, EvalOutcome};
 #[cfg(feature = "native")]
 use tracera_render::{
     render_png, render_schematic_png, render_schematic_svg, render_svg_view,
@@ -507,7 +507,8 @@ impl Session {
         #[cfg(not(feature = "native"))]
         let mut hooks = EngineHooks::new_wasm();
 
-        let mut outcome = eval_script(&mut candidate, src, &mut hooks)?;
+        let mut outcome =
+            eval_script_with_forced_rules(&mut candidate, src, &mut hooks, forced_rules.clone())?;
         if let Some(fr) = forced_rules {
             if candidate.rules.name != fr.name {
                 outcome.notes.push(format!(
@@ -564,7 +565,7 @@ impl Session {
         let (mut candidate, parse_notes) =
             tracera_fp::parse_kicad_pcb_with_options(kicad_src, &base_rules, !explicit_rules)?;
         let mut notes = vec!["imported KiCad .kicad_pcb".to_string()];
-        if !explicit_rules && (pro_src.is_some() || dru_src.is_some()) {
+        if pro_src.is_some() || dru_src.is_some() {
             let mut eff = candidate.rules.as_ref().clone();
             if let Some(pro) = pro_src {
                 tracera_fp::apply_kicad_pro_rules(pro, &mut eff);
@@ -928,6 +929,7 @@ impl Session {
                                     ResolvedExport::BomCsv
                                 }
                             }
+                            "cpl" => ResolvedExport::CplCsv,
                             "drl" => ResolvedExport::Drill,
                             "gtl" | "gbl" | "g1l" | "g2l" | "g3l" | "g4l" | "g5l" | "g6l"
                             | "gts" | "gbs" | "gtp" | "gbp" | "gto" | "gbo" | "gko" => {
@@ -1053,9 +1055,9 @@ impl Session {
                 }
                 ResolvedExport::Drill => {
                     let drl = if fname_lower.contains("npth") {
-                        export_excellon_npth(state)
+                        export_excellon_npth(state)?
                     } else if let Some(span_suffix) = extract_span_drl_suffix(&fname_lower) {
-                        let spans = export_excellon_span_files(state, stem);
+                        let spans = export_excellon_span_files(state, stem)?;
                         spans
                             .into_iter()
                             .find(|(n, _)| n.to_ascii_lowercase().ends_with(&span_suffix))
@@ -1068,7 +1070,7 @@ impl Session {
                                 ))
                             })?
                     } else {
-                        export_excellon_pth(state)
+                        export_excellon_pth(state)?
                     };
                     write_atomic(&safe, drl.as_bytes())?;
                 }
@@ -2713,6 +2715,44 @@ route("GND", layer="top", width=0.15, pts=[R1.2, R2.2])
         assert!(
             !res.report.drc_errors.is_empty(),
             "--rules jlcpcb_2l on a jlcpcb_4l .trc must catch 0.10mm trace < 0.15mm"
+        );
+    }
+
+    #[test]
+    fn test_explicit_rules_preset_still_applies_kicad_dru_tightening() {
+        let pcb = r#"(kicad_pcb (version 20240108)
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+            (44 "Edge.Cuts" user)
+          )
+          (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+          (segment (start 105 110) (end 115 110) (width 0.20) (layer "F.Cu") (net "SIG"))
+        )"#;
+        let dru = r#"(version 1)
+(rule "wide_trace"
+  (constraint track_width (min 0.25mm))
+)"#;
+        let mut s = Session::new(None);
+        let res = s
+            .eval_kicad_with_dru(
+                pcb,
+                None,
+                Some(dru),
+                Some("jlcpcb_2l"),
+                false,
+                &[],
+                RenderView::Both,
+            )
+            .unwrap();
+        assert!(
+            s.state.rules.min_trace_nm >= 250_000,
+            "explicit --rules must still apply tighten-only .kicad_dru (got {} nm)",
+            s.state.rules.min_trace_nm
+        );
+        assert!(
+            !res.report.drc_errors.is_empty(),
+            "0.20 mm track must fail tightened 0.25 mm .kicad_dru rule"
         );
     }
 

@@ -510,7 +510,6 @@ export const BUNDLED_KICAD_SYM_LIB = `(kicad_symbol_lib
     (property "Reference" "U" (at 0 20.32 0))
     (property "Value" "ATmega328P" (at 0 -20.32 0))
     (property "Footprint" "Package_DIP:DIP-28_W7.62mm" (at 0 0 0))
-    (property "LCSC" "C14877" (at 0 0 0))
     (property "MPN" "ATMEGA328P-PU" (at 0 0 0))
     (symbol "ATmega328P_1_1"
       (pin bidirectional line (at -12.7 15.24 0) (length 2.54) (name "PC6_RESET" (effects)) (number "1" (effects)))

@@ -28,9 +28,13 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { earcutPolygon } from "./earcut.ts";
+import type { Pt2 } from "./ir.ts";
 
 export const MAX_MODEL_FILE_BYTES = 5 * 1024 * 1024;
 export const MAX_MODEL_TRIANGLES = 12_000;
+export const MAX_VRML_VISITED_NODES = 50_000;
+export const MAX_VRML_TRIANGLES = MAX_MODEL_TRIANGLES * 4; // 48_000
 /** Whole-board external triangle budget (keeps `board_3d.html` far below the 16 MiB plugin stdout cap). */
 export const MAX_TOTAL_EXTERNAL_TRIANGLES = 60_000;
 /** Raw STEP passthrough budget for `step-detailed` (base64 inflates by 4/3 inside the 16 MiB stdout cap). */
@@ -471,6 +475,20 @@ export function parseVrml(src: string, opts: VrmlParseOptions = {}): LoadedModel
   const groupsByMat = new Map<number, number[]>();
   const notes: string[] = [];
   let skippedGeom = 0;
+  let visitedNodes = 0;
+  let emittedTris = 0;
+
+  const pushVrmlTri = (out: number[], a: Vec3, b: Vec3, c: Vec3) => {
+    if (emittedTris >= MAX_VRML_TRIANGLES) {
+      throw new ModelError(`wrl: triangle budget (${MAX_VRML_TRIANGLES}) exceeded (possible DEF/USE amplification)`);
+    }
+    if (pushTriangle(out, a, b, c)) {
+      emittedTris++;
+      if (emittedTris > MAX_VRML_TRIANGLES) {
+        throw new ModelError(`wrl: triangle budget (${MAX_VRML_TRIANGLES}) exceeded (possible DEF/USE amplification)`);
+      }
+    }
+  };
 
   const materialIndex = (appearance: VNode | undefined): number => {
     const mat = appearance ? fNode(appearance, "material") ?? null : null;
@@ -505,12 +523,50 @@ export function parseVrml(src: string, opts: VrmlParseOptions = {}): LoadedModel
     if (!out) groupsByMat.set(mi, (out = []));
     let poly: number[] = [];
     const flush = () => {
-      for (let k = 1; k + 1 < poly.length; k++) {
+      const m = poly.length;
+      if (m === 3) {
         const a = world[poly[0]];
-        const b = world[poly[k]];
-        const c = world[poly[k + 1]];
-        if (flip) pushTriangle(out!, a, c, b);
-        else pushTriangle(out!, a, b, c);
+        const b = world[poly[1]];
+        const c = world[poly[2]];
+        if (flip) pushVrmlTri(out!, a, c, b);
+        else pushVrmlTri(out!, a, b, c);
+      } else if (m >= 4) {
+        // Project 3D polygon onto its dominant axis plane (preserving Newell normal orientation)
+        // and triangulate with earcut so non-convex faces are exact.
+        let nx = 0, ny = 0, nz = 0;
+        for (let i = 0; i < m; i++) {
+          const p = world[poly[i]];
+          const q = world[poly[(i + 1) % m]];
+          nx += (p[1] - q[1]) * (p[2] + q[2]);
+          ny += (p[2] - q[2]) * (p[0] + q[0]);
+          nz += (p[0] - q[0]) * (p[1] + q[1]);
+        }
+        const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
+        const pts2d: Pt2[] = new Array(m);
+        if (az >= ax && az >= ay) {
+          for (let i = 0; i < m; i++) {
+            const p = world[poly[i]];
+            pts2d[i] = nz >= 0 ? [p[0], p[1]] : [p[1], p[0]];
+          }
+        } else if (ax >= ay && ax >= az) {
+          for (let i = 0; i < m; i++) {
+            const p = world[poly[i]];
+            pts2d[i] = nx >= 0 ? [p[1], p[2]] : [p[2], p[1]];
+          }
+        } else {
+          for (let i = 0; i < m; i++) {
+            const p = world[poly[i]];
+            pts2d[i] = ny >= 0 ? [p[2], p[0]] : [p[0], p[2]];
+          }
+        }
+        const { indices } = earcutPolygon(pts2d);
+        for (let k = 0; k + 2 < indices.length; k += 3) {
+          const a = world[poly[indices[k]]];
+          const b = world[poly[indices[k + 1]]];
+          const c = world[poly[indices[k + 2]]];
+          if (flip) pushVrmlTri(out!, a, c, b);
+          else pushVrmlTri(out!, a, b, c);
+        }
       }
       poly = [];
     };
@@ -540,17 +596,20 @@ export function parseVrml(src: string, opts: VrmlParseOptions = {}): LoadedModel
     for (const f of faces) {
       const [a, b, cc, d] = f.map((k) => c[k]);
       if (flip) {
-        pushTriangle(out, a, cc, b);
-        pushTriangle(out, a, d, cc);
+        pushVrmlTri(out, a, cc, b);
+        pushVrmlTri(out, a, d, cc);
       } else {
-        pushTriangle(out, a, b, cc);
-        pushTriangle(out, a, cc, d);
+        pushVrmlTri(out, a, b, cc);
+        pushVrmlTri(out, a, cc, d);
       }
     }
   };
 
   const visit = (node: VNode, M: Affine, depth: number) => {
     if (depth > MAX_VRML_DEPTH) throw new ModelError("wrl: scene graph too deep");
+    if (++visitedNodes > MAX_VRML_VISITED_NODES) {
+      throw new ModelError(`wrl: visited node budget (${MAX_VRML_VISITED_NODES}) exceeded (possible DEF/USE amplification)`);
+    }
     switch (node.type) {
       case "Transform": {
         const t = fNums(node, "translation") ?? [0, 0, 0];
@@ -611,15 +670,16 @@ export function parseVrml(src: string, opts: VrmlParseOptions = {}): LoadedModel
 
   // Unit detection + conversion to mm.
   const ext = Math.max(...raw.bboxMm.max.map((v, k) => v - raw.bboxMm.min[k]));
+  const isKicadComment = /kicad/i.test(src.slice(0, 1024));
   const units = opts.units ?? "auto";
   let scale: number;
   if (units === "kicad") scale = KICAD_VRML_UNIT_MM;
   else if (units === "m") scale = 1000;
   else if (units === "mm") scale = 1;
   else if (units === "inch") scale = 25.4;
-  else if (ext < 0.08) {
+  else if (!isKicadComment && ext < 0.015) {
     scale = 1000;
-    notes.push("wrl: extents < 0.08 units, treated as VRML97 meters (x1000 mm)");
+    notes.push("wrl: extents < 0.015 units, treated as VRML97 meters (x1000 mm)");
   } else {
     scale = KICAD_VRML_UNIT_MM;
   }
@@ -1056,12 +1116,20 @@ interface CacheEntry {
 
 const parseCache = new Map<string, CacheEntry>();
 
+export function _getParseCacheSizeForTest(): number {
+  return parseCache.size;
+}
+
+export function _clearParseCacheForTest(): void {
+  parseCache.clear();
+}
+
 function cachedParse(path: string, root: string, opts: ModelResolveOptions): LoadedModel {
   const st = statSync(path);
   const hit = parseCache.get(path);
   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && "groups" in hit.model) return hit.model;
   const model = decimateModel(loadMeshFile({ path, root }, opts), MAX_MODEL_TRIANGLES);
-  if (parseCache.size > 64) parseCache.clear();
+  if (parseCache.size >= 64) parseCache.clear();
   parseCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, model });
   return model;
 }
@@ -1073,6 +1141,7 @@ function cachedStepBbox(path: string, opts: ModelResolveOptions): { min: Vec3; m
   const text = new TextDecoder().decode(readBounded(path, opts.maxBytes ?? MAX_MODEL_FILE_BYTES));
   const bb = parseStepBbox(text);
   if (!bb) throw new ModelError("step: no ISO-10303-21 CARTESIAN_POINT geometry found");
+  if (parseCache.size >= 64) parseCache.clear();
   parseCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, model: { step: { min: bb.min, max: bb.max } } });
   return { min: bb.min, max: bb.max };
 }

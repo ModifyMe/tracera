@@ -405,6 +405,7 @@ function buildCuratedTable(): BasicPartEntry[] {
       mpn: "AMS1117-3.3",
       displayValue: "AMS1117-3.3",
       height_nm: 1_800_000,
+      voltage_rating_mv: 15_000,
       builder: () =>
         buildSot223Spec({
           footprint_name: "SOT-223_AMS1117",
@@ -425,6 +426,7 @@ function buildCuratedTable(): BasicPartEntry[] {
       mpn: "AMS1117-5.0",
       displayValue: "AMS1117-5.0",
       height_nm: 1_800_000,
+      voltage_rating_mv: 15_000,
       builder: () =>
         buildSot223Spec({
           footprint_name: "SOT-223_AMS1117",
@@ -445,6 +447,7 @@ function buildCuratedTable(): BasicPartEntry[] {
       mpn: "XC6206P332MR",
       displayValue: "XC6206P332MR",
       height_nm: 1_150_000,
+      voltage_rating_mv: 6_000,
       builder: () =>
         buildSot23Spec(3, {
           footprint_name: "SOT-23-3_XC6206",
@@ -465,6 +468,7 @@ function buildCuratedTable(): BasicPartEntry[] {
       mpn: "ME6211C33M5G-N",
       displayValue: "ME6211C33M5G",
       height_nm: 1_250_000,
+      voltage_rating_mv: 6_000,
       builder: () =>
         buildSot23Spec(5, {
           footprint_name: "SOT-23-5_ME6211",
@@ -495,6 +499,7 @@ function buildCuratedTable(): BasicPartEntry[] {
       mpn: "CH340C",
       displayValue: "CH340C",
       height_nm: 1_750_000,
+      voltage_rating_mv: 5_500,
       builder: () => {
         const ch340Types: Record<string, PinType> = {
           "1": "pwr_in",
@@ -551,6 +556,7 @@ function buildCuratedTable(): BasicPartEntry[] {
       mpn: "USBLC6-2SC6",
       displayValue: "USBLC6-2SC6",
       height_nm: 1_450_000,
+      voltage_rating_mv: 5_500,
       builder: () =>
         buildSot23Spec(6, {
           footprint_name: "SOT-23-6_USBLC6",
@@ -585,6 +591,7 @@ function buildCuratedTable(): BasicPartEntry[] {
       mpn: "LM358DR",
       displayValue: "LM358",
       height_nm: 1_750_000,
+      voltage_rating_mv: 32_000,
       builder: () =>
         buildGullwingSpec("SOIC", 8, 1_270_000, 3_900_000, {
           footprint_name: "SOIC-8_3.9x4.9mm_P1.27mm",
@@ -623,6 +630,7 @@ function buildCuratedTable(): BasicPartEntry[] {
       mpn: "NE555DR",
       displayValue: "NE555",
       height_nm: 1_750_000,
+      voltage_rating_mv: 16_000,
       builder: () =>
         buildGullwingSpec("SOIC", 8, 1_270_000, 3_900_000, {
           footprint_name: "SOIC-8_3.9x4.9mm_P1.27mm",
@@ -696,7 +704,14 @@ function normPkg(pkg: string): string {
 
 function entryToSpec(entry: BasicPartEntry): ComponentSpec {
   if (entry.builder) {
-    return entry.builder();
+    const spec = entry.builder();
+    if (entry.voltage_rating_mv !== undefined && spec.voltage_rating_mv === null) {
+      spec.voltage_rating_mv = entry.voltage_rating_mv;
+    }
+    if (entry.power_rating_mw !== undefined && spec.power_rating_mw === null) {
+      spec.power_rating_mw = entry.power_rating_mw;
+    }
+    return spec;
   }
   const chipKind =
     entry.kind === "res" ||

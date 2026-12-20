@@ -1714,6 +1714,7 @@ mod tests {
             thermal: true,
             spoke_width_nm: 250_000,
             bounds: None,
+            polygon: Vec::new(),
         });
         Arc::make_mut(&mut st.keepouts).push(Keepout {
             label: "KO1".into(),

@@ -525,7 +525,7 @@ mod tests {
         );
         st.components = Arc::new(comps);
 
-        let pth = export_excellon_pth(&st);
+        let pth = export_excellon_pth(&st).unwrap();
         // Tool dia = 0.600 mm, endpoints (10.000, 9.500) -> (10.000, 10.500)
         assert!(pth.contains("T01C0.600"), "pth:\n{}", pth);
         assert!(
@@ -533,7 +533,7 @@ mod tests {
             "missing exact G85 + G05:\n{}",
             pth
         );
-        assert!(!has_npth_drills(&st));
+        assert!(!has_npth_drills(&st).unwrap());
 
         // ZIP omits -NPTH.drl when no NPTH drills exist
         let zip1 = export_gerber_zip(&st, "board").unwrap();
@@ -560,7 +560,7 @@ mod tests {
                 vec![npth_pad],
             ),
         );
-        assert!(has_npth_drills(&st));
+        assert!(has_npth_drills(&st).unwrap());
         let zip3 = export_gerber_zip(&st, "board").unwrap();
         assert!(String::from_utf8_lossy(&zip3).contains("board-NPTH.drl"));
     }
@@ -704,7 +704,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 300_000,
                 bounds: None,
-            },
+            polygon: Vec::new(),
+        },
             PlaneIntent {
                 net: "GND".into(),
                 layer: Layer::Top,
@@ -712,7 +713,8 @@ mod tests {
                 thermal: false,
                 spoke_width_nm: 300_000,
                 bounds: None,
-            },
+            polygon: Vec::new(),
+        },
         ]);
 
         // Keepout
@@ -878,8 +880,8 @@ mod tests {
     #[test]
     fn test_excellon_x2_file_function_2l_and_4l_pth_npth() {
         let mut st2 = base_board(20, 20);
-        let pth2 = export_excellon_pth(&st2);
-        let npth2 = export_excellon_npth(&st2);
+        let pth2 = export_excellon_pth(&st2).unwrap();
+        let npth2 = export_excellon_npth(&st2).unwrap();
         assert!(pth2.contains(";#@! TF.FileFunction,Plated,1,2,PTH\n"), "pth2:\n{}", pth2);
         assert!(npth2.contains(";#@! TF.FileFunction,NonPlated,1,2,NPTH\n"), "npth2:\n{}", npth2);
 
@@ -887,8 +889,8 @@ mod tests {
         ol4.layer_count = 4;
         ol4.stackup = tracera_core::StackupKind::Jlc04161h7628;
         st2.outline = Some(Arc::new(ol4));
-        let pth4 = export_excellon_pth(&st2);
-        let npth4 = export_excellon_npth(&st2);
+        let pth4 = export_excellon_pth(&st2).unwrap();
+        let npth4 = export_excellon_npth(&st2).unwrap();
         assert!(pth4.contains(";#@! TF.FileFunction,Plated,1,4,PTH\n"), "pth4:\n{}", pth4);
         assert!(npth4.contains(";#@! TF.FileFunction,NonPlated,1,4,NPTH\n"), "npth4:\n{}", npth4);
     }
@@ -978,7 +980,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 300_000,
                 bounds: Some(RectNm::new(-5 * NM_PER_MM, 0, 0, 20 * NM_PER_MM)),
-            },
+            polygon: Vec::new(),
+        },
             PlaneIntent {
                 net: "GND".into(),
                 layer: Layer::In1,
@@ -986,7 +989,8 @@ mod tests {
                 thermal: true,
                 spoke_width_nm: 300_000,
                 bounds: Some(RectNm::new(0, 0, 15 * NM_PER_MM, 20 * NM_PER_MM)),
-            },
+            polygon: Vec::new(),
+        },
         ]);
 
         let pcb = export_kicad_pcb(&st).unwrap();
@@ -1443,7 +1447,8 @@ mod tests {
         assert!(!files6["b6.GTP"].contains("R,0.2800X0.2800*%"));
 
         // 2. Excellon per-span drill files + ZIP bundling
-        let drls: BTreeMap<String, String> = export_excellon_span_files(&st, "b6").into_iter().collect();
+        let drls: BTreeMap<String, String> =
+            export_excellon_span_files(&st, "b6").unwrap().into_iter().collect();
         assert_eq!(drls.len(), 4);
         assert!(drls["b6-PTH.drl"].contains(";#@! TF.FileFunction,Plated,1,6,PTH\n"));
         assert!(drls["b6-L1_L2.drl"].contains(";#@! TF.FileFunction,Plated,1,2,Blind\n"));
@@ -1458,7 +1463,7 @@ mod tests {
         let mut st_no_thru = st.clone();
         st_no_thru.vias = Arc::new(vec![v_micro, v_buried]);
         let drls_no_thru: BTreeMap<String, String> =
-            export_excellon_span_files(&st_no_thru, "b6").into_iter().collect();
+            export_excellon_span_files(&st_no_thru, "b6").unwrap().into_iter().collect();
         assert!(!drls_no_thru.contains_key("b6-PTH.drl"));
         assert!(drls_no_thru.contains_key("b6-L1_L2.drl"));
         assert!(drls_no_thru.contains_key("b6-L2_L5.drl"));
@@ -1640,5 +1645,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_hardening_r1_a6_zone_poly_and_a7_excellon_pro_cpl() {
+        // 1. Non-rectangular PlaneIntent.polygon exported verbatim in KiCad .kicad_pcb
+        let mut st = base_board(20, 20);
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: Some(RectNm::new(NM_PER_MM, NM_PER_MM, 19 * NM_PER_MM, 19 * NM_PER_MM)),
+            polygon: vec![
+                Pt::new(NM_PER_MM, NM_PER_MM),
+                Pt::new(10 * NM_PER_MM, NM_PER_MM),
+                Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                Pt::new(19 * NM_PER_MM, 10 * NM_PER_MM),
+                Pt::new(19 * NM_PER_MM, 19 * NM_PER_MM),
+                Pt::new(NM_PER_MM, 19 * NM_PER_MM),
+            ],
+        });
+        let pcb = export_kicad_pcb(&st).unwrap();
+        let zline = pcb.lines().find(|l| l.contains("(polygon (pts")).unwrap();
+        assert_eq!(zline.matches("(xy ").count(), 6, "L-shaped zone polygon must preserve 6 vertices: {zline}");
+
+        // 2. .kicad_pro emits min_drill_to_drill_diff_nm (not same_nm) for min_hole_to_hole
+        let mut r = (*st.rules).clone();
+        r.min_drill_to_drill_same_nm = 250_000;
+        r.min_drill_to_drill_diff_nm = 500_000;
+        st.rules = Arc::new(r);
+        let pro = export_kicad_pro(&st);
+        assert!(
+            pro.contains("\"min_hole_to_hole\": 0.5000"),
+            "min_hole_to_hole must use diff-net drill clearance:\n{pro}"
+        );
+
+        // 3. Excellon propagates expand_panel errors instead of swallowing .ok()
+        let mut st_bad_panel = BoardState::new(); // missing outline + panel set -> expand_panel returns Err
+        st_bad_panel.panel = Some(tracera_core::PanelConfig {
+            cols: 2,
+            rows: 2,
+            rail_nm: 5 * NM_PER_MM,
+            gap_nm: 0,
+            style: tracera_core::PanelStyle::VScore,
+        });
+        assert!(export_excellon_pth(&st_bad_panel).is_err());
+        assert!(export_excellon_npth(&st_bad_panel).is_err());
+        assert!(export_excellon_span_files(&st_bad_panel, "b").is_err());
+        assert!(has_npth_drills(&st_bad_panel).is_err());
     }
 }

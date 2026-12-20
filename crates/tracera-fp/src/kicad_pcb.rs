@@ -91,11 +91,14 @@ pub fn parse_kicad_pcb_with_options(
     }
     if let Some(setup) = find_child(items, "setup") {
         if let Some(pm) = find_child(setup, "pad_to_mask_clearance").and_then(|v| v.get(1)) {
-            if let Ok(nm) = parse_mm(pm, "pad_to_mask_clearance") {
-                if nm >= 0 {
-                    pad_to_mask_nm = Some(nm);
-                }
+            let nm = parse_mm(pm, "pad_to_mask_clearance")?;
+            if !(0..=500_000).contains(&nm) {
+                return Err(CoreError::new(format!(
+                    "kicad_pcb: pad_to_mask_clearance {}mm out of valid range [0, 0.5] mm",
+                    fmt_nm_mm(nm, 3)
+                )));
             }
+            pad_to_mask_nm = Some(nm);
         }
         if let Some(su) = find_child(setup, "stackup") {
             for entry in &su[1..] {
@@ -133,7 +136,7 @@ pub fn parse_kicad_pcb_with_options(
         effective_rules = default_rules_for_layers(layer_count);
     }
     if let Some(nm) = pad_to_mask_nm {
-        effective_rules.mask_expansion_nm = nm;
+        effective_rules.mask_expansion_nm = effective_rules.mask_expansion_nm.max(nm);
     }
     let stackup = infer_stackup_for_layers(layer_count, first_prepreg_nm);
 
@@ -177,16 +180,18 @@ pub fn parse_kicad_pcb_with_options(
         }
         match tag {
             "gr_line" => {
-                if let (Some(s), Some(e)) = (parse_xy_child(sub, "start"), parse_xy_child(sub, "end"))
-                {
+                if let (Some(s), Some(e)) = (
+                    parse_xy_req(sub, "start")?,
+                    parse_xy_req(sub, "end")?,
+                ) {
                     edge_segs_k.push((s, e));
                 }
             }
             "gr_arc" => {
                 if let (Some(s), Some(m), Some(e)) = (
-                    parse_xy_child(sub, "start"),
-                    parse_xy_child(sub, "mid"),
-                    parse_xy_child(sub, "end"),
+                    parse_xy_req(sub, "start")?,
+                    parse_xy_req(sub, "mid")?,
+                    parse_xy_req(sub, "end")?,
                 ) {
                     let pts = linearize_arc_3pt(s, m, e, 8);
                     for w in pts.windows(2) {
@@ -195,18 +200,20 @@ pub fn parse_kicad_pcb_with_options(
                 }
             }
             "gr_rect" => {
-                if let (Some((x1, y1)), Some((x2, y2))) =
-                    (parse_xy_child(sub, "start"), parse_xy_child(sub, "end"))
-                {
+                if let (Some((x1, y1)), Some((x2, y2))) = (
+                    parse_xy_req(sub, "start")?,
+                    parse_xy_req(sub, "end")?,
+                ) {
                     let (lx, rx) = (x1.min(x2), x1.max(x2));
                     let (ty, by) = (y1.min(y2), y1.max(y2));
                     edge_polys_k.push(vec![(lx, ty), (rx, ty), (rx, by), (lx, by)]);
                 }
             }
             "gr_circle" => {
-                if let (Some((cx, cy)), Some((ex, ey))) =
-                    (parse_xy_child(sub, "center"), parse_xy_child(sub, "end"))
-                {
+                if let (Some((cx, cy)), Some((ex, ey))) = (
+                    parse_xy_req(sub, "center")?,
+                    parse_xy_req(sub, "end")?,
+                ) {
                     let r = (ex - cx).hypot(ey - cy);
                     if r > 0.01 {
                         let mut poly = Vec::with_capacity(24);
@@ -220,7 +227,7 @@ pub fn parse_kicad_pcb_with_options(
             }
             "gr_poly" => {
                 if let Some(pts_node) = find_child(sub, "pts") {
-                    let pts = parse_pts_mm(pts_node);
+                    let pts = parse_pts_mm_req(pts_node)?;
                     if pts.len() >= 3 {
                         edge_polys_k.push(pts);
                     }
@@ -380,9 +387,11 @@ pub fn parse_kicad_pcb_with_options(
         };
         match tag {
             "footprint" | "module" => {
+                let outer_ring = &state.outline.as_ref().unwrap().outer;
                 parse_pcb_footprint(
                     sub,
                     &to_pt,
+                    outer_ring,
                     &net_id_map,
                     &effective_rules,
                     &mut auto_ref_counter,
@@ -400,15 +409,18 @@ pub fn parse_kicad_pcb_with_options(
                 let Some(layer) = parse_copper_layer(layer_s) else {
                     continue;
                 };
-                let (Some((x1, y1)), Some((x2, y2))) =
-                    (parse_xy_child(sub, "start"), parse_xy_child(sub, "end"))
-                else {
+                let (Some((x1, y1)), Some((x2, y2))) = (
+                    parse_xy_req(sub, "start")?,
+                    parse_xy_req(sub, "end")?,
+                ) else {
                     continue;
                 };
-                let width_nm = find_child(sub, "width")
-                    .and_then(|v| v.get(1))
-                    .and_then(|e| parse_mm(e, "segment width").ok())
-                    .unwrap_or(effective_rules.min_trace_nm);
+                let width_nm = parse_pos_mm_opt(
+                    sub,
+                    "width",
+                    "segment width",
+                    effective_rules.min_trace_nm,
+                )?;
                 let net_name = resolve_net_child(sub, &net_id_map);
                 let a = to_pt(x1, y1)?;
                 let b = to_pt(x2, y2)?;
@@ -433,16 +445,18 @@ pub fn parse_kicad_pcb_with_options(
                     continue;
                 };
                 let (Some(s), Some(m), Some(e)) = (
-                    parse_xy_child(sub, "start"),
-                    parse_xy_child(sub, "mid"),
-                    parse_xy_child(sub, "end"),
+                    parse_xy_req(sub, "start")?,
+                    parse_xy_req(sub, "mid")?,
+                    parse_xy_req(sub, "end")?,
                 ) else {
                     continue;
                 };
-                let width_nm = find_child(sub, "width")
-                    .and_then(|v| v.get(1))
-                    .and_then(|e| parse_mm(e, "arc width").ok())
-                    .unwrap_or(effective_rules.min_trace_nm);
+                let width_nm = parse_pos_mm_opt(
+                    sub,
+                    "width",
+                    "arc width",
+                    effective_rules.min_trace_nm,
+                )?;
                 let net_name = resolve_net_child(sub, &net_id_map);
                 let pts = linearize_arc_3pt(s, m, e, 8);
                 for w in pts.windows(2) {
@@ -462,7 +476,7 @@ pub fn parse_kicad_pcb_with_options(
                 }
             }
             "via" => {
-                let Some((vx, vy)) = parse_xy_child(sub, "at") else {
+                let Some((vx, vy)) = parse_xy_req(sub, "at")? else {
                     continue;
                 };
                 let pos = to_pt(vx, vy)?;
@@ -498,14 +512,9 @@ pub fn parse_kicad_pcb_with_options(
                 } else {
                     ViaKind::Buried
                 };
-                let od = find_child(sub, "size")
-                    .and_then(|v| v.get(1))
-                    .and_then(|e| parse_mm(e, "via size").ok())
-                    .unwrap_or(effective_rules.min_via_od_nm);
-                let drill = find_child(sub, "drill")
-                    .and_then(|v| v.get(1))
-                    .and_then(|e| parse_mm(e, "via drill").ok())
-                    .unwrap_or(effective_rules.min_via_drill_nm);
+                let od = parse_pos_mm_opt(sub, "size", "via size", effective_rules.min_via_od_nm)?;
+                let drill =
+                    parse_pos_mm_opt(sub, "drill", "via drill", effective_rules.min_via_drill_nm)?;
                 let net_name = resolve_net_child(sub, &net_id_map);
                 vias.push(Via {
                     pos,
@@ -593,9 +602,31 @@ pub fn parse_kicad_pcb_with_options(
             if can_auto_rules && max_lc >= 4 {
                 let mut upgraded = default_rules_for_layers(max_lc);
                 if let Some(nm) = pad_to_mask_nm {
-                    upgraded.mask_expansion_nm = nm;
+                    upgraded.mask_expansion_nm = upgraded.mask_expansion_nm.max(nm);
                 }
                 state.rules = Arc::new(upgraded);
+            }
+        }
+    }
+    // Normalize KeepoutLayers::Mask(mask) ONLY AFTER `max_lc` is finalized so an F&B.Cu
+    // keepout on a 4L/6L/8L board is never widened into KeepoutLayers::Both (all inner layers)!
+    let all_mask = u8::MAX >> (8 - max_lc.clamp(2, 8));
+    for ko in &mut keepouts {
+        if let KeepoutLayers::Mask(mask) = ko.layers {
+            if mask == all_mask {
+                ko.layers = KeepoutLayers::Both;
+            } else if mask.count_ones() == 1 {
+                ko.layers = match Layer::from_idx(mask.trailing_zeros() as usize) {
+                    Some(Layer::Top) => KeepoutLayers::Top,
+                    Some(Layer::Bottom) => KeepoutLayers::Bottom,
+                    Some(Layer::In1) => KeepoutLayers::In1,
+                    Some(Layer::In2) => KeepoutLayers::In2,
+                    Some(Layer::In3) => KeepoutLayers::In3,
+                    Some(Layer::In4) => KeepoutLayers::In4,
+                    Some(Layer::In5) => KeepoutLayers::In5,
+                    Some(Layer::In6) => KeepoutLayers::In6,
+                    None => KeepoutLayers::Mask(mask),
+                };
             }
         }
     }
@@ -975,6 +1006,7 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
 fn parse_pcb_footprint(
     sub: &[SExpr],
     to_pt: &dyn Fn(f64, f64) -> Result<Pt, CoreError>,
+    outer: &[Pt],
     net_id_map: &BTreeMap<i64, String>,
     rules: &DesignRules,
     auto_ref_counter: &mut usize,
@@ -1009,7 +1041,7 @@ fn parse_pcb_footprint(
     };
     let is_bottom = side == Layer::Bottom;
 
-    let (fx, fy, frot) = parse_at_xyr(sub, "at").unwrap_or((0.0, 0.0, 0));
+    let (fx, fy, frot) = parse_at_xyr_req(sub, "at")?.unwrap_or((0.0, 0.0, 0));
     let comp_pos = to_pt(fx, fy)?;
 
     // Reference & Value: support KiCad 8 `(property "Reference" ...)` and KiCad 6/7 `(fp_text reference ...)`
@@ -1142,8 +1174,17 @@ fn parse_pcb_footprint(
                 {
                     continue;
                 }
+                if ptype == "smd" && !layers.contains(&"*.Cu") && !layers.contains(&own_cu_layer) {
+                    return Err(CoreError::new(format!(
+                        "kicad_pcb: SMD pad '{}' on {} footprint '{}' has mismatched copper layer (expected {})",
+                        raw_id,
+                        if is_bottom { "B.Cu" } else { "F.Cu" },
+                        refdes,
+                        own_cu_layer
+                    )));
+                }
 
-                let (pkx, pky, kprot) = parse_at_xyr(node, "at").unwrap_or((0.0, 0.0, 0));
+                let (pkx, pky, kprot) = parse_at_xyr_req(node, "at")?.unwrap_or((0.0, 0.0, 0));
                 let mut pos = to_local_pt(pkx, pky)?;
                 // KiCad `.kicad_pcb` stores pad rotation as BOARD-ABSOLUTE visual CCW!
                 let local_rot = if is_bottom {
@@ -1152,15 +1193,22 @@ fn parse_pcb_footprint(
                     norm_mdeg(kprot - frot)
                 };
 
-                let (mut sw, mut sh) = find_child(node, "size")
-                    .filter(|s| s.len() >= 3)
-                    .map(|s| {
-                        (
-                            parse_mm(&s[1], "pad w").unwrap_or(500_000).max(0),
-                            parse_mm(&s[2], "pad h").unwrap_or(500_000).max(0),
-                        )
-                    })
-                    .unwrap_or((500_000, 500_000));
+                let (mut sw, mut sh) = if let Some(s) = find_child(node, "size") {
+                    if s.len() < 3 {
+                        return Err(CoreError::new("kicad_pcb: pad (size) requires w and h"));
+                    }
+                    let w = parse_mm(&s[1], "pad w")?;
+                    let h = parse_mm(&s[2], "pad h")?;
+                    if w < 0 || h < 0 {
+                        return Err(CoreError::new("kicad_pcb: negative pad size"));
+                    }
+                    if pshape != "custom" && hole_type != HoleType::Npth && (w == 0 || h == 0) {
+                        return Err(CoreError::new("kicad_pcb: zero copper pad size"));
+                    }
+                    (w, h)
+                } else {
+                    (500_000, 500_000)
+                };
 
                 if pshape == "custom" {
                     if let Some((eff_w, eff_h, shift_pad)) =
@@ -1180,7 +1228,7 @@ fn parse_pcb_footprint(
                         }
                     }
                 } else if pshape == "trapezoid" {
-                    if let Some((dx_mm, dy_mm)) = parse_xy_child(node, "rect_delta") {
+                    if let Some((dx_mm, dy_mm)) = parse_xy_req(node, "rect_delta")? {
                         let dx_nm = mm_to_nm(dx_mm)?.abs();
                         let dy_nm = mm_to_nm(dy_mm)?.abs();
                         // KiCad PAD::BuildPadPolygon / specctra_export.cpp:
@@ -1193,29 +1241,41 @@ fn parse_pcb_footprint(
                 let mut drill_nm = 0i64;
                 let mut slot_nm = None;
                 if let Some(dr) = find_child(node, "drill") {
-                    if dr.len() >= 2 {
-                        if dr[1].as_atom() == Some("oval") {
-                            let dx = dr
-                                .get(2)
-                                .and_then(|e| parse_mm(e, "drill oval x").ok())
-                                .unwrap_or(0);
-                            let dy = dr
-                                .get(3)
-                                .and_then(|e| parse_mm(e, "drill oval y").ok())
-                                .unwrap_or(dx);
-                            if dx > 0 && dy > 0 {
-                                drill_nm = dx.min(dy);
-                                if dx != dy {
-                                    slot_nm = Some((dx, dy));
-                                }
+                    if dr.len() < 2 {
+                        return Err(CoreError::new("kicad_pcb: empty pad (drill)"));
+                    }
+                    if dr[1].as_atom() == Some("oval") {
+                        let dx = parse_mm(
+                            dr.get(2)
+                                .ok_or_else(|| CoreError::new("kicad_pcb: missing oval drill x"))?,
+                            "drill oval x",
+                        )?;
+                        let dy = if let Some(e) = dr.get(3).filter(|e| e.as_atom().is_some()) {
+                            parse_mm(e, "drill oval y")?
+                        } else {
+                            dx
+                        };
+                        if dx <= 0 || dy <= 0 {
+                            return Err(CoreError::new("kicad_pcb: non-positive oval drill size"));
+                        }
+                        drill_nm = dx.min(dy);
+                        if dx != dy {
+                            slot_nm = Some((dx, dy));
+                        }
+                    } else {
+                        let d = parse_mm(&dr[1], "drill")?;
+                        if d < 0 || (hole_type != HoleType::None && d == 0) {
+                            return Err(CoreError::new("kicad_pcb: invalid pad drill size"));
+                        }
+                        drill_nm = d;
+                        if let Some(e) = dr.get(2).filter(|e| e.as_atom().is_some()) {
+                            let d2 = parse_mm(e, "drill y")?;
+                            if d2 <= 0 {
+                                return Err(CoreError::new("kicad_pcb: non-positive pad drill y"));
                             }
-                        } else if let Ok(d) = parse_mm(&dr[1], "drill") {
-                            drill_nm = d.max(0);
-                            if let Some(d2) = dr.get(2).and_then(|e| parse_mm(e, "drill y").ok()) {
-                                if d2 > 0 && d2 != drill_nm {
-                                    slot_nm = Some((drill_nm, d2));
-                                    drill_nm = drill_nm.min(d2);
-                                }
+                            if d2 != drill_nm {
+                                slot_nm = Some((drill_nm, d2));
+                                drill_nm = drill_nm.min(d2);
                             }
                         }
                     }
@@ -1555,6 +1615,49 @@ fn parse_pcb_footprint(
         }
     }
 
+    let is_mech = mount_type == MountType::Mech || !pads.iter().any(|p| p.has_copper());
+    let rd_up = refdes.to_ascii_uppercase();
+    let fp_lo = fp_name.to_ascii_lowercase();
+    let is_connector = rd_up.starts_with('J')
+        || rd_up.starts_with("USB")
+        || rd_up.starts_with("CN")
+        || fp_lo.contains("connector")
+        || fp_lo.contains("usb")
+        || fp_lo.contains("jst")
+        || fp_lo.contains("hdmi")
+        || fp_lo.contains("rj45")
+        || fp_lo.contains("jack");
+    let is_passive_or_ic = !is_connector
+        && (matches!(
+            rd_up.as_bytes().first(),
+            Some(b'R' | b'C' | b'L' | b'U' | b'Q' | b'D' | b'Y' | b'X' | b'T')
+        ) || rd_up.starts_with("IC")
+            || rd_up.starts_with("FB")
+            || rd_up.starts_with("MH")
+            || rd_up.starts_with("FID"));
+    let body_overhangs_outer = if !is_mech && !is_passive_or_ic && outer.len() >= 3 {
+        let to_world = |lp: Pt| tracera_core::local_to_board(lp, comp_pos, frot, is_bottom);
+        let corners = [
+            Pt::new(body.min_x, body.min_y),
+            Pt::new(body.max_x, body.min_y),
+            Pt::new(body.max_x, body.max_y),
+            Pt::new(body.min_x, body.max_y),
+            Pt::new(courtyard.min_x, courtyard.min_y),
+            Pt::new(courtyard.max_x, courtyard.min_y),
+            Pt::new(courtyard.max_x, courtyard.max_y),
+            Pt::new(courtyard.min_x, courtyard.max_y),
+        ];
+        corners.iter().any(|&p| !point_in_polygon(to_world(p), outer))
+            && pads
+                .iter()
+                .filter(|p| p.has_copper())
+                .all(|p| point_in_polygon(to_world(p.pos), outer))
+    } else {
+        false
+    };
+    let allow_edge_overhang =
+        !is_mech && !is_passive_or_ic && (is_connector || body_overhangs_outer);
+
     let comp = Component {
         refdes: refdes.clone(),
         footprint_name: fp_name,
@@ -1570,7 +1673,7 @@ fn parse_pcb_footprint(
         pos: comp_pos,
         rot_mdeg: frot,
         locked: true,
-        allow_edge_overhang: true,
+        allow_edge_overhang,
         edge_datum_local: Pt::new(0, 0),
         cpl_rot_offset_mdeg: 0,
         cpl_xy_offset_nm: Pt::new(0, 0),
@@ -1648,27 +1751,11 @@ fn parse_pcb_zone(
             if mask == 0 {
                 return Ok(());
             }
-            let all_mask = u8::MAX >> (8 - board_layer_count.clamp(2, 8));
-            if mask == all_mask {
-                KeepoutLayers::Both
-            } else if mask.count_ones() == 1 {
-                match Layer::from_idx(mask.trailing_zeros() as usize) {
-                    Some(Layer::Top) => KeepoutLayers::Top,
-                    Some(Layer::Bottom) => KeepoutLayers::Bottom,
-                    Some(Layer::In1) => KeepoutLayers::In1,
-                    Some(Layer::In2) => KeepoutLayers::In2,
-                    Some(Layer::In3) => KeepoutLayers::In3,
-                    Some(Layer::In4) => KeepoutLayers::In4,
-                    Some(Layer::In5) => KeepoutLayers::In5,
-                    Some(Layer::In6) => KeepoutLayers::In6,
-                    None => KeepoutLayers::Mask(mask),
-                }
-            } else {
-                KeepoutLayers::Mask(mask)
-            }
+            // Keep as Mask(mask) during parsing; normalize to Both/single-layer AFTER `max_lc` is finalized.
+            KeepoutLayers::Mask(mask)
         };
         if let Some(poly) = find_child(sub, "polygon").and_then(|p| find_child(p, "pts")) {
-            let pts_mm = parse_pts_mm(poly);
+            let pts_mm = parse_pts_mm_req(poly)?;
             let mut pts = Vec::with_capacity(pts_mm.len());
             for (x, y) in pts_mm {
                 pts.push(to_pt(x, y)?);
@@ -1747,32 +1834,35 @@ fn parse_pcb_zone(
         return Ok(());
     }
 
-    let zone_bounds: Option<RectNm> = find_child(sub, "polygon")
-        .and_then(|p| find_child(p, "pts"))
-        .and_then(|pts_node| {
-            let pts_mm = parse_pts_mm(pts_node);
-            let mut pts = Vec::with_capacity(pts_mm.len());
-            for (x, y) in pts_mm {
-                pts.push(to_pt(x, y).ok()?);
+    let mut zone_polygon: Vec<Pt> = Vec::new();
+    let mut zone_bounds: Option<RectNm> = None;
+    if let Some(pts_node) = find_child(sub, "polygon").and_then(|p| find_child(p, "pts")) {
+        let pts_mm = parse_pts_mm_req(pts_node)?;
+        let mut pts = Vec::with_capacity(pts_mm.len());
+        for (x, y) in pts_mm {
+            let p = to_pt(x, y)?;
+            if pts.last() != Some(&p) {
+                pts.push(p);
             }
-            if pts.len() < 3 {
-                return None;
-            }
+        }
+        if pts.len() >= 2 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        if pts.len() >= 3 && polygon_area_2x(&pts) != 0 {
             let zbb = polygon_bbox(&pts);
-            if zbb.width() <= 0 || zbb.height() <= 0 {
-                return None;
+            if zbb.width() > 0 && zbb.height() > 0 {
+                const TOL: i64 = 10_000;
+                let strictly_smaller = zbb.min_x > board_bb.min_x + TOL
+                    || zbb.min_y > board_bb.min_y + TOL
+                    || zbb.max_x < board_bb.max_x - TOL
+                    || zbb.max_y < board_bb.max_y - TOL;
+                if strictly_smaller {
+                    zone_bounds = Some(zbb);
+                }
+                zone_polygon = pts;
             }
-            const TOL: i64 = 10_000;
-            let strictly_smaller = zbb.min_x > board_bb.min_x + TOL
-                || zbb.min_y > board_bb.min_y + TOL
-                || zbb.max_x < board_bb.max_x - TOL
-                || zbb.max_y < board_bb.max_y - TOL;
-            if strictly_smaller {
-                Some(zbb)
-            } else {
-                None
-            }
-        });
+        }
+    }
 
     let clearance_nm = find_child(sub, "connect_pads")
         .and_then(|cp| find_child(cp, "clearance"))
@@ -1808,7 +1898,7 @@ fn parse_pcb_zone(
             continue;
         }
         if let Some(pts_node) = find_child(node, "pts") {
-            let pts_mm = parse_pts_mm(pts_node);
+            let pts_mm = parse_pts_mm_req(pts_node)?;
             let mut poly = Vec::with_capacity(pts_mm.len());
             for (x, y) in pts_mm {
                 let p = to_pt(x, y)?;
@@ -1826,10 +1916,12 @@ fn parse_pcb_zone(
     }
 
     for layer in zone_layers {
-        if !plane_intents
-            .iter()
-            .any(|p| p.layer == layer && p.net == net_name && p.bounds == zone_bounds)
-        {
+        if !plane_intents.iter().any(|p| {
+            p.layer == layer
+                && p.net == net_name
+                && p.bounds == zone_bounds
+                && p.polygon == zone_polygon
+        }) {
             plane_intents.push(PlaneIntent {
                 net: net_name.clone(),
                 layer,
@@ -1837,6 +1929,7 @@ fn parse_pcb_zone(
                 thermal,
                 spoke_width_nm: spoke_w,
                 bounds: zone_bounds,
+                polygon: zone_polygon.clone(),
             });
         }
         let raw_polys = std::mem::take(&mut polys_by_layer[layer.idx()]);
@@ -2313,6 +2406,80 @@ fn resolve_net_child(list: &[SExpr], net_id_map: &BTreeMap<i64, String>) -> Stri
         }
     }
     String::new()
+}
+
+fn parse_xy_req(list: &[SExpr], tag: &str) -> Result<Option<(f64, f64)>, CoreError> {
+    let Some(c) = find_child(list, tag) else {
+        return Ok(None);
+    };
+    if c.len() < 3 {
+        return Err(CoreError::new(format!("kicad_pcb: ({}) requires x and y", tag)));
+    }
+    Ok(Some((parse_f64(&c[1], tag)?, parse_f64(&c[2], tag)?)))
+}
+
+fn parse_at_xyr_req(list: &[SExpr], tag: &str) -> Result<Option<(f64, f64, i32)>, CoreError> {
+    let Some(c) = find_child(list, tag) else {
+        return Ok(None);
+    };
+    if c.len() < 3 {
+        return Err(CoreError::new(format!("kicad_pcb: ({}) requires x and y", tag)));
+    }
+    let x = parse_f64(&c[1], tag)?;
+    let y = parse_f64(&c[2], tag)?;
+    let rot = if let Some(re) = c.get(3) {
+        if let Some(atom) = re.as_atom() {
+            if atom != "unlocked" && atom != "locked" {
+                deg_to_mdeg(parse_f64(re, "rot")?)?
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    Ok(Some((x, y, rot)))
+}
+
+fn parse_pts_mm_req(pts_node: &[SExpr]) -> Result<Vec<(f64, f64)>, CoreError> {
+    let mut out = Vec::new();
+    for item in &pts_node[1..] {
+        let Some(sub) = item.as_list() else {
+            continue;
+        };
+        if sub.first().and_then(|e| e.as_atom()) == Some("xy") {
+            if sub.len() < 3 {
+                return Err(CoreError::new("kicad_pcb: (xy) requires x and y"));
+            }
+            out.push((parse_f64(&sub[1], "xy.x")?, parse_f64(&sub[2], "xy.y")?));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_pos_mm_opt(
+    list: &[SExpr],
+    tag: &str,
+    ctx: &str,
+    default_nm: i64,
+) -> Result<i64, CoreError> {
+    let Some(c) = find_child(list, tag) else {
+        return Ok(default_nm);
+    };
+    let expr = c
+        .get(1)
+        .ok_or_else(|| CoreError::new(format!("kicad_pcb: missing value for {}", ctx)))?;
+    let nm = parse_mm(expr, ctx)?;
+    if nm <= 0 {
+        return Err(CoreError::new(format!(
+            "kicad_pcb: non-positive {} ({}mm)",
+            ctx,
+            fmt_nm_mm(nm, 3)
+        )));
+    }
+    Ok(nm)
 }
 
 fn parse_xy_child(list: &[SExpr], tag: &str) -> Option<(f64, f64)> {
@@ -3164,13 +3331,14 @@ mod tests {
           )
         )"#;
 
-        // Default jlcpcb_2l must auto-upgrade to jlcpcb_6l for a 6-layer board while preserving pad_to_mask_clearance!
+        // Default jlcpcb_2l must auto-upgrade to jlcpcb_6l for a 6-layer board while keeping
+        // pad_to_mask_clearance strictly tighten-only (0.04 mm cannot weaken jlcpcb_6l's 0.05 mm floor)!
         let st = parse_kicad_pcb(pcb, &DesignRules::jlcpcb_2l()).unwrap();
         let out = st.outline.as_ref().unwrap();
         assert_eq!(out.layer_count, 6);
         assert_eq!(st.rules.name, "jlcpcb_6l");
         assert_eq!(st.rules.min_trace_nm, 90_000);
-        assert_eq!(st.rules.mask_expansion_nm, 40_000);
+        assert_eq!(st.rules.mask_expansion_nm, 50_000);
 
         // String-only nets resolved across pads, segments, arcs, vias, and zones
         assert!(st.nets.contains_key("/MCU/UART4.TX"));
@@ -3205,5 +3373,76 @@ mod tests {
             parse_kicad_pcb_with_options(pcb, &DesignRules::jlcpcb_2l(), false).unwrap();
         assert_eq!(st_override.rules.name, "jlcpcb_2l");
         assert_eq!(st_override.rules.min_trace_nm, 150_000);
+    }
+
+    #[test]
+    fn test_hardening_r1_a2_and_a6() {
+        let rules = DesignRules::jlcpcb_2l();
+
+        // 1. pad_to_mask_clearance tighten-only + range validation
+        let mk_setup = |pm: &str| {
+            format!(
+                r#"(kicad_pcb (version 20240108)
+                  (setup (pad_to_mask_clearance {}))
+                  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts")))"#,
+                pm
+            )
+        };
+        assert_eq!(parse_kicad_pcb(&mk_setup("0.08"), &rules).unwrap().rules.mask_expansion_nm, 80_000);
+        assert_eq!(parse_kicad_pcb(&mk_setup("0.01"), &rules).unwrap().rules.mask_expansion_nm, rules.mask_expansion_nm);
+        assert!(parse_kicad_pcb(&mk_setup("-0.05"), &rules).is_err());
+        assert!(parse_kicad_pcb(&mk_setup("0.8"), &rules).is_err());
+
+        // 2. Non-rectangular L-shaped zone preserves real PlaneIntent.polygon vertices
+        let l_zone_pcb = r#"(kicad_pcb (version 20240108)
+          (net 1 "GND")
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (zone (net 1) (net_name "GND") (layer "B.Cu")
+            (polygon (pts (xy 1 1) (xy 10 1) (xy 10 10) (xy 19 10) (xy 19 19) (xy 1 19)))))"#;
+        let st_l = parse_kicad_pcb(l_zone_pcb, &rules).unwrap();
+        assert_eq!(st_l.plane_intents.len(), 1);
+        assert_eq!(st_l.plane_intents[0].polygon.len(), 6);
+
+        // 3. Reject NaN/inf/unparseable/negative widths, drills, pad sizes & SMD layer mismatch
+        let bad_cases = [
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts")) (segment (start 1 1) (end 5 1) (width bad) (layer "F.Cu")))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts")) (segment (start 1 1) (end 5 1) (width -0.2) (layer "F.Cu")))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts")) (segment (start NaN 1) (end 5 1) (width 0.2) (layer "F.Cu")))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts")) (via (at 5 5) (size 0.6) (drill -0.3) (layers "F.Cu" "B.Cu")))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts")) (footprint "R:R_0603" (layer "F.Cu") (at 5 5) (pad "1" smd rect (at 0 0) (size -0.5 0.5) (layers "F.Cu" "F.Mask"))))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts")) (footprint "H:M3" (layer "F.Cu") (at 5 5) (pad "1" thru_hole circle (at 0 0) (size 1.5 1.5) (drill -0.8) (layers "*.Cu"))))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts")) (footprint "R:R_0603" (layer "B.Cu") (at 5 5) (property "Reference" "R1" (at 0 0)) (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))))"#,
+        ];
+        for (idx, src) in bad_cases.iter().enumerate() {
+            assert!(
+                parse_kicad_pcb(src, &rules).is_err(),
+                "malformed case #{idx} must return Err"
+            );
+        }
+
+        // 4. allow_edge_overhang (A2): false on R1/U1/MountingHole, true on J1 connector
+        let ov_pcb = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+          (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 5 5) (property "Reference" "R1" (at 0 0)) (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu")))
+          (footprint "MountingHole:MountingHole_3.2mm" (layer "F.Cu") (at 10 5) (property "Reference" "H1" (at 0 0)) (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu")))
+          (footprint "Connector_USB:USB_C" (layer "F.Cu") (at 15 2) (property "Reference" "J1" (at 0 0)) (pad "1" smd rect (at 0 0) (size 0.5 1.0) (layers "F.Cu"))))"#;
+        let st_ov = parse_kicad_pcb(ov_pcb, &rules).unwrap();
+        assert!(!st_ov.components["R1"].allow_edge_overhang);
+        assert!(!st_ov.components["H1"].allow_edge_overhang);
+        assert!(st_ov.components["J1"].allow_edge_overhang);
+
+        // 5. Keepout F&B.Cu normalized ONLY AFTER max_lc upgrade to 4L
+        let ko_4l_pcb = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+          (zone (layers "F.Cu" "B.Cu") (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+            (polygon (pts (xy 5 5) (xy 15 5) (xy 15 15) (xy 5 15))))
+          (segment (start 2 2) (end 10 2) (width 0.15) (layer "In1.Cu")))"#;
+        let st_ko = parse_kicad_pcb(ko_4l_pcb, &rules).unwrap();
+        assert_eq!(st_ko.layer_count(), 4);
+        assert_eq!(st_ko.keepouts.len(), 1);
+        assert!(st_ko.keepouts[0].layers.applies_to(Layer::Top));
+        assert!(st_ko.keepouts[0].layers.applies_to(Layer::Bottom));
+        assert!(!st_ko.keepouts[0].layers.applies_to(Layer::In1));
+        assert!(!st_ko.keepouts[0].layers.applies_to(Layer::In2));
     }
 }

@@ -24,28 +24,73 @@ const MANIFEST_INFO = {
   persistent: true,
 };
 
-const FORBIDDEN_DELTA_PREFIXES = [
-  "board(",
-  "plugin(",
-  "use(",
-  "import(",
-  "import_kicad",
-  "import_netlist(",
-  "part(",
-  "panelize(",
-  "autoroute(",
-  "def ",
-];
+const ALLOWED_DELTA_CALL_RE = /^(?:route|via|unroute|label|keepout|stitch_vias|teardrops)\(/;
+
+/**
+ * Strip string literals and trailing `# ...` comments from a single `.trc` line,
+ * returning the unquoted structural skeleton for safe allowlist & operator validation.
+ */
+function stripQuotedAndComment(line: string): string {
+  let out = "";
+  let inQuote = false;
+  let quoteChar = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (inQuote) {
+      if (ch === "\\" && i + 1 < line.length) {
+        i++;
+        continue;
+      }
+      if (ch === quoteChar) inQuote = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = true;
+      quoteChar = ch;
+      out += '""';
+      continue;
+    }
+    if (ch === "#") break;
+    out += ch;
+  }
+  if (inQuote) {
+    throw new Error(`Unterminated string literal in trc_delta: '${line.slice(0, 40)}'`);
+  }
+  return out.trim();
+}
 
 export function assertSafeTrcDelta(trcDelta: string): void {
   const lines = trcDelta.split("\n");
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (line === "" || line.startsWith("#")) continue;
-    for (const bad of FORBIDDEN_DELTA_PREFIXES) {
-      if (line.startsWith(bad)) {
-        throw new Error(`Forbidden statement in trc_delta: '${line.slice(0, 40)}'`);
+    if (!ALLOWED_DELTA_CALL_RE.test(line)) {
+      throw new Error(`Disallowed statement in trc_delta (strict allowlist): '${line.slice(0, 40)}'`);
+    }
+    const stripped = stripQuotedAndComment(line);
+    if (stripped.includes("|") || stripped.includes(";")) {
+      throw new Error(`Forbidden pipe or statement chaining in trc_delta: '${line.slice(0, 40)}'`);
+    }
+    // Verify the single allowed call spans the full statement with balanced parentheses
+    let depth = 0;
+    let closedAt = -1;
+    const openIdx = stripped.indexOf("(");
+    for (let i = openIdx; i < stripped.length; i++) {
+      const c = stripped[i]!;
+      if (c === "(") depth++;
+      else if (c === ")") {
+        depth--;
+        if (depth < 0) {
+          throw new Error(`Unbalanced parentheses in trc_delta: '${line.slice(0, 40)}'`);
+        }
+        if (depth === 0) {
+          closedAt = i;
+          break;
+        }
       }
+    }
+    if (depth !== 0 || closedAt !== stripped.length - 1) {
+      throw new Error(`Malformed or trailing tokens in trc_delta statement: '${line.slice(0, 40)}'`);
     }
   }
 }

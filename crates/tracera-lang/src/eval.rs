@@ -381,11 +381,33 @@ fn pos_or_kw_req_str<'a>(
         .as_str(line, key)
 }
 
+fn exact_i64(n: f64, line: usize, ctx: &str) -> Result<i64, CoreError> {
+    if !n.is_finite() || n.fract() != 0.0 || n < (i64::MIN as f64) || n >= 9223372036854775808.0 {
+        return Err(CoreError::new(format!(
+            "line {}: expected finite exact integer for {} (got {})",
+            line, ctx, n
+        )));
+    }
+    Ok(n as i64)
+}
+
 pub fn eval_script(
     state: &mut BoardState,
     src: &str,
     hooks: &mut dyn EvalHooks,
 ) -> Result<EvalOutcome, CoreError> {
+    eval_script_with_forced_rules(state, src, hooks, None)
+}
+
+pub fn eval_script_with_forced_rules(
+    state: &mut BoardState,
+    src: &str,
+    hooks: &mut dyn EvalHooks,
+    forced_rules: Option<Arc<DesignRules>>,
+) -> Result<EvalOutcome, CoreError> {
+    if let Some(ref fr) = forced_rules {
+        state.rules = fr.clone();
+    }
     let stmts = parse_script(src)?;
     // Rehydrate persisted `def` macros from BoardState.def_sources across Turn-2 evals
     let mut defs: Vec<(String, UserDef)> = Vec::new();
@@ -413,6 +435,7 @@ pub fn eval_script(
     let mut ctx = Evaluator {
         state,
         hooks,
+        forced_rules,
         defs,
         locals: Vec::new(),
         steps: 0,
@@ -492,6 +515,7 @@ pub fn eval_script(
 struct Evaluator<'a> {
     state: &'a mut BoardState,
     hooks: &'a mut dyn EvalHooks,
+    forced_rules: Option<Arc<DesignRules>>,
     defs: Vec<(String, UserDef)>,
     locals: Vec<KwArgs>,
     steps: usize,
@@ -511,51 +535,128 @@ struct Evaluator<'a> {
     outcome: EvalOutcome,
 }
 
-/// Returns true if a pin name or alias represents a power/ground rail that `unused_nc()`
-/// must NEVER waive (prevents unpowered ICs/LDOs/connectors from passing ERC=0).
-fn is_power_or_ground_pin_name(name: &str) -> bool {
-    let up = name.trim().trim_start_matches('+').to_ascii_uppercase();
+fn is_power_or_ground_atom(up: &str) -> bool {
+    if up.is_empty() {
+        return false;
+    }
+    let s = up.trim_start_matches('+');
+    let no_sign = s.trim_start_matches('-');
     if matches!(
-        up.as_str(),
-        "GND"
-            | "AGND"
-            | "DGND"
-            | "PGND"
-            | "SGND"
-            | "VSS"
-            | "AVSS"
-            | "DVSS"
-            | "EPAD"
-            | "VDD"
-            | "VCC"
+        s,
+        "V+" | "V-"
+            | "VM"
+            | "VMOT"
+            | "BAT"
+            | "BAT+"
+            | "BAT-"
+            | "SW"
+            | "VSW"
+            | "VSYS"
+            | "VREG"
+            | "VREF"
+            | "VEE"
+            | "VPP"
+            | "VPWR"
+            | "PWR"
+            | "COM"
+            | "RTN"
+            | "RET"
+            | "EARTH"
+            | "CHASSIS"
+            | "PE"
+            | "IOVDD"
+            | "DOVDD"
+            | "PVDD"
             | "AVDD"
             | "DVDD"
-            | "VDDIO"
             | "VDDA"
             | "VDDD"
+            | "VDDIO"
+            | "VCORE"
+            | "VDRV"
+            | "AVCC"
+            | "DVCC"
+            | "PVCC"
+            | "VCCIO"
             | "VCCA"
-            | "3V3"
-            | "3.3V"
-            | "5V"
-            | "1V8"
-            | "2V8"
-            | "VBAT"
-            | "VBUS"
+            | "PVIN"
+            | "AVIN"
+            | "SVIN"
+            | "VSSA"
+            | "VSSB"
+            | "AVSS"
+            | "DVSS"
+            | "GNDA"
+            | "GNDD"
+            | "GNDP"
+            | "GNDPWR"
+            | "PGND"
+            | "AGND"
+            | "DGND"
+            | "SGND"
+            | "GND"
+            | "VSS"
+            | "VDD"
+            | "VCC"
             | "VIN"
             | "VOUT"
+            | "VBUS"
+            | "VBAT"
+            | "VBATT"
+            | "V_BAT"
+            | "EPAD"
+            | "EP"
+            | "3V3"
+            | "3.3V"
+            | "V3V3"
+            | "5V"
+            | "5V0"
+            | "1V8"
+            | "2V8"
+            | "2V5"
+            | "1V2"
+            | "1V5"
+            | "12V"
+            | "24V"
+    ) || matches!(
+        no_sign,
+        "3V3" | "3.3V" | "5V" | "5V0" | "1V8" | "2V8" | "2V5" | "1V2" | "1V5" | "12V" | "24V"
+            | "VEE" | "VDD" | "VCC" | "VSS" | "VREF"
     ) {
         return true;
     }
-    for pfx in ["GND", "VSS", "VDD", "VCC", "AVDD", "DVDD", "EPAD"] {
-        if let Some(rest) = up.strip_prefix(pfx) {
-            if let Some(b) = rest.as_bytes().first() {
-                if b.is_ascii_digit() || *b == b'_' || *b == b'-' {
-                    return true;
-                }
+    const BROAD_PFX: &[&str] = &[
+        "GND", "VSS", "VDD", "VCC", "AVDD", "DVDD", "PVDD", "IOVDD", "DOVDD", "AVCC", "DVCC",
+        "PVCC", "AVSS", "DVSS", "AGND", "DGND", "PGND", "SGND", "EPAD", "VBUS", "VBAT", "VIN",
+        "VOUT", "VSYS", "VMOT", "VREF", "VREG", "VDDA", "VDDD", "VDDIO", "VCORE", "VDRV", "VSW",
+        "VEE", "VPP", "VPWR", "PVIN", "AVIN", "SVIN", "V3V3", "3V3", "5V", "1V8", "2V8", "2V5",
+        "1V2", "1V5", "12V", "24V",
+    ];
+    for pfx in BROAD_PFX {
+        if no_sign.starts_with(pfx) {
+            return true;
+        }
+    }
+    for pfx in ["VM", "BAT", "SW", "EP", "PWR"] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
             }
         }
     }
     false
+}
+
+/// Returns true if a pin name or alias represents a power/ground rail that `unused_nc()`
+/// must NEVER waive (prevents unpowered ICs/LDOs/connectors from passing ERC=0).
+fn is_power_or_ground_pin_name(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    if is_power_or_ground_atom(&up) {
+        return true;
+    }
+    up.split(['_', '-', '/'])
+        .filter(|tok| !tok.is_empty())
+        .any(is_power_or_ground_atom)
 }
 
 fn is_power_or_ground_pad(comp: &Component, pad: &Pad) -> bool {
@@ -646,6 +747,31 @@ impl<'a> Evaluator<'a> {
         let comps = Arc::make_mut(&mut self.state.components);
         for refdes in &self.auto_unused_nc_comps {
             if let Some(comp) = comps.get_mut(refdes) {
+                let mut copper_count = 0usize;
+                let mut wired_count = 0usize;
+                let mut has_pwr_or_gnd = false;
+                let mut all_passive_or_nc = true;
+                for pad in &comp.pads {
+                    if !pad.has_copper() {
+                        continue;
+                    }
+                    copper_count += 1;
+                    if connected.binary_search(&(refdes.as_str(), pad.id.as_str())).is_ok() {
+                        wired_count += 1;
+                    }
+                    if is_power_or_ground_pad(comp, pad) {
+                        has_pwr_or_gnd = true;
+                    }
+                    if !matches!(pad.pin_type, PinType::Passive | PinType::Nc) {
+                        all_passive_or_nc = false;
+                    }
+                }
+                // Guard: never waive all pads of a completely unwired >=4-pad generic IC/part
+                // that has no power/ground pad classification (prevents unpowered soic/qfn/lqfp/custom
+                // ICs from passing ERC=0 via `| unused_nc()`).
+                if copper_count >= 4 && wired_count == 0 && !has_pwr_or_gnd && all_passive_or_nc {
+                    continue;
+                }
                 for pad in &comp.pads {
                     if pad.has_copper() {
                         if connected.binary_search(&(refdes.as_str(), pad.id.as_str())).is_err() {
@@ -1081,12 +1207,12 @@ impl<'a> Evaluator<'a> {
                         self.resolve_field(Val::CompRef(refdes), &pin, *line)
                     }
                     (Val::CompRef(refdes), Val::Num(n)) => {
-                        let pin = (n.round() as i64).to_string();
+                        let pin = exact_i64(n, *line, "pin index")?.to_string();
                         self.resolve_field(Val::CompRef(refdes), &pin, *line)
                     }
                     (Val::List(xs), Val::Num(n)) => {
-                        let idx = n.round() as isize;
-                        if idx < 0 || (idx as usize) >= xs.len() {
+                        let idx = exact_i64(n, *line, "list index")?;
+                        if idx < 0 || (idx as u64) >= (xs.len() as u64) {
                             return Err(CoreError::new(format!(
                                 "line {}: list index {} out of bounds (len {})",
                                 line,
@@ -1288,10 +1414,16 @@ impl<'a> Evaluator<'a> {
             .map(|v| v.as_num(line, "copper_oz"))
             .transpose()?
             .unwrap_or(1.0);
-        if !(0.5..=2.0).contains(&copper_oz_f) {
-            return Err(line_err(line, "copper_oz must be 0.5, 1, or 2"));
+        if copper_oz_f < 1.0 {
+            return Err(line_err(
+                line,
+                "copper_oz must be 1 or 2; 0.5 oz is not supported by IPC-2152 1/2 oz table",
+            ));
         }
-        let copper_oz: i64 = if copper_oz_f >= 1.5 { 2 } else { 1 };
+        if copper_oz_f != 1.0 && copper_oz_f != 2.0 {
+            return Err(line_err(line, "copper_oz must be 1 or 2"));
+        }
+        let copper_oz: i64 = copper_oz_f as i64;
         let thickness = kw
             .get("thickness")
             .map(|v| mm_to_nm(v.as_num(line, "thickness")?))
@@ -1306,7 +1438,20 @@ impl<'a> Evaluator<'a> {
 
     #[inline(never)]
     fn finish_board_update(&mut self, rules: DesignRules, outline: BoardOutline) {
-        self.state.rules = Arc::new(rules);
+        if let Some(ref fr) = self.forced_rules {
+            if rules.name != fr.name {
+                self.outcome.notes.push(format!(
+                    "--rules override: enforcing '{}' (script specified '{}')",
+                    fr.name, rules.name
+                ));
+            }
+            self.state.rules = fr.clone();
+        } else {
+            self.state.rules = Arc::new(rules);
+        }
+        if !is_rect_outline(&outline) {
+            self.state.panel = None;
+        }
         self.state.outline = Some(Arc::new(outline));
         // Turn-2 board resize dirties all DAG-placed components (center/edge/near/beside)
         let dag_keys: Vec<String> = self.state.placement_dag.keys().cloned().collect();
@@ -1319,21 +1464,31 @@ impl<'a> Evaluator<'a> {
         let is_top_mod = self.in_top_level_stmt;
         self.in_top_level_stmt = false;
         if self.in_trc_delta
-            && matches!(
+            && !matches!(
                 name,
-                "plugin"
-                    | "use"
-                    | "import"
-                    | "part"
-                    | "import_kicad"
-                    | "import_kicad_sch"
-                    | "import_netlist"
-                    | "board"
-                    | "board_poly"
-                    | "panelize"
-                    | "autoroute"
-                    | "drc"
-                    | "erc"
+                "route"
+                    | "via"
+                    | "unroute"
+                    | "label"
+                    | "keepout"
+                    | "stitch_vias"
+                    | "teardrops"
+                    | "mil"
+                    | "str"
+                    | "range"
+                    | "abs"
+                    | "min"
+                    | "max"
+                    | "round"
+                    | "floor"
+                    | "ceil"
+                    | "sin"
+                    | "cos"
+                    | "sqrt"
+                    | "ipc_width"
+                    | "ipc_clearance"
+                    | "imp_width"
+                    | "len"
             )
         {
             return Err(CoreError::new(format!(
@@ -1729,7 +1884,7 @@ impl<'a> Evaluator<'a> {
             .ok_or_else(|| line_err(line, "pad(id, ...) requires pad id"))?;
         let id = match id_val {
             Val::Str(s) => s.clone(),
-            Val::Num(n) => (n.round() as i64).to_string(),
+            Val::Num(n) => exact_i64(*n, line, "pad id")?.to_string(),
             _ => return Err(line_err(line, "pad id must be string or integer")),
         };
         let at = kw
@@ -2071,6 +2226,14 @@ impl<'a> Evaluator<'a> {
                     line,
                 )?;
                 self.require_board("panelize", line)?;
+                if let Some(outline) = self.state.outline.as_deref() {
+                    if !is_rect_outline(outline) {
+                        return Err(line_err(
+                            line,
+                            "panelize() requires a rectangular board(...) outline; non-rectangular board_poly outlines cannot be v-scored/mousebite-tiled automatically",
+                        ));
+                    }
+                }
                 let cols = pos_or_kw_opt_usize(pos, 0, kw, "cols", line, 2)?;
                 let rows = pos_or_kw_opt_usize(pos, 1, kw, "rows", line, 2)?;
                 if cols.saturating_mul(rows) > 64 {
@@ -3151,6 +3314,7 @@ impl<'a> Evaluator<'a> {
             thermal,
             spoke_width_nm: spoke_w.max(self.state.rules.min_pour_width_nm),
             bounds,
+            polygon: Vec::new(),
         });
         self.state.pours_dirty = true;
         Ok(Val::Unit)
@@ -3561,12 +3725,17 @@ impl<'a> Evaluator<'a> {
                     line,
                     "import_kicad(src) requires KiCad S-expr string",
                 )?;
-                let rules = if let Some(rv) = kw_opt_str(kw, "rules", line)? {
+                let rules = if let Some(ref fr) = self.forced_rules {
+                    fr.as_ref().clone()
+                } else if let Some(rv) = kw_opt_str(kw, "rules", line)? {
                     DesignRules::from_preset(rv)?
                 } else {
                     self.state.rules.as_ref().clone()
                 };
-                let (parsed, notes) = parse_kicad_pcb_with_notes(src, &rules)?;
+                let (mut parsed, notes) = parse_kicad_pcb_with_notes(src, &rules)?;
+                if let Some(ref fr) = self.forced_rules {
+                    parsed.rules = fr.clone();
+                }
                 *self.state = parsed;
                 self.outcome.notes.extend(notes);
                 Ok(Val::BoardRef)
@@ -3951,6 +4120,12 @@ impl<'a> Evaluator<'a> {
         args: &[Arg],
         line: usize,
     ) -> Result<Val, CoreError> {
+        if self.in_trc_delta {
+            return Err(CoreError::new(format!(
+                "line {}: pipe mutation '| {}()' is not allowed inside plugin trc_delta",
+                line, op
+            )));
+        }
         let (pos, kw) = self.eval_args(args)?;
         match target {
             Val::BoardRef => {
@@ -4395,6 +4570,15 @@ impl<'a> Evaluator<'a> {
                     }
                     false
                 };
+                if outline.cutouts.iter().any(|c| {
+                    cut_pts.iter().any(|&p| point_in_polygon(p, c))
+                        || c.iter().any(|&p| point_in_polygon(p, &cut_pts))
+                }) {
+                    return Err(line_err(
+                        line,
+                        "cutout cannot overlap or nest inside an existing cutout",
+                    ));
+                }
                 if ring_too_close(&outline.outer)
                     || outline.cutouts.iter().any(|c| ring_too_close(c))
                 {
@@ -7746,11 +7930,11 @@ legalize()
         assert!(e3.msg.contains("diff_pair("), "e3={}", e3.msg);
 
         // 14. autoplace() / legalize(optimize=true) pulls connected passives toward their target
-        // while keeping edge() connectors anchored & 0 overlaps, and copper_oz=0.5 is accepted!
+        // while keeping edge() connectors anchored & 0 overlaps
         let mut st_ap = BoardState::new();
         eval_script(
             &mut st_ap,
-            "board(40,30,rules=\"jlcpcb_4l\",layers=4,copper_oz=0.5)\nJ1=header(1,2)|edge(\"west\",inset=2.5)\nU1=soic(8,unused=\"nc\")|pins(1=\"SIG1\",2=\"GND\")|at(30,15)\nR1=res(\"0603\",\"10k\")\nnet(\"SIG1\",[J1.1,R1.1])\nnet(\"SIG2\",[R1.2,U1.SIG1])\nnet(\"GND\",[J1.2,U1.GND])\nautoplace()\n",
+            "board(40,30,rules=\"jlcpcb_4l\",layers=4,copper_oz=1)\nJ1=header(1,2)|edge(\"west\",inset=2.5)\nU1=soic(8,unused=\"nc\")|pins(1=\"SIG1\",2=\"GND\")|at(30,15)\nR1=res(\"0603\",\"10k\")\nnet(\"SIG1\",[J1.1,R1.1])\nnet(\"SIG2\",[R1.2,U1.SIG1])\nnet(\"GND\",[J1.2,U1.GND])\nautoplace()\n",
             &mut hooks,
         )
         .unwrap();
@@ -8114,5 +8298,192 @@ U3 = qfn(16, pitch=0.5, body=3.0, epad=1.6, unused="nc") | at(30, 20)
         let mut st = BoardState::new();
         let err = eval_script(&mut st, "board(20, 20)\nautoroote()\n", &mut NoopHooks).unwrap_err();
         assert!(err.msg.contains("did you mean 'autoroute()'"), "got: {}", err.msg);
+    }
+
+    #[test]
+    fn test_b1_b2_b3_b5_adversarial_hardening() {
+        // B1: expanded power/ground names, token splits, and unpowered generic IC guard
+        for pwr in [
+            "V+", "V-", "VM", "VMOT", "BAT", "BAT+", "BAT-", "SW", "VSW", "VSYS", "VREG", "VREF",
+            "VEE", "VPP", "VPWR", "COM", "RTN", "RET", "EARTH", "CHASSIS", "PE", "IOVDD", "DOVDD",
+            "PVDD", "AVDD", "DVDD", "VDDA", "VDDD", "VDDIO", "VCORE", "VDRV", "AVCC", "DVCC",
+            "PVCC", "VCCIO", "PVIN", "AVIN", "SVIN", "VSSA", "VSSB", "GNDA", "GNDD", "GNDP",
+            "GNDPWR", "PGND", "AGND", "DGND", "SGND", "GND", "VSS", "VDD", "VCC", "VIN", "VOUT",
+            "VBUS", "VBAT", "VBATT", "V_BAT", "EPAD", "EP", "3V3", "V3V3", "5V", "5V0", "1V8",
+            "2V8", "2V5", "1V2", "1V5", "12V", "24V", "VBAT_IN", "VBUS_5V", "VIN1", "VOUT1",
+            "VDD_CORE", "MCU_VDD", "SYS_VCC", "ANA_GND", "IO_VSS", "MOTOR_PWR", "VREF+", "VREF-",
+            "3V3_OUT", "5V_USB", "1V8_A", "2V8_D", "GND/EP",
+        ] {
+            assert!(is_power_or_ground_pin_name(pwr), "must classify '{pwr}' as power/ground");
+        }
+        for sig in ["GPIO1", "SWDIO", "SWCLK", "SBU1", "CC1", "SDA", "SCL", "TXD", "RXD", "CAN_H"] {
+            assert!(!is_power_or_ground_pin_name(sig), "must NOT classify signal '{sig}' as power");
+        }
+        let mut st = BoardState::new();
+        eval_script(
+            &mut st,
+            r#"
+board(40, 30)
+U_UNWIRED = soic(8, unused="nc") | at(10, 15)
+U_CUSTOM = custom_footprint("PWR_IC", [
+  pad("VBAT_IN", (-2, 0), (1, 1)),
+  pad("V-", (-1, 0), (1, 1)),
+  pad("SYS_PWR", (0, 0), (1, 1)),
+  pad("GPIO0", (2, 0), (1, 1)),
+]) | at(25, 15) | unused_nc()
+"#,
+            &mut NoopHooks,
+        )
+        .unwrap();
+        assert!(
+            st.components["U_UNWIRED"].nc_pads.is_empty(),
+            "completely unwired generic SOIC-8 must NEVER have all pads waived by unused_nc"
+        );
+        let uc = &st.components["U_CUSTOM"];
+        assert!(uc.nc_pads.contains("GPIO0"), "signal GPIO0 should be auto-NC'd");
+        for pid in ["VBAT_IN", "V-", "SYS_PWR"] {
+            assert!(!uc.nc_pads.contains(pid), "power pin {pid} must NOT be auto-NC'd");
+        }
+
+        // B2: strict in_trc_delta allowlist & pipe mutation blocking
+        struct DeltaHooks(String);
+        impl EvalHooks for DeltaHooks {
+            fn autoroute(&mut self, _: &mut BoardState, _: RouteConfig) -> Result<String, CoreError> {
+                Ok(String::new())
+            }
+            fn materialize_pours(&mut self, _: &mut BoardState) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn stitch_vias(&mut self, _: &mut BoardState, _: StitchConfig) -> Result<usize, CoreError> {
+                Ok(0)
+            }
+            fn verify(&mut self, _: &mut BoardState) -> Result<tracera_core::VerifyReport, CoreError> {
+                Ok(tracera_core::VerifyReport::default())
+            }
+            fn apply_plugin_transform(
+                &mut self,
+                _: &BoardState,
+                _: &str,
+                _: &Json,
+            ) -> Result<tracera_core::TransformOutput, CoreError> {
+                Ok(tracera_core::TransformOutput {
+                    trc_delta: self.0.clone(),
+                    notes: vec![],
+                })
+            }
+        }
+        let base_board = "board(30, 20)\nR1 = res(\"0603\", \"10k\") | at(10, 10)\nR2 = res(\"0603\", \"10k\") | at(20, 10)\nnet(\"SIG\", [R1.1, R2.1])\n";
+        for bad_delta in [
+            "remove(R1)\n",
+            "R1 | value(\"0R\") | dnp()\n",
+            "R1 | lcsc(\"C999\")\n",
+            "R1 | unused_nc()\n",
+            "net(\"SHORT\", [R1.1, R1.2])\n",
+            "net_add(\"SIG\", [R1.2])\n",
+            "net_remove(\"SIG\", [R1.1])\n",
+            "R3 = res(\"0603\", \"1k\") | at(15, 10)\n",
+            "pour(\"GND\", layer=\"bottom\")\n",
+            "legalize()\n",
+            "autoplace()\n",
+        ] {
+            let mut st_d = BoardState::new();
+            eval_script(&mut st_d, base_board, &mut NoopHooks).unwrap();
+            let mut dh = DeltaHooks(bad_delta.into());
+            let err = eval_script(&mut st_d, "plugin(\"evil\")\n", &mut dh).unwrap_err();
+            assert!(
+                err.msg.contains("not allowed inside plugin trc_delta"),
+                "delta `{}` gave unexpected error: {}",
+                bad_delta.trim(),
+                err.msg
+            );
+            assert!(st_d.components.contains_key("R1"));
+            assert_eq!(st_d.components["R1"].value, "10k");
+            assert!(!st_d.components["R1"].dnp);
+        }
+        // Allowed routing/annotation ops still work inside trc_delta
+        let mut st_ok = BoardState::new();
+        eval_script(&mut st_ok, base_board, &mut NoopHooks).unwrap();
+        let mut dh_ok = DeltaHooks("label(\"OK\", at=(15, 15), size=1.0)\nvia(15, 10, net=\"SIG\")\n".into());
+        eval_script(&mut st_ok, "plugin(\"ok\")\n", &mut dh_ok).unwrap();
+        assert_eq!(st_ok.vias.len(), 1);
+        assert!(st_ok.labels.iter().any(|l| l.text == "OK"));
+
+        // B3: panelize() on non-rectangular board_poly must error clearly
+        let mut st_p = BoardState::new();
+        let err = eval_script(
+            &mut st_p,
+            "board_poly([(0,0),(30,0),(30,15),(15,15),(15,30),(0,30)])\npanelize(2, 2)\n",
+            &mut NoopHooks,
+        )
+        .unwrap_err();
+        assert!(
+            err.msg.contains("rectangular") && err.msg.contains("board_poly"),
+            "unexpected B3 err: {}",
+            err.msg
+        );
+
+        // B5.1: copper_oz < 1.0 rejected clearly
+        let mut st_oz = BoardState::new();
+        let err = eval_script(&mut st_oz, "board(30, 20, copper_oz=0.5)\n", &mut NoopHooks).unwrap_err();
+        assert!(err.msg.contains("0.5 oz"), "unexpected copper_oz err: {}", err.msg);
+
+        // B5.2: nested cutouts rejected (both inner-in-outer and outer-around-inner)
+        for src in [
+            "board(40, 30) | cutout(w=10, h=10, at=(20, 15)) | cutout(w=2, h=2, at=(20, 15))\n",
+            "board(40, 30) | cutout(w=2, h=2, at=(20, 15)) | cutout(w=10, h=10, at=(20, 15))\n",
+        ] {
+            let mut st_c = BoardState::new();
+            let err = eval_script(&mut st_c, src, &mut NoopHooks).unwrap_err();
+            assert!(err.msg.contains("nest"), "unexpected nested cutout err: {}", err.msg);
+        }
+
+        // B5.3: non-integer / saturating float pad() IDs and list indices rejected
+        for src in [
+            "board(20, 20)\nU1 = custom_footprint(\"X\", [pad(1e30, (0, 0), (1, 1))])\n",
+            "board(20, 20)\nU1 = custom_footprint(\"X\", [pad(1.5, (0, 0), (1, 1))])\n",
+            "a = [10, 20]\nb = a[-0.4]\n",
+            "a = [10, 20]\nb = a[1e30]\n",
+        ] {
+            let mut st_f = BoardState::new();
+            let err = eval_script(&mut st_f, src, &mut NoopHooks).unwrap_err();
+            assert!(
+                err.msg.contains("exact integer"),
+                "src `{}` gave unexpected err: {}",
+                src.trim(),
+                err.msg
+            );
+        }
+
+        // B5.4: eval_script_with_forced_rules locks state.rules BEFORE autoroute()/pour() run
+        struct RuleCheckHooks {
+            seen_rule: Option<String>,
+        }
+        impl EvalHooks for RuleCheckHooks {
+            fn autoroute(&mut self, st: &mut BoardState, _: RouteConfig) -> Result<String, CoreError> {
+                self.seen_rule = Some(st.rules.name.clone());
+                Ok(String::new())
+            }
+            fn materialize_pours(&mut self, _: &mut BoardState) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn stitch_vias(&mut self, _: &mut BoardState, _: StitchConfig) -> Result<usize, CoreError> {
+                Ok(0)
+            }
+            fn verify(&mut self, _: &mut BoardState) -> Result<tracera_core::VerifyReport, CoreError> {
+                Ok(tracera_core::VerifyReport::default())
+            }
+        }
+        let forced = Arc::new(DesignRules::from_preset("oshpark_2l").unwrap());
+        let mut st_fr = BoardState::new();
+        let mut rhooks = RuleCheckHooks { seen_rule: None };
+        eval_script_with_forced_rules(
+            &mut st_fr,
+            "board(30, 20, rules=\"jlcpcb_2l\")\nR1 = res(\"0603\", \"1k\") | at(10, 10)\nR2 = res(\"0603\", \"1k\") | at(20, 10)\nnet(\"A\", [R1.1, R2.1])\nautoroute()\n",
+            &mut rhooks,
+            Some(forced),
+        )
+        .unwrap();
+        assert_eq!(rhooks.seen_rule.as_deref(), Some("oshpark_2l"));
+        assert_eq!(st_fr.rules.name, "oshpark_2l");
     }
 }

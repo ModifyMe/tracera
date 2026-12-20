@@ -101,7 +101,7 @@ function buildAliasTable(
   const unique = Array.from(new Set(values)).sort(cmpAscii);
   const taken = new Set<string>(reserved);
   for (const v of unique) {
-    if (v.length <= maxLen) {
+    if (v.length <= maxLen && !reserved.has(v)) {
       taken.add(v);
     }
   }
@@ -109,7 +109,7 @@ function buildAliasTable(
   const entries: [string, string][] = [];
   let seq = 1;
   for (const v of unique) {
-    if (v.length <= maxLen) continue;
+    if (v.length <= maxLen && !reserved.has(v)) continue;
     let alias = "";
     while (true) {
       const candidate = `${prefix}${String(seq).padStart(digits, "0")}`;
@@ -202,7 +202,10 @@ export function generateIpc356(board: BoardIrV1): string {
   const bottomAccess = `A${String(layerCount).padStart(2, "0")}`;
 
   const rawRecords: RawRecord[] = [];
+  const slottedPthWarnings: string[] = [];
   let maxDrillNm = 0;
+  let maxPadXNm = 0;
+  let maxPadYNm = 0;
 
   // 1. Component pads (PTH -> 317, SMD -> 327, NPTH -> 367)
   for (const comp of board.components) {
@@ -218,6 +221,13 @@ export function generateIpc356(board: BoardIrV1): string {
       const padYNm = isCircle ? 0 : pad.size[1];
 
       if (pad.hole_type === "pth") {
+        if (padXNm > maxPadXNm) maxPadXNm = padXNm;
+        if (padYNm > maxPadYNm) maxPadYNm = padYNm;
+        if (pad.slot_nm && pad.slot_nm[0] > 0 && pad.slot_nm[1] > 0 && pad.slot_nm[0] !== pad.slot_nm[1]) {
+          slottedPthWarnings.push(
+            `C  WARNING: SLOTTED PTH ${cleanRef}-${cleanPin} SLOT ${fmtNmMm(pad.slot_nm[0], 3)}x${fmtNmMm(pad.slot_nm[1], 3)}MM (317 RECORD REPORTS MINOR DRILL ${fmtNmMm(drillNm, 3)}MM)`,
+          );
+        }
         rawRecords.push({
           opCode: "317",
           rawNet: cleanNet,
@@ -253,6 +263,8 @@ export function generateIpc356(board: BoardIrV1): string {
         });
       } else {
         // SMD pad (hole_type === "none")
+        if (padXNm > maxPadXNm) maxPadXNm = padXNm;
+        if (padYNm > maxPadYNm) maxPadYNm = padYNm;
         const access = comp.side === "bottom" ? bottomAccess : "A01";
         rawRecords.push({
           opCode: "327",
@@ -288,6 +300,7 @@ export function generateIpc356(board: BoardIrV1): string {
     }
 
     if (via.drill_nm > maxDrillNm) maxDrillNm = via.drill_nm;
+    if (via.outer_dia_nm > maxPadXNm) maxPadXNm = via.outer_dia_nm;
 
     let access: string;
     if (touchesTop && touchesBottom) {
@@ -317,11 +330,11 @@ export function generateIpc356(board: BoardIrV1): string {
     });
   }
 
-  // 3. Auto-select metric CUST 1 vs imperial CUST 0 fallback (> 9.999 mm drill)
-  const metric = maxDrillNm <= MAX_METRIC_DRILL_NM;
+  // 3. Auto-select metric CUST 1 vs imperial CUST 0 fallback (> 9.999 mm drill or pad dimension)
+  const metric = Math.max(maxDrillNm, maxPadXNm, maxPadYNm) <= MAX_METRIC_DRILL_NM;
 
-  // 4. Build deterministic collision-free alias tables
-  const allNets = rawRecords.map((r) => (r.rawNet === "" ? "N/C" : r.rawNet));
+  // 4. Build deterministic collision-free alias tables (escape literal "N/C" nets so they never collide with unnetted N/C)
+  const allNets = rawRecords.filter((r) => r.rawNet !== "").map((r) => r.rawNet);
   const allRefs = rawRecords.filter((r) => !r.isVia).map((r) => r.rawRef);
   const allPins = rawRecords.filter((r) => !r.isVia).map((r) => r.rawPin);
 
@@ -331,8 +344,7 @@ export function generateIpc356(board: BoardIrV1): string {
 
   // 5. Resolve aliases and deterministically sort data records
   const resolved = rawRecords.map((rec) => {
-    const rawNetOrNc = rec.rawNet === "" ? "N/C" : rec.rawNet;
-    const netAlias = netTable.map.get(rawNetOrNc) ?? rawNetOrNc;
+    const netAlias = rec.rawNet === "" ? "N/C" : (netTable.map.get(rec.rawNet) ?? rec.rawNet);
     const refAlias = rec.isVia ? "VIA" : (refTable.map.get(rec.rawRef) ?? rec.rawRef);
     const pinAlias = rec.isVia ? "" : (pinTable.map.get(rec.rawPin) ?? rec.rawPin);
     return { rec, netAlias, refAlias, pinAlias };
@@ -368,7 +380,10 @@ export function generateIpc356(board: BoardIrV1): string {
     );
   }
   if (!metric) {
-    lines.push("C  UNITS FALLBACK: CUST 0 (INCHES) DUE TO DRILL > 9.999MM");
+    lines.push("C  UNITS FALLBACK: CUST 0 (INCHES) DUE TO DRILL OR PAD DIMENSION > 9.999MM");
+  }
+  for (const w of slottedPthWarnings.sort(cmpAscii)) {
+    lines.push(w);
   }
   for (const [alias, orig] of refTable.entries) {
     lines.push(`C  REFMAP ${alias} ${orig}`);

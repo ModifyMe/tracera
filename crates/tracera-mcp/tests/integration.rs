@@ -37,7 +37,7 @@ fn test_sensor_breakout_e2e_zero_drc_and_deterministic_fab_exports() {
     assert!(gko.contains("%TF.FileFunction,Profile,NP*%"));
 
     // Verify Excellon explicit decimal (NO TZ!)
-    let pth = export_excellon_pth(&s1.state);
+    let pth = export_excellon_pth(&s1.state).unwrap();
     assert!(pth.contains(";FILE_FORMAT=3:3"));
     assert!(!pth.contains("METRIC,TZ"));
     assert!(pth.contains("T01C0.300"));
@@ -71,9 +71,9 @@ fn test_usbc_uart_bridge_e2e_zero_drc_slots_and_cpl() {
     );
 
     // Verify G85 plated shield slots in PTH.drl & 0.65mm NPTH pegs in NPTH.drl
-    let pth = export_excellon_pth(&s.state);
+    let pth = export_excellon_pth(&s.state).unwrap();
     assert!(pth.contains("G85"), "USB-C C165948 must emit G85 plated slots:\n{}", pth);
-    let npth = export_excellon_npth(&s.state);
+    let npth = export_excellon_npth(&s.state).unwrap();
     assert!(npth.contains("0.650"), "USB-C C165948 must emit 0.650mm NPTH pegs:\n{}", npth);
 
     // Verify CPL excludes DNP J2 & mounting holes, includes C165948 J1 on Top

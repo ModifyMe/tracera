@@ -682,7 +682,7 @@ export function buildCp2102nSpec(value = "CP2102N-A02-GQFN24R"): ComponentSpec {
     pads: [...quadPadDefs(24, mm(0.5), mm(2.0), mm(0.8), mm(0.28)), epadRect("25", 0, 0, mm(2.7), mm(2.7))],
     aliases:
       "1:RI/CLK 2:GND 3:D+/USB_DP 4:D-/USB_DN/USB_DM 5:VIO 6:VDD 7:VREGIN 8:VBUS 9:RSTB/NRST " +
-      "11:GPIO3/WAKEUP 12:GPIO2/RS485 13:GPIO1/RXT 14:GPIO0/TXT 15:SUSPENDB 17:SUSPEND 18:CTS 19:RTS " +
+      "11:GPIO3/WAKEUP 12:GPIO2/RS485 13:GPIO1/RXT 14:GPIO0/TXT 15:SUSPEND 17:SUSPENDB 18:CTS 19:RTS " +
       "20:RXD 21:TXD 22:DSR 23:DTR 24:DCD 25:GND/EPAD",
     nc: ["10", "16"],
     defaultType: "bidir",

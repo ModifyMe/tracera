@@ -287,18 +287,29 @@ describe("broken designs are caught", () => {
 });
 
 describe("label-only values are reported, never guessed", () => {
-  test("unknown values -> one aggregated warning, dependent checks SKIPPED, no false errors", async () => {
+  test("unknown critical FB resistors escalate to FAIL error; non-critical unknowns warn and SKIP", async () => {
     const a = await analyzeBoard(labelledBoard(), MNA);
     expect(a.circuit.unknownValues.map((u) => u.refdes).sort()).toEqual(["R1", "R14", "R2", "R3", "R6", "R8"]);
     const r = (await handleRpcRequest({ jsonrpc: "2.0", id: 3, method: "drc/check", params: { board: labelledBoard(), config: { backend: "mna" } } })) as {
-      result: { violations: { severity: string; code: string; message: string }[] };
+      result: { violations: { severity: string; code: string; refdes?: string; message: string }[] };
     };
-    expect(r.result.violations.filter((v) => v.severity === "error")).toEqual([]);
+    // Critical FB divider resistors (R2/R3 on U1) MUST escalate to an error
+    const errs = r.result.violations.filter((v) => v.severity === "error");
+    expect(errs).toContainEqual(expect.objectContaining({ severity: "error", code: "spice:rail_regulation", refdes: "U1" }));
     const w = r.result.violations.find((v) => v.code === "spice:value_unknown")!;
     expect(w.message).toContain("R2 'FB TOP'");
     const u1 = a.checks[1].findings.find((f) => f.refdes === "U1")!;
-    expect(u1.status).toBe("SKIP");
+    expect(u1.status).toBe("FAIL");
     expect(u1.message).toContain("FB TOP");
+    // Non-critical unknown resistors (e.g. LED R14 only) produce warning + SKIP, no error
+    const nonCritBoard = cleanBoard();
+    const r14 = nonCritBoard.components.find((c) => c.refdes === "R14")!;
+    r14.value = "LED R";
+    const rNonCrit = (await handleRpcRequest({ jsonrpc: "2.0", id: 4, method: "drc/check", params: { board: nonCritBoard, config: { backend: "mna" } } })) as {
+      result: { violations: { severity: string; code: string; message: string }[] };
+    };
+    expect(rNonCrit.result.violations.filter((v) => v.severity === "error")).toEqual([]);
+    expect(rNonCrit.result.violations.some((v) => v.code === "spice:value_unknown")).toBe(true);
   });
 });
 
@@ -538,5 +549,340 @@ describe("non-convergence never reports clean pass / OK", () => {
     };
     const vTran = violationsOf(fakeFailedTran);
     expect(vTran).toContainEqual(expect.objectContaining({ severity: "error", code: "spice:convergence" }));
+  });
+});
+
+describe("Round 1 adversarial hardening fixes (D2)", () => {
+  test("P0: isolated AGND/PGND/VSS is NOT aliased to node 0 and emits spice.split_ground FAIL; 0R/ferrite/star-tie bond merges cleanly", async () => {
+    // Disconnected AGND island
+    const isolated: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "5V IN", [["1", "5V"], ["2", "GND"]]),
+        comp("R1", "R_0603", "1k", [["1", "5V"], ["2", "AGND"]]),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "GND" }, { name: "AGND" }],
+    };
+    const circIso = buildCircuit(isolated);
+    expect(circIso.netToNode.get("GND")).toBe("0");
+    expect(circIso.netToNode.get("AGND")).not.toBe("0");
+    expect(circIso.isolatedGrounds).toEqual([{ net: "AGND", primary: "GND" }]);
+
+    const aIso = await analyzeBoard(isolated, MNA);
+    expect(aIso.checks[0].status).toBe("FAIL");
+    expect(aIso.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.split_ground", net: "AGND" }),
+    );
+    expect(violationsOf(aIso)).toContainEqual(
+      expect.objectContaining({ severity: "error", code: "spice:split_ground", net: "AGND" }),
+    );
+
+    // Bonded via 0R resistor -> merged cleanly into node 0
+    const bonded0R: BoardIr = {
+      components: [
+        ...isolated.components,
+        comp("R_TIE", "R_0603", "0R", [["1", "GND"], ["2", "AGND"]]),
+      ],
+      nets: isolated.nets,
+    };
+    const circ0R = buildCircuit(bonded0R);
+    expect(circ0R.netToNode.get("AGND")).toBe("0");
+    expect(circ0R.isolatedGrounds).toEqual([]);
+
+    // Bonded via ferrite bead -> merged cleanly into node 0
+    const bondedFb: BoardIr = {
+      components: [
+        ...isolated.components,
+        comp("FB1", "L_0603", "600R@100MHz", [["1", "GND"], ["2", "AGND"]]),
+      ],
+      nets: isolated.nets,
+    };
+    expect(buildCircuit(bondedFb).netToNode.get("AGND")).toBe("0");
+    expect(buildCircuit(bondedFb).isolatedGrounds).toEqual([]);
+
+    // Bonded via star-tie / net-tie -> merged cleanly into node 0
+    const bondedNt: BoardIr = {
+      components: [
+        ...isolated.components,
+        comp("NT1", "NetTie-2_SMD", "NetTie", [["1", "GND"], ["2", "AGND"]]),
+      ],
+      nets: isolated.nets,
+    };
+    expect(buildCircuit(bondedNt).netToNode.get("AGND")).toBe("0");
+    expect(buildCircuit(bondedNt).isolatedGrounds).toEqual([]);
+  });
+
+  test("P0: two power_source rails of different voltages bridged via 0R both instantiate and emit spice.rail_short FAIL", async () => {
+    const shorted: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "12V IN", [["1", "12V"], ["2", "GND"]]),
+        comp("J2", "TerminalBlock_2P", "5V IN", [["1", "5V"], ["2", "GND"]]),
+        comp("R_SHORT", "R_0603", "0R", [["1", "12V"], ["2", "5V"]]),
+      ],
+      nets: [
+        { name: "12V", power_source: true },
+        { name: "5V", power_source: true },
+        { name: "GND" },
+      ],
+    };
+    const c = buildCircuit(shorted);
+    expect(c.sources.map((s) => s.net).sort()).toEqual(["12V", "5V"]);
+    expect(c.railShorts).toHaveLength(1);
+    const a = await analyzeBoard(shorted, MNA);
+    expect(a.checks[0].status).toBe("FAIL");
+    expect(a.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.rail_short" }),
+    );
+    expect(violationsOf(a)).toContainEqual(
+      expect.objectContaining({ severity: "error", code: "spice:rail_short" }),
+    );
+  });
+
+  test("P0: backwards LED across 12 V (bv = 5 V) emits hard FAIL instead of INFO", async () => {
+    const revLed: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "12V IN", [["1", "12V"], ["2", "GND"]]),
+        comp("R1", "R_0603", "1k", [["1", "12V"], ["2", "LED_K"]]),
+        // Backwards: K on high side (LED_K), A on GND!
+        comp("D1", "LED_0603", "RED", [["1", "LED_K"], ["2", "GND"]], { K: ["1"], A: ["2"] }),
+      ],
+      nets: [{ name: "12V", power_source: true }, { name: "LED_K" }, { name: "GND" }],
+    };
+    const a = await analyzeBoard(revLed, MNA);
+    const ledFinding = a.checks[0].findings.find((f) => f.refdes === "D1" && f.code === "spice.led_current")!;
+    expect(ledFinding.status).toBe("FAIL");
+    expect(ledFinding.message).toMatch(/reverse breakdown/i);
+  });
+
+  test("P0: regulator vinMaxV and iOutMaxA emit hard FAIL for both LDO and buck", async () => {
+    // AP2112K (6 V / 0.6 A) fed from 12 V -> vin > vinMaxV FAIL
+    const overVoltLdo: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "12V IN", [["1", "12V"], ["2", "GND"]]),
+        comp("U1", "SOT-23-5", "AP2112K-3.3TRG1", [
+          ["1", "12V", "pwr_in"], ["2", "GND"], ["3", "12V"], ["5", "3V3", "pwr_out"],
+        ], { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }),
+        comp("R1", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "12V", power_source: true }, { name: "3V3" }, { name: "GND" }],
+    };
+    const aLdoV = await analyzeBoard(overVoltLdo, MNA);
+    expect(aLdoV.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.power_stress", refdes: "U1", message: expect.stringMatching(/exceeds max input voltage rating 6\.00 V/i) }),
+    );
+
+    // XC6206 (6 V / 0.25 A) loaded at ~0.33 A (10 Ω on 3.3 V) -> iOut > iOutMaxA FAIL
+    const overCurrLdo: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "5V IN", [["1", "5V"], ["2", "GND"]]),
+        comp("U1", "SOT-23-3", "XC6206P332MR", [
+          ["1", "GND"], ["2", "3V3", "pwr_out"], ["3", "5V", "pwr_in"],
+        ], { GND: ["1"], VOUT: ["2"], VIN: ["3"] }),
+        comp("R1", "R_2512", "10R", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "3V3" }, { name: "GND" }],
+    };
+    const aLdoI = await analyzeBoard(overCurrLdo, MNA);
+    expect(aLdoI.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.power_stress", refdes: "U1", message: expect.stringMatching(/exceeds max output current rating/i) }),
+    );
+
+    // MP1584 buck (28 V / 3.0 A) fed from 36 V -> vin > vinMaxV FAIL
+    const overVoltBuck: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "36V IN", [["1", "36V"], ["2", "GND"]]),
+        comp("U1", "SOIC-8", "MP1584EN", [
+          ["1", "PH"], ["4", "FB"], ["5", "GND"], ["7", "36V", "pwr_in"],
+        ], { SW: ["1"], FB: ["4"], GND: ["5"], VIN: ["7"] }),
+        comp("L1", "L_1210", "22uH", [["1", "PH"], ["2", "5V"]]),
+        comp("R1", "R_0603", "52.5k", [["1", "5V"], ["2", "FB"]]),
+        comp("R2", "R_0603", "10k", [["1", "FB"], ["2", "GND"]]),
+        comp("R3", "R_0603", "1k", [["1", "5V"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "36V", power_source: true }, { name: "PH" }, { name: "FB" }, { name: "5V" }, { name: "GND" }],
+    };
+    const aBuckV = await analyzeBoard(overVoltBuck, MNA);
+    expect(aBuckV.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.power_stress", refdes: "U1", message: expect.stringMatching(/exceeds max input voltage rating 28\.00 V/i) }),
+    );
+
+    // TPS5430 buck (36 V / 3.0 A) loaded at ~4.0 A (1.25 Ω on 5 V) -> iOut > iOutMaxA FAIL
+    const overCurrBuck: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "24V IN", [["1", "24V"], ["2", "GND"]]),
+        comp("U1", "SOIC-8", "TPS5430DDA", [
+          ["4", "FB"], ["6", "GND"], ["7", "24V", "pwr_in"], ["8", "PH"],
+        ], { VSENSE: ["4"], GND: ["6"], VIN: ["7"], PH: ["8"] }),
+        comp("L1", "L_1210", "22uH", [["1", "PH"], ["2", "5V"]]),
+        comp("R1", "R_0603", "31.6k", [["1", "5V"], ["2", "FB"]]),
+        comp("R2", "R_0603", "10.2k", [["1", "FB"], ["2", "GND"]]),
+        comp("R3", "R_2512", "1.25R", [["1", "5V"], ["2", "GND"]], {}, { power_rating_mw: 50000 }),
+      ],
+      nets: [{ name: "24V", power_source: true }, { name: "PH" }, { name: "FB" }, { name: "5V" }, { name: "GND" }],
+    };
+    const aBuckI = await analyzeBoard(overCurrBuck, MNA);
+    expect(aBuckI.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.power_stress", refdes: "U1", message: expect.stringMatching(/exceeds max output current rating 3\.0/i) }),
+    );
+  });
+
+  test("P0: dynamic short-circuit threshold (USB 3 A, net class current_ma, >50 W undeclared rail power)", async () => {
+    // USB 5 V drawing 4 A (> 3 A USB limit, previously missed by hardcoded 10 A)
+    const usbOver: BoardIr = {
+      components: [
+        comp("J1", "USB_C_Receptacle", "USB-C", [["A4", "VBUS"], ["A1", "GND"]]),
+        comp("R1", "R_2512", "1.25R", [["1", "VBUS"], ["2", "GND"]], {}, { power_rating_mw: 50000 }),
+      ],
+      nets: [{ name: "VBUS", power_source: true }, { name: "GND" }],
+    };
+    const aUsb = await analyzeBoard(usbOver, MNA);
+    expect(aUsb.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.short_circuit", net: "VBUS" }),
+    );
+
+    // 24 V rail drawing 3 A = 72 W (> 50 W undeclared rail power, previously missed by hardcoded 10 A)
+    const highPower: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "24V IN", [["1", "24V"], ["2", "GND"]]),
+        comp("R1", "R_2512", "8R", [["1", "24V"], ["2", "GND"]], {}, { power_rating_mw: 100000 }),
+      ],
+      nets: [{ name: "24V", power_source: true }, { name: "GND" }],
+    };
+    const aPow = await analyzeBoard(highPower, MNA);
+    expect(aPow.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.short_circuit", net: "24V", message: expect.stringMatching(/50 W/) }),
+    );
+
+    // Same 24 V rail declaring class.current_ma = 5000 (5 A -> 7.5 A / 180 W budget) is allowed
+    const highPowerDeclared: BoardIr = {
+      ...highPower,
+      nets: [{ name: "24V", power_source: true, class: { current_ma: 5000 } }, { name: "GND" }],
+    };
+    const aDecl = await analyzeBoard(highPowerDeclared, MNA);
+    expect(aDecl.checks[0].findings.some((f) => f.code === "spice.short_circuit")).toBe(false);
+  });
+
+  test("P1: floating non-GROUND_RE ground net (GMD typo tied only via GLEAK) emits spice.floating_ground FAIL", async () => {
+    const typoGnd: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "5V IN", [["1", "5V"], ["2", "GMD"]]),
+        comp("R1", "R_0603", "1k", [["1", "5V"], ["2", "PLED"]]),
+        comp("D1", "LED_0603", "GREEN", [["1", "GMD"], ["2", "PLED"]], { K: ["1"], A: ["2"] }),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "PLED" }, { name: "GMD" }],
+    };
+    const a = await analyzeBoard(typoGnd, MNA);
+    expect(a.checks[0].status).toBe("FAIL");
+    expect(a.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.floating_ground", net: "GMD" }),
+    );
+  });
+
+  test("P1: unknown-package resistor dissipating > 1 W escalates to FAIL error", async () => {
+    const hotUnknown: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "12V IN", [["1", "12V"], ["2", "GND"]]),
+        // Custom footprint with no SMD size token and no power_rating_mw: 12^2 / 100 = 1.44 W > 1 W
+        comp("R1", "R_Custom_Unknown", "100R", [["1", "12V"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "12V", power_source: true }, { name: "GND" }],
+    };
+    const a = await analyzeBoard(hotUnknown, MNA);
+    expect(a.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.power_stress", refdes: "R1" }),
+    );
+  });
+
+  test("P1: miswired rTop not connected to railNet emits spice.rail_regulation FAIL", async () => {
+    // MP1584EN buck with R1 (rTop) mistakenly wired to 12V (VIN) instead of 5V (railNet)
+    const miswiredTop: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "12V IN", [["1", "12V"], ["2", "GND"]]),
+        comp("U1", "SOIC-8", "MP1584EN", [
+          ["1", "PH"], ["4", "FB"], ["5", "GND"], ["7", "12V", "pwr_in"],
+        ], { SW: ["1"], FB: ["4"], GND: ["5"], VIN: ["7"] }),
+        comp("L1", "L_1210", "22uH", [["1", "PH"], ["2", "5V"]]),
+        comp("R1", "R_0603", "52.5k", [["1", "12V"], ["2", "FB"]]),
+        comp("R2", "R_0603", "10k", [["1", "FB"], ["2", "GND"]]),
+        comp("R3", "R_0603", "1k", [["1", "5V"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "12V", power_source: true }, { name: "PH" }, { name: "FB" }, { name: "5V" }, { name: "GND" }],
+    };
+    const a = await analyzeBoard(miswiredTop, MNA);
+    expect(a.checks[1].status).toBe("FAIL");
+    expect(a.checks[1].findings).toContainEqual(
+      expect.objectContaining({
+        status: "FAIL",
+        code: "spice.rail_regulation",
+        refdes: "U1",
+        message: expect.stringMatching(/R1 connects to '12V' instead of output rail '5V'/i),
+      }),
+    );
+  });
+
+  test("P1: broadened D* LED detection recognizes color keywords on 0402/0603/0805 diodes", () => {
+    for (const [fp, val, expectedVf] of [
+      ["D_0402", "RED", 2.0],
+      ["D_0603", "GREEN", 2.0],
+      ["0805", "YELLOW", 2.0],
+      ["D_0603", "AMBER", 2.0],
+      ["D_0402", "BLUE", 3.0],
+      ["0603", "WHITE", 3.0],
+    ] as const) {
+      const { model } = diodeModelFor(comp("D1", fp, val, [["1", "A"], ["2", "K"]]), "D_D1");
+      expect(model.kind).toBe("led");
+      expect(model.vfNom).toBe(expectedVf);
+    }
+    // Non-LED 0603 switching diode stays silicon rectifier
+    expect(diodeModelFor(comp("D2", "D_0603", "1N4148", [["1", "A"], ["2", "K"]]), "D_D2").model.kind).toBe("si");
+  });
+
+  test("P1: TerminalBlock_2P with 'USB' in value is NOT treated as keyed and fails reverse-polarity check", async () => {
+    const fakeKeyed: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P_5.08mm", "USB 5V IN", [["1", "5V"], ["2", "GND"]]),
+        comp("U1", "SOT-23-5", "AP2112K-3.3TRG1", [
+          ["1", "5V", "pwr_in"], ["2", "GND"], ["3", "5V"], ["5", "3V3", "pwr_out"],
+        ], { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }),
+        comp("R1", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "3V3" }, { name: "GND" }],
+    };
+    const c = buildCircuit(fakeKeyed);
+    expect(c.sources[0].keyed).toBe(false);
+    const a = await analyzeBoard(fakeKeyed, MNA);
+    expect(a.checks[2].status).toBe("FAIL");
+    expect(a.checks[2].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.reverse_polarity" }),
+    );
+  });
+
+  test("P1: mustProtect in reverse-polarity check covers all ICs with pwr_in/voltage_rating_mv including DRV8833", async () => {
+    const drvBoard: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P_5.08mm", "12V MOTOR", [["1", "VM"], ["2", "GND"]]),
+        comp(
+          "U1",
+          "HTSSOP-16-1EP",
+          "DRV8833",
+          [
+            ["12", "VM", "pwr_in"],
+            ["13", "GND", "pwr_in"],
+            ["2", "OUT1", "out"],
+          ],
+          { VM: ["12"], GND: ["13"], AOUT1: ["2"] },
+          { mpn: "DRV8833PWPR", voltage_rating_mv: 10800 },
+        ),
+      ],
+      nets: [{ name: "VM", power_source: true, class: { voltage_mv: 9000 } }, { name: "GND" }, { name: "OUT1" }],
+    };
+    const a = await analyzeBoard(drvBoard, MNA);
+    expect(a.checks[2].status).toBe("FAIL");
+    expect(a.checks[2].findings).toContainEqual(
+      expect.objectContaining({
+        status: "FAIL",
+        code: "spice.reverse_polarity",
+        message: expect.stringMatching(/U1 VM/),
+      }),
+    );
   });
 });

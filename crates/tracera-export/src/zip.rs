@@ -18,9 +18,9 @@ pub fn export_gerber_zip(state: &BoardState, base_name: &str) -> Result<Vec<u8>,
         state
     };
     let mut files = export_gerber_set(st, base_name)?;
-    files.extend(export_excellon_span_files(st, base_name));
-    if has_npth_drills(st) {
-        files.push((format!("{}-NPTH.drl", base_name), export_excellon_npth(st)));
+    files.extend(export_excellon_span_files(st, base_name)?);
+    if has_npth_drills(st)? {
+        files.push((format!("{}-NPTH.drl", base_name), export_excellon_npth(st)?));
     }
     // Deterministic lexicographical sort!
     tracera_core::compact_sort_by(&mut files, |a, b| a.0.cmp(&b.0));

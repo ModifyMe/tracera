@@ -1874,7 +1874,11 @@ describe("80/20 parts catalog wireless modules render as silver RF shield module
 // Real 3D manufacturer model import (.wrl / .stl / .obj / .step passthrough)
 // =====================================================================================
 import {
+  _clearParseCacheForTest,
+  _getParseCacheSizeForTest,
   decimateModel,
+  MAX_VRML_TRIANGLES,
+  MAX_VRML_VISITED_NODES,
   ModelError,
   parseObj,
   parseMtl,
@@ -2245,5 +2249,97 @@ describe("real 3D model import (VRML97 / STL / OBJ / STEP)", () => {
     const resp = handleRpcRequest({ jsonrpc: "2.0", id: 8, method: "export/generate", params: { board, format: "gltf-detailed", options: opts } }) as { result: { files: { rel_path: string; content_b64: string }[]; stats: { external_models: { loaded: number } } } };
     expect(resp.result.stats.external_models.loaded).toBe(3);
     verifyGltfWatertightAndBounds(Buffer.from(resp.result.files[0].content_b64, "base64").toString("utf8"), 5);
+  });
+});
+
+describe("Round 1 adversarial hardening fixes (D3 - 3d)", () => {
+  test("P0: VRML DEF/USE billion-laughs DoS (depth=17) aborts cleanly in < 50 ms", () => {
+    // 17-level binary-branching DEF/USE bomb (~831 bytes, would expand to 2^17 * 12 = 1.57M+ triangles)
+    const lines = ["#VRML V2.0 utf8", "DEF G0 Shape { geometry Box { size 1 1 1 } }"];
+    for (let i = 1; i <= 17; i++) {
+      lines.push(`DEF G${i} Group { children [ USE G${i - 1} USE G${i - 1} ] }`);
+    }
+    const bomb = lines.join("\n");
+    expect(bomb.length).toBeLessThan(1200);
+    const t0 = performance.now();
+    expect(() => parseVrml(bomb)).toThrow(ModelError);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(50);
+
+    // Also test empty-group DEF/USE bomb (hits visited-node budget 50_000 even with 0 triangles)
+    const emptyLines = ["#VRML V2.0 utf8", "DEF E0 Group { children [] }"];
+    for (let i = 1; i <= 17; i++) {
+      emptyLines.push(`DEF E${i} Group { children [ USE E${i - 1} USE E${i - 1} ] }`);
+    }
+    const t1 = performance.now();
+    expect(() => parseVrml(emptyLines.join("\n"))).toThrow(new RegExp(`${MAX_VRML_VISITED_NODES}`));
+    expect(performance.now() - t1).toBeLessThan(50);
+    expect(MAX_VRML_TRIANGLES).toBe(48_000);
+  });
+
+  test("P1: earcut triangulates non-convex VRML polygon faces with exact area and no inverted triangles", () => {
+    // Concave L-shape in XY plane starting at a reflex-adjacent vertex so naive fan would overlap outside the L-shape:
+    // (2,0) -> (2,1) -> (1,1) -> (1,2) -> (0,2) -> (0,0), exact area = 3.0 square units (units: mm)
+    const wrl = `#VRML V2.0 utf8
+Shape {
+  geometry IndexedFaceSet {
+    coord Coordinate { point [ 2 0 0, 2 1 0, 1 1 0, 1 2 0, 0 2 0, 0 0 0 ] }
+    coordIndex [ 0 1 2 3 4 5 -1 ]
+  }
+}`;
+    const m = parseVrml(wrl, { units: "mm" });
+    expect(m.triangleCount).toBe(4);
+    const pos = m.groups[0].positions;
+    let totalArea = 0;
+    for (let i = 0; i < pos.length; i += 9) {
+      const [ax, ay, , bx, by, , cx, cy] = pos.slice(i, i + 9);
+      // Every triangle must be strictly CCW (+Z normal, positive signed area)
+      const signed2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+      expect(signed2).toBeGreaterThan(0);
+      totalArea += signed2 / 2;
+      // Triangle centroid must lie inside the L-shape (NOT in the missing quadrant x>1 && y>1)
+      const mx = (ax + bx + cx) / 3;
+      const my = (ay + by + cy) / 3;
+      expect(mx > 1 && my > 1).toBe(false);
+    }
+    expect(totalArea).toBeCloseTo(3.0, 6);
+  });
+
+  test("P1: cachedStepBbox caps parseCache at 64 entries matching cachedParse", () => {
+    _clearParseCacheForTest();
+    const dir = mkdtempSync(resolve(tmpdir(), "tracera-step-cache-"));
+    const stepTemplate =
+      "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=SI_UNIT(.MILLI.,.METRE.);\n" +
+      "#2=CARTESIAN_POINT('',(0.,0.,0.));\n#3=CARTESIAN_POINT('',(1.,2.,3.));\nENDSEC;\nEND-ISO-10303-21;\n";
+    const comps = [];
+    for (let i = 0; i < 80; i++) {
+      const name = `part_${i}.step`;
+      writeFileSync(resolve(dir, name), stepTemplate);
+      comps.push({ refdes: `U${i}`, model3d: { path: name } });
+    }
+    const res = resolveBoardModels(comps, { roots: [dir], env: {}, bundledDir: null });
+    expect(res.models.size).toBe(80);
+    expect(_getParseCacheSizeForTest()).toBeLessThanOrEqual(64);
+  });
+
+  test("P1: tightened meter auto-scale heuristic does not mis-scale tiny KiCad parts x1000", () => {
+    // 0.15 mm tiny KiCad feature = 0.059 KiCad units (was < 0.08 -> wrongly scaled x1000 to 59 mm!)
+    const tinyKicad = `#VRML V2.0 utf8
+Shape {
+  geometry IndexedFaceSet {
+    coord Coordinate { point [ 0 0 0, 0.06 0 0, 0 0.04 0 ] }
+    coordIndex [ 0 1 2 -1 ]
+  }
+}`;
+    const mTiny = parseVrml(tinyKicad);
+    expect(mTiny.unitScaleMm).toBe(2.54);
+
+    // Explicit KiCad header comment stays 2.54 mm even for ultra-small parts (< 0.015 units)
+    const kicadComment = `#VRML V2.0 utf8\n# Created by KiCad 8\nShape { geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0, 0.01 0 0, 0 0.01 0 ] } coordIndex [ 0 1 2 -1 ] } }`;
+    expect(parseVrml(kicadComment).unitScaleMm).toBe(2.54);
+
+    // Genuine VRML97 meters file (e.g. 5 mm part = 0.005 m) still auto-scales x1000
+    const meterPart = `#VRML V2.0 utf8\nShape { geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0, 0.005 0 0, 0 0.003 0 ] } coordIndex [ 0 1 2 -1 ] } }`;
+    expect(parseVrml(meterPart).unitScaleMm).toBe(1000);
   });
 });

@@ -578,37 +578,41 @@ function parseSExpressions(input: string): SExpr[] {
     return input.slice(start, pos);
   };
 
-  const parseNode = (): SExpr => {
-    skipWs();
-    if (pos >= len) {
-      throw new Error("Unexpected EOF while parsing Specctra .ses");
-    }
-    if (input[pos] === "(") {
-      pos++;
-      const list: SExpr[] = [];
-      while (true) {
-        skipWs();
-        if (pos >= len) {
-          throw new Error("Unclosed '(' in Specctra .ses");
-        }
-        if (input[pos] === ")") {
-          pos++;
-          return list;
-        }
-        list.push(parseNode());
-      }
-    }
-    if (input[pos] === ")") {
-      throw new Error("Unexpected ')' in Specctra .ses");
-    }
-    return parseAtom();
-  };
-
+  const MAX_SEXPR_DEPTH = 2048;
   const roots: SExpr[] = [];
+  const stack: SExpr[][] = [];
   while (true) {
     skipWs();
     if (pos >= len) break;
-    roots.push(parseNode());
+    const ch = input[pos]!;
+    if (ch === "(") {
+      pos++;
+      if (stack.length >= MAX_SEXPR_DEPTH) {
+        throw new Error(`Specctra .ses nesting depth exceeds maximum (${MAX_SEXPR_DEPTH})`);
+      }
+      stack.push([]);
+    } else if (ch === ")") {
+      pos++;
+      const finished = stack.pop();
+      if (!finished) {
+        throw new Error("Unexpected ')' in Specctra .ses");
+      }
+      if (stack.length > 0) {
+        stack[stack.length - 1]!.push(finished);
+      } else {
+        roots.push(finished);
+      }
+    } else {
+      const atom = parseAtom();
+      if (stack.length > 0) {
+        stack[stack.length - 1]!.push(atom);
+      } else {
+        roots.push(atom);
+      }
+    }
+  }
+  if (stack.length > 0) {
+    throw new Error("Unclosed '(' in Specctra .ses");
   }
   return roots;
 }
