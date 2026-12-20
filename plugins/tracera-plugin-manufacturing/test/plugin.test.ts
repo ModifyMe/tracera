@@ -1330,3 +1330,52 @@ describe("Round 1 adversarial hardening fixes (D3 - manufacturing)", () => {
     expect(bal[0]!.message).toContain("bottom");
   });
 });
+
+describe("Round 2 adversarial hardening fixes (R2-D3 - manufacturing)", () => {
+  test("R2-D3: ipc356 exports non-square circle pads as obrounds with actual Y dimension and rotation", () => {
+    const board = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "U1",
+          pads: [
+            // Non-square "circle" pad (2.0 mm x 1.0 mm, rotated 90 deg) -> must preserve Y1000 and R090!
+            makePad({
+              id: "1",
+              world_pos: [10_000_000, 10_000_000],
+              size: [2_000_000, 1_000_000],
+              shape: "circle",
+              world_rot_mdeg: 90_000,
+              hole_type: "none",
+              net: "SIG1",
+            }),
+            // True square circle pad (1.5 mm x 1.5 mm, rotated 45 deg) -> remains circular (Y0000, R000)
+            makePad({
+              id: "2",
+              world_pos: [14_000_000, 10_000_000],
+              size: [1_500_000, 1_500_000],
+              shape: "circle",
+              world_rot_mdeg: 45_000,
+              hole_type: "none",
+              net: "SIG2",
+            }),
+          ],
+        }),
+      ],
+    });
+    const ipc = generateIpc356(board);
+    const lines = ipc.split("\n").filter((l) => l.startsWith("327"));
+    expect(lines.length).toBe(2);
+    const p1 = lines.find((l) => l.slice(27, 31).trim() === "1")!;
+    const p2 = lines.find((l) => l.slice(27, 31).trim() === "2")!;
+    expect(p1.length).toBe(80);
+    expect(p2.length).toBe(80);
+    // Cols 58-62 = X size, 63-67 = Y size, 68-71 = rotation (0-indexed: 57..62, 62..67, 67..71)
+    expect(p1.slice(57, 62)).toBe("X2000");
+    expect(p1.slice(62, 67)).toBe("Y1000");
+    expect(p1.slice(67, 71)).toBe("R090");
+
+    expect(p2.slice(57, 62)).toBe("X1500");
+    expect(p2.slice(62, 67)).toBe("Y0000");
+    expect(p2.slice(67, 71)).toBe("R000");
+  });
+});

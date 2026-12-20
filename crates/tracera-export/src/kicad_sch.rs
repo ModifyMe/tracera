@@ -1489,5 +1489,114 @@ mod tests {
             assert!(!sch.contains("(global_label \"USB_DP ["), "global_label must stay pure net name");
         }
     }
+
+    #[test]
+    fn test_r2_b2_degree1_power_source_and_named_net_preserved_in_kicad_sch() {
+        let mut st = BoardState::new();
+        let mut comps = BTreeMap::new();
+        comps.insert(
+            "D1".into(),
+            mk_comp(
+                "D1",
+                "D_SOD-123",
+                "SS14",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[("A", &["2"]), ("K", &["1"])],
+            ),
+        );
+        comps.insert(
+            "R1".into(),
+            mk_comp(
+                "R1",
+                "RES_0603",
+                "10k",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            ),
+        );
+        let mut r2 = mk_comp(
+            "R2",
+            "RES_0603",
+            "1k",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::Passive, HoleType::None),
+                mk_pad("2", PinType::Passive, HoleType::None),
+            ],
+            &[],
+        );
+        r2.nc_pads.insert("2".into());
+        comps.insert("R2".into(), r2);
+        st.components = Arc::new(comps);
+
+        let mut nets = BTreeMap::new();
+        // Degree-1 power_source rail on D1.A (pad 2)
+        nets.insert(
+            "5V".into(),
+            Net {
+                name: "5V".into(),
+                pads: vec![PadRef::new("D1", "2")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        nets.insert(
+            "V_PROT".into(),
+            Net {
+                name: "V_PROT".into(),
+                pads: vec![PadRef::new("D1", "1"), PadRef::new("R1", "1"), PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        // Degree-1 named signal net on R1.2
+        nets.insert(
+            "SIG_1PIN".into(),
+            Net {
+                name: "SIG_1PIN".into(),
+                pads: vec![PadRef::new("R1", "2")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        st.nets = Arc::new(nets);
+
+        let sheet = build_schematic(&st, None);
+        let d1 = sheet.symbols.iter().find(|s| s.refdes == "D1").unwrap();
+        let d1_a = d1.pins.iter().find(|p| p.pad_id == "2").unwrap();
+        assert!(!d1_a.is_nc, "D1.A on degree-1 power_source 5V must NOT be NC");
+        assert_eq!(d1_a.net.as_deref(), Some("5V"));
+        assert!(
+            !sheet.no_connects.iter().any(|nc| nc.pos == d1_a.tip_pos),
+            "D1.A must NOT receive a bogus SchNoConnect marker"
+        );
+        assert!(
+            sheet.power_ports.iter().any(|pp| pp.net == "5V"),
+            "degree-1 power_source 5V must emit a power port"
+        );
+        assert!(
+            sheet.labels.iter().any(|l| l.text == "SIG_1PIN"),
+            "degree-1 named signal net SIG_1PIN must emit a net label stub"
+        );
+        // Explicit nc("2") on R2 still receives SchNoConnect
+        let r2_sym = sheet.symbols.iter().find(|s| s.refdes == "R2").unwrap();
+        let r2_p2 = r2_sym.pins.iter().find(|p| p.pad_id == "2").unwrap();
+        assert!(sheet.no_connects.iter().any(|nc| nc.pos == r2_p2.tip_pos));
+
+        // Verify .kicad_sch keeps "5V" power symbol and "SIG_1PIN" label with only R2.2 no_connect
+        let sch = export_kicad_sch(&st).unwrap();
+        assert_balanced_sexpr(&sch);
+        assert!(sch.contains("(lib_id \"TraceraPower:5V\")"), "missing 5V power port in .kicad_sch:\n{}", sch);
+        assert!(sch.contains("(global_label \"SIG_1PIN\""), "missing SIG_1PIN label in .kicad_sch:\n{}", sch);
+        assert_eq!(sch.matches("  (no_connect ").count(), 1, "only explicit NC R2.2 should emit no_connect:\n{}", sch);
+    }
 }
 

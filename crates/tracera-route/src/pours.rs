@@ -399,28 +399,37 @@ fn build_single_pour(
         .max(state.net_clearance(&intent.net));
     let edge_clear = rules.min_copper_to_edge_nm;
 
-    // 1a. Eroded board outline (outer - (edge_clear + 1um)), minus inflated cutouts
-    let outer_c: IntContour<i32> = outline.outer.iter().copied().map(to_ip).collect();
+    // 1a. Eroded board outline (exact rounded-corner capsule subtraction on outer edges + cutouts
+    //     so concave/reflex vertices of L/X board_poly outlines strictly satisfy DrcEdgeClearance).
+    let r = edge_clear + POUR_GUARD_BAND_NM;
+    let mut outer_c: IntContour<i32> = outline.outer.iter().copied().map(to_ip).collect();
+    if polygon_area_2x(&outline.outer) < 0 {
+        outer_c.reverse();
+    }
     let base_shapes: IntShapes<i32> = vec![vec![outer_c]];
-    let mut subject = offset_shapes(&base_shapes, -nm_to_u(edge_clear + POUR_GUARD_BAND_NM));
-    if !outline.cutouts.is_empty() {
-        let r = edge_clear + POUR_GUARD_BAND_NM;
-        let mut cut_contours: Vec<IntContour<i32>> = Vec::new();
-        for c in &outline.cutouts {
-            let cn = c.len();
-            if cn >= 3 {
-                let mut ring: IntContour<i32> = c.iter().copied().map(to_ip).collect();
-                if polygon_area_2x(c) < 0 {
-                    ring.reverse();
-                }
-                cut_contours.push(ring);
-                for i in 0..cn {
-                    cut_contours.push(circumscribed_capsule(c[i], c[(i + 1) % cn], r));
-                }
+    let on = outline.outer.len();
+    let mut edge_clips: Vec<IntContour<i32>> = Vec::with_capacity(on);
+    for i in 0..on {
+        edge_clips.push(circumscribed_capsule(
+            outline.outer[i],
+            outline.outer[(i + 1) % on],
+            r,
+        ));
+    }
+    for c in &outline.cutouts {
+        let cn = c.len();
+        if cn >= 3 {
+            let mut ring: IntContour<i32> = c.iter().copied().map(to_ip).collect();
+            if polygon_area_2x(c) < 0 {
+                ring.reverse();
+            }
+            edge_clips.push(ring);
+            for i in 0..cn {
+                edge_clips.push(circumscribed_capsule(c[i], c[(i + 1) % cn], r));
             }
         }
-        subject = overlay_diff(&subject, &cut_contours);
     }
+    let mut subject = overlay_diff(&base_shapes, &edge_clips);
 
     // 1a-bis. Clip pour subject to non-rectangular zone polygon or regional split-pour bounds
     if intent.polygon.len() >= 3 {
@@ -939,14 +948,14 @@ fn via_site_clear(
 /// Insert a deterministic grid of stitching vias connecting pours of `cfg.net` across any `>= 2` poured layers.
 pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, CoreError> {
     if cfg.pitch_nm <= 0 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "stitch_vias(\"{}\") requires positive pitch_nm (got {})",
             cfg.net, cfg.pitch_nm
         )));
     }
     let layer_pours = net_layer_pours(state, &cfg.net);
     if layer_pours.len() < 2 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "stitch_vias(\"{}\") requires copper pours on at least 2 layers",
             cfg.net
         )));
@@ -954,7 +963,7 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
     let outline = state
         .outline
         .as_ref()
-        .ok_or_else(|| CoreError::new("board() required before stitch_vias"))?;
+        .ok_or_else(|| CoreError::from_str("board() required before stitch_vias"))?;
     let bb = outline.bbox();
     let (drill, od) = state.net_via_spec(&cfg.net);
     let margin = state.rules.min_copper_to_edge_nm + od / 2 + 200_000;
@@ -2168,5 +2177,123 @@ mod tests {
             !shapes.iter().any(|s| point_in_pour_shape(Pt::new(22_000_000, 22_000_000), s)),
             "excluded concave corner (22, 22) inside bbox must NOT be filled"
         );
+    }
+
+    #[test]
+    fn test_r2_c2_concave_l_shape_board_poly_pour_zero_edge_drc() {
+        use tracera_core::{Component, MountType, Net, NetClass, Pad, PadShape, PinType, RectNm};
+        let mut st = BoardState::new();
+        let l_outer = vec![
+            Pt::new(0, 0),
+            Pt::new(30_000_000, 0),
+            Pt::new(30_000_000, 15_000_000),
+            Pt::new(15_000_000, 15_000_000),
+            Pt::new(15_000_000, 30_000_000),
+            Pt::new(0, 30_000_000),
+        ];
+        let mut o = BoardOutline::rect(30_000_000, 30_000_000, 1_600_000, 1);
+        o.outer = l_outer;
+        st.outline = Some(Arc::new(o));
+        Arc::make_mut(&mut st.components).insert(
+            "J1".into(),
+            Component {
+                refdes: "J1".into(),
+                footprint_name: "PAD_1".into(),
+                value: "GND".into(),
+                lcsc: None,
+                mpn: None,
+                voltage_rating_mv: None,
+                power_rating_mw: None,
+                sch_group: None,
+                mount_type: MountType::Tht,
+                dnp: false,
+                side: Layer::Top,
+                pos: Pt::new(5_000_000, 5_000_000),
+                rot_mdeg: 0,
+                locked: false,
+                allow_edge_overhang: false,
+                edge_datum_local: Pt::new(0, 0),
+                cpl_rot_offset_mdeg: 0,
+                cpl_xy_offset_nm: Pt::new(0, 0),
+                height_nm: None,
+                model3d: None,
+                pads: vec![Pad {
+                    id: "1".into(),
+                    pos: Pt::new(0, 0),
+                    size: (1_600_000, 1_600_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Circle,
+                    hole_type: HoleType::Pth,
+                    drill_nm: 800_000,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: Vec::new(),
+                    pin_type: PinType::Passive,
+                    thermal_relief: false,
+                    fine_pitch: false,
+                }],
+                pin_aliases: std::collections::BTreeMap::new(),
+                nc_pads: std::collections::BTreeSet::new(),
+                courtyard: RectNm::new(-900_000, -900_000, 900_000, 900_000),
+                courtyard_extra: Vec::new(),
+                body: RectNm::new(-800_000, -800_000, 800_000, 800_000),
+                thermal_vias: Vec::new(),
+                silk: Vec::new(),
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![tracera_core::PadRef::new("J1", "1")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Top,
+            clearance_nm: 250_000,
+            thermal: false,
+            spoke_width_nm: 300_000,
+            bounds: None,
+            polygon: Vec::new(),
+        });
+        st.pours_dirty = true;
+        materialize_pours(&mut st).unwrap();
+        assert_eq!(st.pours.len(), 1);
+        assert!(!st.pours[0].shapes.is_empty());
+
+        let rep = tracera_drc::verify_board(&st);
+        let edge_errs: Vec<_> = rep
+            .drc_errors
+            .iter()
+            .filter(|v| matches!(v.kind, tracera_core::ViolationKind::DrcEdgeClearance))
+            .collect();
+        assert!(
+            edge_errs.is_empty(),
+            "concave L-shaped board_poly pour must have 0 DrcEdgeClearance errors at (15,15): {:?}",
+            edge_errs
+        );
+        assert_eq!(rep.drc_count(), 0, "unexpected DRC errors: {:?}", rep.drc_errors);
+
+        // Directly verify every pour polygon edge keeps >= min_copper_to_edge_nm from reflex vertex (15, 15)
+        let reflex = Pt::new(15_000_000, 15_000_000);
+        let req = st.rules.min_copper_to_edge_nm;
+        let req2 = (req as i128) * (req as i128);
+        for sh in &st.pours[0].shapes {
+            let n = sh.outer.len();
+            for i in 0..n {
+                let d2 = point_to_segment_dist_sq(reflex, sh.outer[i], sh.outer[(i + 1) % n]);
+                assert!(
+                    d2 >= req2,
+                    "pour edge ({:?} -> {:?}) approaches reflex vertex (15,15) closer than {} nm (got {} nm)",
+                    sh.outer[i],
+                    sh.outer[(i + 1) % n],
+                    req,
+                    isqrt128(d2)
+                );
+            }
+        }
     }
 }

@@ -45,7 +45,7 @@ pub fn render_svg(state: &BoardState, report: Option<&VerifyReport>) -> Result<S
     let outline = state
         .outline
         .as_ref()
-        .ok_or_else(|| CoreError::new("board(...) required before SVG draw"))?;
+        .ok_or_else(|| CoreError::from_str("board(...) required before SVG draw"))?;
     let bb = outline.bbox();
     let w_mm = (bb.width() as f64) / (NM_PER_MM as f64);
     let h_mm = (bb.height() as f64) / (NM_PER_MM as f64);

@@ -261,13 +261,13 @@ pub fn import_kicad_sch(
         .map_err(|e| CoreError::new(e.msg.replacen("kicad_mod:", "kicad_sch:", 1)))?;
     let items = root
         .as_list()
-        .ok_or_else(|| CoreError::new("kicad_sch: root must be an S-expression list"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_sch: root must be an S-expression list"))?;
     let head = items
         .first()
         .and_then(|e| e.as_atom())
-        .ok_or_else(|| CoreError::new("kicad_sch: empty root expression"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_sch: empty root expression"))?;
     if head != "kicad_sch" {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_sch: expected (kicad_sch ...), found ({} ...)",
             head
         )));
@@ -331,7 +331,7 @@ fn parse_sheet_elements(
             }
             "symbol" => {
                 if raw_placed_nodes.len() >= MAX_SCH_PLACED_SYMBOLS {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "kicad_sch: placed symbol count exceeds MAX_SCH_PLACED_SYMBOLS ({})",
                         MAX_SCH_PLACED_SYMBOLS
                     )));
@@ -343,7 +343,7 @@ fn parse_sheet_elements(
             }
             "junction" => {
                 if junctions.len() >= MAX_SCH_JUNCTIONS {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "kicad_sch: junction count exceeds MAX_SCH_JUNCTIONS ({})",
                         MAX_SCH_JUNCTIONS
                     )));
@@ -354,7 +354,7 @@ fn parse_sheet_elements(
             }
             "no_connect" => {
                 if no_connects.len() >= MAX_SCH_JUNCTIONS {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "kicad_sch: no_connect count exceeds limit ({})",
                         MAX_SCH_JUNCTIONS
                     )));
@@ -365,7 +365,7 @@ fn parse_sheet_elements(
             }
             "label" | "global_label" | "hierarchical_label" => {
                 if labels.len() >= MAX_SCH_LABELS {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "kicad_sch: label count exceeds MAX_SCH_LABELS ({})",
                         MAX_SCH_LABELS
                     )));
@@ -619,7 +619,7 @@ fn resolve_connectivity_and_populate(
             for pin in active_pins {
                 expanded_pin_instances += 1;
                 if expanded_pin_instances > MAX_SCH_PIN_INSTANCES {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "kicad_sch: expanded pin instances exceed MAX_SCH_PIN_INSTANCES ({})",
                         MAX_SCH_PIN_INSTANCES
                     )));
@@ -704,7 +704,7 @@ fn resolve_connectivity_and_populate(
         for pin in active_pins {
             expanded_pin_instances += 1;
             if expanded_pin_instances > MAX_SCH_PIN_INSTANCES {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "kicad_sch: expanded pin instances exceed MAX_SCH_PIN_INSTANCES ({})",
                     MAX_SCH_PIN_INSTANCES
                 )));
@@ -834,13 +834,13 @@ fn materialize_components(
         }
 
         if comps_map.len() >= MAX_COMPONENTS {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "kicad_sch: component count exceeds MAX_COMPONENTS ({})",
                 MAX_COMPONENTS
             )));
         }
         if total_pads + pin_ids.len() > MAX_PADS {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "kicad_sch: total pad count exceeds MAX_PADS ({})",
                 MAX_PADS
             )));
@@ -1022,7 +1022,7 @@ fn materialize_nets(
         used_names_in_import.insert(final_name.clone());
 
         if !nets_map.contains_key(&final_name) && nets_map.len() >= MAX_NETS {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "kicad_sch: net count exceeds MAX_NETS ({})",
                 MAX_NETS
             )));
@@ -1054,7 +1054,7 @@ fn parse_sch_mm_nm(expr: &SExpr, ctx: &str) -> Result<i64, CoreError> {
     let v = parse_f64(expr, ctx)
         .map_err(|e| CoreError::new(e.msg.replacen("kicad_mod:", "kicad_sch:", 1)))?;
     if !v.is_finite() || v.abs() > MAX_SCH_COORD_MM {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_sch: coordinate {} mm out of +/-{} mm bounds for {}",
             v, MAX_SCH_COORD_MM, ctx
         )));
@@ -1078,7 +1078,7 @@ fn snap_pt(x_nm: i64, y_nm: i64) -> (i64, i64) {
 
 fn parse_snapped_xy(list: &[SExpr], ctx: &str) -> Result<(i64, i64), CoreError> {
     if list.len() < 3 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_sch: expected 2 coordinates in ({})",
             ctx
         )));
@@ -1147,7 +1147,7 @@ fn parse_pin(pin_sub: &[SExpr], unit: u32, convert: u32) -> Result<Option<LibPin
         return Ok(None);
     };
     if at.len() < 3 {
-        return Err(CoreError::new("kicad_sch: malformed pin (at x y ...)"));
+        return Err(CoreError::from_str("kicad_sch: malformed pin (at x y ...)"));
     }
     let x_nm = parse_sch_mm_nm(&at[1], "pin.at.x")?;
     let y_nm = parse_sch_mm_nm(&at[2], "pin.at.y")?;
@@ -1192,7 +1192,7 @@ fn parse_lib_symbols(
         };
         let existing_idx = out_idx.get(lib_id).copied();
         if existing_idx.is_none() && out_idx.len() >= MAX_SCH_LIB_SYMBOLS {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "kicad_sch: lib_symbol count exceeds MAX_SCH_LIB_SYMBOLS ({})",
                 MAX_SCH_LIB_SYMBOLS
             )));
@@ -1325,13 +1325,13 @@ fn validate_extends_chain(
     let raw = &raw_syms[idx];
     let key = raw.key.as_str();
     if depth > MAX_EXTENDS_DEPTH {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_sch: symbol '{}' exceeds MAX_EXTENDS_DEPTH ({})",
             key, MAX_EXTENDS_DEPTH
         )));
     }
     if visited[idx] {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_sch: cyclic (extends ...) detected at symbol '{}'",
             key
         )));
@@ -1353,7 +1353,7 @@ fn validate_extends_chain(
             )?;
             let cd = pd + 1;
             if cd > MAX_EXTENDS_DEPTH {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "kicad_sch: symbol '{}' exceeds MAX_EXTENDS_DEPTH ({})",
                     key, MAX_EXTENDS_DEPTH
                 )));
@@ -1393,13 +1393,13 @@ fn resolve_lib_symbol(
     let raw = &raw_syms[idx];
     let key = raw.key.as_str();
     if depth > MAX_EXTENDS_DEPTH {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_sch: symbol '{}' exceeds MAX_EXTENDS_DEPTH ({})",
             key, MAX_EXTENDS_DEPTH
         )));
     }
     if visited[idx] {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_sch: cyclic (extends ...) detected at symbol '{}'",
             key
         )));
@@ -1424,13 +1424,13 @@ fn resolve_lib_symbol(
             let parent = resolved_cache[parent_idx].as_ref().unwrap();
             let chain_depth = parent.chain_depth + 1;
             if chain_depth > MAX_EXTENDS_DEPTH {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "kicad_sch: symbol '{}' exceeds MAX_EXTENDS_DEPTH ({})",
                     key, MAX_EXTENDS_DEPTH
                 )));
             }
             if *total_resolved_pins + parent.pins.len() > MAX_TOTAL_RESOLVED_LIB_PINS {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "kicad_sch: total resolved library pins exceeds MAX_TOTAL_RESOLVED_LIB_PINS ({})",
                     MAX_TOTAL_RESOLVED_LIB_PINS
                 )));
@@ -1443,7 +1443,7 @@ fn resolve_lib_symbol(
                     *slot = cp.clone();
                 } else {
                     if *total_resolved_pins + pins.len() + 1 > MAX_TOTAL_RESOLVED_LIB_PINS {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "kicad_sch: total resolved library pins exceeds MAX_TOTAL_RESOLVED_LIB_PINS ({})",
                             MAX_TOTAL_RESOLVED_LIB_PINS
                         )));
@@ -1462,7 +1462,7 @@ fn resolve_lib_symbol(
                 key, parent_raw
             ));
             if *total_resolved_pins + raw.pins.len() > MAX_TOTAL_RESOLVED_LIB_PINS {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "kicad_sch: total resolved library pins exceeds MAX_TOTAL_RESOLVED_LIB_PINS ({})",
                     MAX_TOTAL_RESOLVED_LIB_PINS
                 )));
@@ -1475,7 +1475,7 @@ fn resolve_lib_symbol(
         }
     } else {
         if *total_resolved_pins + raw.pins.len() > MAX_TOTAL_RESOLVED_LIB_PINS {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "kicad_sch: total resolved library pins exceeds MAX_TOTAL_RESOLVED_LIB_PINS ({})",
                 MAX_TOTAL_RESOLVED_LIB_PINS
             )));
@@ -1606,7 +1606,7 @@ fn parse_placed_symbol(
         return Ok(None);
     };
     if at.len() < 3 {
-        return Err(CoreError::new("kicad_sch: malformed symbol (at x y [rot])"));
+        return Err(CoreError::from_str("kicad_sch: malformed symbol (at x y [rot])"));
     }
     let x_nm = parse_sch_mm_nm(&at[1], "symbol.at.x")?;
     let y_nm = parse_sch_mm_nm(&at[2], "symbol.at.y")?;
@@ -1835,7 +1835,7 @@ fn parse_wire(wire_sub: &[SExpr], out: &mut Vec<WireSeg>) -> Result<(), CoreErro
     }
     for pair in pts.windows(2) {
         if out.len() >= MAX_SCH_WIRES {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "kicad_sch: wire segment count exceeds MAX_SCH_WIRES ({})",
                 MAX_SCH_WIRES
             )));

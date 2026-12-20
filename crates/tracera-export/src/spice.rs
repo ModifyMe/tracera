@@ -301,7 +301,19 @@ fn resolve_diode_ak<'a>(comp: &'a Component, cu_pads: &[&'a Pad]) -> (&'a str, &
         (Some(ap), Some(kp)) if ap != kp => (ap, kp),
         (Some(ap), _) => (ap, if ap == p0 { p1 } else { p0 }),
         (_, Some(kp)) => (if kp == p0 { p1 } else { p0 }, kp),
-        _ => (p0, p1),
+        _ => {
+            let fp = comp
+                .footprint_name
+                .rsplit_once(':')
+                .map_or(comp.footprint_name.as_str(), |(_, n)| n);
+            let is_kicad_diode = fp.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("D_"))
+                || fp.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("LED_"));
+            if is_kicad_diode && ((p0 == "1" && p1 == "2") || (p0 == "2" && p1 == "1")) {
+                if p0 == "2" { (p0, p1) } else { (p1, p0) }
+            } else {
+                (p0, p1)
+            }
+        }
     }
 }
 
@@ -407,16 +419,18 @@ fn normalize_spice_value(raw: &str, kind: PassiveKind) -> (String, Option<String
         return fallback_for_kind(kind, raw);
     }
 
-    // 1. Strip rating/tolerance suffixes (`_50V`, `/16V`, ` 50V`, ` 1%`, `_X7R`) first.
+    // 1. Strip rating/tolerance suffixes (`_50V`, `/16V`, ` 50V`, ` 1%`, `, 1%`, `; 25V`, `_X7R`) first.
     let before_slash = trimmed.split('/').next().unwrap_or("").trim();
-    let mut parts = before_slash.split(|c: char| c.is_ascii_whitespace() || c == '_');
-    let first = parts.next().unwrap_or("");
+    let mut parts = before_slash
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '_' | ',' | ';'))
+        .filter(|s| !s.is_empty());
+    let first = parts.next().unwrap_or("").trim_end_matches([',', ';']);
     if first.is_empty() {
         return fallback_for_kind(kind, raw);
     }
     let mut tok = first.replace(['µ', 'μ'], "u");
     if let Some(second) = parts.next() {
-        let s2 = second.replace(['µ', 'μ'], "u");
+        let s2 = second.trim_end_matches([',', ';']).replace(['µ', 'μ'], "u");
         if is_pure_unit_token(&s2) {
             tok.push_str(&s2);
         }
@@ -664,7 +678,7 @@ pub fn export_spice(state: &BoardState) -> Result<String, CoreError> {
     let mut used_inst_lower: BTreeSet<String> = BTreeSet::new();
     let mut need_model_diode = false;
     let mut need_model_led = false;
-    let mut subckts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut subckts: Vec<(String, usize)> = Vec::new();
 
     for (refdes, comp) in state.components.iter() {
         let cu_pads: Vec<&Pad> = comp.pads.iter().filter(|p| p.has_copper()).collect();
@@ -755,7 +769,9 @@ pub fn export_spice(state: &BoardState) -> Result<String, CoreError> {
                 push_usize(&mut sub_name, port_count);
                 sub_name.push('P');
 
-                subckts.entry(sub_name.clone()).or_insert(port_count);
+                if !subckts.iter().any(|(n, _)| n == &sub_name) {
+                    subckts.push((sub_name.clone(), port_count));
+                }
 
                 // Emit readable pin-order comment followed by runnable X_ card.
                 out.push_str("* ");
@@ -795,6 +811,7 @@ pub fn export_spice(state: &BoardState) -> Result<String, CoreError> {
 
     // 6. Deduplicated runnable .subckt stubs
     if !subckts.is_empty() {
+        tracera_core::compact_sort_by(&mut subckts, |a, b| a.0.cmp(&b.0));
         out.push('\n');
         for (sub_name, port_count) in subckts {
             push_subckt_stub(&mut out, &sub_name, port_count);
@@ -1208,6 +1225,76 @@ mod tests {
         // Runnable uncommented .subckt stubs with synthetic p1..pN ports + 10G ground tie
         assert!(cir1.contains(".subckt SUB_16MHZ_4P p1 p2 p3 p4\nR_z1 p1 p2 1G\nR_z2 p2 p3 1G\nR_z3 p3 p4 1G\nR_gnd p1 0 10G\n.ends SUB_16MHZ_4P\n"), "cir:\n{}", cir1);
         assert!(cir1.contains(".subckt SUB_TP_1P p1\nR_z1 p1 0 1G\n.ends SUB_TP_1P\n"), "cir:\n{}", cir1);
+    }
+
+    #[test]
+    fn test_r2_b1_comma_semicolon_values_and_kicad_diode_polarity() {
+        // Comma/semicolon-delimited passive values must parse cleanly without fallback
+        assert_eq!(normalize_spice_value("10k, 1%", PassiveKind::Resistor), ("10k".into(), None));
+        assert_eq!(normalize_spice_value("100R, 0.1%", PassiveKind::Resistor), ("100".into(), None));
+        assert_eq!(normalize_spice_value("10uF, 25V", PassiveKind::Capacitor), ("10u".into(), None));
+        assert_eq!(normalize_spice_value("4.7k; 0.1W", PassiveKind::Resistor), ("4.7k".into(), None));
+        assert_eq!(normalize_spice_value("10 uF, 25V", PassiveKind::Capacitor), ("10u".into(), None));
+        assert_eq!(normalize_spice_value("100 ohm; 1%", PassiveKind::Resistor), ("100".into(), None));
+
+        // KiCad IPC-7351 D_* and LED_* footprints without A/K aliases: pad 1 = K, pad 2 = A!
+        let mut st = BoardState::new();
+        let mut comps = BTreeMap::new();
+        comps.insert(
+            "D1".into(),
+            mk_comp(
+                "D1",
+                "D_SOD-123",
+                "1N4148W",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            ),
+        );
+        comps.insert(
+            "D2".into(),
+            mk_comp(
+                "D2",
+                "LED_0603",
+                "Red",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            ),
+        );
+        st.components = Arc::new(comps);
+
+        let mut nets = BTreeMap::new();
+        nets.insert(
+            "VIN".into(),
+            Net {
+                name: "VIN".into(),
+                pads: vec![PadRef::new("D1", "2"), PadRef::new("D2", "2")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        nets.insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("D1", "1"), PadRef::new("D2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        st.nets = Arc::new(nets);
+
+        let cir = export_spice(&st).unwrap();
+        // SPICE diode syntax is `Dname <anode> <cathode> <model>` -> VIN (pad 2) then 0 (pad 1)
+        assert!(cir.contains("D1 VIN 0 D_DIODE\n"), "D_SOD-123 polarity wrong:\n{}", cir);
+        assert!(cir.contains("D2 VIN 0 D_LED\n"), "LED_0603 polarity wrong:\n{}", cir);
     }
 }
 

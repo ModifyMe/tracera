@@ -3,10 +3,10 @@
 //! - Panic isolation via `catch_unwind` against full `Session` snapshot (Arc-CoW `BoardState`).
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tracera_core::MAX_PAYLOAD_BYTES;
 use tracera_render::RenderView;
@@ -23,6 +23,51 @@ pub fn run_mcp_stdio_with_log(root: Option<PathBuf>, log_path: Option<PathBuf>) 
     run_mcp_stdio_with_config(root, log_path, PluginHostConfig::default())
 }
 
+fn open_safe_log_file(p: &Path) -> io::Result<File> {
+    if crate::sandbox::has_git_component(p) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to write --log inside .git/",
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(p) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlink for --log",
+            ));
+        }
+    }
+    let mut cur = p;
+    while !cur.as_os_str().is_empty() {
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            match fs::canonicalize(cur) {
+                Ok(canon) => {
+                    if crate::sandbox::has_git_component(&canon) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "refusing to write --log inside .git/",
+                        ));
+                    }
+                }
+                Err(_) if meta.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing dangling symlink in --log path",
+                    ));
+                }
+                Err(_) => {}
+            }
+            break;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(p)
+}
+
 pub fn run_mcp_stdio_with_config(
     root: Option<PathBuf>,
     log_path: Option<PathBuf>,
@@ -31,7 +76,7 @@ pub fn run_mcp_stdio_with_config(
     let sandbox = root.or_else(|| std::env::current_dir().ok());
     let mut session = Session::with_plugins(sandbox.clone(), sandbox, plugin_config);
     let mut log_file = match log_path {
-        Some(p) => Some(OpenOptions::new().create(true).append(true).open(p)?),
+        Some(p) => Some(open_safe_log_file(&p)?),
         None => None,
     };
     let stdin = io::stdin();
@@ -263,7 +308,11 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                 Ok(None) => return ("ERR_EVAL | missing required 'code' string".into(), true),
                 Err(e) => return (format!("ERR_EVAL | {}", e), true),
             };
-            let strict = match opt_bool(args_map, "strict", true) {
+            let _strict = match opt_bool(args_map, "strict", true) {
+                Ok(b) => b,
+                Err(e) => return (format!("ERR_EVAL | {}", e), true),
+            };
+            let force_export = match opt_bool(args_map, "force_export", false) {
                 Ok(b) => b,
                 Err(e) => return (format!("ERR_EVAL | {}", e), true),
             };
@@ -280,7 +329,9 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                 Ok(v) => v,
                 Err(e) => return (format!("ERR_EVAL | {}", e), true),
             };
-            match session.eval(code, strict, &out_paths, view) {
+            // Gate unclean fabrication outputs unless force_export=true (debug .png/.svg/.kicad_pcb/.gltf/.step remain writable).
+            let gate_fab = !force_export;
+            match session.eval(code, gate_fab, &out_paths, view) {
                 Ok(res) => (session.format_eval_summary(&res, true), false),
                 Err(e) => (format!("ERR_EVAL (rolled back) | {}", e.msg), true),
             }
@@ -345,11 +396,17 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                 Ok(v) => v,
                 Err(e) => return (format!("ERR | {}", e.msg), true),
             };
-            let strict = match opt_bool(args_map, "strict", true) {
+            let _strict = match opt_bool(args_map, "strict", true) {
                 Ok(b) => b,
                 Err(e) => return (format!("ERR | {}", e), true),
             };
-            match session.export_paths(&paths, view, strict, None) {
+            let force_export = match opt_bool(args_map, "force_export", false) {
+                Ok(b) => b,
+                Err(e) => return (format!("ERR | {}", e), true),
+            };
+            // Gate unclean fabrication outputs unless force_export=true (debug .png/.svg/.kicad_pcb/.gltf/.step remain writable).
+            let gate_fab = !force_export;
+            match session.export_paths(&paths, view, gate_fab, None) {
                 Ok(r) => {
                     let mut parts = Vec::new();
                     if !r.wrote.is_empty() {
@@ -442,6 +499,7 @@ fn tool_schemas() -> Json {
             vec![
                 ("code", prop("string", "Tracera-Pipe script (or raw KiCad S-expression)")),
                 ("strict", prop("boolean", "Gate fab exports (.zip/.drl/.csv) on clean ERC/DRC (default true)")),
+                ("force_export", prop("boolean", "Override fab gate on unclean boards (default false)")),
                 ("out", str_arr("Output paths (.zip, .kicad_pcb, .kicad_sch, .cir, bom.csv, cpl.csv, .png, .sch.png, .svg, .sch.svg, .gltf, .step)")),
                 ("view", prop("string", "View: both|layers|top|bottom|in1..in6|schematic")),
             ],
@@ -475,6 +533,7 @@ fn tool_schemas() -> Json {
                 ("paths", str_arr("Output file paths")),
                 ("view", prop("string", "View: both|layers|top|bottom|in1..in6|schematic")),
                 ("strict", prop("boolean", "Refuse fab exports if ERC/DRC/unrouted > 0 (default true)")),
+                ("force_export", prop("boolean", "Override fab gate on unclean boards (default false)")),
             ],
             &["paths"],
         ),
@@ -640,5 +699,107 @@ mod tests {
                 r
             );
         }
+    }
+
+    #[test]
+    fn test_r2_c3_log_rejects_symlink_and_git_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_r2_c3_log_sec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Reject .git path
+        let git_log = dir.join(".git").join("session.jsonl");
+        assert!(
+            open_safe_log_file(&git_log).is_err(),
+            "--log inside .git/ must be rejected"
+        );
+
+        // 2. Reject live and dangling symlinks (Unix)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_target = dir.join("real.jsonl");
+            fs::write(&real_target, b"").unwrap();
+            let live_link = dir.join("live_link.jsonl");
+            symlink(&real_target, &live_link).unwrap();
+            assert!(
+                open_safe_log_file(&live_link).is_err(),
+                "live symlink --log must be rejected"
+            );
+
+            let dangling_link = dir.join("dangling_link.jsonl");
+            symlink(dir.join("nonexistent.jsonl"), &dangling_link).unwrap();
+            assert!(
+                open_safe_log_file(&dangling_link).is_err(),
+                "dangling symlink --log must be rejected"
+            );
+        }
+
+        // 3. Normal log file succeeds
+        let ok_log = dir.join("session.jsonl");
+        assert!(open_safe_log_file(&ok_log).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r2_c3_mcp_unclean_fab_gating_requires_force_export() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_r2_c3_mcp_fab_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Unrouted dirty board:
+        // 1. eval with strict=false, out=[preview.png, board.kicad_pcb, board.zip] -> debug files written, zip refused
+        // 2. export with strict=false, paths=[board.zip, board.drl, board.gtl, cpl.csv] -> all refused (isError=true)
+        // 3. export with force_export=true, paths=[board.zip] -> written (isError=false)
+        let dirty_code = "board(20,15)\\nR1 = res(\\\"0603\\\", \\\"10k\\\") | at(5,7.5)\\nR2 = res(\\\"0603\\\", \\\"10k\\\") | at(15,7.5)\\nnet(\\\"SIG\\\", [R1.1, R2.1])\\nnet(\\\"GND\\\", [R1.2, R2.2])";
+        let wire12 = format!(
+            concat!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"eval\",\"arguments\":{{\"code\":\"{}\",\"strict\":false,\"out\":[\"preview.png\",\"board.kicad_pcb\",\"board.zip\"]}}}}}}\n",
+                "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"export\",\"arguments\":{{\"paths\":[\"board.zip\",\"board.drl\",\"board.gtl\",\"cpl.csv\"],\"strict\":false}}}}}}\n",
+            ),
+            dirty_code
+        );
+
+        let mut session = Session::new(Some(dir.clone()));
+        let mut out12 = Vec::new();
+        run_mcp_loop(&mut io::Cursor::new(wire12.as_bytes()), &mut out12, &mut session, None)
+            .unwrap();
+        let resps12: Vec<Json> = String::from_utf8(out12)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| parse_json(l).unwrap())
+            .collect();
+        assert_eq!(resps12.len(), 2);
+
+        // 1. Debug outputs written, fab zip refused even with strict=false
+        assert!(dir.join("preview.png").exists());
+        assert!(dir.join("board.kicad_pcb").exists());
+        assert!(!dir.join("board.zip").exists());
+
+        // 2. export(strict=false) without force_export refuses all fab formats
+        assert_eq!(resps12[1].get("result").unwrap().get("isError"), Some(&Json::Bool(true)));
+        assert!(!dir.join("board.zip").exists());
+        assert!(!dir.join("board.drl").exists());
+        assert!(!dir.join("board.gtl").exists());
+        assert!(!dir.join("cpl.csv").exists());
+
+        // 3. export(force_export=true) succeeds
+        let wire3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"board.zip\"],\"force_export\":true}}}\n";
+        let mut out3 = Vec::new();
+        run_mcp_loop(&mut io::Cursor::new(wire3.as_bytes()), &mut out3, &mut session, None)
+            .unwrap();
+        let resp3 = parse_json(String::from_utf8(out3).unwrap().trim()).unwrap();
+        assert_eq!(resp3.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
+        assert!(dir.join("board.zip").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

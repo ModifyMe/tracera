@@ -8,9 +8,10 @@ use std::ptr;
 
 use tracera_core::{
     cross128, dist_sq128, ipc2152_width_nm, isqrt128, oriented_roundrect_dist, point_in_polygon,
-    point_to_oriented_roundrect_dist, point_to_segment_dist_sq, segment_to_oriented_roundrect_dist,
-    segment_to_segment_dist_sq, via_rating_ma, BoardState, Component, Layer, MountType,
-    OrientedRoundRect, Pad, PinType, PourShape, Pt, Severity, VerifyReport, ViolationKind,
+    point_to_oriented_roundrect_dist, point_to_segment_dist_sq, polygon_area_2x, polygon_bbox,
+    segment_to_oriented_roundrect_dist, segment_to_segment_dist_sq, via_rating_ma, BoardState,
+    Component, Layer, MountType, OrientedRoundRect, Pad, PinType, PourShape, Pt, Severity,
+    VerifyReport, ViolationKind,
 };
 
 use crate::drc::{is_power_rail_net, push_viol_target, NmMm};
@@ -202,9 +203,11 @@ enum G<'a> {
 struct Node<'a> {
     mask: u8,
     g: G<'a>,
-    /// 1 / 2 = pad of heavy terminal component X / Y, 0 otherwise.
-    hc: u8,
-    /// Track width / via drill (0 otherwise).
+    /// Index into `xy` (+1) if pad belongs to heavy terminal `xy[idx]`, 0 otherwise.
+    hc: usize,
+    /// True if this node is a fine-pitch pad (`pad.fine_pitch`).
+    fine_pad: bool,
+    /// Track width / via drill / estimated pour width (0 for pads).
     w: i64,
 }
 
@@ -317,33 +320,115 @@ fn emit_power(
     push_viol_target(out, sev, kind, None, Some(pos), msg, Some(hint), refdes, None, Some(net));
 }
 
+const INF_CAP: i64 = 1_000_000_000;
+
+/// Vertex-capacitated max-flow (= exact min vertex cut) between `srcs` and `snks`,
+/// capped at `limit`. When return value < `limit`, `reach[2*u] && !reach[2*u + 1]`
+/// identifies every bottleneck vertex `u` on the minimum cut.
 #[inline(never)]
-fn uf_find(p: &mut [usize], mut x: usize) -> usize {
-    while p[x] != x {
-        p[x] = p[p[x]];
-        x = p[x];
+fn min_cut_cap(
+    n: usize,
+    edges: &[(usize, usize)],
+    cap: &[i64],
+    srcs: &[usize],
+    snks: &[usize],
+    limit: i64,
+    reach: &mut Vec<bool>,
+) -> i64 {
+    if srcs.is_empty() || snks.is_empty() || limit <= 0 {
+        return 0;
     }
-    x
+    let src = 2 * n;
+    let snk = 2 * n + 1;
+    let nv = 2 * n + 2;
+    let mut adj: Vec<Vec<(usize, usize, i64)>> = vec![Vec::new(); nv];
+    let add_e = |adj: &mut Vec<Vec<(usize, usize, i64)>>, u: usize, v: usize, c: i64| {
+        let ru = adj[v].len();
+        let rv = adj[u].len();
+        adj[u].push((v, ru, c));
+        adj[v].push((u, rv, 0));
+    };
+    for (u, &c) in cap.iter().enumerate().take(n) {
+        if c > 0 {
+            add_e(&mut adj, 2 * u, 2 * u + 1, c);
+        }
+    }
+    for &(a, b) in edges {
+        add_e(&mut adj, 2 * a + 1, 2 * b, INF_CAP);
+        add_e(&mut adj, 2 * b + 1, 2 * a, INF_CAP);
+    }
+    for &u in srcs {
+        add_e(&mut adj, src, 2 * u, INF_CAP);
+    }
+    for &v in snks {
+        add_e(&mut adj, 2 * v + 1, snk, INF_CAP);
+    }
+    let mut flow = 0_i64;
+    let mut parent: Vec<(usize, usize)> = vec![(usize::MAX, 0); nv];
+    let mut q: Vec<usize> = Vec::with_capacity(nv);
+    loop {
+        parent.fill((usize::MAX, 0));
+        parent[src] = (src, 0);
+        q.clear();
+        q.push(src);
+        let mut qi = 0;
+        while qi < q.len() && parent[snk].0 == usize::MAX {
+            let u = q[qi];
+            qi += 1;
+            for (ei, &(v, _, c)) in adj[u].iter().enumerate() {
+                if c > 0 && parent[v].0 == usize::MAX {
+                    parent[v] = (u, ei);
+                    q.push(v);
+                }
+            }
+        }
+        if parent[snk].0 == usize::MAX {
+            break;
+        }
+        let mut push = limit - flow;
+        let mut v = snk;
+        while v != src {
+            let (u, ei) = parent[v];
+            push = push.min(adj[u][ei].2);
+            v = u;
+        }
+        if push <= 0 {
+            break;
+        }
+        let mut v = snk;
+        while v != src {
+            let (u, ei) = parent[v];
+            let rev = adj[u][ei].1;
+            adj[u][ei].2 -= push;
+            adj[v][rev].2 += push;
+            v = u;
+        }
+        flow += push;
+        if flow >= limit {
+            break;
+        }
+    }
+    reach.clear();
+    reach.resize(nv, false);
+    for &u in &q {
+        reach[u] = true;
+    }
+    flow
 }
 
-/// True if terminal X is still copper-connected to terminal Y with `dead` nodes removed.
-#[inline(never)]
-fn xy_connected(nodes: &[Node<'_>], edges: &[(usize, usize)], dead: &[bool]) -> bool {
-    let mut p: Vec<usize> = (0..nodes.len()).collect();
-    for &(a, b) in edges {
-        if !dead[a] && !dead[b] {
-            let ra = uf_find(&mut p, a);
-            let rb = uf_find(&mut p, b);
-            p[ra.max(rb)] = ra.min(rb);
+fn node_len_pos(g: &G<'_>) -> (i64, Pt) {
+    match *g {
+        G::Seg(a, b, _) => (
+            isqrt128(dist_sq128(a, b)).max(1),
+            Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2),
+        ),
+        G::Pour(sh) => {
+            let bb = polygon_bbox(&sh.outer);
+            (bb.width().max(bb.height()).max(1), bb.center())
         }
+        G::Circ(c, _) => (1, c),
+        G::Pad(r) => (1, r.center),
     }
-    let mut rx: Vec<usize> = Vec::new();
-    for (i, n) in nodes.iter().enumerate() {
-        if n.hc == 1 {
-            rx.push(uf_find(&mut p, i));
-        }
-    }
-    (0..nodes.len()).any(|i| nodes[i].hc == 2 && rx.contains(&uf_find(&mut p, i)))
 }
 
 #[inline(never)]
@@ -353,19 +438,20 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
     let vias = state.all_vias();
     for (net_name, net) in state.nets.iter() {
         let cur_ma = net.class.current_ma.unwrap_or(0);
-        if cur_ma <= 0 || is_gnd(net_name) {
+        let class_w = net.class.width_nm.unwrap_or(0);
+        // Check nets with explicit `class(current=...)` (including GND!) or wide `class(width>=0.5mm)`
+        if cur_ma <= 0 && (class_w < 500_000 || is_gnd(net_name)) {
             continue;
         }
-        // Exactly two heavy terminal components (including J <-> J power pass-through!) and
-        // every other part a shunt (C/R/clamp/TP*/high-Z sense Input) => a genuine series path
-        // carrying the full net current X <-> Y.
+        // Collect all heavy terminal components (`xy.len() >= 2`) so multi-terminal power buses
+        // (e.g. battery connector feeding 2+ buck inductors / MOSFETs) are checked too.
         let mut xy: Vec<&Component> = Vec::new();
         for e in t {
             if e.net == net_name && is_heavy(t, e) && !xy.iter().any(|c| ptr::eq(*c, e.c)) {
                 xy.push(e.c);
             }
         }
-        if xy.len() != 2
+        if xy.len() < 2
             || t.iter().any(|e| {
                 e.net == net_name
                     && !xy.iter().any(|c| ptr::eq(*c, e.c))
@@ -375,15 +461,32 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
         {
             continue;
         }
+        // Pick source terminal: prefer PwrOut pad, then J* connector, then F* fuse, else xy[0]
+        let src_idx = xy
+            .iter()
+            .position(|c| {
+                t.iter()
+                    .any(|e| e.net == net_name && ptr::eq(e.c, *c) && e.p.pin_type == PinType::PwrOut)
+            })
+            .or_else(|| xy.iter().position(|c| c.refdes.starts_with('J')))
+            .or_else(|| xy.iter().position(|c| c.refdes.starts_with('F')))
+            .unwrap_or(0);
+
         let mut nodes: Vec<Node<'_>> = Vec::new();
         for e in t {
             if e.net == net_name {
-                let h = is_heavy(t, e) as u8;
-                let hc = if ptr::eq(e.c, xy[0]) { h } else { 2 * h };
+                let hc = if is_heavy(t, e) {
+                    xy.iter()
+                        .position(|c| ptr::eq(*c, e.c))
+                        .map_or(0, |k| k + 1)
+                } else {
+                    0
+                };
                 nodes.push(Node {
                     mask: e.m,
                     g: G::Pad(e.r),
                     hc,
+                    fine_pad: e.p.fine_pitch,
                     w: 0,
                 });
             }
@@ -395,6 +498,7 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                     mask: bit(s.layer),
                     g: G::Seg(s.a, s.b, s.width_nm / 2),
                     hc: 0,
+                    fine_pad: false,
                     w: s.width_nm,
                 });
             }
@@ -406,23 +510,31 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                     mask: v.layer_mask(lc),
                     g: G::Circ(v.pos, v.outer_dia_nm / 2),
                     hc: 0,
+                    fine_pad: false,
                     w: v.drill_nm,
                 });
             }
         }
         let n_via_end = nodes.len();
-        // Model same-net pours & thermal spokes directly in the connectivity graph:
-        // a pour that genuinely bridges X <-> Y in parallel protects the path, while a
-        // disconnected island or unused-layer pour NEVER suppresses bottleneck checks!
+        // Model same-net pours & thermal spokes with realistic effective conductor widths
+        // (never i64::MAX so a thin 0.4 mm pour strip cannot masquerade as infinite ampacity!).
         for pour in state.pours.iter() {
             if pour.net == *net_name {
                 let pm = bit(pour.layer);
                 for sh in &pour.shapes {
+                    let bb = polygon_bbox(&sh.outer);
+                    let bw = bb.width().max(0);
+                    let bh = bb.height().max(0);
+                    let area = (polygon_area_2x(&sh.outer).abs() / 2).max(0);
+                    let max_dim = bw.max(bh).max(1) as i128;
+                    let avg_w = (area / max_dim) as i64;
+                    let eff_w = bw.min(bh).min(avg_w).max(0);
                     nodes.push(Node {
                         mask: pm,
                         g: G::Pour(sh),
                         hc: 0,
-                        w: i64::MAX,
+                        fine_pad: false,
+                        w: eff_w,
                     });
                 }
                 for sp in &pour.spokes {
@@ -430,109 +542,254 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                         mask: bit(sp.layer),
                         g: G::Seg(sp.a, sp.b, sp.width_nm / 2),
                         hc: 0,
-                        w: i64::MAX,
+                        fine_pad: false,
+                        w: sp.width_nm,
                     });
                 }
             }
         }
+        let n = nodes.len();
         let mut edges: Vec<(usize, usize)> = Vec::new();
-        for i in 0..nodes.len() {
-            for j in (i + 1)..nodes.len() {
+        for i in 0..n {
+            for j in (i + 1)..n {
                 if nodes[i].mask & nodes[j].mask != 0 && touch(&nodes[i].g, &nodes[j].g) {
                     edges.push((i, j));
                 }
             }
         }
-        let mut dead = vec![false; nodes.len()];
-        if !xy_connected(&nodes, &edges, &dead) {
-            continue;
-        }
 
-        // (1a) LintViaAmpacity: vias within 1.5 mm of a via whose removal splits X from Y.
-        for i in n_via0..n_via_end {
-            let G::Circ(pi, _) = nodes[i].g else { continue };
-            let mut cap_ma = 0_i64;
-            let mut n = 0;
-            for j in n_via0..n_via_end {
-                if let G::Circ(pj, _) = nodes[j].g {
-                    dead[j] = dist_sq128(pi, pj) <= sq(3 * MM / 2);
-                    if dead[j] {
-                        cap_ma += via_rating_ma(nodes[j].w);
-                        n += 1;
-                    }
-                }
-            }
-            if cap_ma < cur_ma && !xy_connected(&nodes, &edges, &dead) {
-                let is_err = n == 1 && cap_ma * 2 < cur_ma;
-                emit_power(
-                    rep,
-                    is_err,
-                    ViolationKind::LintViaAmpacity,
-                    pi,
-                    format_args!(
-                        "net '{}' ({}mA) changes layer through {} via(s) rated ~{}mA",
-                        net_name, cur_ma, n, cap_ma
-                    ),
-                    "add parallel vias (0.7A per 0.3mm drill)",
-                    Some(&xy[0].refdes),
-                    net_name,
-                );
-                break;
-            }
-        }
-        dead.fill(false);
-
-        // (1b) LintPowerNeckdown: under-width X-Y bridge tracks away from pad escapes, total > 1 mm.
-        let ipc = ipc2152_width_nm(cur_ma as f64 / 1000.0, oz, 10.0).unwrap_or(0);
-        let req = net.class.width_nm.map_or(ipc, |w| w.min(ipc));
-        let mut len = 0_i64;
-        let mut minw = i64::MAX;
-        let mut at = Pt::new(0, 0);
+        // Precompute fine-pitch pad-escape track exemption: ONLY short (<= 1.5 mm) degree-1
+        // escape stubs directly attached to a fine-pitch terminal pad (never through-trunks
+        // passing near a pad or shunt cap!).
+        let mut fine_escape = vec![false; n];
         for i in n_trk0..n_via0 {
             let G::Seg(a, b, _) = nodes[i].g else {
                 continue;
             };
-            let m = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
-            // Exempt ONLY short pad-escape stubs where BOTH endpoints sit within 1.5 mm of a pad.
-            if nodes[i].w >= req
-                || nodes[..n_trk0].iter().any(|n| {
-                    matches!(
-                        n.g,
-                        G::Pad(r)
-                            if point_to_oriented_roundrect_dist(a, &r) <= 3 * MM / 2
-                                && point_to_oriented_roundrect_dist(b, &r) <= 3 * MM / 2
-                    )
-                })
-            {
+            if isqrt128(dist_sq128(a, b)) > 3 * MM / 2 {
                 continue;
             }
-            dead[i] = true;
-            if !xy_connected(&nodes, &edges, &dead) {
-                len += isqrt128(dist_sq128(a, b));
-                minw = minw.min(nodes[i].w);
-                at = m;
+            let mut touched_fine_hc: Option<usize> = None;
+            let mut touched_other_pad = false;
+            let mut non_pad_deg = 0usize;
+            for &(u, v) in &edges {
+                let nb = if u == i {
+                    v
+                } else if v == i {
+                    u
+                } else {
+                    continue;
+                };
+                if nb < n_trk0 {
+                    if nodes[nb].fine_pad && nodes[nb].hc != 0 {
+                        if touched_fine_hc.is_some_and(|h| h != nodes[nb].hc) {
+                            touched_other_pad = true;
+                        }
+                        touched_fine_hc = Some(nodes[nb].hc);
+                    } else {
+                        touched_other_pad = true;
+                    }
+                } else {
+                    non_pad_deg += 1;
+                }
             }
-            dead[i] = false;
+            if touched_fine_hc.is_some() && !touched_other_pad && non_pad_deg <= 1 {
+                fine_escape[i] = true;
+            }
         }
-        if len > MM {
-            let is_err = cur_ma >= 1_500 && minw * 5 < req * 2;
-            emit_power(
-                rep,
-                is_err,
-                ViolationKind::LintPowerNeckdown,
-                at,
-                format_args!(
-                    "net '{}' ({}mA) necks to {}mm for {}mm in series (IPC-2152: {}mm)",
-                    net_name,
-                    cur_ma,
-                    NmMm(minw, 2),
-                    NmMm(len, 1),
-                    NmMm(req, 2)
-                ),
-                "widen to the net-class width or pour it",
-                Some(&xy[0].refdes),
-                net_name,
-            );
+
+        // Build (src_nodes, snk_nodes, effective_ma) checks:
+        // - For 2 heavy terminals: single check (xy[src_idx] <-> xy[other]) at full cur_ma.
+        // - For 3+ heavy terminals: (1) full-trunk check xy[src_idx] <-> all others at full cur_ma,
+        //   plus (2) each branch xy[src_idx] <-> xy[k] at cur_ma / (xy.len() - 1).
+        let src_tag = src_idx + 1;
+        let s_nodes: Vec<usize> = (0..n_trk0).filter(|&i| nodes[i].hc == src_tag).collect();
+        let mut checks: Vec<(Vec<usize>, i64)> = Vec::new();
+        if xy.len() == 2 {
+            let t_nodes: Vec<usize> = (0..n_trk0)
+                .filter(|&i| nodes[i].hc != 0 && nodes[i].hc != src_tag)
+                .collect();
+            checks.push((t_nodes, cur_ma));
+        } else {
+            let all_other: Vec<usize> = (0..n_trk0)
+                .filter(|&i| nodes[i].hc != 0 && nodes[i].hc != src_tag)
+                .collect();
+            checks.push((all_other, cur_ma));
+            let branch_ma = if cur_ma > 0 {
+                (cur_ma / (xy.len() as i64 - 1)).max(1)
+            } else {
+                0
+            };
+            for k in 0..xy.len() {
+                if k == src_idx {
+                    continue;
+                }
+                let tag = k + 1;
+                let t_nodes: Vec<usize> = (0..n_trk0).filter(|&i| nodes[i].hc == tag).collect();
+                checks.push((t_nodes, branch_ma));
+            }
+        }
+
+        let mut reach: Vec<bool> = Vec::new();
+        let all_inf = vec![INF_CAP; n];
+        let mut fired_via = false;
+        let mut fired_neck = false;
+
+        for (t_nodes, eff_ma) in checks {
+            if min_cut_cap(n, &edges, &all_inf, &s_nodes, &t_nodes, 1, &mut reach) == 0 {
+                continue;
+            }
+
+            // (1a) LintViaAmpacity: exact min-cut over all vias separating S from T
+            if eff_ma > 0 && !fired_via && n_via_end > n_via0 {
+                let mut vcap = vec![INF_CAP; n];
+                for u in n_via0..n_via_end {
+                    vcap[u] = via_rating_ma(nodes[u].w);
+                }
+                let cap_ma = min_cut_cap(n, &edges, &vcap, &s_nodes, &t_nodes, eff_ma, &mut reach);
+                if cap_ma < eff_ma {
+                    let mut n_cut = 0usize;
+                    let mut pos = Pt::new(0, 0);
+                    for u in n_via0..n_via_end {
+                        if reach[2 * u] && !reach[2 * u + 1] {
+                            if n_cut == 0 {
+                                if let G::Circ(p, _) = nodes[u].g {
+                                    pos = p;
+                                }
+                            }
+                            n_cut += 1;
+                        }
+                    }
+                    emit_power(
+                        rep,
+                        true,
+                        ViolationKind::LintViaAmpacity,
+                        pos,
+                        format_args!(
+                            "net '{}' ({}mA) changes layer through {} via(s) rated ~{}mA",
+                            net_name,
+                            eff_ma,
+                            n_cut.max(1),
+                            cap_ma
+                        ),
+                        "add parallel vias (0.7A per 0.3mm drill)",
+                        Some(&xy[src_idx].refdes),
+                        net_name,
+                    );
+                    fired_via = true;
+                }
+            }
+
+            // (1b) LintPowerNeckdown: iterated vertex min-cut over tracks, pour strips & spokes
+            //      (catches parallel thin tracks, chained short segments, and thin pour strips).
+            if !fired_neck {
+                let ipc = if eff_ma > 0 {
+                    ipc2152_width_nm(eff_ma as f64 / 1000.0, oz, 10.0).unwrap_or(0)
+                } else {
+                    0
+                };
+                // Lower class(width=...) must NEVER weaken IPC-2152 ampacity floor!
+                let req = if eff_ma > 0 {
+                    net.class.width_nm.map_or(ipc, |w| w.max(ipc))
+                } else {
+                    class_w
+                };
+                if req <= 0 {
+                    continue;
+                }
+                let mut wcap = vec![INF_CAP; n];
+                let mut rem_len = vec![0_i64; n];
+                for u in n_trk0..n_via0 {
+                    if !fine_escape[u] {
+                        wcap[u] = nodes[u].w;
+                        rem_len[u] = node_len_pos(&nodes[u].g).0;
+                    }
+                }
+                for u in n_via_end..n {
+                    wcap[u] = nodes[u].w;
+                    rem_len[u] = node_len_pos(&nodes[u].g).0;
+                }
+                let mut total_len = 0_i64;
+                let mut minw = i64::MAX;
+                let mut at = Pt::new(0, 0);
+                for _ in 0..64 {
+                    let f = min_cut_cap(n, &edges, &wcap, &s_nodes, &t_nodes, req, &mut reach);
+                    if f >= req {
+                        break;
+                    }
+                    let mut step_d = i64::MAX;
+                    let mut cut_pos = None;
+                    for u in 0..n {
+                        if reach[2 * u] && !reach[2 * u + 1] && wcap[u] < INF_CAP {
+                            step_d = step_d.min(rem_len[u].max(1));
+                            if cut_pos.is_none() {
+                                cut_pos = Some(node_len_pos(&nodes[u].g).1);
+                            }
+                        }
+                    }
+                    if step_d == i64::MAX {
+                        break;
+                    }
+                    total_len += step_d;
+                    minw = minw.min(f);
+                    if let Some(p) = cut_pos {
+                        at = p;
+                    }
+                    for u in 0..n {
+                        if reach[2 * u] && !reach[2 * u + 1] && wcap[u] < INF_CAP {
+                            rem_len[u] -= step_d;
+                            if rem_len[u] <= 0 {
+                                wcap[u] = INF_CAP;
+                            }
+                        }
+                    }
+                }
+                if total_len > MM && minw < req {
+                    if eff_ma > 0 {
+                        let is_err =
+                            minw * 2 < req || (eff_ma >= 1_500 && minw * 5 < req * 3);
+                        emit_power(
+                            rep,
+                            is_err,
+                            ViolationKind::LintPowerNeckdown,
+                            at,
+                            format_args!(
+                                "net '{}' ({}mA) necks to {}mm for {}mm in series (IPC-2152: {}mm)",
+                                net_name,
+                                eff_ma,
+                                NmMm(minw, 2),
+                                NmMm(total_len, 1),
+                                NmMm(req, 2)
+                            ),
+                            "widen to the net-class width or pour it",
+                            Some(&xy[src_idx].refdes),
+                            net_name,
+                        );
+                        fired_neck = true;
+                    } else if minw * 2 < req {
+                        emit_power(
+                            rep,
+                            true,
+                            ViolationKind::LintPowerNeckdown,
+                            at,
+                            format_args!(
+                                "net '{}' (class {}mm) necks to {}mm for {}mm in series",
+                                net_name,
+                                NmMm(req, 2),
+                                NmMm(minw, 2),
+                                NmMm(total_len, 1)
+                            ),
+                            "widen series trunk to >= class width",
+                            Some(&xy[src_idx].refdes),
+                            net_name,
+                        );
+                        fired_neck = true;
+                    }
+                }
+            }
+            if fired_via && fired_neck {
+                break;
+            }
         }
     }
 }
@@ -1832,5 +2089,162 @@ mod tests {
         Arc::make_mut(&mut st.pours)[1].shapes[0].outer =
             vec![p(15.0, 5.0), p(25.0, 5.0), p(25.0, 15.0), p(15.0, 15.0)];
         assert_eq!(lint(&st, ViolationKind::LintReturnVia).len(), 1);
+    }
+
+    #[test]
+    fn test_r2_a7_ampacity_and_neckdown_bypasses() {
+        // 1. Multi-terminal high-current net (xy.len() == 3: J1 -> L1 + L2) must NOT bail out
+        let mut st_multi = board(vec![
+            two("J1", "CONN", 10.0, 10.0),
+            two("L1", "IND_1210", 30.0, 10.0),
+            two("L2", "IND_1210", 30.0, 20.0),
+        ]);
+        net(
+            &mut st_multi,
+            "VBAT",
+            &[("J1", "2"), ("L1", "1"), ("L2", "1")],
+            Some(4_000),
+        );
+        trk(&mut st_multi, "VBAT", Layer::Top, p(11.0, 10.0), p(20.0, 10.0), 0.25);
+        trk(&mut st_multi, "VBAT", Layer::Top, p(20.0, 10.0), p(29.0, 10.0), 1.5);
+        trk(&mut st_multi, "VBAT", Layer::Top, p(20.0, 10.0), p(29.0, 20.0), 1.5);
+        assert_eq!(
+            drc_errs(&st_multi, ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "multi-terminal 4A trunk neckdown must fail as Error"
+        );
+
+        // 2. Explicit class(current=...) on GND net must be checked (fails thin track, passes full pour)
+        let mut st_gnd = board(vec![
+            two("J1", "CONN", 10.0, 10.0),
+            two("L1", "IND_1210", 30.0, 10.0),
+        ]);
+        net(&mut st_gnd, "GND", &[("J1", "2"), ("L1", "1")], Some(3_000));
+        trk(&mut st_gnd, "GND", Layer::Top, p(11.0, 10.0), p(29.0, 10.0), 0.2);
+        assert_eq!(
+            drc_errs(&st_gnd, ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "GND with explicit class(current=3000) and thin track must fail as Error"
+        );
+        pour(&mut st_gnd, "GND", Layer::Top);
+        assert!(
+            lint(&st_gnd, ViolationKind::LintPowerNeckdown).is_empty(),
+            "GND bridged by full plane pour must pass"
+        );
+
+        // 3. Parallel thin tracks bypass (a8b): 2 x 0.20 mm = 0.40 mm < 0.65 mm (2A) -> Warning,
+        //    2 x 0.15 mm = 0.30 mm < 0.65/2 -> Error; 2 x 0.35 mm = 0.70 mm >= 0.65 mm -> Pass
+        let mk_par = |w: f64| {
+            let mut st = board(vec![
+                two("J1", "CONN", 10.0, 10.0),
+                two("L1", "IND_1210", 30.0, 10.0),
+            ]);
+            net(&mut st, "VPWR", &[("J1", "2"), ("L1", "1")], Some(2_000));
+            trk(&mut st, "VPWR", Layer::Top, p(11.0, 10.0), p(12.0, 12.0), w);
+            trk(&mut st, "VPWR", Layer::Top, p(12.0, 12.0), p(28.0, 12.0), w);
+            trk(&mut st, "VPWR", Layer::Top, p(28.0, 12.0), p(29.0, 10.0), w);
+            trk(&mut st, "VPWR", Layer::Top, p(11.0, 10.0), p(12.0, 8.0), w);
+            trk(&mut st, "VPWR", Layer::Top, p(12.0, 8.0), p(28.0, 8.0), w);
+            trk(&mut st, "VPWR", Layer::Top, p(28.0, 8.0), p(29.0, 10.0), w);
+            st
+        };
+        assert_eq!(
+            lint(&mk_par(0.2), ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "two parallel 0.2 mm tracks (0.40 < 0.65 mm) on 2A net must fire"
+        );
+        assert_eq!(
+            drc_errs(&mk_par(0.15), ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "two parallel 0.15 mm tracks (0.30 < 0.65/2) on 2A net must fail as Error"
+        );
+        assert!(
+            lint(&mk_par(0.35), ViolationKind::LintPowerNeckdown).is_empty(),
+            "two parallel 0.35 mm tracks (0.70 mm total >= 0.65 mm) must pass"
+        );
+
+        // 4. Multi-via cut bypass (a8e, a8j): 2 x 0.3 mm vias spaced 6 mm apart (1400mA < 2000mA) -> Error!
+        //    3 x 0.3 mm vias (2100mA >= 2000mA) -> Pass!
+        let mk_vias = |ys: &[f64]| {
+            let mut st = board(vec![
+                two("J1", "CONN", 10.0, 10.0),
+                two("L1", "IND_1210", 30.0, 10.0),
+            ]);
+            net(&mut st, "VPWR", &[("J1", "2"), ("L1", "1")], Some(2_000));
+            for &y in ys {
+                trk(&mut st, "VPWR", Layer::Top, p(11.0, 10.0), p(18.0, y), 1.0);
+                via(&mut st, "VPWR", p(18.0, y), 0.3);
+                trk(&mut st, "VPWR", Layer::Bottom, p(18.0, y), p(29.0, 10.0), 1.0);
+            }
+            via(&mut st, "VPWR", p(29.0, 10.0), 1.2);
+            st
+        };
+        assert_eq!(
+            drc_errs(&mk_vias(&[7.0, 13.0]), ViolationKind::LintViaAmpacity).len(),
+            1,
+            "two spaced 0.3mm vias (1400mA < 2000mA) must fail as Error"
+        );
+        assert!(
+            lint(&mk_vias(&[7.0, 10.0, 13.0]), ViolationKind::LintViaAmpacity).is_empty(),
+            "three 0.3mm vias (2100mA >= 2000mA) must pass"
+        );
+
+        // 5. Thin 0.4 mm pour strip must NOT get i64::MAX infinite ampacity
+        let mut st_strip = board(vec![
+            two("J1", "CONN", 10.0, 10.0),
+            two("L1", "IND_1210", 30.0, 10.0),
+        ]);
+        net(&mut st_strip, "VPWR", &[("J1", "2"), ("L1", "1")], Some(3_000));
+        Arc::make_mut(&mut st_strip.pours).push(CopperPour {
+            net: "VPWR".into(),
+            layer: Layer::Top,
+            clearance_nm: 250_000,
+            shapes: vec![PourShape {
+                outer: vec![p(10.5, 9.8), p(29.5, 9.8), p(29.5, 10.2), p(10.5, 10.2)],
+                holes: vec![],
+            }],
+            spokes: vec![],
+        });
+        assert_eq!(
+            drc_errs(&st_strip, ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "0.4 mm pour strip on 3A net must fail as Error"
+        );
+
+        // 6. Lower class(width=0.2) with class(current=2.0) must NOT weaken IPC-2152 floor
+        let mut st_wmin = board(vec![
+            two("J1", "CONN", 10.0, 10.0),
+            two("L1", "IND_1210", 30.0, 10.0),
+        ]);
+        net(&mut st_wmin, "VPWR", &[("J1", "2"), ("L1", "1")], Some(2_000));
+        Arc::make_mut(&mut st_wmin.nets)
+            .get_mut("VPWR")
+            .unwrap()
+            .class
+            .width_nm = Some(200_000);
+        trk(&mut st_wmin, "VPWR", Layer::Top, p(11.0, 10.0), p(29.0, 10.0), 0.2);
+        assert_eq!(
+            drc_errs(&st_wmin, ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "lower class(width=0.2) must never weaken IPC-2152 floor"
+        );
+
+        // 7. class(width=1.0) without current= routed at 0.2 mm (< width/2) -> Error!
+        let mut st_wonly = board(vec![
+            two("J1", "CONN", 10.0, 10.0),
+            two("L1", "IND_1210", 30.0, 10.0),
+        ]);
+        net(&mut st_wonly, "BUS", &[("J1", "2"), ("L1", "1")], None);
+        Arc::make_mut(&mut st_wonly.nets)
+            .get_mut("BUS")
+            .unwrap()
+            .class
+            .width_nm = Some(1_000_000);
+        trk(&mut st_wonly, "BUS", Layer::Top, p(11.0, 10.0), p(29.0, 10.0), 0.2);
+        assert_eq!(
+            drc_errs(&st_wonly, ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "class(width=1.0) routed at 0.2mm (< width/2) must fail as Error"
+        );
     }
 }

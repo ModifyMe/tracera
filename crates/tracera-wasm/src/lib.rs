@@ -113,13 +113,13 @@ unsafe fn read_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<&'a str, CoreE
         return Ok("");
     }
     if ptr.is_null() {
-        return Err(CoreError::new("null input pointer with non-zero length"));
+        return Err(CoreError::from_str("null input pointer with non-zero length"));
     }
     if len > isize::MAX as usize || (ptr as usize).checked_add(len).is_none() {
-        return Err(CoreError::new("invalid input buffer length"));
+        return Err(CoreError::from_str("invalid input buffer length"));
     }
     let bytes = slice::from_raw_parts(ptr, len);
-    str::from_utf8(bytes).map_err(|e| CoreError::new(format!("invalid UTF-8 input: {}", e)))
+    str::from_utf8(bytes).map_err(|e| CoreError::fmt(format_args!("invalid UTF-8 input: {}", e)))
 }
 
 unsafe fn read_opt_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<Option<&'a str>, CoreError> {
@@ -150,7 +150,7 @@ pub fn view_from_code(view_code: u32) -> Result<RenderView, CoreError> {
         8 => Ok(RenderView::In4),
         9 => Ok(RenderView::In5),
         10 => Ok(RenderView::In6),
-        other => Err(CoreError::new(format!(
+        other => Err(CoreError::fmt(format_args!(
             "invalid view_code {} (expected 0=both, 1=layers, 2=top, 3=bottom, 4=in1, 5=in2, 6=schematic, 7=in3, 8=in4, 9=in5, 10=in6)",
             other
         ))),

@@ -158,7 +158,7 @@ pub fn write_json_str(s: &str, out: &mut String) {
 #[inline(never)]
 pub fn parse_json_with_limit(src: &str, max_bytes: usize) -> Result<Json, CoreError> {
     if src.len() > max_bytes {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "JSON payload exceeds {} byte limit",
             max_bytes
         )));
@@ -173,7 +173,7 @@ pub fn parse_json_with_limit(src: &str, max_bytes: usize) -> Result<Json, CoreEr
     let v = p.parse_val()?;
     p.skip_ws();
     if p.i != p.b.len() {
-        return Err(CoreError::new("trailing data after JSON value"));
+        return Err(CoreError::from_str("trailing data after JSON value"));
     }
     Ok(v)
 }
@@ -203,7 +203,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_val(&mut self) -> Result<Json, CoreError> {
         self.skip_ws();
-        let ch = self.peek().ok_or_else(|| CoreError::new("unexpected EOF in JSON"))?;
+        let ch = self.peek().ok_or_else(|| CoreError::from_str("unexpected EOF in JSON"))?;
         match ch {
             b'"' => Ok(Json::Str(self.parse_string()?)),
             b'{' => self.parse_obj(),
@@ -212,7 +212,7 @@ impl<'a> JsonParser<'a> {
             b'f' => self.expect_lit(b"false", Json::Bool(false)),
             b'n' => self.expect_lit(b"null", Json::Null),
             b'-' | b'0'..=b'9' => self.parse_num(),
-            _ => Err(CoreError::new(format!("unexpected JSON char '{}'", ch as char))),
+            _ => Err(CoreError::fmt(format_args!("unexpected JSON char '{}'", ch as char))),
         }
     }
 
@@ -221,14 +221,14 @@ impl<'a> JsonParser<'a> {
             self.i += lit.len();
             Ok(val)
         } else {
-            Err(CoreError::new("invalid JSON literal"))
+            Err(CoreError::from_str("invalid JSON literal"))
         }
     }
 
     fn parse_obj(&mut self) -> Result<Json, CoreError> {
         self.depth += 1;
         if self.depth > MAX_JSON_DEPTH {
-            return Err(CoreError::new("JSON nesting depth exceeds 64"));
+            return Err(CoreError::from_str("JSON nesting depth exceeds 64"));
         }
         self.i += 1; // '{'
         self.skip_ws();
@@ -241,12 +241,12 @@ impl<'a> JsonParser<'a> {
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                return Err(CoreError::new("expected string key in JSON object"));
+                return Err(CoreError::from_str("expected string key in JSON object"));
             }
             let key = self.parse_string()?;
             self.skip_ws();
             if self.peek() != Some(b':') {
-                return Err(CoreError::new("expected ':' in JSON object"));
+                return Err(CoreError::from_str("expected ':' in JSON object"));
             }
             self.i += 1;
             let val = self.parse_val()?;
@@ -258,7 +258,7 @@ impl<'a> JsonParser<'a> {
                     self.i += 1;
                     break;
                 }
-                _ => return Err(CoreError::new("expected ',' or '}' in JSON object")),
+                _ => return Err(CoreError::from_str("expected ',' or '}' in JSON object")),
             }
         }
         self.depth -= 1;
@@ -268,7 +268,7 @@ impl<'a> JsonParser<'a> {
     fn parse_arr(&mut self) -> Result<Json, CoreError> {
         self.depth += 1;
         if self.depth > MAX_JSON_DEPTH {
-            return Err(CoreError::new("JSON nesting depth exceeds 64"));
+            return Err(CoreError::from_str("JSON nesting depth exceeds 64"));
         }
         self.i += 1; // '['
         self.skip_ws();
@@ -288,7 +288,7 @@ impl<'a> JsonParser<'a> {
                     self.i += 1;
                     break;
                 }
-                _ => return Err(CoreError::new("expected ',' or ']' in JSON array")),
+                _ => return Err(CoreError::from_str("expected ',' or ']' in JSON array")),
             }
         }
         self.depth -= 1;
@@ -305,11 +305,11 @@ impl<'a> JsonParser<'a> {
                 return Ok(s);
             }
             if c < 0x20 {
-                return Err(CoreError::new("unescaped control character in JSON string"));
+                return Err(CoreError::from_str("unescaped control character in JSON string"));
             }
             if c == b'\\' {
                 self.i += 1;
-                let esc = *self.b.get(self.i).ok_or_else(|| CoreError::new("unterminated escape"))?;
+                let esc = *self.b.get(self.i).ok_or_else(|| CoreError::from_str("unterminated escape"))?;
                 self.i += 1;
                 match esc {
                     b'"' => s.push('"'),
@@ -328,25 +328,25 @@ impl<'a> JsonParser<'a> {
                                 self.i += 2;
                                 let low = self.parse_hex4()?;
                                 if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(CoreError::new("invalid UTF-16 surrogate pair"));
+                                    return Err(CoreError::from_str("invalid UTF-16 surrogate pair"));
                                 }
                                 let cp = 0x10000
                                     + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                                 let ch = char::from_u32(cp)
-                                    .ok_or_else(|| CoreError::new("invalid unicode scalar"))?;
+                                    .ok_or_else(|| CoreError::from_str("invalid unicode scalar"))?;
                                 s.push(ch);
                             } else {
-                                return Err(CoreError::new("lone UTF-16 high surrogate"));
+                                return Err(CoreError::from_str("lone UTF-16 high surrogate"));
                             }
                         } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(CoreError::new("lone UTF-16 low surrogate"));
+                            return Err(CoreError::from_str("lone UTF-16 low surrogate"));
                         } else {
                             let ch = char::from_u32(code as u32)
-                                .ok_or_else(|| CoreError::new("invalid unicode scalar"))?;
+                                .ok_or_else(|| CoreError::from_str("invalid unicode scalar"))?;
                             s.push(ch);
                         }
                     }
-                    _ => return Err(CoreError::new("invalid JSON escape sequence")),
+                    _ => return Err(CoreError::from_str("invalid JSON escape sequence")),
                 }
             } else if c < 0x80 {
                 s.push(c as char);
@@ -357,20 +357,20 @@ impl<'a> JsonParser<'a> {
                 self.i += ch.len_utf8();
             }
         }
-        Err(CoreError::new("unterminated JSON string"))
+        Err(CoreError::from_str("unterminated JSON string"))
     }
 
     fn parse_hex4(&mut self) -> Result<u16, CoreError> {
         if self.i + 4 > self.b.len() {
-            return Err(CoreError::new("truncated \\uXXXX escape"));
+            return Err(CoreError::from_str("truncated \\uXXXX escape"));
         }
         let raw = &self.b[self.i..self.i + 4];
         if !raw.iter().all(|b| b.is_ascii_hexdigit()) {
-            return Err(CoreError::new("invalid hex in \\uXXXX"));
+            return Err(CoreError::from_str("invalid hex in \\uXXXX"));
         }
         let hex = &self.src[self.i..self.i + 4];
         self.i += 4;
-        u16::from_str_radix(hex, 16).map_err(|_| CoreError::new("invalid hex in \\uXXXX"))
+        u16::from_str_radix(hex, 16).map_err(|_| CoreError::from_str("invalid hex in \\uXXXX"))
     }
 
     fn parse_num(&mut self) -> Result<Json, CoreError> {
@@ -382,7 +382,7 @@ impl<'a> JsonParser<'a> {
             Some(b'0') => {
                 self.i += 1;
                 if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(CoreError::new("leading zero in JSON number"));
+                    return Err(CoreError::from_str("leading zero in JSON number"));
                 }
             }
             Some(b'1'..=b'9') => {
@@ -391,14 +391,14 @@ impl<'a> JsonParser<'a> {
                     self.i += 1;
                 }
             }
-            _ => return Err(CoreError::new("invalid JSON number")),
+            _ => return Err(CoreError::from_str("invalid JSON number")),
         }
         let mut is_float = false;
         if self.peek() == Some(b'.') {
             is_float = true;
             self.i += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(CoreError::new("expected digit after decimal point"));
+                return Err(CoreError::from_str("expected digit after decimal point"));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.i += 1;
@@ -411,7 +411,7 @@ impl<'a> JsonParser<'a> {
                 self.i += 1;
             }
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(CoreError::new("expected digit in exponent"));
+                return Err(CoreError::from_str("expected digit in exponent"));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.i += 1;
@@ -423,9 +423,9 @@ impl<'a> JsonParser<'a> {
                 return Ok(Json::Int(iv));
             }
         }
-        let fv: f64 = text.parse().map_err(|_| CoreError::new("invalid JSON number"))?;
+        let fv: f64 = text.parse().map_err(|_| CoreError::from_str("invalid JSON number"))?;
         if !fv.is_finite() {
-            return Err(CoreError::new("non-finite JSON number"));
+            return Err(CoreError::from_str("non-finite JSON number"));
         }
         Ok(Json::Num(fv))
     }

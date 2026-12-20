@@ -40,23 +40,20 @@ fn nm_to_mm_f64(nm: i64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-fn fmt_f32_json(v: f32) -> String {
-    let c = clean_f32(v);
-    format!("{}", c)
-}
-
-fn fmt_step_num(v: f64) -> String {
+#[inline(never)]
+fn push_step_num(out: &mut String, v: f64) {
     let c = if !v.is_finite() || v.abs() < 1e-9 {
         0.0
     } else {
         v
     };
-    let s = format!("{:.6}", c);
-    let trimmed = s.trim_end_matches('0');
-    if trimmed.ends_with('.') {
-        format!("{}0", trimmed)
-    } else {
-        trimmed.to_string()
+    let start = out.len();
+    let _ = write!(out, "{:.6}", c);
+    while out.len() > start && out.as_bytes()[out.len() - 1] == b'0' {
+        out.pop();
+    }
+    if out.len() > start && out.as_bytes()[out.len() - 1] == b'.' {
+        out.push('0');
     }
 }
 
@@ -676,7 +673,7 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
     let outline = st
         .outline
         .as_ref()
-        .ok_or_else(|| CoreError::new("board(...) required before glTF 3D export"))?;
+        .ok_or_else(|| CoreError::from_str("board(...) required before glTF 3D export"))?;
 
     let mut meshes: [PrimMesh; NUM_MATERIALS] = Default::default();
     let half_t = outline.thickness_nm / 2;
@@ -950,22 +947,16 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
     }
 
     if prims.is_empty() || bin.is_empty() {
-        return Err(CoreError::new("cannot export empty 3D mesh to glTF"));
+        return Err(CoreError::from_str("cannot export empty 3D mesh to glTF"));
     }
 
     let b64 = base64_encode(&bin);
 
     // 5. Emit deterministic glTF 2.0 JSON
     let mut out = String::with_capacity(b64.len() + 4096);
-    let _ = writeln!(out, "{{");
-    let _ = writeln!(
-        out,
-        "  \"asset\": {{\"version\": \"2.0\", \"generator\": \"Tracera 0.1.0\"}},"
+    out.push_str(
+        "{\n  \"asset\": {\"version\": \"2.0\", \"generator\": \"Tracera 0.1.0\"},\n  \"scene\": 0,\n  \"scenes\": [{\"name\": \"PCB\", \"nodes\": [0]}],\n  \"nodes\": [{\"name\": \"Board\", \"mesh\": 0}],\n  \"materials\": [\n",
     );
-    let _ = writeln!(out, "  \"scene\": 0,");
-    let _ = writeln!(out, "  \"scenes\": [{{\"name\": \"PCB\", \"nodes\": [0]}}],");
-    let _ = writeln!(out, "  \"nodes\": [{{\"name\": \"Board\", \"mesh\": 0}}],");
-    let _ = writeln!(out, "  \"materials\": [");
     let mat_defs: [(&str, [f32; 4], f32, f32); NUM_MATERIALS] = [
         ("FR4_Green", [0.06, 0.34, 0.16, 1.0], 0.05, 0.45),
         ("Copper_ENIG", [0.85, 0.68, 0.28, 1.0], 0.90, 0.25),
@@ -982,11 +973,7 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
             name, rgba[0], rgba[1], rgba[2], rgba[3], met, rough, comma
         );
     }
-    let _ = writeln!(out, "  ],");
-
-    let _ = writeln!(out, "  \"meshes\": [{{");
-    let _ = writeln!(out, "    \"name\": \"PCB_Assembly\",");
-    let _ = writeln!(out, "    \"primitives\": [");
+    out.push_str("  ],\n  \"meshes\": [{\n    \"name\": \"PCB_Assembly\",\n    \"primitives\": [\n");
     for (pi, p) in prims.iter().enumerate() {
         let comma = if pi + 1 < prims.len() { "," } else { "" };
         let _ = writeln!(
@@ -995,39 +982,31 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
             p.pos_acc, p.norm_acc, p.idx_acc, p.mat, comma
         );
     }
-    let _ = writeln!(out, "    ]");
-    let _ = writeln!(out, "  }}],");
-
-    let _ = writeln!(out, "  \"accessors\": [");
+    out.push_str("    ]\n  }],\n  \"accessors\": [\n");
     for (ai, a) in accessors.iter().enumerate() {
         let comma = if ai + 1 < accessors.len() { "," } else { "" };
+        let _ = write!(
+            out,
+            "    {{\"bufferView\": {}, \"componentType\": {}, \"count\": {}, \"type\": \"{}\"",
+            a.view, a.comp_type, a.count, a.acc_type
+        );
         if let Some((mn, mx)) = a.min_max {
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "    {{\"bufferView\": {}, \"componentType\": {}, \"count\": {}, \"type\": \"{}\", \"min\": [{}, {}, {}], \"max\": [{}, {}, {}]}}{}",
-                a.view,
-                a.comp_type,
-                a.count,
-                a.acc_type,
-                fmt_f32_json(mn[0]),
-                fmt_f32_json(mn[1]),
-                fmt_f32_json(mn[2]),
-                fmt_f32_json(mx[0]),
-                fmt_f32_json(mx[1]),
-                fmt_f32_json(mx[2]),
-                comma
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "    {{\"bufferView\": {}, \"componentType\": {}, \"count\": {}, \"type\": \"{}\"}}{}",
-                a.view, a.comp_type, a.count, a.acc_type, comma
+                ", \"min\": [{}, {}, {}], \"max\": [{}, {}, {}]",
+                clean_f32(mn[0]),
+                clean_f32(mn[1]),
+                clean_f32(mn[2]),
+                clean_f32(mx[0]),
+                clean_f32(mx[1]),
+                clean_f32(mx[2])
             );
         }
+        out.push('}');
+        out.push_str(comma);
+        out.push('\n');
     }
-    let _ = writeln!(out, "  ],");
-
-    let _ = writeln!(out, "  \"bufferViews\": [");
+    out.push_str("  ],\n  \"bufferViews\": [\n");
     for (vi, v) in views.iter().enumerate() {
         let comma = if vi + 1 < views.len() { "," } else { "" };
         let _ = writeln!(
@@ -1036,21 +1015,28 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
             v.offset, v.length, v.target, comma
         );
     }
-    let _ = writeln!(out, "  ],");
-
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "  \"buffers\": [{{\"byteLength\": {}, \"uri\": \"data:application/octet-stream;base64,{}\"}}]",
+        "  ],\n  \"buffers\": [{{\"byteLength\": {}, \"uri\": \"data:application/octet-stream;base64,{}\"}}]\n}}\n",
         bin.len(),
         b64
     );
-    let _ = writeln!(out, "}}");
     Ok(out)
 }
 
 struct StepWriter {
     next_id: usize,
     body: String,
+}
+
+#[inline(never)]
+fn push_id_list(out: &mut String, ids: &[usize]) {
+    for (i, &id) in ids.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "#{}", id);
+    }
 }
 
 impl StepWriter {
@@ -1061,6 +1047,7 @@ impl StepWriter {
         }
     }
 
+    #[inline(never)]
     fn emit(&mut self, entity: &str) -> usize {
         let id = self.next_id;
         self.next_id += 1;
@@ -1068,24 +1055,87 @@ impl StepWriter {
         id
     }
 
+    #[inline(never)]
+    fn emit_fmt(&mut self, args: std::fmt::Arguments<'_>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let _ = write!(self.body, "#{} = ", id);
+        let _ = std::fmt::write(&mut self.body, args);
+        self.body.push_str(";\n");
+        id
+    }
+
+    #[inline(never)]
+    fn vec3_entity(&mut self, kind: &str, x: f64, y: f64, z: f64) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let _ = write!(self.body, "#{} = {}('',(", id, kind);
+        push_step_num(&mut self.body, x);
+        self.body.push(',');
+        push_step_num(&mut self.body, y);
+        self.body.push(',');
+        push_step_num(&mut self.body, z);
+        self.body.push_str("));\n");
+        id
+    }
+
     fn pt3(&mut self, x: f64, y: f64, z: f64) -> usize {
-        self.emit(&format!(
-            "CARTESIAN_POINT('',({},{},{}))",
-            fmt_step_num(x),
-            fmt_step_num(y),
-            fmt_step_num(z)
-        ))
+        self.vec3_entity("CARTESIAN_POINT", x, y, z)
     }
 
     fn dir3(&mut self, x: f64, y: f64, z: f64) -> usize {
-        self.emit(&format!(
-            "DIRECTION('',({},{},{}))",
-            fmt_step_num(x),
-            fmt_step_num(y),
-            fmt_step_num(z)
-        ))
+        self.vec3_entity("DIRECTION", x, y, z)
     }
 
+    #[inline(never)]
+    fn oriented_edge(&mut self, e: usize, fwd: bool) -> usize {
+        let s = if fwd { ".T." } else { ".F." };
+        self.emit_fmt(format_args!("ORIENTED_EDGE('',*,*,#{},{})", e, s))
+    }
+
+    #[inline(never)]
+    fn edge_loop_from_ids(&mut self, oes: &[usize]) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let _ = write!(self.body, "#{} = EDGE_LOOP('',(", id);
+        push_id_list(&mut self.body, oes);
+        self.body.push_str("));\n");
+        id
+    }
+
+    #[inline(never)]
+    fn face_bound(&mut self, outer: bool, loop_id: usize) -> usize {
+        let kind = if outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
+        self.emit_fmt(format_args!("{}('',#{},.T.)", kind, loop_id))
+    }
+
+    #[inline(never)]
+    fn advanced_face(&mut self, bounds: &[usize], plane_id: usize) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let _ = write!(self.body, "#{} = ADVANCED_FACE('',(", id);
+        push_id_list(&mut self.body, bounds);
+        let _ = writeln!(self.body, "),#{},.T.);", plane_id);
+        id
+    }
+
+    #[inline(never)]
+    fn emit_loop_bound(&mut self, edges: &[usize], rev: bool, fwd: bool, outer: bool) -> usize {
+        let mut oes = Vec::with_capacity(edges.len());
+        if rev {
+            for &e in edges.iter().rev() {
+                oes.push(self.oriented_edge(e, fwd));
+            }
+        } else {
+            for &e in edges {
+                oes.push(self.oriented_edge(e, fwd));
+            }
+        }
+        let lp = self.edge_loop_from_ids(&oes);
+        self.face_bound(outer, lp)
+    }
+
+    #[inline(never)]
     fn edge_curve(&mut self, v0: usize, v1: usize, p0: [f64; 3], p1: [f64; 3]) -> usize {
         let dx = p1[0] - p0[0];
         let dy = p1[1] - p0[1];
@@ -1093,21 +1143,92 @@ impl StepWriter {
         let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-9);
         let origin = self.pt3(p0[0], p0[1], p0[2]);
         let dir = self.dir3(dx / len, dy / len, dz / len);
-        let vec = self.emit(&format!("VECTOR('',#{},1.0)", dir));
-        let line = self.emit(&format!("LINE('',#{},#{})", origin, vec));
-        self.emit(&format!("EDGE_CURVE('',#{},#{},#{},.T.)", v0, v1, line))
+        let vec = self.emit_fmt(format_args!("VECTOR('',#{},1.0)", dir));
+        let line = self.emit_fmt(format_args!("LINE('',#{},#{})", origin, vec));
+        self.emit_fmt(format_args!("EDGE_CURVE('',#{},#{},#{},.T.)", v0, v1, line))
     }
 
+    #[inline(never)]
     fn plane(&mut self, origin: [f64; 3], normal: [f64; 3], ref_dir: [f64; 3]) -> usize {
         let o = self.pt3(origin[0], origin[1], origin[2]);
         let n = self.dir3(normal[0], normal[1], normal[2]);
         let r = self.dir3(ref_dir[0], ref_dir[1], ref_dir[2]);
-        let ax = self.emit(&format!("AXIS2_PLACEMENT_3D('',#{},#{},#{})", o, n, r));
-        self.emit(&format!("PLANE('',#{})", ax))
+        let ax = self.emit_fmt(format_args!("AXIS2_PLACEMENT_3D('',#{},#{},#{})", o, n, r));
+        self.emit_fmt(format_args!("PLANE('',#{})", ax))
+    }
+
+    /// Emit bottom/top vertices, bottom/top/vertical edges, and side wall faces for an outer or hole ring.
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn emit_ring_and_walls(
+        &mut self,
+        poly: &[Pt],
+        z0_mm: f64,
+        z1_mm: f64,
+        is_hole: bool,
+        faces: &mut Vec<usize>,
+    ) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<usize>, Vec<usize>) {
+        let n = poly.len();
+        let mut pb: Vec<[f64; 3]> = Vec::with_capacity(n);
+        let mut pt_top: Vec<[f64; 3]> = Vec::with_capacity(n);
+        let mut vb: Vec<usize> = Vec::with_capacity(n);
+        let mut vt: Vec<usize> = Vec::with_capacity(n);
+        for &p in poly {
+            let x = nm_to_mm_f64(p.x);
+            let y = nm_to_mm_f64(p.y);
+            pb.push([x, y, z0_mm]);
+            pt_top.push([x, y, z1_mm]);
+            let cb = self.pt3(x, y, z0_mm);
+            vb.push(self.emit_fmt(format_args!("VERTEX_POINT('',#{})", cb)));
+            let ct = self.pt3(x, y, z1_mm);
+            vt.push(self.emit_fmt(format_args!("VERTEX_POINT('',#{})", ct)));
+        }
+        let mut eb: Vec<usize> = Vec::with_capacity(n);
+        let mut et: Vec<usize> = Vec::with_capacity(n);
+        let mut ev: Vec<usize> = Vec::with_capacity(n);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            eb.push(self.edge_curve(vb[i], vb[j], pb[i], pb[j]));
+            et.push(self.edge_curve(vt[i], vt[j], pt_top[i], pt_top[j]));
+            ev.push(self.edge_curve(vb[i], vt[i], pb[i], pt_top[i]));
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let dx = pb[j][0] - pb[i][0];
+            let dy = pb[j][1] - pb[i][1];
+            let len = dx.hypot(dy).max(1e-9);
+            let sign = if is_hole { -1.0 } else { 1.0 };
+            let nx = sign * dy / len;
+            let ny = -sign * dx / len;
+            let rx = sign * dx / len;
+            let ry = sign * dy / len;
+            let oes = if is_hole {
+                [
+                    self.oriented_edge(eb[i], false),
+                    self.oriented_edge(ev[i], true),
+                    self.oriented_edge(et[i], true),
+                    self.oriented_edge(ev[j], false),
+                ]
+            } else {
+                [
+                    self.oriented_edge(eb[i], true),
+                    self.oriented_edge(ev[j], true),
+                    self.oriented_edge(et[i], false),
+                    self.oriented_edge(ev[i], false),
+                ]
+            };
+            let el = self.edge_loop_from_ids(&oes);
+            let fb = self.face_bound(true, el);
+            let origin = if is_hole { pb[j] } else { pb[i] };
+            let pl = self.plane(origin, [nx, ny, 0.0], [rx, ry, 0.0]);
+            faces.push(self.advanced_face(&[fb], pl));
+        }
+        (pb, pt_top, eb, et)
     }
 
     /// Emit a watertight `MANIFOLD_SOLID_BREP` prism extruded from CCW `outer` polygon
     /// (plus optional CCW `holes`) over `[z0_mm, z1_mm]`.
+    #[inline(never)]
     fn emit_prism_solid(
         &mut self,
         name: &str,
@@ -1123,160 +1244,38 @@ impl StepWriter {
         }
 
         let mut faces: Vec<usize> = Vec::with_capacity(n + 2);
-
-        // Outer ring vertices & edges
-        let mut pb: Vec<[f64; 3]> = Vec::with_capacity(n);
-        let mut pt_top: Vec<[f64; 3]> = Vec::with_capacity(n);
-        let mut vb: Vec<usize> = Vec::with_capacity(n);
-        let mut vt: Vec<usize> = Vec::with_capacity(n);
-        for &p in &poly {
-            let x = nm_to_mm_f64(p.x);
-            let y = nm_to_mm_f64(p.y);
-            pb.push([x, y, z0_mm]);
-            pt_top.push([x, y, z1_mm]);
-            let cb = self.pt3(x, y, z0_mm);
-            vb.push(self.emit(&format!("VERTEX_POINT('',#{})", cb)));
-            let ct = self.pt3(x, y, z1_mm);
-            vt.push(self.emit(&format!("VERTEX_POINT('',#{})", ct)));
-        }
-
-        let mut eb: Vec<usize> = Vec::with_capacity(n);
-        let mut et: Vec<usize> = Vec::with_capacity(n);
-        let mut ev: Vec<usize> = Vec::with_capacity(n);
-        for i in 0..n {
-            let j = (i + 1) % n;
-            eb.push(self.edge_curve(vb[i], vb[j], pb[i], pb[j]));
-            et.push(self.edge_curve(vt[i], vt[j], pt_top[i], pt_top[j]));
-            ev.push(self.edge_curve(vb[i], vt[i], pb[i], pt_top[i]));
-        }
-
-        // Outer side wall faces (outward normals)
-        for i in 0..n {
-            let j = (i + 1) % n;
-            let dx = pb[j][0] - pb[i][0];
-            let dy = pb[j][1] - pb[i][1];
-            let len = dx.hypot(dy).max(1e-9);
-            let nx = dy / len;
-            let ny = -dx / len;
-            let rx = dx / len;
-            let ry = dy / len;
-            let oe0 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", eb[i]));
-            let oe1 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", ev[j]));
-            let oe2 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", et[i]));
-            let oe3 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", ev[i]));
-            let el = self.emit(&format!("EDGE_LOOP('',(#{},#{},#{},#{}))", oe0, oe1, oe2, oe3));
-            let fb = self.emit(&format!("FACE_OUTER_BOUND('',#{},.T.)", el));
-            let pl = self.plane(pb[i], [nx, ny, 0.0], [rx, ry, 0.0]);
-            faces.push(self.emit(&format!("ADVANCED_FACE('',(#{}),#{},.T.)", fb, pl)));
-        }
+        let (pb, pt_top, eb, et) = self.emit_ring_and_walls(&poly, z0_mm, z1_mm, false, &mut faces);
 
         // Top & bottom outer bounds
-        let mut top_bounds: Vec<usize> = Vec::new();
-        let mut bot_bounds: Vec<usize> = Vec::new();
-
-        let top_oes: Vec<String> = et
-            .iter()
-            .map(|&e| format!("#{}", self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", e))))
-            .collect();
-        let top_loop = self.emit(&format!("EDGE_LOOP('',({}))", top_oes.join(",")));
-        top_bounds.push(self.emit(&format!("FACE_OUTER_BOUND('',#{},.T.)", top_loop)));
-
-        let bot_oes: Vec<String> = eb
-            .iter()
-            .rev()
-            .map(|&e| format!("#{}", self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", e))))
-            .collect();
-        let bot_loop = self.emit(&format!("EDGE_LOOP('',({}))", bot_oes.join(",")));
-        bot_bounds.push(self.emit(&format!("FACE_OUTER_BOUND('',#{},.T.)", bot_loop)));
+        let mut top_bounds: Vec<usize> = vec![self.emit_loop_bound(&et, false, true, true)];
+        let mut bot_bounds: Vec<usize> = vec![self.emit_loop_bound(&eb, true, false, true)];
 
         // Optional interior cutout holes (inner FACE_BOUNDs + inward wall faces)
         for hole in holes {
             let hpoly = normalize_ccw(hole);
-            let hn = hpoly.len();
-            if hn < 3 || polygon_area_2x(&hpoly) == 0 {
+            if hpoly.len() < 3 || polygon_area_2x(&hpoly) == 0 {
                 continue;
             }
-            let mut hpb: Vec<[f64; 3]> = Vec::with_capacity(hn);
-            let mut hpt: Vec<[f64; 3]> = Vec::with_capacity(hn);
-            let mut hvb: Vec<usize> = Vec::with_capacity(hn);
-            let mut hvt: Vec<usize> = Vec::with_capacity(hn);
-            for &p in &hpoly {
-                let x = nm_to_mm_f64(p.x);
-                let y = nm_to_mm_f64(p.y);
-                hpb.push([x, y, z0_mm]);
-                hpt.push([x, y, z1_mm]);
-                let cb = self.pt3(x, y, z0_mm);
-                hvb.push(self.emit(&format!("VERTEX_POINT('',#{})", cb)));
-                let ct = self.pt3(x, y, z1_mm);
-                hvt.push(self.emit(&format!("VERTEX_POINT('',#{})", ct)));
-            }
-            let mut heb: Vec<usize> = Vec::with_capacity(hn);
-            let mut het: Vec<usize> = Vec::with_capacity(hn);
-            let mut hev: Vec<usize> = Vec::with_capacity(hn);
-            for i in 0..hn {
-                let j = (i + 1) % hn;
-                heb.push(self.edge_curve(hvb[i], hvb[j], hpb[i], hpb[j]));
-                het.push(self.edge_curve(hvt[i], hvt[j], hpt[i], hpt[j]));
-                hev.push(self.edge_curve(hvb[i], hvt[i], hpb[i], hpt[i]));
-            }
-            // Inward wall faces (pointing into the cutout void)
-            for i in 0..hn {
-                let j = (i + 1) % hn;
-                let dx = hpb[j][0] - hpb[i][0];
-                let dy = hpb[j][1] - hpb[i][1];
-                let len = dx.hypot(dy).max(1e-9);
-                let nx = -dy / len;
-                let ny = dx / len;
-                let rx = -dx / len;
-                let ry = -dy / len;
-                let oe0 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", heb[i]));
-                let oe1 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", hev[i]));
-                let oe2 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", het[i]));
-                let oe3 = self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", hev[j]));
-                let el = self.emit(&format!("EDGE_LOOP('',(#{},#{},#{},#{}))", oe0, oe1, oe2, oe3));
-                let fb = self.emit(&format!("FACE_OUTER_BOUND('',#{},.T.)", el));
-                let pl = self.plane(hpb[j], [nx, ny, 0.0], [rx, ry, 0.0]);
-                faces.push(self.emit(&format!("ADVANCED_FACE('',(#{}),#{},.T.)", fb, pl)));
-            }
-            // Top hole inner bound (CW when looking from +Z -> reverse het with .F.)
-            let h_top_oes: Vec<String> = het
-                .iter()
-                .rev()
-                .map(|&e| format!("#{}", self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.F.)", e))))
-                .collect();
-            let h_top_loop = self.emit(&format!("EDGE_LOOP('',({}))", h_top_oes.join(",")));
-            top_bounds.push(self.emit(&format!("FACE_BOUND('',#{},.T.)", h_top_loop)));
-
-            // Bottom hole inner bound (CW when looking from -Z -> forward heb with .T.)
-            let h_bot_oes: Vec<String> = heb
-                .iter()
-                .map(|&e| format!("#{}", self.emit(&format!("ORIENTED_EDGE('',*,*,#{},.T.)", e))))
-                .collect();
-            let h_bot_loop = self.emit(&format!("EDGE_LOOP('',({}))", h_bot_oes.join(",")));
-            bot_bounds.push(self.emit(&format!("FACE_BOUND('',#{},.T.)", h_bot_loop)));
+            let (_, _, heb, het) =
+                self.emit_ring_and_walls(&hpoly, z0_mm, z1_mm, true, &mut faces);
+            top_bounds.push(self.emit_loop_bound(&het, true, false, false));
+            bot_bounds.push(self.emit_loop_bound(&heb, false, true, false));
         }
 
         // Top face (+Z) & Bottom face (-Z)
         let top_plane = self.plane(pt_top[0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-        let top_b_str: Vec<String> = top_bounds.iter().map(|id| format!("#{}", id)).collect();
-        faces.push(self.emit(&format!(
-            "ADVANCED_FACE('',({}),#{},.T.)",
-            top_b_str.join(","),
-            top_plane
-        )));
+        faces.push(self.advanced_face(&top_bounds, top_plane));
 
         let bot_plane = self.plane(pb[0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
-        let bot_b_str: Vec<String> = bot_bounds.iter().map(|id| format!("#{}", id)).collect();
-        faces.push(self.emit(&format!(
-            "ADVANCED_FACE('',({}),#{},.T.)",
-            bot_b_str.join(","),
-            bot_plane
-        )));
+        faces.push(self.advanced_face(&bot_bounds, bot_plane));
 
-        let face_refs: Vec<String> = faces.iter().map(|id| format!("#{}", id)).collect();
-        let shell = self.emit(&format!("CLOSED_SHELL('',({}))", face_refs.join(",")));
+        let shell = self.next_id;
+        self.next_id += 1;
+        let _ = write!(self.body, "#{} = CLOSED_SHELL('',(", shell);
+        push_id_list(&mut self.body, &faces);
+        self.body.push_str("));\n");
         let safe_name = step_escape(name);
-        Some(self.emit(&format!("MANIFOLD_SOLID_BREP('{}',#{})", safe_name, shell)))
+        Some(self.emit_fmt(format_args!("MANIFOLD_SOLID_BREP('{}',#{})", safe_name, shell)))
     }
 }
 
@@ -1295,6 +1294,7 @@ fn step_escape(s: &str) -> String {
 
 /// Export a deterministic ISO-10303-21 STEP AP214 (`.step`) mechanical enclosure model
 /// containing the exact extruded PCB substrate solid plus oriented 3D component bounding boxes.
+#[inline(never)]
 pub fn export_step(state: &BoardState) -> Result<String, CoreError> {
     let expanded;
     let st = if state.panel.is_some() {
@@ -1306,34 +1306,34 @@ pub fn export_step(state: &BoardState) -> Result<String, CoreError> {
     let outline = st
         .outline
         .as_ref()
-        .ok_or_else(|| CoreError::new("board(...) required before STEP 3D export"))?;
+        .ok_or_else(|| CoreError::from_str("board(...) required before STEP 3D export"))?;
 
     let mut w = StepWriter::new();
 
     // AP214 Product Definition & Geometric Representation Context (mm, rad, sr)
     let app_ctx = w.emit("APPLICATION_CONTEXT('automotive design')");
-    w.emit(&format!(
+    w.emit_fmt(format_args!(
         "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{})",
         app_ctx
     ));
-    let prod_ctx = w.emit(&format!("PRODUCT_CONTEXT('',#{},'mechanical')", app_ctx));
-    let prod = w.emit(&format!("PRODUCT('PCB','Tracera PCB','',(#{}))", prod_ctx));
-    let pdf = w.emit(&format!("PRODUCT_DEFINITION_FORMATION('',$,#{})", prod));
-    let pd_ctx = w.emit(&format!(
+    let prod_ctx = w.emit_fmt(format_args!("PRODUCT_CONTEXT('',#{},'mechanical')", app_ctx));
+    let prod = w.emit_fmt(format_args!("PRODUCT('PCB','Tracera PCB','',(#{}))", prod_ctx));
+    let pdf = w.emit_fmt(format_args!("PRODUCT_DEFINITION_FORMATION('',$,#{})", prod));
+    let pd_ctx = w.emit_fmt(format_args!(
         "PRODUCT_DEFINITION_CONTEXT('part definition',#{},'design')",
         app_ctx
     ));
-    let pd = w.emit(&format!("PRODUCT_DEFINITION('design','',#{},#{})", pdf, pd_ctx));
-    let pds = w.emit(&format!("PRODUCT_DEFINITION_SHAPE('','',#{})", pd));
+    let pd = w.emit_fmt(format_args!("PRODUCT_DEFINITION('design','',#{},#{})", pdf, pd_ctx));
+    let pds = w.emit_fmt(format_args!("PRODUCT_DEFINITION_SHAPE('','',#{})", pd));
 
     let len_unit = w.emit("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )");
     let ang_unit = w.emit("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )");
     let sr_unit = w.emit("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )");
-    let unc = w.emit(&format!(
+    let unc = w.emit_fmt(format_args!(
         "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-04),#{},'distance_accuracy_value','confusion accuracy')",
         len_unit
     ));
-    let geom_ctx = w.emit(&format!(
+    let geom_ctx = w.emit_fmt(format_args!(
         "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY') )",
         unc, len_unit, ang_unit, sr_unit
     ));
@@ -1341,7 +1341,7 @@ pub fn export_step(state: &BoardState) -> Result<String, CoreError> {
     let origin = w.pt3(0.0, 0.0, 0.0);
     let z_dir = w.dir3(0.0, 0.0, 1.0);
     let x_dir = w.dir3(1.0, 0.0, 0.0);
-    let root_axis = w.emit(&format!(
+    let root_axis = w.emit_fmt(format_args!(
         "AXIS2_PLACEMENT_3D('Origin',#{},#{},#{})",
         origin, z_dir, x_dir
     ));
@@ -1379,37 +1379,22 @@ pub fn export_step(state: &BoardState) -> Result<String, CoreError> {
     }
 
     if items.len() <= 1 {
-        return Err(CoreError::new("cannot export empty 3D B-Rep to STEP"));
+        return Err(CoreError::from_str("cannot export empty 3D B-Rep to STEP"));
     }
 
-    let item_refs: Vec<String> = items.iter().map(|id| format!("#{}", id)).collect();
-    let rep = w.emit(&format!(
-        "ADVANCED_BREP_SHAPE_REPRESENTATION('PCB',({}),#{})",
-        item_refs.join(","),
-        geom_ctx
-    ));
-    w.emit(&format!("SHAPE_DEFINITION_REPRESENTATION(#{},#{})", pds, rep));
+    let rep = w.next_id;
+    w.next_id += 1;
+    let _ = write!(w.body, "#{} = ADVANCED_BREP_SHAPE_REPRESENTATION('PCB',(", rep);
+    push_id_list(&mut w.body, &items);
+    let _ = writeln!(w.body, "),#{});", geom_ctx);
+    w.emit_fmt(format_args!("SHAPE_DEFINITION_REPRESENTATION(#{},#{})", pds, rep));
 
     let mut out = String::with_capacity(w.body.len() + 512);
-    let _ = writeln!(out, "ISO-10303-21;");
-    let _ = writeln!(out, "HEADER;");
-    let _ = writeln!(
-        out,
-        "FILE_DESCRIPTION(('Tracera 3D PCB Mechanical Model'),'2;1');"
+    out.push_str(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Tracera 3D PCB Mechanical Model'),'2;1');\nFILE_NAME('board.step','1980-01-01T00:00:00',('Tracera'),('Tracera'),'Tracera 0.1.0','Tracera','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n",
     );
-    let _ = writeln!(
-        out,
-        "FILE_NAME('board.step','1980-01-01T00:00:00',('Tracera'),('Tracera'),'Tracera 0.1.0','Tracera','');"
-    );
-    let _ = writeln!(
-        out,
-        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));"
-    );
-    let _ = writeln!(out, "ENDSEC;");
-    let _ = writeln!(out, "DATA;");
     out.push_str(&w.body);
-    let _ = writeln!(out, "ENDSEC;");
-    let _ = writeln!(out, "END-ISO-10303-21;");
+    out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
     Ok(out)
 }
 
@@ -1417,6 +1402,16 @@ pub fn export_step(state: &BoardState) -> Result<String, CoreError> {
 mod tests {
     use super::*;
     use tracera_core::point_in_polygon;
+
+    fn fmt_step_num(v: f64) -> String {
+        let mut s = String::new();
+        push_step_num(&mut s, v);
+        s
+    }
+
+    fn fmt_f32_json(v: f32) -> String {
+        format!("{}", clean_f32(v))
+    }
 
     fn assert_triangulation_matches_area(outer: &[Pt], cutouts: &[Vec<Pt>]) {
         let outer_ccw = normalize_ccw(outer);

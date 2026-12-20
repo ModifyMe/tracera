@@ -314,12 +314,12 @@ pub trait EvalHooks {
 
     /// Load a Tier 1 `.trc` library module source by specifier (`use(...)` / `import(...)`).
     fn load_module(&mut self, _spec: &str) -> Result<String, CoreError> {
-        Err(CoreError::new("module loader not enabled"))
+        Err(CoreError::from_str("module loader not enabled"))
     }
 
     /// Resolve a component footprint via a registered `FootprintProvider` plugin (`part(...)`).
     fn resolve_part(&mut self, _uri: &str, _params: &Json) -> Result<Component, CoreError> {
-        Err(CoreError::new("no part plugin registered"))
+        Err(CoreError::from_str("no part plugin registered"))
     }
 
     /// Run a registered `TransformPlugin` returning a `.trc` delta to evaluate in the active transaction.
@@ -329,7 +329,7 @@ pub trait EvalHooks {
         _op: &str,
         _params: &Json,
     ) -> Result<TransformOutput, CoreError> {
-        Err(CoreError::new("no transform plugin registered"))
+        Err(CoreError::from_str("no transform plugin registered"))
     }
 }
 

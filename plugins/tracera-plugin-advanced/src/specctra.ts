@@ -667,6 +667,24 @@ function unitToNm(unitRaw: string): number {
   }
 }
 
+const MAX_SES_COORD_NM = 10_000_000_000;
+
+function checkedSesNm(rawNm: number, label: string, positiveOnly = false): number {
+  const n = Math.round(rawNm);
+  if (
+    !Number.isFinite(rawNm) ||
+    !Number.isFinite(n) ||
+    n < -MAX_SES_COORD_NM ||
+    n > MAX_SES_COORD_NM ||
+    (positiveOnly && n <= 0)
+  ) {
+    throw new Error(
+      `Specctra .ses ${label} out of valid nanometer range (${positiveOnly ? `1..${MAX_SES_COORD_NM}` : `-${MAX_SES_COORD_NM}..${MAX_SES_COORD_NM}`}): ${rawNm}`,
+    );
+  }
+  return n;
+}
+
 function extractResolutionNmPerUnit(node: SExpr[]): number | null {
   const resNode = findSublist(node, "resolution");
   if (resNode && resNode.length >= 3 && typeof resNode[1] === "string" && typeof resNode[2] === "string") {
@@ -675,11 +693,21 @@ function extractResolutionNmPerUnit(node: SExpr[]): number | null {
     if (!Number.isFinite(div) || div <= 0) {
       throw new Error(`Invalid Specctra .ses resolution divisor '${resNode[2]}'`);
     }
-    return baseNm / div;
+    const res = baseNm / div;
+    if (!Number.isFinite(res) || res <= 0 || res > 1e9) {
+      throw new Error(
+        `Invalid Specctra .ses resolution nm/unit (${res}) from '${resNode[1]} ${resNode[2]}'`,
+      );
+    }
+    return res;
   }
   const unitNode = findSublist(node, "unit");
   if (unitNode && unitNode.length >= 2 && typeof unitNode[1] === "string") {
-    return unitToNm(unitNode[1]);
+    const res = unitToNm(unitNode[1]);
+    if (!Number.isFinite(res) || res <= 0 || res > 1e9) {
+      throw new Error(`Invalid Specctra .ses resolution nm/unit (${res}) from unit '${unitNode[1]}'`);
+    }
+    return res;
   }
   return null;
 }
@@ -707,9 +735,13 @@ function parseViaSpecFromName(
   const unitMult = m[5] ? unitToNm(m[5]) : 1_000; // default um
   const odVal = Number(m[3]);
   const drillVal = Number(m[4]);
-  const odNm = Number.isFinite(odVal) && odVal > 0 ? Math.round(odVal * unitMult) : defaultOdNm;
+  if (!Number.isFinite(odVal) || !Number.isFinite(drillVal)) {
+    throw new Error(`Specctra .ses via padstack '${name}' has non-finite dimensions`);
+  }
+  const odNm =
+    odVal > 0 ? checkedSesNm(odVal * unitMult, `via padstack '${name}' outer diameter`, true) : defaultOdNm;
   const drillNm =
-    Number.isFinite(drillVal) && drillVal > 0 ? Math.round(drillVal * unitMult) : defaultDrillNm;
+    drillVal > 0 ? checkedSesNm(drillVal * unitMult, `via padstack '${name}' drill`, true) : defaultDrillNm;
   let span: [LayerName, LayerName] | undefined;
   if (m[1] !== undefined && m[2] !== undefined) {
     const layers = activeLayers(layerCount);
@@ -759,9 +791,13 @@ function parseLibraryOutPadstacks(
         const l = normalizeLayerName(geom[1]);
         if (l && !layersFound.includes(l)) layersFound.push(l);
         const dia = Number(geom[2]);
-        if (Number.isFinite(dia) && dia > 0) {
-          maxDiaNm = Math.max(maxDiaNm, Math.round(dia * nmPerUnit));
+        if (!Number.isFinite(dia) || dia <= 0) {
+          throw new Error(`Invalid Specctra .ses padstack '${psName}' circle diameter '${geom[2]}'`);
         }
+        maxDiaNm = Math.max(
+          maxDiaNm,
+          checkedSesNm(dia * nmPerUnit, `padstack '${psName}' circle diameter`, true),
+        );
       } else if (
         gTag === "rect" &&
         geom.length >= 6 &&
@@ -773,9 +809,15 @@ function parseLibraryOutPadstacks(
         const y1 = Number(geom[3]);
         const x2 = Number(geom[4]);
         const y2 = Number(geom[5]);
-        if ([x1, y1, x2, y2].every(Number.isFinite)) {
-          const d = Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1));
-          maxDiaNm = Math.max(maxDiaNm, Math.round(d * nmPerUnit));
+        if (![x1, y1, x2, y2].every(Number.isFinite)) {
+          throw new Error(`Invalid Specctra .ses padstack '${psName}' rect coordinates`);
+        }
+        const d = Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1));
+        if (d > 0) {
+          maxDiaNm = Math.max(
+            maxDiaNm,
+            checkedSesNm(d * nmPerUnit, `padstack '${psName}' rect size`, true),
+          );
         }
       }
     }
@@ -889,8 +931,11 @@ export function applyFreeroutingImport(
           continue;
         }
         const widthRaw = Number(pathNode[2]);
-        if (!Number.isFinite(widthRaw) || widthRaw <= 0) continue;
-        const widthNm = Math.max(rules.min_trace_nm, Math.round(widthRaw * nmPerUnit));
+        if (!Number.isFinite(widthRaw) || widthRaw <= 0) {
+          throw new Error(`Invalid Specctra .ses wire width '${pathNode[2]}' on net '${netName}'`);
+        }
+        const rawWidthNm = checkedSesNm(widthRaw * nmPerUnit, `wire width on net '${netName}'`, true);
+        const widthNm = Math.max(rules.min_trace_nm, rawWidthNm);
 
         const pts: PtNm[] = [];
         for (let k = 3; k + 1 < pathNode.length; k += 2) {
@@ -899,8 +944,15 @@ export function applyFreeroutingImport(
           if (typeof xs !== "string" || typeof ys !== "string") continue;
           const xNum = Number(xs);
           const yNum = Number(ys);
-          if (!Number.isFinite(xNum) || !Number.isFinite(yNum)) continue;
-          const pt: PtNm = [Math.round(xNum * nmPerUnit), Math.round(yNum * nmPerUnit)];
+          if (!Number.isFinite(xNum) || !Number.isFinite(yNum)) {
+            throw new Error(
+              `Invalid Specctra .ses wire coordinate (${xs}, ${ys}) on net '${netName}'`,
+            );
+          }
+          const pt: PtNm = [
+            checkedSesNm(xNum * nmPerUnit, `wire X coordinate on net '${netName}'`),
+            checkedSesNm(yNum * nmPerUnit, `wire Y coordinate on net '${netName}'`),
+          ];
           const prev = pts[pts.length - 1];
           if (!prev || prev[0] !== pt[0] || prev[1] !== pt[1]) {
             pts.push(pt);
@@ -921,8 +973,15 @@ export function applyFreeroutingImport(
         const psName = child[1];
         const xNum = Number(child[2]);
         const yNum = Number(child[3]);
-        if (!Number.isFinite(xNum) || !Number.isFinite(yNum)) continue;
-        const pos: PtNm = [Math.round(xNum * nmPerUnit), Math.round(yNum * nmPerUnit)];
+        if (!Number.isFinite(xNum) || !Number.isFinite(yNum)) {
+          throw new Error(
+            `Invalid Specctra .ses via coordinate (${child[2]}, ${child[3]}) on net '${netName}'`,
+          );
+        }
+        const pos: PtNm = [
+          checkedSesNm(xNum * nmPerUnit, `via X coordinate on net '${netName}'`),
+          checkedSesNm(yNum * nmPerUnit, `via Y coordinate on net '${netName}'`),
+        ];
 
         const ps = padstacks.get(psName);
         let drillNm: number;
@@ -949,6 +1008,8 @@ export function applyFreeroutingImport(
           span = parsed.span ?? ["top", "bottom"];
           kind = inferKindFromSpan(span, lc);
         }
+        odNm = checkedSesNm(odNm, `via outer diameter on net '${netName}'`, true);
+        drillNm = checkedSesNm(drillNm, `via drill diameter on net '${netName}'`, true);
         bucket.vias.push({ pos, drillNm, odNm, span, kind });
       }
     }

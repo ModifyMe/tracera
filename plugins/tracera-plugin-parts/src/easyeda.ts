@@ -100,31 +100,57 @@ function unwrapDataStr(raw: EasyEdaEnvelope | string): {
   data: EasyEdaDataStr;
   envelope: EasyEdaEnvelope;
 } {
-  const parsed: EasyEdaEnvelope =
-    typeof raw === "string" ? (JSON.parse(raw) as EasyEdaEnvelope) : raw;
+  let parsed: unknown;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(
+        `Invalid EasyEDA JSON string: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  } else {
+    parsed = raw;
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid EasyEDA JSON: expected a non-null object envelope");
+  }
+  const envelope = parsed as EasyEdaEnvelope;
 
   const tryExtract = (candidate: EasyEdaDataStr | string | undefined): EasyEdaDataStr | null => {
     if (!candidate) return null;
     if (typeof candidate === "string") {
-      return JSON.parse(candidate) as EasyEdaDataStr;
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(candidate);
+      } catch (err) {
+        throw new Error(
+          `Invalid EasyEDA dataStr JSON: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+        throw new Error("Invalid EasyEDA dataStr: expected a non-null object");
+      }
+      return decoded as EasyEdaDataStr;
     }
-    if (typeof candidate === "object" && Array.isArray(candidate.shape)) {
+    if (typeof candidate === "object" && !Array.isArray(candidate) && Array.isArray(candidate.shape)) {
       return candidate;
     }
     return null;
   };
 
   const data =
-    tryExtract(parsed.result?.packageDetail?.dataStr) ??
-    tryExtract(parsed.packageDetail?.dataStr) ??
-    tryExtract(parsed.result?.dataStr) ??
-    tryExtract(parsed.dataStr) ??
-    (Array.isArray(parsed.shape) ? { head: parsed.head, shape: parsed.shape } : null);
+    tryExtract(envelope.result?.packageDetail?.dataStr) ??
+    tryExtract(envelope.packageDetail?.dataStr) ??
+    tryExtract(envelope.result?.dataStr) ??
+    tryExtract(envelope.dataStr) ??
+    (Array.isArray(envelope.shape) ? { head: envelope.head, shape: envelope.shape } : null);
 
   if (!data || !Array.isArray(data.shape)) {
     throw new Error("EasyEDA JSON missing 'shape' array (expected EasyEDA Standard v6 dataStr)");
   }
-  return { data, envelope: parsed };
+  return { data, envelope };
 }
 
 /**

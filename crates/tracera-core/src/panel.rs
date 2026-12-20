@@ -35,13 +35,13 @@ pub fn expand_panel(state: &BoardState) -> Result<BoardState, CoreError> {
 /// Expand `state` using an explicit `PanelConfig` (ignores `state.panel`).
 pub fn expand_panel_with(state: &BoardState, cfg: PanelConfig) -> Result<BoardState, CoreError> {
     if cfg.cols == 0 || cfg.rows == 0 {
-        return Err(CoreError::new("panelize cols and rows must both be >= 1"));
+        return Err(CoreError::from_str("panelize cols and rows must both be >= 1"));
     }
     if cfg.cols.saturating_mul(cfg.rows) > 64 {
-        return Err(CoreError::new("panelize total board count exceeds 64"));
+        return Err(CoreError::from_str("panelize total board count exceeds 64"));
     }
     if cfg.rail_nm < 0 || cfg.gap_nm < 0 {
-        return Err(CoreError::new("panelize rail and gap must be non-negative"));
+        return Err(CoreError::from_str("panelize rail and gap must be non-negative"));
     }
     if cfg.style == PanelStyle::MouseBite && cfg.gap_nm < NM_PER_MM {
         return Err(CoreError::new(
@@ -52,12 +52,12 @@ pub fn expand_panel_with(state: &BoardState, cfg: PanelConfig) -> Result<BoardSt
     let outline = state
         .outline
         .as_ref()
-        .ok_or_else(|| CoreError::new("board(...) required before panelize(...)"))?;
+        .ok_or_else(|| CoreError::from_str("board(...) required before panelize(...)"))?;
     let bb = outline.bbox();
     let bw = bb.width();
     let bh = bb.height();
     if bw <= 0 || bh <= 0 {
-        return Err(CoreError::new("invalid board outline dimensions for panelize"));
+        return Err(CoreError::from_str("invalid board outline dimensions for panelize"));
     }
 
     // Ensure auto-refdes labels are materialized once on the source board before tiling.

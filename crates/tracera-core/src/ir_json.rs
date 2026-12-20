@@ -1294,7 +1294,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
     if let Some(v) = obj.get("courtyard_extra").filter(|v| !matches!(v, Json::Null)) {
         let arr = req_arr(v, "'courtyard_extra' must be an array")?;
         if arr.len() > 64 {
-            return Err(CoreError::new("'courtyard_extra' exceeds 64 rects"));
+            return Err(CoreError::from_str("'courtyard_extra' exceeds 64 rects"));
         }
         for r in arr {
             courtyard_extra.push(parse_rect(r, "courtyard_extra")?);
@@ -1496,7 +1496,7 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
 pub fn violation_from_plugin_json(plugin_name: &str, val: &Json) -> Result<DrcViolation, CoreError> {
     let obj = val
         .as_obj()
-        .ok_or_else(|| CoreError::new("plugin DRC violation must be a JSON object"))?;
+        .ok_or_else(|| CoreError::from_str("plugin DRC violation must be a JSON object"))?;
 
     let severity = match opt_str_field(obj, "severity", 16)?
         .map(|s| s.to_ascii_lowercase())

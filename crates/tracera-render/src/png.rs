@@ -56,7 +56,7 @@ impl RenderView {
             "in5" | "In5.Cu" => Ok(Self::In5),
             "in6" | "In6.Cu" => Ok(Self::In6),
             "schematic" | "sch" => Ok(Self::Schematic),
-            other => Err(CoreError::new(format!(
+            other => Err(CoreError::fmt(format_args!(
                 "unknown render view '{}' (expected top|bottom|both|layers|in1|in2|in3|in4|in5|in6|schematic)",
                 other
             ))),
@@ -175,7 +175,7 @@ pub fn render_png(
     let outline = state
         .outline
         .as_ref()
-        .ok_or_else(|| CoreError::new("board(...) required before rendering"))?;
+        .ok_or_else(|| CoreError::from_str("board(...) required before rendering"))?;
 
     // Compute world view bounds (include overhanging components + margin)
     let board_bb = outline.bbox();

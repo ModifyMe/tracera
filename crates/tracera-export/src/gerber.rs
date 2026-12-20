@@ -343,7 +343,7 @@ fn pad_aperture_key(w: i64, h: i64, shape: PadShape, rot_mdeg: i32) -> ApertureK
 /// (`layer_count + 7` files: 9 on 2L, 11 on 4L, 13 on 6L, 15 on 8L).
 pub fn export_gerber_set(state: &BoardState, base_name: &str) -> Result<Vec<(String, String)>, CoreError> {
     if state.outline.is_none() {
-        return Err(CoreError::new("board(...) required before Gerber export"));
+        return Err(CoreError::from_str("board(...) required before Gerber export"));
     }
     let expanded;
     let st = if state.panel.is_some() {
@@ -366,6 +366,13 @@ pub fn export_gerber_set(state: &BoardState, base_name: &str) -> Result<Vec<(Str
     files.push((format!("{}.GTO", base_name), export_silk(st, Layer::Top)));
     files.push((format!("{}.GBO", base_name), export_silk(st, Layer::Bottom)));
     files.push((format!("{}.GKO", base_name), export_outline(st)));
+    if st
+        .outline
+        .as_ref()
+        .is_some_and(|o| !o.vscore_lines.is_empty())
+    {
+        files.push((format!("{}.GVS", base_name), export_vscore(st)));
+    }
     Ok(files)
 }
 
@@ -1261,12 +1268,24 @@ fn export_outline(state: &BoardState) -> String {
     for cut in &outline.cutouts {
         emit_closed(cut);
     }
-    if !outline.vscore_lines.is_empty() {
-        let _ = writeln!(out, "G04 V-Score Cut Lines*");
-        for &(a, b) in &outline.vscore_lines {
-            let _ = writeln!(out, "{}D02*", fmt_xy(a));
-            let _ = writeln!(out, "{}D01*", fmt_xy(b));
-        }
+    let _ = writeln!(out, "M02*");
+    out
+}
+
+fn export_vscore(state: &BoardState) -> String {
+    let outline = state.outline.as_ref().unwrap();
+    let mut out = String::with_capacity(512);
+    write_header(
+        &mut out,
+        "Other,V-Score",
+        None,
+        "Tracera Panel V-Score Lines",
+    );
+    let _ = writeln!(out, "%ADD10C,0.1000*%");
+    let _ = writeln!(out, "D10*");
+    for &(a, b) in &outline.vscore_lines {
+        let _ = writeln!(out, "{}D02*", fmt_xy(a));
+        let _ = writeln!(out, "{}D01*", fmt_xy(b));
     }
     let _ = writeln!(out, "M02*");
     out

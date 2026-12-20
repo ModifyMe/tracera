@@ -1680,15 +1680,16 @@ mod tests {
         let zline = pcb.lines().find(|l| l.contains("(polygon (pts")).unwrap();
         assert_eq!(zline.matches("(xy ").count(), 6, "L-shaped zone polygon must preserve 6 vertices: {zline}");
 
-        // 2. .kicad_pro emits min_drill_to_drill_diff_nm (not same_nm) for min_hole_to_hole
+        // 2. .kicad_pro emits min_drill_to_drill_same_nm for min_hole_to_hole
+        //    (KiCad 8 applies min_hole_to_hole to same-net parallel via clusters too!)
         let mut r = (*st.rules).clone();
         r.min_drill_to_drill_same_nm = 250_000;
         r.min_drill_to_drill_diff_nm = 500_000;
         st.rules = Arc::new(r);
         let pro = export_kicad_pro(&st);
         assert!(
-            pro.contains("\"min_hole_to_hole\": 0.5000"),
-            "min_hole_to_hole must use diff-net drill clearance:\n{pro}"
+            pro.contains("\"min_hole_to_hole\": 0.2500"),
+            "min_hole_to_hole must use same-net drill clearance for KiCad 8:\n{pro}"
         );
 
         // 3. Excellon propagates expand_panel errors instead of swallowing .ok()
@@ -1704,5 +1705,90 @@ mod tests {
         assert!(export_excellon_npth(&st_bad_panel).is_err());
         assert!(export_excellon_span_files(&st_bad_panel, "b").is_err());
         assert!(has_npth_drills(&st_bad_panel).is_err());
+    }
+
+    #[test]
+    fn test_r2_b3_slotted_npth_shape_and_panel_vscore_gvs_layer() {
+        // 1. Slotted NPTH pads with PadShape::Rect / RoundedRect must emit oval (or circle if w == l)
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(30 * NM_PER_MM, 20 * NM_PER_MM, 1_600_000, 1)));
+        let mut rect_slot = make_pad("S1", Pt::new(0, 0), 2_400_000, 1_000_000, PadShape::Rect);
+        rect_slot.hole_type = HoleType::Npth;
+        rect_slot.drill_nm = 1_000_000;
+        rect_slot.slot_nm = Some((2_400_000, 1_000_000));
+        rect_slot.paste_apertures.clear();
+
+        let mut eq_slot = make_pad(
+            "S2",
+            Pt::new(5 * NM_PER_MM, 0),
+            1_200_000,
+            1_200_000,
+            PadShape::RoundedRect { radius_nm: 200_000 },
+        );
+        eq_slot.hole_type = HoleType::Npth;
+        eq_slot.drill_nm = 1_200_000;
+        eq_slot.slot_nm = Some((1_200_000, 1_200_000));
+        eq_slot.paste_apertures.clear();
+
+        Arc::make_mut(&mut st.components).insert(
+            "H_SLOT".into(),
+            make_comp(
+                "H_SLOT",
+                "Slot_NPTH",
+                MountType::Mech,
+                Layer::Top,
+                Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                0,
+                vec![rect_slot, eq_slot],
+            ),
+        );
+
+        let pcb = export_kicad_pcb(&st).unwrap();
+        assert!(
+            pcb.contains("(pad \"S1\" np_thru_hole oval (at 0.0000 0.0000 0) (size 2.4000 1.0000) (drill oval 2.4000 1.0000)"),
+            "Rect slotted NPTH must emit oval:\n{pcb}"
+        );
+        assert!(
+            pcb.contains("(pad \"S2\" np_thru_hole circle (at 5.0000 0.0000 0) (size 1.2000 1.2000) (drill oval 1.2000 1.2000)"),
+            "Equal-dim slotted NPTH must emit circle without roundrect_rratio:\n{pcb}"
+        );
+        assert!(
+            !pcb.contains("roundrect_rratio"),
+            "Slotted NPTH overridden to circle/oval must not emit roundrect_rratio:\n{pcb}"
+        );
+
+        // 2. Non-panel board emits NO .GVS file
+        let plain_files: BTreeMap<String, String> =
+            export_gerber_set(&st, "board").unwrap().into_iter().collect();
+        assert!(!plain_files.contains_key("board.GVS"));
+
+        // 3. V-score panel keeps .GKO strictly for profile/cutouts and emits V-score lines in .GVS
+        st.panel = Some(tracera_core::PanelConfig {
+            cols: 2,
+            rows: 2,
+            rail_nm: 5 * NM_PER_MM,
+            gap_nm: 0,
+            style: tracera_core::PanelStyle::VScore,
+        });
+        let panel_files: BTreeMap<String, String> =
+            export_gerber_set(&st, "panel").unwrap().into_iter().collect();
+        let gko = panel_files.get("panel.GKO").expect("panel.GKO missing");
+        let gvs = panel_files.get("panel.GVS").expect("panel.GVS missing for V-score panel");
+        assert!(gko.contains("%TF.FileFunction,Profile,NP*%"));
+        assert!(
+            !gko.contains("V-Score"),
+            ".GKO must not mix V-score strokes into Profile,NP:\n{gko}"
+        );
+        assert!(
+            gvs.contains("%TF.FileFunction,Other,V-Score*%"),
+            ".GVS missing Other,V-Score FileFunction:\n{gvs}"
+        );
+        assert!(gvs.contains("D02*") && gvs.contains("D01*"), ".GVS missing V-score strokes:\n{gvs}");
+        // Verify export_gerber_zip includes panel.GVS
+        let zip_bytes = export_gerber_zip(&st, "panel").unwrap();
+        assert!(
+            zip_bytes.windows(b"panel.GVS".len()).any(|w| w == b"panel.GVS"),
+            "export_gerber_zip must include panel.GVS"
+        );
     }
 }

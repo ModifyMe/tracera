@@ -52,7 +52,7 @@ impl DesignRules {
             "jlcpcb_8l" | "jlcpcb_8l_3313" => Ok(Self::jlcpcb_8l()),
             "pcbway_2l" => Ok(Self::pcbway_2l()),
             "oshpark_2l" => Ok(Self::oshpark_2l()),
-            other => Err(CoreError::new(format!(
+            other => Err(CoreError::fmt(format_args!(
                 "unknown design rules preset '{}' (expected jlcpcb_2l|jlcpcb_2l_tight|jlcpcb_4l|jlcpcb_4l_3313|jlcpcb_6l|jlcpcb_6l_2116|jlcpcb_8l|pcbway_2l|oshpark_2l)",
                 other
             ))),
@@ -221,10 +221,10 @@ pub fn via_rating_ma(drill_nm: i64) -> i64 {
 /// temperature-rise scaling (`temp_rise_c ∈ [5.0, 100.0]`). Rounded up to 10 µm.
 pub fn ipc2152_width_nm(current_a: f64, copper_oz: u8, temp_rise_c: f64) -> Result<i64, CoreError> {
     if !current_a.is_finite() || current_a <= 0.0 || current_a > 100.0 {
-        return Err(CoreError::new("current must be in (0.0, 100.0] A"));
+        return Err(CoreError::from_str("current must be in (0.0, 100.0] A"));
     }
     if !temp_rise_c.is_finite() || !(5.0..=100.0).contains(&temp_rise_c) {
-        return Err(CoreError::new("temp_rise must be in [5.0, 100.0] C"));
+        return Err(CoreError::from_str("temp_rise must be in [5.0, 100.0] C"));
     }
     let oz = (copper_oz.clamp(1, 4)) as f64;
     // Conservative IPC-2152 1oz / 10°C external anchor table (A, mm) matching PCB_DESIGN_NOTES.md §4.
@@ -264,7 +264,7 @@ pub fn ipc2152_width_nm(current_a: f64, copper_oz: u8, temp_rise_c: f64) -> Resu
 /// - `coated = true`: Column B4 (Permanent Polymer/Conformal Coating — NOT standard soldermask for mains!).
 pub fn ipc2221_clearance_nm(voltage_peak_v: f64, coated: bool) -> Result<i64, CoreError> {
     if !voltage_peak_v.is_finite() || voltage_peak_v < 0.0 || voltage_peak_v > 5_000.0 {
-        return Err(CoreError::new("voltage must be in [0.0, 5000.0] V peak"));
+        return Err(CoreError::from_str("voltage must be in [0.0, 5000.0] V peak"));
     }
     let v = voltage_peak_v;
     let mm = if !coated {
@@ -301,11 +301,11 @@ pub fn ipc2221_clearance_nm(voltage_peak_v: f64, coated: bool) -> Result<i64, Co
 /// Rounded to nearest 10 µm.
 pub fn imp_width_nm(stackup: StackupKind, z_ohm: f64, diff: bool) -> Result<i64, CoreError> {
     if !z_ohm.is_finite() {
-        return Err(CoreError::new("impedance z_ohm must be finite"));
+        return Err(CoreError::from_str("impedance z_ohm must be finite"));
     }
     let (z_min, z_max) = if diff { (60.0, 150.0) } else { (25.0, 120.0) };
     if !(z_min..=z_max).contains(&z_ohm) {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "impedance z_ohm must be in [{}, {}] ohm for {} traces",
             z_min,
             z_max,
@@ -350,11 +350,11 @@ pub fn imp_width_on_layer_nm(
     gap_nm: i64,
 ) -> Result<i64, CoreError> {
     if !z_ohm.is_finite() {
-        return Err(CoreError::new("impedance z_ohm must be finite"));
+        return Err(CoreError::from_str("impedance z_ohm must be finite"));
     }
     let (z_min, z_max) = if diff { (60.0, 150.0) } else { (25.0, 120.0) };
     if !(z_min..=z_max).contains(&z_ohm) {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "impedance z_ohm must be in [{}, {}] ohm for {} traces",
             z_min,
             z_max,
@@ -362,11 +362,11 @@ pub fn imp_width_on_layer_nm(
         )));
     }
     if gap_nm < 0 {
-        return Err(CoreError::new("impedance gap_nm must be >= 0"));
+        return Err(CoreError::from_str("impedance gap_nm must be >= 0"));
     }
     let lc = stackup.layer_count();
     if layer.idx() >= lc as usize {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "layer '{}' is not active on {}-layer stackup '{}'",
             layer.as_str(),
             lc,
@@ -388,7 +388,7 @@ pub fn imp_width_on_layer_nm(
         let k_cur = 1.0 - 0.48 * (-0.96 * s_mm / h_mm).exp();
         let z_eq = z_ohm * k_ref / k_cur;
         if !(60.0..=150.0).contains(&z_eq) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "target differential impedance {:.1} ohm with gap {:.3} mm is outside achievable range on outer layer '{}' of stackup '{}'",
                 z_ohm,
                 s_mm,
@@ -431,7 +431,7 @@ pub fn imp_width_on_layer_nm(
     let z_ach_min = z_eval(hi);
     let z_ach_max = z_eval(lo);
     if z_ohm < z_ach_min || z_ohm > z_ach_max {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "target impedance {:.1} ohm is outside achievable [{:.1}, {:.1}] ohm on layer '{}' of stackup '{}'",
             z_ohm,
             z_ach_min,

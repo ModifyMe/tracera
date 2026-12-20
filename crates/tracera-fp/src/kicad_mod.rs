@@ -56,7 +56,7 @@ impl SExpr {
 #[inline]
 fn push_token(tokens: &mut Vec<Token>, tok: Token) -> Result<(), CoreError> {
     if tokens.len() >= MAX_SEXPR_TOKENS {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_mod: S-expression token count exceeds {} limit",
             MAX_SEXPR_TOKENS
         )));
@@ -67,7 +67,7 @@ fn push_token(tokens: &mut Vec<Token>, tok: Token) -> Result<(), CoreError> {
 
 fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
     if src.len() > MAX_SEXPR_BYTES {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_mod: S-expression input size {} bytes exceeds {} byte limit",
             src.len(),
             MAX_SEXPR_BYTES
@@ -129,7 +129,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                     }
                 }
                 if !closed {
-                    return Err(CoreError::new("kicad_mod: unterminated quoted string"));
+                    return Err(CoreError::from_str("kicad_mod: unterminated quoted string"));
                 }
                 push_token(&mut tokens, Token::Atom(s))?;
             }
@@ -154,17 +154,17 @@ fn parse_expr(
     depth: usize,
 ) -> Result<SExpr, CoreError> {
     if depth > MAX_SEXPR_DEPTH {
-        return Err(CoreError::new("kicad_mod: S-expression nesting too deep"));
+        return Err(CoreError::from_str("kicad_mod: S-expression nesting too deep"));
     }
     let tok = tokens
         .next()
-        .ok_or_else(|| CoreError::new("kicad_mod: unexpected end of input"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_mod: unexpected end of input"))?;
     match tok {
         Token::LParen => {
             let mut items = Vec::new();
             loop {
                 match tokens.peek() {
-                    None => return Err(CoreError::new("kicad_mod: unclosed '('")),
+                    None => return Err(CoreError::from_str("kicad_mod: unclosed '('")),
                     Some(Token::RParen) => {
                         tokens.next();
                         return Ok(SExpr::List(items));
@@ -175,7 +175,7 @@ fn parse_expr(
                 }
             }
         }
-        Token::RParen => Err(CoreError::new("kicad_mod: unexpected ')'")),
+        Token::RParen => Err(CoreError::from_str("kicad_mod: unexpected ')'")),
         Token::Atom(s) => Ok(SExpr::Atom(s)),
     }
 }
@@ -183,7 +183,7 @@ fn parse_expr(
 pub(crate) fn parse_sexpr(src: &str) -> Result<SExpr, CoreError> {
     let tokens = tokenize(src)?;
     if tokens.is_empty() {
-        return Err(CoreError::new("kicad_mod: empty input"));
+        return Err(CoreError::from_str("kicad_mod: empty input"));
     }
     let mut iter = tokens.into_iter().peekable();
     let expr = parse_expr(&mut iter, 0)?;
@@ -209,12 +209,12 @@ pub(crate) fn parse_sexprs(src: &str) -> Result<Vec<SExpr>, CoreError> {
 pub(crate) fn parse_f64(expr: &SExpr, ctx: &str) -> Result<f64, CoreError> {
     let s = expr
         .as_atom()
-        .ok_or_else(|| CoreError::new(format!("kicad_mod: expected number for {}", ctx)))?;
+        .ok_or_else(|| CoreError::fmt(format_args!("kicad_mod: expected number for {}", ctx)))?;
     let v = s
         .parse::<f64>()
-        .map_err(|_| CoreError::new(format!("kicad_mod: invalid number '{}' for {}", s, ctx)))?;
+        .map_err(|_| CoreError::fmt(format_args!("kicad_mod: invalid number '{}' for {}", s, ctx)))?;
     if !v.is_finite() {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_mod: non-finite number for {}",
             ctx
         )));
@@ -234,7 +234,7 @@ pub(crate) fn find_child<'a>(list: &'a [SExpr], tag: &str) -> Option<&'a [SExpr]
 
 fn parse_kicad_pt(items: &[SExpr], ctx: &str) -> Result<Pt, CoreError> {
     if items.len() < 3 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_mod: expected 2 coordinates in ({})",
             ctx
         )));
@@ -316,25 +316,25 @@ fn is_fab_layer(layer: &str) -> bool {
 fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
     // (pad <num> <smd|thru_hole|np_thru_hole|connect> <rect|roundrect|circle|oval> ...)
     if items.len() < 4 {
-        return Err(CoreError::new("kicad_mod: malformed (pad ...) expression"));
+        return Err(CoreError::from_str("kicad_mod: malformed (pad ...) expression"));
     }
     let raw_id = items[1]
         .as_atom()
-        .ok_or_else(|| CoreError::new("kicad_mod: pad id must be an atom/string"))?
+        .ok_or_else(|| CoreError::from_str("kicad_mod: pad id must be an atom/string"))?
         .to_string();
     let pad_type_s = items[2]
         .as_atom()
-        .ok_or_else(|| CoreError::new("kicad_mod: pad type must be an atom"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_mod: pad type must be an atom"))?;
     let pad_shape_s = items[3]
         .as_atom()
-        .ok_or_else(|| CoreError::new("kicad_mod: pad shape must be an atom"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_mod: pad shape must be an atom"))?;
 
     let hole_type = match pad_type_s {
         "smd" | "connect" => HoleType::None,
         "thru_hole" => HoleType::Pth,
         "np_thru_hole" => HoleType::Npth,
         other => {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "kicad_mod: unsupported pad type '{}'",
                 other
             )))
@@ -343,7 +343,7 @@ fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
 
     // (at x y [rot])
     let at_node = find_child(items, "at")
-        .ok_or_else(|| CoreError::new("kicad_mod: pad missing (at x y [rot])"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_mod: pad missing (at x y [rot])"))?;
     let pos = parse_kicad_pt(at_node, "pad.at")?;
     let rot_mdeg = if let Some(rot_expr) = at_node.get(3) {
         let deg = parse_f64(rot_expr, "pad.at.rot")?;
@@ -355,9 +355,9 @@ fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
 
     // (size w h)
     let size_node = find_child(items, "size")
-        .ok_or_else(|| CoreError::new("kicad_mod: pad missing (size w h)"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_mod: pad missing (size w h)"))?;
     if size_node.len() < 3 {
-        return Err(CoreError::new("kicad_mod: pad (size w h) requires 2 values"));
+        return Err(CoreError::from_str("kicad_mod: pad (size w h) requires 2 values"));
     }
     let w_nm = parse_mm(&size_node[1], "pad.size.w")?.abs();
     let h_nm = parse_mm(&size_node[2], "pad.size.h")?.abs();
@@ -428,8 +428,23 @@ fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
         pad_type_s == "smd"
     };
 
+    let paste_margin = find_child(items, "solder_paste_margin")
+        .and_then(|v| v.get(1))
+        .and_then(|e| parse_mm(e, "pad.solder_paste_margin").ok())
+        .unwrap_or(0);
+    let paste_ratio = find_child(items, "solder_paste_margin_ratio")
+        .and_then(|v| v.get(1))
+        .and_then(|e| parse_f64(e, "pad.solder_paste_margin_ratio").ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let pw = w_nm + 2 * (paste_margin + (w_nm as f64 * paste_ratio).round() as i64);
+    let ph = h_nm + 2 * (paste_margin + (h_nm as f64 * paste_ratio).round() as i64);
     let paste_apertures = if has_paste && w_nm > 0 && h_nm > 0 {
-        vec![RectNm::from_center_size(Pt::new(0, 0), w_nm, h_nm)]
+        if pw <= 0 || ph <= 0 {
+            vec![RectNm::new(0, 0, 0, 0)]
+        } else {
+            vec![RectNm::from_center_size(Pt::new(0, 0), pw, ph)]
+        }
     } else {
         Vec::new()
     };
@@ -494,13 +509,13 @@ pub fn parse_kicad_mod(src: &str, rules: &DesignRules) -> Result<Component, Core
     let root = parse_sexpr(src)?;
     let items = root
         .as_list()
-        .ok_or_else(|| CoreError::new("kicad_mod: root must be a parenthesized list"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_mod: root must be a parenthesized list"))?;
     let root_tag = items
         .first()
         .and_then(|e| e.as_atom())
-        .ok_or_else(|| CoreError::new("kicad_mod: empty root list"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_mod: empty root list"))?;
     if !matches!(root_tag, "footprint" | "module") {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_mod: expected '(footprint ...)' or '(module ...)', got '({} ...)'",
             root_tag
         )));
@@ -508,7 +523,7 @@ pub fn parse_kicad_mod(src: &str, rules: &DesignRules) -> Result<Component, Core
     let footprint_name = items
         .get(1)
         .and_then(|e| e.as_atom())
-        .ok_or_else(|| CoreError::new("kicad_mod: missing footprint name"))?
+        .ok_or_else(|| CoreError::from_str("kicad_mod: missing footprint name"))?
         .to_string();
 
     let mut attr_mount: Option<MountType> = None;
@@ -701,7 +716,7 @@ pub fn parse_kicad_mod(src: &str, rules: &DesignRules) -> Result<Component, Core
     // Disambiguate empty & duplicate pad IDs deterministically while preserving alias resolution
     let mut nc_pads: BTreeSet<String> = BTreeSet::new();
     let mut pin_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut id_counts: Vec<(String, usize)> = Vec::new();
     let mut np_counter = 0usize;
     let mut mp_counter = 0usize;
     for p in &mut pads {
@@ -716,14 +731,19 @@ pub fn parse_kicad_mod(src: &str, rules: &DesignRules) -> Result<Component, Core
             }
         } else {
             let orig = p.id.clone();
-            let count = id_counts.entry(orig.clone()).or_insert(0);
-            *count += 1;
-            if *count == 1 {
+            let count = if let Some((_, c)) = id_counts.iter_mut().find(|(k, _)| *k == orig) {
+                *c += 1;
+                *c
+            } else {
+                id_counts.push((orig.clone(), 1));
+                1
+            };
+            if count == 1 {
                 if p.hole_type == HoleType::Npth {
                     nc_pads.insert(p.id.clone());
                 }
             } else {
-                let unique = format!("{}_{}", orig, *count);
+                let unique = format!("{}_{}", orig, count);
                 p.id = unique.clone();
                 if p.hole_type == HoleType::Npth {
                     nc_pads.insert(unique.clone());

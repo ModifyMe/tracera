@@ -23,7 +23,7 @@ const SILK_W: i64 = 150 * NM_PER_UM;
 /// No copper keepout under plastic body so F.Cu can bridge DN/VBUS cleanly.
 pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError> {
     if variant != "16p_m12" {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "unknown usb_c variant '{}' (supported in v1.0: \"16p_m12\")",
             variant
         )));
@@ -182,7 +182,7 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
 /// Mouth points SOUTH (-Y).
 pub fn jst_sh(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> {
     if !(2..=12).contains(&pins) {
-        return Err(CoreError::new("jst_sh supports 2..=12 pins"));
+        return Err(CoreError::from_str("jst_sh supports 2..=12 pins"));
     }
     let pitch = 1_000_000;
     let span_half = ((pins as i64 - 1) * pitch) / 2;
@@ -481,7 +481,7 @@ pub fn tact_switch(rules: &DesignRules) -> Component {
 /// 2.0 mm pitch JST-PH vertical through-hole connector (standard LiPo/battery connector, `2..=12` pins).
 pub fn jst_ph(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> {
     if !(2..=12).contains(&pins) {
-        return Err(CoreError::new("jst_ph supports 2..=12 pins"));
+        return Err(CoreError::from_str("jst_ph supports 2..=12 pins"));
     }
     let pitch = 2_000_000_i64;
     let drill = 800_000_i64; // 0.80 mm drill
@@ -532,7 +532,7 @@ pub fn screw_terminal(
     rules: &DesignRules,
 ) -> Result<Component, CoreError> {
     if !(2..=12).contains(&pins) {
-        return Err(CoreError::new("screw_terminal supports 2..=12 pins"));
+        return Err(CoreError::from_str("screw_terminal supports 2..=12 pins"));
     }
     if !(3_000_000..=10_000_000).contains(&pitch_nm) {
         return Err(CoreError::new(

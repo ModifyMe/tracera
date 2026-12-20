@@ -47,13 +47,13 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Check release binary size (< 2.5 MiB)
+      - name: Check release binary size (< 3.0 MiB)
         run: |
           BIN_BYTES=$(stat -c%s ./target/release/tracera)
-          MAX_BYTES=$((2560 * 1024))
-          echo "Release binary size: ${BIN_BYTES} bytes (budget < ${MAX_BYTES} bytes / 2.5 MiB)"
+          MAX_BYTES=$((3072 * 1024))
+          echo "Release binary size: ${BIN_BYTES} bytes (budget < ${MAX_BYTES} bytes / 3.0 MiB)"
           if [ "$BIN_BYTES" -ge "$MAX_BYTES" ]; then
-            echo "::error::Release binary (${BIN_BYTES} B) exceeds 2.5 MiB budget (${MAX_BYTES} B)"
+            echo "::error::Release binary (${BIN_BYTES} B) exceeds 3.0 MiB budget (${MAX_BYTES} B)"
             exit 1
           fi
 

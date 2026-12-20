@@ -27,7 +27,13 @@ export function mmToNm(mm: number): number {
  * trailing fractional zeros stripped, "-0" normalized to "0", never scientific notation).
  */
 export function fmtMm(nm: number): string {
+  if (!Number.isFinite(nm)) {
+    throw new Error(`Invalid non-finite nanometer value in fmtMm: ${nm}`);
+  }
   const n = Math.round(nm);
+  if (!Number.isFinite(n)) {
+    throw new Error(`Nanometer value overflow in fmtMm: ${nm}`);
+  }
   if (n === 0) return "0";
   const sign = n < 0 ? "-" : "";
   const abs = Math.abs(n);

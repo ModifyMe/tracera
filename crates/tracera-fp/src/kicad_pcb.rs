@@ -13,14 +13,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use tracera_core::json::{parse_json_with_limit, Json};
 use tracera_core::{
     cross128, deg_to_mdeg, dist_sq128, fmt_nm_mm, isqrt128, mm_to_nm, norm_mdeg, point_in_polygon,
     polygon_area_2x, polygon_bbox, rect_with_corner_radius_poly, rotate_pt, validate_model3d_path,
     BoardOutline, BoardState, Component, CopperOrigin, CopperPour, CoreError, DesignRules,
     HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer, Model3dRef, MountType, Net, NetClass,
     Pad, PadRef, PadShape, PinType, PlacementConstraint, PlaneIntent, PourShape, Pt, RectNm,
-    SilkLabel, SilkPrimitive, StackupKind, TrackSegment, Via, ViaKind, MAX_COORD_NM,
+    SilkLabel, SilkPrimitive, StackupKind, TrackSegment, Via, ViaKind, MAX_COMPONENTS,
+    MAX_COORD_NM, MAX_PADS, MAX_PAYLOAD_BYTES,
 };
+
+const MAX_PCB_VIAS: usize = 4_000;
+const MAX_PCB_TRACKS: usize = 16_000;
 
 use crate::kicad_mod::{find_child, parse_f64, parse_mm, parse_sexpr, parse_sexprs, SExpr};
 use crate::parametric::{auto_detect_fine_pitch, pad_local_bbox, CRTYD_MARGIN, SILK_W};
@@ -52,13 +57,13 @@ pub fn parse_kicad_pcb_with_options(
     })?;
     let items = root
         .as_list()
-        .ok_or_else(|| CoreError::new("kicad_pcb: root must be an S-expression list"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_pcb: root must be an S-expression list"))?;
     let head = items
         .first()
         .and_then(|e| e.as_atom())
-        .ok_or_else(|| CoreError::new("kicad_pcb: empty root expression"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_pcb: empty root expression"))?;
     if head != "kicad_pcb" {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_pcb: expected (kicad_pcb ...), found ({} ...)",
             head
         )));
@@ -93,7 +98,7 @@ pub fn parse_kicad_pcb_with_options(
         if let Some(pm) = find_child(setup, "pad_to_mask_clearance").and_then(|v| v.get(1)) {
             let nm = parse_mm(pm, "pad_to_mask_clearance")?;
             if !(0..=500_000).contains(&nm) {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "kicad_pcb: pad_to_mask_clearance {}mm out of valid range [0, 0.5] mm",
                     fmt_nm_mm(nm, 3)
                 )));
@@ -140,8 +145,8 @@ pub fn parse_kicad_pcb_with_options(
     }
     let stackup = infer_stackup_for_layers(layer_count, first_prepreg_nm);
 
-    // 1. Collect net table: net_id -> net_name
-    let mut net_id_map: BTreeMap<i64, String> = BTreeMap::new();
+    // 1. Collect net table: sorted Vec<(net_id, net_name)> (avoids BTreeMap<i64, String> bloat)
+    let mut net_id_map: Vec<(i64, String)> = Vec::new();
     for child in &items[1..] {
         let Some(sub) = child.as_list() else {
             continue;
@@ -150,12 +155,17 @@ pub fn parse_kicad_pcb_with_options(
             if let (Some(id_s), Some(name)) = (sub[1].as_atom(), sub[2].as_atom()) {
                 if let Ok(id) = id_s.parse::<i64>() {
                     if id > 0 && !name.is_empty() {
-                        net_id_map.insert(id, name.to_string());
+                        if let Some(slot) = net_id_map.iter_mut().find(|e| e.0 == id) {
+                            slot.1 = name.to_string();
+                        } else {
+                            net_id_map.push((id, name.to_string()));
+                        }
                     }
                 }
             }
         }
     }
+    tracera_core::compact_sort_by(&mut net_id_map, |a, b| a.0.cmp(&b.0));
 
     // 2. Collect Edge.Cuts geometry in KiCad mm coordinates first to establish board origin
     let mut edge_polys_k: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -367,9 +377,10 @@ pub fn parse_kicad_pcb_with_options(
     let mut labels: Vec<SilkLabel> = Vec::new();
     let notes: Vec<String> = Vec::new();
     let mut auto_ref_counter = 1usize;
+    let mut total_pads = 0usize;
     let mut any_unfilled_zone = false;
 
-    for name in net_id_map.values() {
+    for (_, name) in &net_id_map {
         nets_map.entry(name.clone()).or_insert_with(|| Net {
             name: name.clone(),
             pads: Vec::new(),
@@ -387,17 +398,23 @@ pub fn parse_kicad_pcb_with_options(
         };
         match tag {
             "footprint" | "module" => {
-                let outer_ring = &state.outline.as_ref().unwrap().outer;
+                if comps_map.len() >= MAX_COMPONENTS {
+                    return Err(CoreError::fmt(format_args!(
+                        "kicad_pcb: component count exceeds MAX_COMPONENTS ({})",
+                        MAX_COMPONENTS
+                    )));
+                }
                 parse_pcb_footprint(
                     sub,
                     &to_pt,
-                    outer_ring,
                     &net_id_map,
                     &effective_rules,
                     &mut auto_ref_counter,
+                    &mut total_pads,
                     &mut comps_map,
                     &mut placement_dag,
                     &mut nets_map,
+                    &mut keepouts,
                     &mut labels,
                 )?;
             }
@@ -425,6 +442,12 @@ pub fn parse_kicad_pcb_with_options(
                 let a = to_pt(x1, y1)?;
                 let b = to_pt(x2, y2)?;
                 if a != b {
+                    if tracks.len() >= MAX_PCB_TRACKS {
+                        return Err(CoreError::fmt(format_args!(
+                            "kicad_pcb: track segment count exceeds MAX_PCB_TRACKS ({})",
+                            MAX_PCB_TRACKS
+                        )));
+                    }
                     tracks.push(TrackSegment {
                         layer,
                         a,
@@ -463,6 +486,12 @@ pub fn parse_kicad_pcb_with_options(
                     let a = to_pt(w[0].0, w[0].1)?;
                     let b = to_pt(w[1].0, w[1].1)?;
                     if a != b {
+                        if tracks.len() >= MAX_PCB_TRACKS {
+                            return Err(CoreError::fmt(format_args!(
+                                "kicad_pcb: track segment count exceeds MAX_PCB_TRACKS ({})",
+                                MAX_PCB_TRACKS
+                            )));
+                        }
                         tracks.push(TrackSegment {
                             layer,
                             a,
@@ -476,6 +505,12 @@ pub fn parse_kicad_pcb_with_options(
                 }
             }
             "via" => {
+                if vias.len() >= MAX_PCB_VIAS {
+                    return Err(CoreError::fmt(format_args!(
+                        "kicad_pcb: via count exceeds MAX_PCB_VIAS ({})",
+                        MAX_PCB_VIAS
+                    )));
+                }
                 let Some((vx, vy)) = parse_xy_req(sub, "at")? else {
                     continue;
                 };
@@ -668,21 +703,26 @@ pub fn parse_kicad_pcb_with_options(
     Ok((state, notes))
 }
 
-/// Optional helper: apply design rule limits from a companion KiCad 8 `.kicad_pro` JSON file.
+/// Optional helper: apply design rule limits from a companion KiCad 8/9 `.kicad_pro` JSON file.
+/// Parses JSON strictly and reads ONLY `root["board"]["design_settings"]["rules"]`.
 /// Tighten-only: never weakens the selected fab preset below its safety floor.
 pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
+    let Ok(root) = parse_json_with_limit(pro_src, MAX_PAYLOAD_BYTES) else {
+        return;
+    };
+    let Some(r) = root
+        .get("board")
+        .and_then(|b| b.get("design_settings"))
+        .and_then(|ds| ds.get("rules"))
+    else {
+        return;
+    };
     let extract_mm = |key: &str| -> Option<i64> {
-        let pat = format!("\"{}\"", key);
-        let idx = pro_src.find(&pat)?;
-        let rest = &pro_src[idx + pat.len()..];
-        let colon = rest.find(':')?;
-        let after = rest[colon + 1..].trim_start();
-        let end = after
-            .find(|c: char| {
-                !c.is_ascii_digit() && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E'
-            })
-            .unwrap_or(after.len());
-        let v: f64 = after[..end].parse().ok()?;
+        let v = match r.get(key)? {
+            Json::Num(n) => *n,
+            Json::Int(i) => *i as f64,
+            _ => return None,
+        };
         if v.is_finite() && v > 0.0 {
             mm_to_nm(v).ok()
         } else {
@@ -707,6 +747,7 @@ pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
     if let Some(v) = extract_mm("min_silk_clearance") {
         rules.min_silk_to_mask_nm = rules.min_silk_to_mask_nm.max(v);
     }
+    rules.min_via_od_nm = rules.min_via_od_nm.max(rules.min_via_drill_nm);
 }
 
 /// Strip `#` line comments outside double-quoted strings for KiCad `.kicad_dru` files
@@ -999,6 +1040,7 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
         }
     }
 
+    rules.min_via_od_nm = rules.min_via_od_nm.max(rules.min_via_drill_nm);
     notes
 }
 
@@ -1006,13 +1048,14 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
 fn parse_pcb_footprint(
     sub: &[SExpr],
     to_pt: &dyn Fn(f64, f64) -> Result<Pt, CoreError>,
-    outer: &[Pt],
-    net_id_map: &BTreeMap<i64, String>,
+    net_id_map: &[(i64, String)],
     rules: &DesignRules,
     auto_ref_counter: &mut usize,
+    total_pads: &mut usize,
     comps_map: &mut BTreeMap<String, Component>,
     placement_dag: &mut BTreeMap<String, PlacementConstraint>,
     nets_map: &mut BTreeMap<String, Net>,
+    keepouts: &mut Vec<Keepout>,
     labels: &mut Vec<SilkLabel>,
 ) -> Result<(), CoreError> {
     let Some(fp_body) = sub.get(2..) else {
@@ -1046,6 +1089,8 @@ fn parse_pcb_footprint(
 
     // Reference & Value: support KiCad 8 `(property "Reference" ...)` and KiCad 6/7 `(fp_text reference ...)`
     let mut refdes = String::new();
+    let mut tracera_ref: Option<String> = None;
+    let mut explicit_overhang = false;
     let mut value = String::new();
     let mut ref_label_info: Option<(f64, f64, i32, i64, i64, bool)> = None;
     let mut explicit_dnp = false;
@@ -1071,6 +1116,10 @@ fn parse_pcb_footprint(
                     }
                 } else if key == "Value" {
                     value = val.to_string();
+                } else if key == "Tracera_Ref" && !val.is_empty() {
+                    tracera_ref = Some(val.to_string());
+                } else if key == "Tracera_Overhang" {
+                    explicit_overhang = val.eq_ignore_ascii_case("true");
                 }
             }
             "fp_text" if node.len() >= 3 => {
@@ -1103,6 +1152,9 @@ fn parse_pcb_footprint(
         }
     }
 
+    if let Some(tr) = tracera_ref {
+        refdes = tr;
+    }
     if refdes.is_empty() || refdes == "REF**" {
         refdes = format!("G{}", *auto_ref_counter);
         *auto_ref_counter += 1;
@@ -1124,6 +1176,7 @@ fn parse_pcb_footprint(
     };
 
     let mut pads: Vec<Pad> = Vec::new();
+    let mut paste_helpers: Vec<(Pt, i64, i64, i32)> = Vec::new();
     let mut pad_nets: Vec<(String, String)> = Vec::new();
     let mut pin_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut nc_pads: BTreeSet<String> = BTreeSet::new();
@@ -1163,10 +1216,34 @@ fn parse_pcb_footprint(
                     "np_thru_hole" => HoleType::Npth,
                     _ => continue,
                 };
-                // Skip paste-only / mask-only helper sub-pads (e.g. segmented QFN ePad paste windows)
-                // and opposite-side `connect` mounting-hole reinforcement rings (which would otherwise
-                // alias onto `comp.side` in Tracera's single-side Pad model).
+                let has_paste = layers
+                    .iter()
+                    .any(|&l| l == "F.Paste" || l == "B.Paste" || l == "*.Paste");
+                let own_paste_layer = if is_bottom { "B.Paste" } else { "F.Paste" };
+                // Collect paste-only helper sub-pads (e.g. segmented QFN/ESP32 ePad paste windows)
+                // so they attach to their enclosing copper SMD pad's `paste_apertures`.
                 if hole_type == HoleType::None && !has_cu_layer {
+                    if has_paste
+                        && (layers.contains(&"*.Paste") || layers.contains(&own_paste_layer))
+                    {
+                        if let Some(s) = find_child(node, "size") {
+                            if s.len() >= 3 {
+                                let w = parse_mm(&s[1], "paste helper w")?;
+                                let h = parse_mm(&s[2], "paste helper h")?;
+                                if w > 0 && h > 0 {
+                                    let (pkx, pky, kprot) =
+                                        parse_at_xyr_req(node, "at")?.unwrap_or((0.0, 0.0, 0));
+                                    let hpos = to_local_pt(pkx, pky)?;
+                                    let hrot = if is_bottom {
+                                        norm_mdeg(frot - kprot)
+                                    } else {
+                                        norm_mdeg(kprot - frot)
+                                    };
+                                    paste_helpers.push((hpos, w, h, hrot));
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 let own_cu_layer = if is_bottom { "B.Cu" } else { "F.Cu" };
@@ -1175,7 +1252,7 @@ fn parse_pcb_footprint(
                     continue;
                 }
                 if ptype == "smd" && !layers.contains(&"*.Cu") && !layers.contains(&own_cu_layer) {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "kicad_pcb: SMD pad '{}' on {} footprint '{}' has mismatched copper layer (expected {})",
                         raw_id,
                         if is_bottom { "B.Cu" } else { "F.Cu" },
@@ -1195,15 +1272,15 @@ fn parse_pcb_footprint(
 
                 let (mut sw, mut sh) = if let Some(s) = find_child(node, "size") {
                     if s.len() < 3 {
-                        return Err(CoreError::new("kicad_pcb: pad (size) requires w and h"));
+                        return Err(CoreError::from_str("kicad_pcb: pad (size) requires w and h"));
                     }
                     let w = parse_mm(&s[1], "pad w")?;
                     let h = parse_mm(&s[2], "pad h")?;
                     if w < 0 || h < 0 {
-                        return Err(CoreError::new("kicad_pcb: negative pad size"));
+                        return Err(CoreError::from_str("kicad_pcb: negative pad size"));
                     }
                     if pshape != "custom" && hole_type != HoleType::Npth && (w == 0 || h == 0) {
-                        return Err(CoreError::new("kicad_pcb: zero copper pad size"));
+                        return Err(CoreError::from_str("kicad_pcb: zero copper pad size"));
                     }
                     (w, h)
                 } else {
@@ -1242,12 +1319,12 @@ fn parse_pcb_footprint(
                 let mut slot_nm = None;
                 if let Some(dr) = find_child(node, "drill") {
                     if dr.len() < 2 {
-                        return Err(CoreError::new("kicad_pcb: empty pad (drill)"));
+                        return Err(CoreError::from_str("kicad_pcb: empty pad (drill)"));
                     }
                     if dr[1].as_atom() == Some("oval") {
                         let dx = parse_mm(
                             dr.get(2)
-                                .ok_or_else(|| CoreError::new("kicad_pcb: missing oval drill x"))?,
+                                .ok_or_else(|| CoreError::from_str("kicad_pcb: missing oval drill x"))?,
                             "drill oval x",
                         )?;
                         let dy = if let Some(e) = dr.get(3).filter(|e| e.as_atom().is_some()) {
@@ -1256,7 +1333,7 @@ fn parse_pcb_footprint(
                             dx
                         };
                         if dx <= 0 || dy <= 0 {
-                            return Err(CoreError::new("kicad_pcb: non-positive oval drill size"));
+                            return Err(CoreError::from_str("kicad_pcb: non-positive oval drill size"));
                         }
                         drill_nm = dx.min(dy);
                         if dx != dy {
@@ -1265,13 +1342,13 @@ fn parse_pcb_footprint(
                     } else {
                         let d = parse_mm(&dr[1], "drill")?;
                         if d < 0 || (hole_type != HoleType::None && d == 0) {
-                            return Err(CoreError::new("kicad_pcb: invalid pad drill size"));
+                            return Err(CoreError::from_str("kicad_pcb: invalid pad drill size"));
                         }
                         drill_nm = d;
                         if let Some(e) = dr.get(2).filter(|e| e.as_atom().is_some()) {
                             let d2 = parse_mm(e, "drill y")?;
                             if d2 <= 0 {
-                                return Err(CoreError::new("kicad_pcb: non-positive pad drill y"));
+                                return Err(CoreError::from_str("kicad_pcb: non-positive pad drill y"));
                             }
                             if d2 != drill_nm {
                                 slot_nm = Some((drill_nm, d2));
@@ -1307,12 +1384,24 @@ fn parse_pcb_footprint(
                     .map(|s| s != "2")
                     .unwrap_or(hole_type != HoleType::Npth);
 
-                let has_paste = layers
-                    .iter()
-                    .any(|&l| l == "F.Paste" || l == "B.Paste" || l == "*.Paste");
+                let paste_margin = find_child(node, "solder_paste_margin")
+                    .and_then(|v| v.get(1))
+                    .and_then(|e| parse_mm(e, "solder_paste_margin").ok())
+                    .unwrap_or(0);
+                let paste_ratio = find_child(node, "solder_paste_margin_ratio")
+                    .and_then(|v| v.get(1))
+                    .and_then(|e| parse_f64(e, "solder_paste_margin_ratio").ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let pw = sw + 2 * (paste_margin + (sw as f64 * paste_ratio).round() as i64);
+                let ph = sh + 2 * (paste_margin + (sh as f64 * paste_ratio).round() as i64);
                 let paste_apertures = if hole_type == HoleType::None && has_paste && sw > 0 && sh > 0
                 {
-                    vec![RectNm::from_center_size(Pt::new(0, 0), sw, sh)]
+                    if pw <= 0 || ph <= 0 {
+                        vec![RectNm::new(0, 0, 0, 0)]
+                    } else {
+                        vec![RectNm::from_center_size(Pt::new(0, 0), pw, ph)]
+                    }
                 } else {
                     Vec::new()
                 };
@@ -1356,11 +1445,32 @@ fn parse_pcb_footprint(
                     nc_pads.insert(pad_id.clone());
                 }
 
+                if let Some(pf) = find_child(node, "pinfunction")
+                    .and_then(|v| v.get(1))
+                    .and_then(|e| e.as_atom())
+                {
+                    let pf = pf.trim();
+                    if !pf.is_empty() && pf != "~" {
+                        let entry = pin_aliases.entry(pf.to_string()).or_default();
+                        if !entry.contains(&pad_id) {
+                            entry.push(pad_id.clone());
+                        }
+                    }
+                }
+
                 let size = if hole_type == HoleType::Npth {
                     (0, 0)
                 } else {
                     (sw, sh)
                 };
+
+                if *total_pads >= MAX_PADS {
+                    return Err(CoreError::fmt(format_args!(
+                        "kicad_pcb: total pad count exceeds MAX_PADS ({})",
+                        MAX_PADS
+                    )));
+                }
+                *total_pads += 1;
 
                 pads.push(Pad {
                     id: pad_id,
@@ -1542,8 +1652,47 @@ fn parse_pcb_footprint(
                     }
                 }
             }
+            "zone" => {
+                parse_pcb_keepout_zone(node, to_pt, Some(&refdes), keepouts)?;
+            }
             _ => {}
         }
+    }
+
+    // Attach paste-only helper rectangles onto their enclosing SMD copper pad
+    for (hpos, hsw, hsh, hrot) in paste_helpers {
+        for p in &mut pads {
+            if p.hole_type != HoleType::None || !p.has_copper() {
+                continue;
+            }
+            let rel = rotate_pt(hpos.sub(p.pos), norm_mdeg(-p.rot_mdeg));
+            if rel.x.abs() <= p.size.0 / 2 && rel.y.abs() <= p.size.1 / 2 {
+                let d_rot = norm_mdeg(hrot - p.rot_mdeg);
+                let (aw, ah) = if (d_rot - 90_000).abs() <= 45_000 || (d_rot - 270_000).abs() <= 45_000 {
+                    (hsh, hsw)
+                } else {
+                    (hsw, hsh)
+                };
+                p.paste_apertures.push(RectNm::from_center_size(rel, aw, ah));
+                break;
+            }
+        }
+    }
+
+    // Prune trivial 1-to-1 self-aliases (e.g. pinfunction "1" on pad "1") while preserving multi-pad aliases
+    pin_aliases.retain(|k, v| !(v.len() == 1 && v[0] == *k));
+
+    // KiCad 2-pin diode/LED footprints (D_*, LED_*) follow KiCad convention: pad 1 = K, pad 2 = A
+    let fp_up = fp_name.to_ascii_uppercase();
+    if (fp_up.starts_with("D_") || fp_up.starts_with("LED_"))
+        && pads.len() == 2
+        && pads.iter().any(|p| p.id == "1")
+        && pads.iter().any(|p| p.id == "2")
+        && !pin_aliases.contains_key("A")
+        && !pin_aliases.contains_key("K")
+    {
+        pin_aliases.insert("K".into(), vec!["1".into()]);
+        pin_aliases.insert("A".into(), vec!["2".into()]);
     }
 
     auto_detect_fine_pitch(&mut pads);
@@ -1616,47 +1765,18 @@ fn parse_pcb_footprint(
     }
 
     let is_mech = mount_type == MountType::Mech || !pads.iter().any(|p| p.has_copper());
-    let rd_up = refdes.to_ascii_uppercase();
-    let fp_lo = fp_name.to_ascii_lowercase();
-    let is_connector = rd_up.starts_with('J')
-        || rd_up.starts_with("USB")
-        || rd_up.starts_with("CN")
-        || fp_lo.contains("connector")
-        || fp_lo.contains("usb")
-        || fp_lo.contains("jst")
-        || fp_lo.contains("hdmi")
-        || fp_lo.contains("rj45")
-        || fp_lo.contains("jack");
-    let is_passive_or_ic = !is_connector
-        && (matches!(
-            rd_up.as_bytes().first(),
-            Some(b'R' | b'C' | b'L' | b'U' | b'Q' | b'D' | b'Y' | b'X' | b'T')
-        ) || rd_up.starts_with("IC")
-            || rd_up.starts_with("FB")
-            || rd_up.starts_with("MH")
-            || rd_up.starts_with("FID"));
-    let body_overhangs_outer = if !is_mech && !is_passive_or_ic && outer.len() >= 3 {
-        let to_world = |lp: Pt| tracera_core::local_to_board(lp, comp_pos, frot, is_bottom);
-        let corners = [
-            Pt::new(body.min_x, body.min_y),
-            Pt::new(body.max_x, body.min_y),
-            Pt::new(body.max_x, body.max_y),
-            Pt::new(body.min_x, body.max_y),
-            Pt::new(courtyard.min_x, courtyard.min_y),
-            Pt::new(courtyard.max_x, courtyard.min_y),
-            Pt::new(courtyard.max_x, courtyard.max_y),
-            Pt::new(courtyard.min_x, courtyard.max_y),
-        ];
-        corners.iter().any(|&p| !point_in_polygon(to_world(p), outer))
-            && pads
-                .iter()
-                .filter(|p| p.has_copper())
-                .all(|p| point_in_polygon(to_world(p.pos), outer))
-    } else {
-        false
-    };
-    let allow_edge_overhang =
-        !is_mech && !is_passive_or_ic && (is_connector || body_overhangs_outer);
+    let is_known_overhang_preset = matches!(
+        fp_name.as_str(),
+        "USB_C_Receptacle_HRO_TYPE-C-31-M-12"
+            | "ESP32-S3-WROOM-1"
+            | "ESP32-WROOM-32E"
+            | "ESP32-C3-WROOM-02"
+            | "ESP32-C3-MINI-1"
+            | "ESP32-C6-WROOM-1"
+            | "ESP32-S3-MINI-1"
+            | "RAK3172"
+    ) || fp_name.to_ascii_lowercase().contains("castellated");
+    let allow_edge_overhang = !is_mech && (explicit_overhang || is_known_overhang_preset);
 
     let comp = Component {
         refdes: refdes.clone(),
@@ -1694,11 +1814,91 @@ fn parse_pcb_footprint(
     Ok(())
 }
 
+/// Parse a KiCad `(zone ... (keepout ...))` rule area (either board-level or footprint-embedded).
+/// Returns `Ok(true)` if the zone contained `(keepout ...)` and was handled.
+fn parse_pcb_keepout_zone(
+    sub: &[SExpr],
+    to_pt: &dyn Fn(f64, f64) -> Result<Pt, CoreError>,
+    owner_ref: Option<&str>,
+    keepouts: &mut Vec<Keepout>,
+) -> Result<bool, CoreError> {
+    let Some(ko) = find_child(sub, "keepout") else {
+        return Ok(false);
+    };
+    let not_allowed = |k: &str| {
+        find_child(ko, k)
+            .and_then(|v| v.get(1))
+            .and_then(|e| e.as_atom())
+            == Some("not_allowed")
+    };
+    let block_copper = not_allowed("tracks") || not_allowed("copperpour") || not_allowed("pads");
+    let block_vias = not_allowed("vias");
+    let block_components = not_allowed("footprints");
+
+    let layers_list: Vec<&str> = find_child(sub, "layers")
+        .map(|l| l[1..].iter().filter_map(|e| e.as_atom()).collect())
+        .or_else(|| {
+            find_child(sub, "layer")
+                .and_then(|l| l.get(1))
+                .and_then(|e| e.as_atom())
+                .map(|s| vec![s])
+        })
+        .unwrap_or_default();
+    let has_wild = layers_list.contains(&"*.Cu");
+    let klayers = if has_wild {
+        KeepoutLayers::Both
+    } else {
+        let mut mask = 0u8;
+        for &ls in &layers_list {
+            if ls == "F&B.Cu" {
+                mask |= (1u8 << Layer::Top.idx()) | (1u8 << Layer::Bottom.idx());
+            } else if let Some(l) = parse_copper_layer(ls) {
+                mask |= 1u8 << l.idx();
+            }
+        }
+        if mask == 0 {
+            return Ok(true);
+        }
+        // Keep as Mask(mask) during parsing; normalize to Both/single-layer AFTER `max_lc` is finalized.
+        KeepoutLayers::Mask(mask)
+    };
+    if let Some(poly) = find_child(sub, "polygon").and_then(|p| find_child(p, "pts")) {
+        let pts_mm = parse_pts_mm_req(poly)?;
+        let mut pts = Vec::with_capacity(pts_mm.len());
+        for (x, y) in pts_mm {
+            pts.push(to_pt(x, y)?);
+        }
+        if pts.len() >= 3 {
+            let bb = polygon_bbox(&pts);
+            let shape = detect_circle_keepout(&pts, bb).unwrap_or(KeepoutShape::Rect(bb));
+            let raw_label = find_child(sub, "name")
+                .and_then(|v| v.get(1))
+                .and_then(|e| e.as_atom())
+                .unwrap_or("");
+            let label = match (owner_ref, raw_label.is_empty()) {
+                (Some(owner), true) => format!("fp:{}", owner),
+                (Some(owner), false) => format!("fp:{}:{}", owner, raw_label),
+                (None, true) => "kicad_keepout".to_string(),
+                (None, false) => raw_label.to_string(),
+            };
+            keepouts.push(Keepout {
+                label,
+                shape,
+                layers: klayers,
+                block_copper,
+                block_vias,
+                block_components,
+            });
+        }
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_pcb_zone(
     sub: &[SExpr],
     to_pt: &dyn Fn(f64, f64) -> Result<Pt, CoreError>,
-    net_id_map: &BTreeMap<i64, String>,
+    net_id_map: &[(i64, String)],
     rules: &DesignRules,
     board_layer_count: u8,
     board_bb: RectNm,
@@ -1716,68 +1916,7 @@ fn parse_pcb_zone(
     }
 
     // 1. Keepout rule areas
-    if let Some(ko) = find_child(sub, "keepout") {
-        let not_allowed = |k: &str| {
-            find_child(ko, k)
-                .and_then(|v| v.get(1))
-                .and_then(|e| e.as_atom())
-                == Some("not_allowed")
-        };
-        let block_copper = not_allowed("tracks") || not_allowed("copperpour") || not_allowed("pads");
-        let block_vias = not_allowed("vias");
-        let block_components = not_allowed("footprints");
-
-        let layers_list: Vec<&str> = find_child(sub, "layers")
-            .map(|l| l[1..].iter().filter_map(|e| e.as_atom()).collect())
-            .or_else(|| {
-                find_child(sub, "layer")
-                    .and_then(|l| l.get(1))
-                    .and_then(|e| e.as_atom())
-                    .map(|s| vec![s])
-            })
-            .unwrap_or_default();
-        let has_wild = layers_list.contains(&"*.Cu");
-        let klayers = if has_wild {
-            KeepoutLayers::Both
-        } else {
-            let mut mask = 0u8;
-            for &ls in &layers_list {
-                if ls == "F&B.Cu" {
-                    mask |= (1u8 << Layer::Top.idx()) | (1u8 << Layer::Bottom.idx());
-                } else if let Some(l) = parse_copper_layer(ls) {
-                    mask |= 1u8 << l.idx();
-                }
-            }
-            if mask == 0 {
-                return Ok(());
-            }
-            // Keep as Mask(mask) during parsing; normalize to Both/single-layer AFTER `max_lc` is finalized.
-            KeepoutLayers::Mask(mask)
-        };
-        if let Some(poly) = find_child(sub, "polygon").and_then(|p| find_child(p, "pts")) {
-            let pts_mm = parse_pts_mm_req(poly)?;
-            let mut pts = Vec::with_capacity(pts_mm.len());
-            for (x, y) in pts_mm {
-                pts.push(to_pt(x, y)?);
-            }
-            if pts.len() >= 3 {
-                let bb = polygon_bbox(&pts);
-                let shape = detect_circle_keepout(&pts, bb).unwrap_or(KeepoutShape::Rect(bb));
-                let label = find_child(sub, "name")
-                    .and_then(|v| v.get(1))
-                    .and_then(|e| e.as_atom())
-                    .unwrap_or("kicad_keepout")
-                    .to_string();
-                keepouts.push(Keepout {
-                    label,
-                    shape,
-                    layers: klayers,
-                    block_copper,
-                    block_vias,
-                    block_components,
-                });
-            }
-        }
+    if parse_pcb_keepout_zone(sub, to_pt, None, keepouts)? {
         return Ok(());
     }
 
@@ -2363,7 +2502,13 @@ fn infer_stackup_for_layers(layer_count: u8, prepreg_nm: Option<i64>) -> Stackup
 /// - `(net <int> "<str>")` (KiCad 6–9 pad): returns `<str>`, falling back to `net_id_to_name[<int>]`.
 /// - `(net <int>)` (KiCad 6–9 segment/arc/via/zone): looks up `<int>` in `net_id_to_name`.
 /// - `(net "<str>")` (KiCad 10.0 pad/segment/arc/via/zone — 1 non-integer string arg): returns `<str>`.
-fn resolve_kicad_net(node: &SExpr, net_id_to_name: &BTreeMap<i64, String>) -> String {
+fn resolve_kicad_net(node: &SExpr, net_id_to_name: &[(i64, String)]) -> String {
+    let lookup = |id: i64| -> Option<&str> {
+        net_id_to_name
+            .binary_search_by_key(&id, |e| e.0)
+            .ok()
+            .map(|i| net_id_to_name[i].1.as_str())
+    };
     let Some(n) = node.as_list() else {
         return String::new();
     };
@@ -2376,8 +2521,8 @@ fn resolve_kicad_net(node: &SExpr, net_id_to_name: &BTreeMap<i64, String>) -> St
         }
         if let Some(id_s) = n.get(1).and_then(|e| e.as_atom()) {
             if let Ok(id) = id_s.parse::<i64>() {
-                if let Some(mapped) = net_id_to_name.get(&id) {
-                    return mapped.clone();
+                if let Some(mapped) = lookup(id) {
+                    return mapped.to_string();
                 }
             }
         }
@@ -2385,7 +2530,7 @@ fn resolve_kicad_net(node: &SExpr, net_id_to_name: &BTreeMap<i64, String>) -> St
     }
     if let Some(arg) = n.get(1).and_then(|e| e.as_atom()) {
         if let Ok(id) = arg.parse::<i64>() {
-            return net_id_to_name.get(&id).cloned().unwrap_or_default();
+            return lookup(id).unwrap_or("").to_string();
         }
         if !arg.is_empty() {
             return arg.to_string();
@@ -2394,7 +2539,7 @@ fn resolve_kicad_net(node: &SExpr, net_id_to_name: &BTreeMap<i64, String>) -> St
     String::new()
 }
 
-fn resolve_net_child(list: &[SExpr], net_id_map: &BTreeMap<i64, String>) -> String {
+fn resolve_net_child(list: &[SExpr], net_id_map: &[(i64, String)]) -> String {
     for item in list.iter().skip(1) {
         if item
             .as_list()
@@ -2413,7 +2558,7 @@ fn parse_xy_req(list: &[SExpr], tag: &str) -> Result<Option<(f64, f64)>, CoreErr
         return Ok(None);
     };
     if c.len() < 3 {
-        return Err(CoreError::new(format!("kicad_pcb: ({}) requires x and y", tag)));
+        return Err(CoreError::fmt(format_args!("kicad_pcb: ({}) requires x and y", tag)));
     }
     Ok(Some((parse_f64(&c[1], tag)?, parse_f64(&c[2], tag)?)))
 }
@@ -2423,7 +2568,7 @@ fn parse_at_xyr_req(list: &[SExpr], tag: &str) -> Result<Option<(f64, f64, i32)>
         return Ok(None);
     };
     if c.len() < 3 {
-        return Err(CoreError::new(format!("kicad_pcb: ({}) requires x and y", tag)));
+        return Err(CoreError::fmt(format_args!("kicad_pcb: ({}) requires x and y", tag)));
     }
     let x = parse_f64(&c[1], tag)?;
     let y = parse_f64(&c[2], tag)?;
@@ -2451,7 +2596,7 @@ fn parse_pts_mm_req(pts_node: &[SExpr]) -> Result<Vec<(f64, f64)>, CoreError> {
         };
         if sub.first().and_then(|e| e.as_atom()) == Some("xy") {
             if sub.len() < 3 {
-                return Err(CoreError::new("kicad_pcb: (xy) requires x and y"));
+                return Err(CoreError::from_str("kicad_pcb: (xy) requires x and y"));
             }
             out.push((parse_f64(&sub[1], "xy.x")?, parse_f64(&sub[2], "xy.y")?));
         }
@@ -2470,10 +2615,10 @@ fn parse_pos_mm_opt(
     };
     let expr = c
         .get(1)
-        .ok_or_else(|| CoreError::new(format!("kicad_pcb: missing value for {}", ctx)))?;
+        .ok_or_else(|| CoreError::fmt(format_args!("kicad_pcb: missing value for {}", ctx)))?;
     let nm = parse_mm(expr, ctx)?;
     if nm <= 0 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_pcb: non-positive {} ({}mm)",
             ctx,
             fmt_nm_mm(nm, 3)
@@ -2985,15 +3130,18 @@ mod tests {
         assert_eq!(r.min_via_od_nm, 500_000);
         assert_eq!(r.min_copper_to_edge_nm, 381_000);
 
-        // Scientific notation support (e.g. 1.5e-1 = 0.15 mm)
-        apply_kicad_pro_rules(r#"{ "min_track_width": 1.5e-1, "min_clearance": 2.0E-1 }"#, &mut r);
+        // Scientific notation support (e.g. 1.5e-1 = 0.15 mm) inside board.design_settings.rules
+        apply_kicad_pro_rules(
+            r#"{ "board": { "design_settings": { "rules": { "min_track_width": 1.5e-1, "min_clearance": 2.0E-1 } } } }"#,
+            &mut r,
+        );
         assert_eq!(r.min_trace_nm, 150_000);
         assert_eq!(r.min_clearance_nm, 200_000);
 
         // T7 regression: zero or looser .kicad_pro / .kicad_dru rules must NEVER weaken preset!
         let mut r2 = DesignRules::jlcpcb_2l();
         apply_kicad_pro_rules(
-            r#"{ "min_track_width": 0.01, "min_clearance": 0.0, "min_via_diameter": 0.10, "min_copper_edge_clearance": 0.05 }"#,
+            r#"{ "board": { "design_settings": { "rules": { "min_track_width": 0.01, "min_clearance": 0.0, "min_via_diameter": 0.10, "min_copper_edge_clearance": 0.05 } } } }"#,
             &mut r2,
         );
         assert_eq!(r2.min_trace_nm, 150_000);
@@ -3001,7 +3149,10 @@ mod tests {
         assert_eq!(r2.min_via_od_nm, 600_000);
         assert_eq!(r2.min_copper_to_edge_nm, 300_000);
 
-        apply_kicad_pro_rules(r#"{ "min_clearance": 0.0001 }"#, &mut r2);
+        apply_kicad_pro_rules(
+            r#"{ "board": { "design_settings": { "rules": { "min_clearance": 0.0001 } } } }"#,
+            &mut r2,
+        );
         assert_eq!(r2.min_clearance_nm, 150_000);
 
         let dru_notes = apply_kicad_dru_rules(
@@ -3420,16 +3571,21 @@ mod tests {
             );
         }
 
-        // 4. allow_edge_overhang (A2): false on R1/U1/MountingHole, true on J1 connector
+        // 4. allow_edge_overhang (R2-A6): NEVER infer from J*/CN*/USB prefixes or substrings;
+        //    only true for explicit Tracera_Overhang="true" or known overhanging presets!
         let ov_pcb = r#"(kicad_pcb (version 20240108)
           (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
           (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 5 5) (property "Reference" "R1" (at 0 0)) (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu")))
           (footprint "MountingHole:MountingHole_3.2mm" (layer "F.Cu") (at 10 5) (property "Reference" "H1" (at 0 0)) (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu")))
-          (footprint "Connector_USB:USB_C" (layer "F.Cu") (at 15 2) (property "Reference" "J1" (at 0 0)) (pad "1" smd rect (at 0 0) (size 0.5 1.0) (layers "F.Cu"))))"#;
+          (footprint "Connector_USB:USB_C" (layer "F.Cu") (at 15 2) (property "Reference" "J1" (at 0 0)) (pad "1" smd rect (at 0 0) (size 0.5 1.0) (layers "F.Cu")))
+          (footprint "Tracera:USB_C_Receptacle_HRO_TYPE-C-31-M-12" (layer "F.Cu") (at 20 2) (property "Reference" "J2" (at 0 0)) (pad "1" smd rect (at 0 0) (size 0.5 1.0) (layers "F.Cu")))
+          (footprint "Custom:EdgePad" (layer "F.Cu") (at 25 2) (property "Reference" "J3" (at 0 0)) (property "Tracera_Overhang" "true") (pad "1" smd rect (at 0 0) (size 0.5 1.0) (layers "F.Cu"))))"#;
         let st_ov = parse_kicad_pcb(ov_pcb, &rules).unwrap();
         assert!(!st_ov.components["R1"].allow_edge_overhang);
         assert!(!st_ov.components["H1"].allow_edge_overhang);
-        assert!(st_ov.components["J1"].allow_edge_overhang);
+        assert!(!st_ov.components["J1"].allow_edge_overhang);
+        assert!(st_ov.components["J2"].allow_edge_overhang);
+        assert!(st_ov.components["J3"].allow_edge_overhang);
 
         // 5. Keepout F&B.Cu normalized ONLY AFTER max_lc upgrade to 4L
         let ko_4l_pcb = r#"(kicad_pcb (version 20240108)
@@ -3444,5 +3600,137 @@ mod tests {
         assert!(st_ko.keepouts[0].layers.applies_to(Layer::Bottom));
         assert!(!st_ko.keepouts[0].layers.applies_to(Layer::In1));
         assert!(!st_ko.keepouts[0].layers.applies_to(Layer::In2));
+    }
+
+    #[test]
+    fn test_hardening_r2_a1_a2_a4_a5_a8() {
+        let rules = DesignRules::jlcpcb_2l();
+
+        // --- R2-A1: Enforce MAX_COMPONENTS / MAX_PCB_VIAS / MAX_PCB_TRACKS caps ---
+        let mut via_flood = String::from(
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 100 100) (layer "Edge.Cuts"))"#,
+        );
+        for i in 0..=MAX_PCB_VIAS {
+            via_flood.push_str(&format!(
+                " (via (at {} {}) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\"))",
+                (i % 90) + 5,
+                (i / 90) + 5
+            ));
+        }
+        via_flood.push(')');
+        let err_v = parse_kicad_pcb(&via_flood, &rules).unwrap_err();
+        assert!(err_v.msg.contains("MAX_PCB_VIAS"), "{}", err_v.msg);
+
+        let mut comp_flood = String::from(
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 100 100) (layer "Edge.Cuts"))"#,
+        );
+        for i in 0..=MAX_COMPONENTS {
+            comp_flood.push_str(&format!(
+                " (footprint \"R:R_0402\" (layer \"F.Cu\") (at 10 10) (property \"Reference\" \"R{}\" (at 0 0)))",
+                i
+            ));
+        }
+        comp_flood.push(')');
+        let err_c = parse_kicad_pcb(&comp_flood, &rules).unwrap_err();
+        assert!(err_c.msg.contains("MAX_COMPONENTS"), "{}", err_c.msg);
+
+        // --- R2-A2: Real KiCad 8/9 .kicad_pro JSON parsing + hijacked description + via OD >= drill ---
+        let mut r_pro = DesignRules::jlcpcb_4l(); // min_clearance = 0.10mm
+        let real_pro = r#"{
+            "board": {
+                "design_settings": {
+                    "defaults": {
+                        "zones": { "min_clearance": 0.5 }
+                    },
+                    "rules": {
+                        "min_clearance": 0.15,
+                        "min_track_width": 0.127,
+                        "min_through_hole_diameter": 0.7
+                    }
+                }
+            }
+        }"#;
+        apply_kicad_pro_rules(real_pro, &mut r_pro);
+        assert_eq!(
+            r_pro.min_clearance_nm, 150_000,
+            "must read rules.min_clearance (0.15mm), NOT defaults.zones.min_clearance (0.5mm)"
+        );
+        assert_eq!(r_pro.min_trace_nm, 127_000);
+        assert!(
+            r_pro.min_via_od_nm >= r_pro.min_via_drill_nm,
+            "min_via_od_nm ({}) must be >= min_via_drill_nm ({})",
+            r_pro.min_via_od_nm,
+            r_pro.min_via_drill_nm
+        );
+
+        let mut r_hijack = DesignRules::jlcpcb_4l();
+        let hijack_pro = r#"{
+            "description": "\"min_track_width\": 50.0",
+            "min_track_width": 50.0,
+            "board": {
+                "design_settings": {
+                    "rules": {
+                        "min_track_width": 0.12
+                    }
+                }
+            }
+        }"#;
+        apply_kicad_pro_rules(hijack_pro, &mut r_hijack);
+        assert_eq!(
+            r_hijack.min_trace_nm, 120_000,
+            "hijacked description/top-level min_track_width must be ignored"
+        );
+
+        // apply_kicad_dru_rules via OD >= drill invariant
+        let mut r_dru = DesignRules::jlcpcb_2l();
+        apply_kicad_dru_rules(
+            r#"(version 1) (rule "big_drill" (constraint via_drill (min 0.8mm)))"#,
+            &mut r_dru,
+        );
+        assert_eq!(r_dru.min_via_drill_nm, 800_000);
+        assert!(r_dru.min_via_od_nm >= r_dru.min_via_drill_nm);
+
+        // --- R2-A4, R2-A5, R2-A8: Footprint keepout, paste helpers, sealed paste margin, Tracera_Ref, pinfunction, diode K/A ---
+        let pcb = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 100 100) (end 140 140) (layer "Edge.Cuts"))
+          (footprint "RF_Module:ESP32-S3-WROOM-1" (layer "F.Cu") (at 120 120 0)
+            (property "Reference" "U1" (at 0 0))
+            (property "Tracera_Ref" "U_ESP" (at 0 0))
+            (pad "1" smd rect (at -5 0 0) (size 1.0 0.8) (layers "F.Cu" "F.Mask" "F.Paste") (pinfunction "VIN"))
+            (pad "41" smd rect (at 0 0 0) (size 4.0 4.0) (layers "F.Cu" "F.Mask"))
+            (pad "" smd rect (at -1.0 -1.0 0) (size 0.9 0.9) (layers "F.Paste"))
+            (pad "" smd rect (at 1.0 1.0 0) (size 0.9 0.9) (layers "F.Paste"))
+            (zone (net 0) (net_name "") (layers "F.Cu" "B.Cu")
+              (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed))
+              (polygon (pts (xy 112 102) (xy 128 102) (xy 128 110) (xy 112 110)))))
+          (footprint "Diode_SMD:D_SOD-123" (layer "F.Cu") (at 110 130 0)
+            (property "Reference" "D1" (at 0 0))
+            (pad "1" smd rect (at -1 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask" "F.Paste") (solder_paste_margin -0.5))
+            (pad "2" smd rect (at 1 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask" "F.Paste"))))"#;
+        let st = parse_kicad_pcb(pcb, &rules).unwrap();
+        // Tracera_Ref restored
+        assert!(st.components.contains_key("U_ESP"));
+        assert!(!st.components.contains_key("U1"));
+        let u = &st.components["U_ESP"];
+        // pinfunction parsed
+        assert_eq!(u.pin_aliases.get("VIN"), Some(&vec!["1".to_string()]));
+        // paste-only helpers attached to pad "41"
+        let p41 = u.pads.iter().find(|p| p.id == "41").unwrap();
+        assert_eq!(p41.paste_apertures.len(), 2);
+        // footprint-embedded keepout parsed into state.keepouts with board-global coords
+        assert_eq!(st.keepouts.len(), 1);
+        assert!(st.keepouts[0].label.starts_with("fp:U_ESP"));
+        assert!(st.keepouts[0].block_copper && st.keepouts[0].block_vias && st.keepouts[0].block_components);
+        let KeepoutShape::Rect(kbb) = st.keepouts[0].shape else {
+            panic!("expected rect keepout");
+        };
+        assert_eq!(kbb, RectNm::new(12_000_000, 30_000_000, 28_000_000, 38_000_000));
+        // Diode K/A aliases (pad 1 = K, pad 2 = A) + sealed paste margin sentinel on D1.1
+        let d1 = &st.components["D1"];
+        assert_eq!(d1.pin_aliases.get("K"), Some(&vec!["1".to_string()]));
+        assert_eq!(d1.pin_aliases.get("A"), Some(&vec!["2".to_string()]));
+        let d1_p1 = d1.pads.iter().find(|p| p.id == "1").unwrap();
+        assert_eq!(d1_p1.paste_apertures.len(), 1);
+        assert_eq!(d1_p1.paste_apertures[0].width(), 0);
     }
 }

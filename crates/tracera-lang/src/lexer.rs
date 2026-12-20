@@ -71,7 +71,7 @@ pub struct Token {
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
     if src.len() > MAX_PAYLOAD_BYTES {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "script size {} bytes exceeds 1 MiB limit",
             src.len()
         )));
@@ -165,7 +165,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
             while i < n {
                 let c = bytes[i];
                 if c == b'\n' || c == b'\r' {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: unterminated string literal",
                         start_line
                     )));
@@ -180,7 +180,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                     i += 1;
                     col += 1;
                     if i >= n {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: unterminated escape sequence",
                             start_line
                         )));
@@ -193,7 +193,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                         b'\'' => '\'',
                         b'\\' => '\\',
                         other => {
-                            return Err(CoreError::new(format!(
+                            return Err(CoreError::fmt(format_args!(
                                 "line {}: invalid escape '\\{}'",
                                 start_line, other as char
                             )))
@@ -211,7 +211,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                 }
             }
             if !closed {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "line {}: unterminated string literal",
                     start_line
                 )));
@@ -258,7 +258,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                     col += 1;
                 }
                 if i == digits_start {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: malformed exponent near '{}'",
                         line,
                         &src[exp_start..i]
@@ -268,10 +268,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
             let text = &src[start..i];
             if is_float {
                 let v: f64 = text.parse().map_err(|_| {
-                    CoreError::new(format!("line {}: invalid float '{}'", line, text))
+                    CoreError::fmt(format_args!("line {}: invalid float '{}'", line, text))
                 })?;
                 if !v.is_finite() {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: non-finite float literal '{}'",
                         line, text
                     )));
@@ -285,7 +285,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                 });
             } else {
                 let v: i64 = text.parse().map_err(|_| {
-                    CoreError::new(format!("line {}: integer overflow '{}'", line, text))
+                    CoreError::fmt(format_args!("line {}: integer overflow '{}'", line, text))
                 })?;
                 out.push(Token {
                     kind: TokenKind::Int(v),
@@ -321,7 +321,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
             });
             continue;
         }
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "line {}:{}: unexpected character '{}'",
             line, col, b as char
         )));

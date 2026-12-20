@@ -704,17 +704,14 @@ impl<'a> SchCtx<'a> {
         format!("#PWR{:02}", self.pwr_port_seq)
     }
 
-    /// Resolve effective net for a copper pad: returns `None` if NC, unconnected, or 1-pin net.
+    /// Resolve effective net for a copper pad: returns `None` strictly if NC or unconnected.
+    /// Named degree-1 nets (e.g. `net("5V", [D1.A]) | power_source()`) are preserved!
     fn pad_net(&self, refdes: &str, pad_id: &str) -> Option<&str> {
         let ci = self.comp_idx(refdes)?;
-        let net = self.comp_pad_nets[ci]
+        self.comp_pad_nets[ci]
             .iter()
             .find(|(p, _)| p == pad_id)
-            .map(|(_, n)| n.as_str())?;
-        if self.net_degree(net) < 2 {
-            return None;
-        }
-        Some(net)
+            .map(|(_, n)| n.as_str())
     }
 
     /// Resolve KiCad-ERC-safe PinType for a pad (downgrades NC -> Passive, GND PwrOut -> Passive,
@@ -1337,6 +1334,7 @@ struct LocalCell {
 }
 
 impl LocalCell {
+    #[inline(never)]
     fn new(zone: ZoneKind, sort_key: impl Into<String>, parent_ic: Option<String>) -> Self {
         Self {
             zone,
@@ -1349,6 +1347,43 @@ impl LocalCell {
             no_connects: Vec::new(),
             power_ports: Vec::new(),
         }
+    }
+
+    #[inline(never)]
+    fn push_wire(&mut self, a: (i32, i32), b: (i32, i32), net: &str) {
+        self.wires.push(SchWire {
+            a,
+            b,
+            net: net.to_string(),
+        });
+    }
+
+    #[inline(never)]
+    fn push_label(&mut self, ctx: &SchCtx<'_>, pos: (i32, i32), text: &str, dir: LabelDir) {
+        self.labels.push(SchLabel {
+            pos,
+            text: text.to_string(),
+            dir,
+            cross_ref: None,
+            badge: ctx.net_badge(text),
+        });
+    }
+
+    #[inline(never)]
+    fn push_pwr(&mut self, ctx: &mut SchCtx<'_>, pos: (i32, i32), net: &str, is_gnd: bool, up: bool) {
+        let refdes = ctx.next_pwr_ref();
+        self.power_ports.push(SchPowerPort {
+            refdes,
+            net: net.to_string(),
+            pos,
+            is_gnd,
+            up,
+        });
+    }
+
+    #[inline(never)]
+    fn push_nc(&mut self, pos: (i32, i32)) {
+        self.no_connects.push(SchNoConnect { pos });
     }
 
     /// Recompute exact tight local bounding box (including all symbol text, stubs, labels, badges,
@@ -2094,12 +2129,12 @@ fn wire_box_side(
     while i < side_pins.len() {
         let p = &side_pins[i];
         if p.is_nc {
-            cell.no_connects.push(SchNoConnect { pos: p.tip_pos });
+            cell.push_nc(p.tip_pos);
             i += 1;
             continue;
         }
         let Some(net) = p.net.as_deref() else {
-            cell.no_connects.push(SchNoConnect { pos: p.tip_pos });
+            cell.push_nc(p.tip_pos);
             i += 1;
             continue;
         };
@@ -2119,17 +2154,9 @@ fn wire_box_side(
             if run.len() >= 2 {
                 let bx = run[0].tip_pos.0 + dir_sign * 2;
                 for rp in run {
-                    cell.wires.push(SchWire {
-                        a: rp.tip_pos,
-                        b: (bx, rp.tip_pos.1),
-                        net: net.to_string(),
-                    });
+                    cell.push_wire(rp.tip_pos, (bx, rp.tip_pos.1), net);
                 }
-                cell.wires.push(SchWire {
-                    a: (bx, run.first().unwrap().tip_pos.1),
-                    b: (bx, run.last().unwrap().tip_pos.1),
-                    net: net.to_string(),
-                });
+                cell.push_wire((bx, run.first().unwrap().tip_pos.1), (bx, run.last().unwrap().tip_pos.1), net);
             }
             continue;
         }
@@ -2148,26 +2175,11 @@ fn wire_box_side(
                 tip_x + dir_sign * 2
             };
             for rp in run {
-                cell.wires.push(SchWire {
-                    a: rp.tip_pos,
-                    b: (bx, rp.tip_pos.1),
-                    net: net.to_string(),
-                });
+                cell.push_wire(rp.tip_pos, (bx, rp.tip_pos.1), net);
             }
             let drop_y = (bot_y + 2).max(body_rect.max_y + 2);
-            cell.wires.push(SchWire {
-                a: (bx, top_y),
-                b: (bx, drop_y),
-                net: net.to_string(),
-            });
-            let pref = ctx.next_pwr_ref();
-            cell.power_ports.push(SchPowerPort {
-                refdes: pref,
-                net: net.to_string(),
-                pos: (bx, drop_y),
-                is_gnd: true,
-                up: false,
-            });
+            cell.push_wire((bx, top_y), (bx, drop_y), net);
+            cell.push_pwr(ctx, (bx, drop_y), net, true, false);
         } else if ctx.is_power_rail(net) {
             // Staggered-Lane Power Invariant:
             // Distinct power rails step outward on distinct X lanes so vertical risers NEVER collide!
@@ -2183,68 +2195,25 @@ fn wire_box_side(
             prev_pwr_w = curr_w;
 
             for rp in run {
-                cell.wires.push(SchWire {
-                    a: rp.tip_pos,
-                    b: (lane_x, rp.tip_pos.1),
-                    net: net.to_string(),
-                });
+                cell.push_wire(rp.tip_pos, (lane_x, rp.tip_pos.1), net);
             }
             let rise_y = (body_rect.min_y - 2).min(top_y - 2);
-            cell.wires.push(SchWire {
-                a: (lane_x, rise_y),
-                b: (lane_x, bot_y),
-                net: net.to_string(),
-            });
-            let pref = ctx.next_pwr_ref();
-            cell.power_ports.push(SchPowerPort {
-                refdes: pref,
-                net: net.to_string(),
-                pos: (lane_x, rise_y),
-                is_gnd: false,
-                up: true,
-            });
+            cell.push_wire((lane_x, rise_y), (lane_x, bot_y), net);
+            cell.push_pwr(ctx, (lane_x, rise_y), net, false, true);
         } else {
             // Signal net: single stub or contiguous collector bus into ONE outgoing label.
             let stub_x = tip_x + dir_sign * 2;
             if run.len() == 1 {
-                cell.wires.push(SchWire {
-                    a: run[0].tip_pos,
-                    b: (stub_x, top_y),
-                    net: net.to_string(),
-                });
-                cell.labels.push(SchLabel {
-                    pos: (stub_x, top_y),
-                    text: net.to_string(),
-                    dir: lbl_dir,
-                    cross_ref: None,
-                    badge: ctx.net_badge(net),
-                });
+                cell.push_wire(run[0].tip_pos, (stub_x, top_y), net);
+                cell.push_label(ctx, (stub_x, top_y), net, lbl_dir);
             } else {
                 for rp in run {
-                    cell.wires.push(SchWire {
-                        a: rp.tip_pos,
-                        b: (stub_x, rp.tip_pos.1),
-                        net: net.to_string(),
-                    });
+                    cell.push_wire(rp.tip_pos, (stub_x, rp.tip_pos.1), net);
                 }
-                cell.wires.push(SchWire {
-                    a: (stub_x, top_y),
-                    b: (stub_x, bot_y),
-                    net: net.to_string(),
-                });
+                cell.push_wire((stub_x, top_y), (stub_x, bot_y), net);
                 let out_x = stub_x + dir_sign * 2;
-                cell.wires.push(SchWire {
-                    a: (stub_x, top_y),
-                    b: (out_x, top_y),
-                    net: net.to_string(),
-                });
-                cell.labels.push(SchLabel {
-                    pos: (out_x, top_y),
-                    text: net.to_string(),
-                    dir: lbl_dir,
-                    cross_ref: None,
-                    badge: ctx.net_badge(net),
-                });
+                cell.push_wire((stub_x, top_y), (out_x, top_y), net);
+                cell.push_label(ctx, (out_x, top_y), net, lbl_dir);
             }
         }
     }
@@ -2325,41 +2294,13 @@ fn emit_rail_port_at(
         emitted_ports.push(rail.to_string());
     }
     if ctx.is_power_rail(rail) {
-        cell.wires.push(SchWire {
-            a: (px, y_rail),
-            b: (px, y_rail - 4),
-            net: rail.to_string(),
-        });
-        let pref = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref,
-            net: rail.to_string(),
-            pos: (px, y_rail - 4),
-            is_gnd: false,
-            up: true,
-        });
+        cell.push_wire((px, y_rail), (px, y_rail - 4), rail);
+        cell.push_pwr(ctx, (px, y_rail - 4), rail, false, true);
     } else if BoardState::is_ground_net_name(rail) {
-        cell.wires.push(SchWire {
-            a: (px, y_rail),
-            b: (px, y_rail + 2),
-            net: rail.to_string(),
-        });
-        let pref = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref,
-            net: rail.to_string(),
-            pos: (px, y_rail + 2),
-            is_gnd: true,
-            up: false,
-        });
+        cell.push_wire((px, y_rail), (px, y_rail + 2), rail);
+        cell.push_pwr(ctx, (px, y_rail + 2), rail, true, false);
     } else {
-        cell.labels.push(SchLabel {
-            pos: (px, y_rail),
-            text: rail.to_string(),
-            dir,
-            cross_ref: None,
-            badge: ctx.net_badge(rail),
-        });
+        cell.push_label(ctx, (px, y_rail), rail, dir);
     }
 }
 
@@ -2611,11 +2552,7 @@ fn build_power_stage_chains(
                             rail: &str| {
             if let Some((prev_x, ref prev_r)) = *cur {
                 if prev_r == rail && next_x > prev_x {
-                    cell.wires.push(SchWire {
-                        a: (prev_x, y_rail),
-                        b: (next_x, y_rail),
-                        net: rail.to_string(),
-                    });
+                    cell.push_wire((prev_x, y_rail), (next_x, y_rail), rail);
                 }
             }
             *cur = Some((next_x, rail.to_string()));
@@ -2634,11 +2571,7 @@ fn build_power_stage_chains(
             for p in &sym.pins {
                 if p.net.as_deref() == Some(upstream_rail.as_str()) {
                     if p.tip_pos.1 != y_rail {
-                        cell.wires.push(SchWire {
-                            a: p.tip_pos,
-                            b: (p.tip_pos.0, y_rail),
-                            net: upstream_rail.clone(),
-                        });
+                        cell.push_wire(p.tip_pos, (p.tip_pos.0, y_rail), upstream_rail.as_str());
                     }
                     connect_rail(&mut cell, &mut current_rail_x, p.tip_pos.0, &upstream_rail);
                     if !emitted_ports.iter().any(|r| r == &upstream_rail) {
@@ -2655,16 +2588,8 @@ fn build_power_stage_chains(
                     connect_rail(&mut cell, &mut current_rail_x, p.tip_pos.0 + 2, &upstream_rail);
                 } else if let Some(gn) = conn_chain_gnd.filter(|&g| p.net.as_deref() == Some(g)) {
                     let gx = p.tip_pos.0 + 2;
-                    cell.wires.push(SchWire {
-                        a: p.tip_pos,
-                        b: (gx, p.tip_pos.1),
-                        net: gn.to_string(),
-                    });
-                    cell.wires.push(SchWire {
-                        a: (gx, p.tip_pos.1),
-                        b: (gx, y_gnd),
-                        net: gn.to_string(),
-                    });
+                    cell.push_wire(p.tip_pos, (gx, p.tip_pos.1), gn);
+                    cell.push_wire((gx, p.tip_pos.1), (gx, y_gnd), gn);
                     gnd_x_min = gnd_x_min.min(gx);
                     gnd_x_max = gnd_x_max.max(gx);
                 }
@@ -2678,11 +2603,7 @@ fn build_power_stage_chains(
             let cx = x + 4;
             let sym = place_2pin_horizontal(ctx, &d_ref, cx, y_rail, &a_pad, &k_pad);
             if current_rail_x.is_none() {
-                cell.wires.push(SchWire {
-                    a: (cx - 6, y_rail),
-                    b: (cx - 4, y_rail),
-                    net: an.clone(),
-                });
+                cell.push_wire((cx - 6, y_rail), (cx - 4, y_rail), an.as_str());
                 emit_rail_port_at(ctx, &mut cell, &mut emitted_ports, &an, cx - 6, y_rail, LabelDir::Left);
             }
             connect_rail(&mut cell, &mut current_rail_x, cx - 4, &an);
@@ -2703,33 +2624,14 @@ fn build_power_stage_chains(
             let cy = if shared { (y_rail + y_gnd) / 2 } else { 14 };
             let sym = place_2pin_vertical(ctx, &d_ref, cx, cy, &k_pad, &a_pad);
             connect_rail(&mut cell, &mut current_rail_x, cx, &d_rail);
-            cell.wires.push(SchWire {
-                a: (cx, y_rail),
-                b: (cx, cy - 4),
-                net: d_rail.clone(),
-            });
+            cell.push_wire((cx, y_rail), (cx, cy - 4), d_rail.as_str());
             if shared {
-                cell.wires.push(SchWire {
-                    a: (cx, cy + 4),
-                    b: (cx, y_gnd),
-                    net: d_gnd,
-                });
+                cell.push_wire((cx, cy + 4), (cx, y_gnd), &d_gnd);
                 gnd_x_min = gnd_x_min.min(cx);
                 gnd_x_max = gnd_x_max.max(cx);
             } else {
-                cell.wires.push(SchWire {
-                    a: (cx, cy + 4),
-                    b: (cx, cy + 6),
-                    net: d_gnd.clone(),
-                });
-                let pref = ctx.next_pwr_ref();
-                cell.power_ports.push(SchPowerPort {
-                    refdes: pref,
-                    net: d_gnd,
-                    pos: (cx, cy + 6),
-                    is_gnd: true,
-                    up: false,
-                });
+                cell.push_wire((cx, cy + 4), (cx, cy + 6), d_gnd.as_str());
+                cell.push_pwr(ctx, (cx, cy + 6), &d_gnd, true, false);
             }
             cell.symbols.push(sym);
             x = cx + 12;
@@ -2751,33 +2653,14 @@ fn build_power_stage_chains(
             if !emitted_ports.iter().any(|r| r == &cap_rail) {
                 emit_rail_port_at(ctx, &mut cell, &mut emitted_ports, &cap_rail, cx, y_rail, LabelDir::Right);
             }
-            cell.wires.push(SchWire {
-                a: (cx, y_rail),
-                b: (cx, cy - 4),
-                net: cap_rail,
-            });
+            cell.push_wire((cx, y_rail), (cx, cy - 4), &cap_rail);
             if shared {
-                cell.wires.push(SchWire {
-                    a: (cx, cy + 4),
-                    b: (cx, y_gnd),
-                    net: cap_gnd,
-                });
+                cell.push_wire((cx, cy + 4), (cx, y_gnd), &cap_gnd);
                 gnd_x_min = gnd_x_min.min(cx);
                 gnd_x_max = gnd_x_max.max(cx);
             } else {
-                cell.wires.push(SchWire {
-                    a: (cx, cy + 4),
-                    b: (cx, cy + 6),
-                    net: cap_gnd.clone(),
-                });
-                let pref = ctx.next_pwr_ref();
-                cell.power_ports.push(SchPowerPort {
-                    refdes: pref,
-                    net: cap_gnd,
-                    pos: (cx, cy + 6),
-                    is_gnd: true,
-                    up: false,
-                });
+                cell.push_wire((cx, cy + 4), (cx, cy + 6), cap_gnd.as_str());
+                cell.push_pwr(ctx, (cx, cy + 6), &cap_gnd, true, false);
             }
             cell.symbols.push(sym);
             x = cx + 12;
@@ -2860,11 +2743,7 @@ fn build_power_stage_chains(
                     vout_tip_x = p.tip_pos.0;
                     vout_count += 1;
                     if vout_count == 1 && p.tip_pos.1 != y_rail {
-                        cell.wires.push(SchWire {
-                            a: p.tip_pos,
-                            b: (p.tip_pos.0, y_rail),
-                            net: vo.clone(),
-                        });
+                        cell.push_wire(p.tip_pos, (p.tip_pos.0, y_rail), vo.as_str());
                     }
                 } else if let Some((_, ref bn, _, _, _)) = bias_res {
                     if p.net.as_deref() == Some(bn.as_str()) {
@@ -2877,16 +2756,8 @@ fn build_power_stage_chains(
                     } else {
                         p.tip_pos.0 + 2
                     };
-                    cell.wires.push(SchWire {
-                        a: p.tip_pos,
-                        b: (gx, p.tip_pos.1),
-                        net: gn.to_string(),
-                    });
-                    cell.wires.push(SchWire {
-                        a: (gx, p.tip_pos.1),
-                        b: (gx, y_gnd),
-                        net: gn.to_string(),
-                    });
+                    cell.push_wire(p.tip_pos, (gx, p.tip_pos.1), gn);
+                    cell.push_wire((gx, p.tip_pos.1), (gx, y_gnd), gn);
                     gnd_x_min = gnd_x_min.min(gx);
                     gnd_x_max = gnd_x_max.max(gx);
                 }
@@ -2898,11 +2769,7 @@ fn build_power_stage_chains(
                     vin_tip_x
                 };
                 if vin_first_y != y_rail {
-                    cell.wires.push(SchWire {
-                        a: (in_bus_x, vin_first_y),
-                        b: (in_bus_x, y_rail),
-                        net: vi.clone(),
-                    });
+                    cell.push_wire((in_bus_x, vin_first_y), (in_bus_x, y_rail), vi.as_str());
                 }
                 let had_upstream = current_rail_x
                     .as_ref()
@@ -2910,11 +2777,7 @@ fn build_power_stage_chains(
                 connect_rail(&mut cell, &mut current_rail_x, in_bus_x, vi);
                 if !emitted_ports.iter().any(|r| r == vi) {
                     if !had_upstream {
-                        cell.wires.push(SchWire {
-                            a: (in_bus_x - 2, y_rail),
-                            b: (in_bus_x, y_rail),
-                            net: vi.clone(),
-                        });
+                        cell.push_wire((in_bus_x - 2, y_rail), (in_bus_x, y_rail), vi.as_str());
                     }
                     emit_rail_port_at(
                         ctx,
@@ -2934,11 +2797,7 @@ fn build_power_stage_chains(
                 vout_tip_x
             };
             let port_x = out_bus_x + 4;
-            cell.wires.push(SchWire {
-                a: (out_bus_x, y_rail),
-                b: (port_x, y_rail),
-                net: vo.clone(),
-            });
+            cell.push_wire((out_bus_x, y_rail), (port_x, y_rail), vo.as_str());
             let has_downstream = stage_out_caps[idx].is_some()
                 || chain.get(idx + 1).is_some_and(|next| next.vin == *vo);
             // Always attach a SchPowerPort / outgoing label on VOUT if not yet emitted,
@@ -2954,54 +2813,21 @@ fn build_power_stage_chains(
                 let rx = port_x + 4;
                 let rcy = (btip.1 + 4).max(16);
                 let rsym = place_2pin_vertical(ctx, &r_ref, rx, rcy, &top_p, &bot_p);
-                cell.wires.push(SchWire {
-                    a: btip,
-                    b: (rx, btip.1),
-                    net: bnet.clone(),
-                });
+                cell.push_wire(btip, (rx, btip.1), bnet.as_str());
                 if btip.1 != rcy - 4 {
-                    cell.wires.push(SchWire {
-                        a: (rx, btip.1),
-                        b: (rx, rcy - 4),
-                        net: bnet.clone(),
-                    });
+                    cell.push_wire((rx, btip.1), (rx, rcy - 4), bnet.as_str());
                 }
                 // Explicit label on bias net for KiCad --schematic-parity!
-                cell.wires.push(SchWire {
-                    a: (rx, btip.1),
-                    b: (rx + 2, btip.1),
-                    net: bnet.clone(),
-                });
-                cell.labels.push(SchLabel {
-                    pos: (rx + 2, btip.1),
-                    text: bnet.clone(),
-                    dir: LabelDir::Right,
-                    cross_ref: None,
-                    badge: ctx.net_badge(&bnet),
-                });
+                cell.push_wire((rx, btip.1), (rx + 2, btip.1), bnet.as_str());
+                cell.push_label(ctx, (rx + 2, btip.1), bnet.as_str(), LabelDir::Right);
                 let shared = chain_gnd.as_deref() == Some(bgnd.as_str()) && rcy + 4 <= y_gnd;
                 if shared {
-                    cell.wires.push(SchWire {
-                        a: (rx, rcy + 4),
-                        b: (rx, y_gnd),
-                        net: bgnd,
-                    });
+                    cell.push_wire((rx, rcy + 4), (rx, y_gnd), &bgnd);
                     gnd_x_min = gnd_x_min.min(rx);
                     gnd_x_max = gnd_x_max.max(rx);
                 } else {
-                    cell.wires.push(SchWire {
-                        a: (rx, rcy + 4),
-                        b: (rx, rcy + 6),
-                        net: bgnd.clone(),
-                    });
-                    let pref = ctx.next_pwr_ref();
-                    cell.power_ports.push(SchPowerPort {
-                        refdes: pref,
-                        net: bgnd,
-                        pos: (rx, rcy + 6),
-                        is_gnd: true,
-                        up: false,
-                    });
+                    cell.push_wire((rx, rcy + 4), (rx, rcy + 6), bgnd.as_str());
+                    cell.push_pwr(ctx, (rx, rcy + 6), &bgnd, true, false);
                 }
                 cell.symbols.push(rsym);
                 x = x.max(rx + 12);
@@ -3020,33 +2846,14 @@ fn build_power_stage_chains(
                 let cy = if shared { (y_rail + y_gnd) / 2 } else { 14 };
                 let sym = place_2pin_vertical(ctx, cap_ref, cx, cy, &top_p, &bot_p);
                 connect_rail(&mut cell, &mut current_rail_x, cx, vo);
-                cell.wires.push(SchWire {
-                    a: (cx, y_rail),
-                    b: (cx, cy - 4),
-                    net: vo.clone(),
-                });
+                cell.push_wire((cx, y_rail), (cx, cy - 4), vo.as_str());
                 if shared {
-                    cell.wires.push(SchWire {
-                        a: (cx, cy + 4),
-                        b: (cx, y_gnd),
-                        net: cap_gnd.clone(),
-                    });
+                    cell.push_wire((cx, cy + 4), (cx, y_gnd), cap_gnd.as_str());
                     gnd_x_min = gnd_x_min.min(cx);
                     gnd_x_max = gnd_x_max.max(cx);
                 } else {
-                    cell.wires.push(SchWire {
-                        a: (cx, cy + 4),
-                        b: (cx, cy + 6),
-                        net: cap_gnd.clone(),
-                    });
-                    let pref = ctx.next_pwr_ref();
-                    cell.power_ports.push(SchPowerPort {
-                        refdes: pref,
-                        net: cap_gnd.clone(),
-                        pos: (cx, cy + 6),
-                        is_gnd: true,
-                        up: false,
-                    });
+                    cell.push_wire((cx, cy + 4), (cx, cy + 6), cap_gnd.as_str());
+                    cell.push_pwr(ctx, (cx, cy + 6), cap_gnd.as_str(), true, false);
                 }
                 cell.symbols.push(sym);
                 x = cx + 12;
@@ -3117,11 +2924,7 @@ fn build_power_stage_chains(
                         }],
                     );
                     connect_rail(&mut cell, &mut current_rail_x, tap_x, vo);
-                    cell.wires.push(SchWire {
-                        a: (tap_x, y_rail),
-                        b: tip,
-                        net: vo.clone(),
-                    });
+                    cell.push_wire((tap_x, y_rail), tip, vo.as_str());
                     cell.symbols.push(psym);
                 }
                 // Place companion PBn tapped upward from y_gnd
@@ -3147,11 +2950,7 @@ fn build_power_stage_chains(
                             is_nc,
                         }],
                     );
-                    cell.wires.push(SchWire {
-                        a: tip,
-                        b: (tap_x, y_gnd),
-                        net: ngnd,
-                    });
+                    cell.push_wire(tip, (tap_x, y_gnd), &ngnd);
                     gnd_x_min = gnd_x_min.min(tap_x);
                     gnd_x_max = gnd_x_max.max(tap_x);
                     cell.symbols.push(nsym);
@@ -3164,30 +2963,15 @@ fn build_power_stage_chains(
         if gnd_x_min <= gnd_x_max {
             if let Some(bus_gnd) = chain_gnd {
                 if gnd_x_min < gnd_x_max {
-                    cell.wires.push(SchWire {
-                        a: (gnd_x_min, y_gnd),
-                        b: (gnd_x_max, y_gnd),
-                        net: bus_gnd.clone(),
-                    });
+                    cell.push_wire((gnd_x_min, y_gnd), (gnd_x_max, y_gnd), bus_gnd.as_str());
                 }
                 let gx = if gnd_x_min == gnd_x_max {
                     gnd_x_min
                 } else {
                     ceil_100mil((gnd_x_min + gnd_x_max) / 2).clamp(gnd_x_min, gnd_x_max)
                 };
-                cell.wires.push(SchWire {
-                    a: (gx, y_gnd),
-                    b: (gx, y_gnd + 2),
-                    net: bus_gnd.clone(),
-                });
-                let pref = ctx.next_pwr_ref();
-                cell.power_ports.push(SchPowerPort {
-                    refdes: pref,
-                    net: bus_gnd,
-                    pos: (gx, y_gnd + 2),
-                    is_gnd: true,
-                    up: false,
-                });
+                cell.push_wire((gx, y_gnd), (gx, y_gnd + 2), bus_gnd.as_str());
+                cell.push_pwr(ctx, (gx, y_gnd + 2), &bus_gnd, true, false);
             }
         }
 
@@ -3424,48 +3208,18 @@ fn build_mosfet_driver_cells(
             let r_cx = x_cursor + 6;
             let rsym = place_2pin_horizontal(ctx, &r_ref, r_cx, q_cy, &left_p, &right_p);
             cell.symbols.push(rsym);
-            cell.wires.push(SchWire {
-                a: (x_cursor, q_cy),
-                b: (r_cx - 4, q_cy),
-                net: drv_net.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (x_cursor, q_cy),
-                text: drv_net.clone(),
-                dir: LabelDir::Left,
-                cross_ref: None,
-                badge: ctx.net_badge(&drv_net),
-            });
+            cell.push_wire((x_cursor, q_cy), (r_cx - 4, q_cy), drv_net.as_str());
+            cell.push_label(ctx, (x_cursor, q_cy), drv_net.as_str(), LabelDir::Left);
             x_cursor = r_cx + 4;
             // Tap gate_net label on wire between R_ser and Q gate
             let lbl_x = x_cursor + 2;
-            cell.wires.push(SchWire {
-                a: (x_cursor, q_cy),
-                b: (lbl_x, q_cy),
-                net: gate_net.clone(),
-            });
-            cell.wires.push(SchWire {
-                a: (lbl_x, q_cy),
-                b: (lbl_x, q_cy - 2),
-                net: gate_net.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (lbl_x, q_cy - 2),
-                text: gate_net.clone(),
-                dir: LabelDir::Left,
-                cross_ref: None,
-                badge: ctx.net_badge(&gate_net),
-            });
+            cell.push_wire((x_cursor, q_cy), (lbl_x, q_cy), gate_net.as_str());
+            cell.push_wire((lbl_x, q_cy), (lbl_x, q_cy - 2), gate_net.as_str());
+            cell.push_label(ctx, (lbl_x, q_cy - 2), gate_net.as_str(), LabelDir::Left);
             x_cursor = lbl_x;
         } else {
             // Direct gate net label entering from the left
-            cell.labels.push(SchLabel {
-                pos: (x_cursor, q_cy),
-                text: gate_net.clone(),
-                dir: LabelDir::Left,
-                cross_ref: None,
-                badge: ctx.net_badge(&gate_net),
-            });
+            cell.push_label(ctx, (x_cursor, q_cy), gate_net.as_str(), LabelDir::Left);
         }
 
         let mut gnd_x_min = i32::MAX;
@@ -3477,38 +3231,15 @@ fn build_mosfet_driver_cells(
             let pd_cy = q_cy + 6; // top tip = 26, bot tip = 34, y_gnd = 36
             let rsym = place_2pin_vertical(ctx, &r_ref, x_pd, pd_cy, &top_p, &bot_p);
             cell.symbols.push(rsym);
-            cell.wires.push(SchWire {
-                a: (x_cursor, q_cy),
-                b: (x_pd, q_cy),
-                net: gate_net.clone(),
-            });
-            cell.wires.push(SchWire {
-                a: (x_pd, q_cy),
-                b: (x_pd, pd_cy - 4),
-                net: gate_net.clone(),
-            });
+            cell.push_wire((x_cursor, q_cy), (x_pd, q_cy), gate_net.as_str());
+            cell.push_wire((x_pd, q_cy), (x_pd, pd_cy - 4), gate_net.as_str());
             if pd_gnd == gnd_net {
-                cell.wires.push(SchWire {
-                    a: (x_pd, pd_cy + 4),
-                    b: (x_pd, y_gnd),
-                    net: pd_gnd,
-                });
+                cell.push_wire((x_pd, pd_cy + 4), (x_pd, y_gnd), &pd_gnd);
                 gnd_x_min = gnd_x_min.min(x_pd);
                 gnd_x_max = gnd_x_max.max(x_pd);
             } else {
-                cell.wires.push(SchWire {
-                    a: (x_pd, pd_cy + 4),
-                    b: (x_pd, pd_cy + 6),
-                    net: pd_gnd.clone(),
-                });
-                let pref = ctx.next_pwr_ref();
-                cell.power_ports.push(SchPowerPort {
-                    refdes: pref,
-                    net: pd_gnd,
-                    pos: (x_pd, pd_cy + 6),
-                    is_gnd: true,
-                    up: false,
-                });
+                cell.push_wire((x_pd, pd_cy + 4), (x_pd, pd_cy + 6), pd_gnd.as_str());
+                cell.push_pwr(ctx, (x_pd, pd_cy + 6), &pd_gnd, true, false);
             }
             x_cursor = x_pd;
         }
@@ -3518,34 +3249,16 @@ fn build_mosfet_driver_cells(
         let q_sym = place_mosfet(ctx, q_ref, q_cx, q_cy, &g_pad, &d_pad, &s_pad);
         cell.symbols.push(q_sym);
         // Gate wire into Q.G at (q_cx - 4, q_cy)
-        cell.wires.push(SchWire {
-            a: (x_cursor, q_cy),
-            b: (q_cx - 4, q_cy),
-            net: gate_net.clone(),
-        });
+        cell.push_wire((x_cursor, q_cy), (q_cx - 4, q_cy), gate_net.as_str());
         // Source wire from Q.S at (q_cx + 2, q_cy + 4) down to y_gnd
         let x_d = q_cx + 2;
-        cell.wires.push(SchWire {
-            a: (x_d, q_cy + 4),
-            b: (x_d, y_gnd),
-            net: gnd_net.clone(),
-        });
+        cell.push_wire((x_d, q_cy + 4), (x_d, y_gnd), gnd_net.as_str());
         gnd_x_min = gnd_x_min.min(x_d);
         gnd_x_max = gnd_x_max.max(x_d);
 
         // Drain node at (x_d, y_drain): ALWAYS emit SchLabel(drain_net) for KiCad --schematic-parity!
-        cell.wires.push(SchWire {
-            a: (x_d, y_drain),
-            b: (x_d - 2, y_drain),
-            net: drain_net.clone(),
-        });
-        cell.labels.push(SchLabel {
-            pos: (x_d - 2, y_drain),
-            text: drain_net.clone(),
-            dir: LabelDir::Left,
-            cross_ref: None,
-            badge: ctx.net_badge(&drain_net),
-        });
+        cell.push_wire((x_d, y_drain), (x_d - 2, y_drain), drain_net.as_str());
+        cell.push_label(ctx, (x_d - 2, y_drain), drain_net.as_str(), LabelDir::Left);
 
         let supply_rail = flyback_d
             .as_ref()
@@ -3566,16 +3279,8 @@ fn build_mosfet_driver_cells(
                 }
             }
             cell.symbols.push(dsym);
-            cell.wires.push(SchWire {
-                a: (x_d, y_rail),
-                b: (x_d, load_cy - 4),
-                net: d_rail,
-            });
-            cell.wires.push(SchWire {
-                a: (x_d, load_cy + 4),
-                b: (x_d, y_drain),
-                net: drain_net.clone(),
-            });
+            cell.push_wire((x_d, y_rail), (x_d, load_cy - 4), &d_rail);
+            cell.push_wire((x_d, load_cy + 4), (x_d, y_drain), drain_net.as_str());
         }
 
         // Optional 2-pin load / motor connector in parallel with flyback diode
@@ -3586,16 +3291,8 @@ fn build_mosfet_driver_cells(
             if ctx.style(&l_ref) == SymbolStyle::Inductor {
                 let lsym = place_2pin_vertical(ctx, &l_ref, l_wire_x, load_cy, &p_pad, &n_pad);
                 cell.symbols.push(lsym);
-                cell.wires.push(SchWire {
-                    a: (l_wire_x, y_rail),
-                    b: (l_wire_x, load_cy - 4),
-                    net: l_rail.clone(),
-                });
-                cell.wires.push(SchWire {
-                    a: (l_wire_x, load_cy + 4),
-                    b: (l_wire_x, y_drain),
-                    net: drain_net.clone(),
-                });
+                cell.push_wire((l_wire_x, y_rail), (l_wire_x, load_cy - 4), l_rail.as_str());
+                cell.push_wire((l_wire_x, load_cy + 4), (l_wire_x, y_drain), drain_net.as_str());
             } else {
                 // Compact 2-pin ConnectorBox (Left pins: top = supply rail, bottom = drain net)
                 let box_x = l_wire_x + 6;
@@ -3630,87 +3327,37 @@ fn build_mosfet_driver_cells(
                 // Wire P pin up to y_rail, N pin down to y_drain
                 let py_top = box_y + 2;
                 let py_bot = box_y + 4;
-                cell.wires.push(SchWire {
-                    a: (l_wire_x, py_top),
-                    b: (box_x - 4, py_top),
-                    net: l_rail.clone(),
-                });
-                cell.wires.push(SchWire {
-                    a: (l_wire_x, y_rail),
-                    b: (l_wire_x, py_top),
-                    net: l_rail.clone(),
-                });
-                cell.wires.push(SchWire {
-                    a: (l_wire_x, py_bot),
-                    b: (box_x - 4, py_bot),
-                    net: drain_net.clone(),
-                });
-                cell.wires.push(SchWire {
-                    a: (l_wire_x, py_bot),
-                    b: (l_wire_x, y_drain),
-                    net: drain_net.clone(),
-                });
+                cell.push_wire((l_wire_x, py_top), (box_x - 4, py_top), l_rail.as_str());
+                cell.push_wire((l_wire_x, y_rail), (l_wire_x, py_top), l_rail.as_str());
+                cell.push_wire((l_wire_x, py_bot), (box_x - 4, py_bot), drain_net.as_str());
+                cell.push_wire((l_wire_x, py_bot), (l_wire_x, y_drain), drain_net.as_str());
             }
             // Horizontal drain node tie (x_d, y_drain) -> (l_wire_x, y_drain)
-            cell.wires.push(SchWire {
-                a: (x_d, y_drain),
-                b: (l_wire_x, y_drain),
-                net: drain_net.clone(),
-            });
+            cell.push_wire((x_d, y_drain), (l_wire_x, y_drain), drain_net.as_str());
             // Horizontal top supply rail bus (x_d, y_rail) -> (l_wire_x, y_rail)
             if has_flyback {
-                cell.wires.push(SchWire {
-                    a: (x_d, y_rail),
-                    b: (l_wire_x, y_rail),
-                    net: l_rail,
-                });
+                cell.push_wire((x_d, y_rail), (l_wire_x, y_rail), &l_rail);
             }
         }
 
         // Single upward supply rail power port at top of channel
         if let Some(srail) = supply_rail {
             let port_x = if has_flyback { x_d } else { rail_max_x };
-            cell.wires.push(SchWire {
-                a: (port_x, y_rail),
-                b: (port_x, y_rail - 2),
-                net: srail.clone(),
-            });
-            let pref = ctx.next_pwr_ref();
-            cell.power_ports.push(SchPowerPort {
-                refdes: pref,
-                net: srail,
-                pos: (port_x, y_rail - 2),
-                is_gnd: false,
-                up: true,
-            });
+            cell.push_wire((port_x, y_rail), (port_x, y_rail - 2), srail.as_str());
+            cell.push_pwr(ctx, (port_x, y_rail - 2), &srail, false, true);
         }
 
         // Shared bottom ground bus into ONE clean GND symbol
         if gnd_x_min < gnd_x_max {
-            cell.wires.push(SchWire {
-                a: (gnd_x_min, y_gnd),
-                b: (gnd_x_max, y_gnd),
-                net: gnd_net.clone(),
-            });
+            cell.push_wire((gnd_x_min, y_gnd), (gnd_x_max, y_gnd), gnd_net.as_str());
         }
         let gx = if gnd_x_min == gnd_x_max {
             gnd_x_min
         } else {
             ceil_100mil((gnd_x_min + gnd_x_max) / 2).clamp(gnd_x_min, gnd_x_max)
         };
-        cell.wires.push(SchWire {
-            a: (gx, y_gnd),
-            b: (gx, y_gnd + 2),
-            net: gnd_net.clone(),
-        });
-        let pref = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref,
-            net: gnd_net,
-            pos: (gx, y_gnd + 2),
-            is_gnd: true,
-            up: false,
-        });
+        cell.push_wire((gx, y_gnd), (gx, y_gnd + 2), gnd_net.as_str());
+        cell.push_pwr(ctx, (gx, y_gnd + 2), &gnd_net, true, false);
 
         built.push((cell, explicit_zone.is_some()));
     }
@@ -3923,48 +3570,22 @@ fn build_crystal_cells(
                 is_nc,
             });
             if is_nc || eff_net.is_none() {
-                cell.no_connects.push(SchNoConnect { pos: tip });
+                cell.push_nc(tip);
             } else if let Some(gn) = eff_net {
                 if BoardState::is_ground_net_name(&gn)
                     && xtal_gnd_net.as_deref() == Some(gn.as_str())
                 {
-                    cell.wires.push(SchWire {
-                        a: tip,
-                        b: (gx, y_gnd),
-                        net: gn,
-                    });
+                    cell.push_wire(tip, (gx, y_gnd), &gn);
                     gnd_x_min = gnd_x_min.min(gx);
                     gnd_x_max = gnd_x_max.max(gx);
                 } else if BoardState::is_ground_net_name(&gn) {
                     let ep = (gx, tip.1 + 2);
-                    cell.wires.push(SchWire {
-                        a: tip,
-                        b: ep,
-                        net: gn.clone(),
-                    });
-                    let pref = ctx.next_pwr_ref();
-                    cell.power_ports.push(SchPowerPort {
-                        refdes: pref,
-                        net: gn,
-                        pos: ep,
-                        is_gnd: true,
-                        up: false,
-                    });
+                    cell.push_wire(tip, ep, gn.as_str());
+                    cell.push_pwr(ctx, ep, &gn, true, false);
                 } else if ctx.is_power_rail(&gn) {
                     let ep = (gx, tip.1 + 2);
-                    cell.wires.push(SchWire {
-                        a: tip,
-                        b: ep,
-                        net: gn.clone(),
-                    });
-                    let pref = ctx.next_pwr_ref();
-                    cell.power_ports.push(SchPowerPort {
-                        refdes: pref,
-                        net: gn,
-                        pos: ep,
-                        is_gnd: false,
-                        up: true,
-                    });
+                    cell.push_wire(tip, ep, gn.as_str());
+                    cell.push_pwr(ctx, ep, &gn, false, true);
                 } else {
                     let ey = tip.1 + 2 + extra_sig_idx * 2;
                     extra_sig_idx += 1;
@@ -3974,23 +3595,9 @@ fn build_crystal_cells(
                         (LabelDir::Left, -2)
                     };
                     let ep = (gx + dx, ey);
-                    cell.wires.push(SchWire {
-                        a: tip,
-                        b: (gx, ey),
-                        net: gn.clone(),
-                    });
-                    cell.wires.push(SchWire {
-                        a: (gx, ey),
-                        b: ep,
-                        net: gn.clone(),
-                    });
-                    cell.labels.push(SchLabel {
-                        pos: ep,
-                        text: gn.clone(),
-                        dir,
-                        cross_ref: None,
-                        badge: ctx.net_badge(&gn),
-                    });
+                    cell.push_wire(tip, (gx, ey), gn.as_str());
+                    cell.push_wire((gx, ey), ep, gn.as_str());
+                    cell.push_label(ctx, ep, gn.as_str(), dir);
                 }
             }
         }
@@ -4001,18 +3608,8 @@ fn build_crystal_cells(
         // Left load cap & OSC_IN label (or SchNoConnect if X1 is NC/unconnected/degree-1)
         if let Some(ref on1) = n1 {
             let cap_x = cx - 8;
-            cell.wires.push(SchWire {
-                a: (cx - 4, cy),
-                b: (cap_x - 2, cy),
-                net: on1.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (cap_x - 2, cy),
-                text: on1.clone(),
-                dir: LabelDir::Left,
-                cross_ref: None,
-                badge: ctx.net_badge(on1),
-            });
+            cell.push_wire((cx - 4, cy), (cap_x - 2, cy), on1.as_str());
+            cell.push_label(ctx, (cap_x - 2, cy), on1.as_str(), LabelDir::Left);
             if let Some((cref, cap_gnd)) = c1 {
                 let (p0, cn0, p1, _) = comp_two_pin_nets(ctx, &cref).unwrap();
                 let (tp, bp) = if cn0.is_some_and(BoardState::is_ground_net_name) {
@@ -4022,55 +3619,26 @@ fn build_crystal_cells(
                 };
                 let ccy = (cy + y_gnd) / 2;
                 let csym = place_2pin_vertical(ctx, &cref, cap_x, ccy, &tp, &bp);
-                cell.wires.push(SchWire {
-                    a: (cap_x, cy),
-                    b: (cap_x, ccy - 4),
-                    net: on1.clone(),
-                });
+                cell.push_wire((cap_x, cy), (cap_x, ccy - 4), on1.as_str());
                 if xtal_gnd_net.as_deref() == Some(cap_gnd.as_str()) {
-                    cell.wires.push(SchWire {
-                        a: (cap_x, ccy + 4),
-                        b: (cap_x, y_gnd),
-                        net: cap_gnd,
-                    });
+                    cell.push_wire((cap_x, ccy + 4), (cap_x, y_gnd), &cap_gnd);
                     gnd_x_min = gnd_x_min.min(cap_x);
                     gnd_x_max = gnd_x_max.max(cap_x);
                 } else {
-                    cell.wires.push(SchWire {
-                        a: (cap_x, ccy + 4),
-                        b: (cap_x, ccy + 6),
-                        net: cap_gnd.clone(),
-                    });
-                    let pref = ctx.next_pwr_ref();
-                    cell.power_ports.push(SchPowerPort {
-                        refdes: pref,
-                        net: cap_gnd,
-                        pos: (cap_x, ccy + 6),
-                        is_gnd: true,
-                        up: false,
-                    });
+                    cell.push_wire((cap_x, ccy + 4), (cap_x, ccy + 6), cap_gnd.as_str());
+                    cell.push_pwr(ctx, (cap_x, ccy + 6), &cap_gnd, true, false);
                 }
                 cell.symbols.push(csym);
             }
         } else if has_x1_pad {
-            cell.no_connects.push(SchNoConnect { pos: (cx - 4, cy) });
+            cell.push_nc((cx - 4, cy));
         }
 
         // Right load cap & OSC_OUT label (or SchNoConnect if X2 is NC/unconnected/degree-1)
         if let Some(ref on2) = n2 {
             let cap_x = cx + 8;
-            cell.wires.push(SchWire {
-                a: (cx + 4, cy),
-                b: (cap_x + 2, cy),
-                net: on2.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (cap_x + 2, cy),
-                text: on2.clone(),
-                dir: LabelDir::Right,
-                cross_ref: None,
-                badge: ctx.net_badge(on2),
-            });
+            cell.push_wire((cx + 4, cy), (cap_x + 2, cy), on2.as_str());
+            cell.push_label(ctx, (cap_x + 2, cy), on2.as_str(), LabelDir::Right);
             if let Some((cref, cap_gnd)) = c2 {
                 let (p0, cn0, p1, _) = comp_two_pin_nets(ctx, &cref).unwrap();
                 let (tp, bp) = if cn0.is_some_and(BoardState::is_ground_net_name) {
@@ -4080,68 +3648,34 @@ fn build_crystal_cells(
                 };
                 let ccy = (cy + y_gnd) / 2;
                 let csym = place_2pin_vertical(ctx, &cref, cap_x, ccy, &tp, &bp);
-                cell.wires.push(SchWire {
-                    a: (cap_x, cy),
-                    b: (cap_x, ccy - 4),
-                    net: on2.clone(),
-                });
+                cell.push_wire((cap_x, cy), (cap_x, ccy - 4), on2.as_str());
                 if xtal_gnd_net.as_deref() == Some(cap_gnd.as_str()) {
-                    cell.wires.push(SchWire {
-                        a: (cap_x, ccy + 4),
-                        b: (cap_x, y_gnd),
-                        net: cap_gnd,
-                    });
+                    cell.push_wire((cap_x, ccy + 4), (cap_x, y_gnd), &cap_gnd);
                     gnd_x_min = gnd_x_min.min(cap_x);
                     gnd_x_max = gnd_x_max.max(cap_x);
                 } else {
-                    cell.wires.push(SchWire {
-                        a: (cap_x, ccy + 4),
-                        b: (cap_x, ccy + 6),
-                        net: cap_gnd.clone(),
-                    });
-                    let pref = ctx.next_pwr_ref();
-                    cell.power_ports.push(SchPowerPort {
-                        refdes: pref,
-                        net: cap_gnd,
-                        pos: (cap_x, ccy + 6),
-                        is_gnd: true,
-                        up: false,
-                    });
+                    cell.push_wire((cap_x, ccy + 4), (cap_x, ccy + 6), cap_gnd.as_str());
+                    cell.push_pwr(ctx, (cap_x, ccy + 6), &cap_gnd, true, false);
                 }
                 cell.symbols.push(csym);
             }
         } else if has_x2_pad {
-            cell.no_connects.push(SchNoConnect { pos: (cx + 4, cy) });
+            cell.push_nc((cx + 4, cy));
         }
 
         // Shared ground rail into ONE ground triangle ONLY if at least one ground wire landed on y_gnd!
         if gnd_x_min <= gnd_x_max {
             if let Some(gnet) = xtal_gnd_net {
                 if gnd_x_min < gnd_x_max {
-                    cell.wires.push(SchWire {
-                        a: (gnd_x_min, y_gnd),
-                        b: (gnd_x_max, y_gnd),
-                        net: gnet.clone(),
-                    });
+                    cell.push_wire((gnd_x_min, y_gnd), (gnd_x_max, y_gnd), gnet.as_str());
                 }
                 let gx = if gnd_x_min == gnd_x_max {
                     gnd_x_min
                 } else {
                     ceil_100mil((gnd_x_min + gnd_x_max) / 2).clamp(gnd_x_min, gnd_x_max)
                 };
-                cell.wires.push(SchWire {
-                    a: (gx, y_gnd),
-                    b: (gx, y_gnd + 2),
-                    net: gnet.clone(),
-                });
-                let pref = ctx.next_pwr_ref();
-                cell.power_ports.push(SchPowerPort {
-                    refdes: pref,
-                    net: gnet,
-                    pos: (gx, y_gnd + 2),
-                    is_gnd: true,
-                    up: false,
-                });
+                cell.push_wire((gx, y_gnd), (gx, y_gnd + 2), gnet.as_str());
+                cell.push_pwr(ctx, (gx, y_gnd + 2), &gnet, true, false);
             }
         }
 
@@ -4210,53 +3744,18 @@ fn build_button_pull_cells(
         let sw_cy = if let Some((r_ref, top_p, bot_p, rail)) = pull_r {
             let r_cy = 10;
             let rsym = place_2pin_vertical(ctx, &r_ref, cx, r_cy, &top_p, &bot_p);
-            cell.wires.push(SchWire {
-                a: (cx, r_cy - 4),
-                b: (cx, r_cy - 6),
-                net: rail.clone(),
-            });
-            let pref = ctx.next_pwr_ref();
-            cell.power_ports.push(SchPowerPort {
-                refdes: pref,
-                net: rail,
-                pos: (cx, r_cy - 6),
-                is_gnd: false,
-                up: true,
-            });
+            cell.push_wire((cx, r_cy - 4), (cx, r_cy - 6), rail.as_str());
+            cell.push_pwr(ctx, (cx, r_cy - 6), &rail, false, true);
             cell.symbols.push(rsym);
             let node_y = r_cy + 6;
-            cell.wires.push(SchWire {
-                a: (cx, r_cy + 4),
-                b: (cx, node_y + 2),
-                net: sig_net.clone(),
-            });
-            cell.wires.push(SchWire {
-                a: (cx, node_y),
-                b: (cx - 4, node_y),
-                net: sig_net.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (cx - 4, node_y),
-                text: sig_net.clone(),
-                dir: LabelDir::Left,
-                cross_ref: None,
-                badge: ctx.net_badge(&sig_net),
-            });
+            cell.push_wire((cx, r_cy + 4), (cx, node_y + 2), sig_net.as_str());
+            cell.push_wire((cx, node_y), (cx - 4, node_y), sig_net.as_str());
+            cell.push_label(ctx, (cx - 4, node_y), sig_net.as_str(), LabelDir::Left);
             node_y + 6
         } else {
             let node_y = 6;
-            cell.wires.push(SchWire {
-                a: (cx, node_y),
-                b: (cx - 4, node_y),
-                net: sig_net.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (cx - 4, node_y),
-                text: sig_net.clone(),
-                dir: LabelDir::Left,
-                cross_ref: None,
-                badge: ctx.net_badge(&sig_net),
-            });
+            cell.push_wire((cx, node_y), (cx - 4, node_y), sig_net.as_str());
+            cell.push_label(ctx, (cx - 4, node_y), sig_net.as_str(), LabelDir::Left);
             node_y + 4
         };
 
@@ -4265,88 +3764,37 @@ fn build_button_pull_cells(
         for p in &sw_sym.pins {
             if p.side != PinSide::Right {
                 if p.is_nc {
-                    cell.no_connects.push(SchNoConnect { pos: p.tip_pos });
+                    cell.push_nc(p.tip_pos);
                 }
                 continue;
             }
             if p.is_nc || p.net.is_none() {
-                cell.no_connects.push(SchNoConnect { pos: p.tip_pos });
+                cell.push_nc(p.tip_pos);
             } else if let Some(ref n) = p.net {
                 if BoardState::is_ground_net_name(n) {
                     let ex = p.tip_pos.0 + 2 + extra_port_idx * 4;
                     extra_port_idx += 1;
                     let gp = (ex, p.tip_pos.1 + 2);
-                    cell.wires.push(SchWire {
-                        a: p.tip_pos,
-                        b: (ex, p.tip_pos.1),
-                        net: n.clone(),
-                    });
-                    cell.wires.push(SchWire {
-                        a: (ex, p.tip_pos.1),
-                        b: gp,
-                        net: n.clone(),
-                    });
-                    let pref = ctx.next_pwr_ref();
-                    cell.power_ports.push(SchPowerPort {
-                        refdes: pref,
-                        net: n.clone(),
-                        pos: gp,
-                        is_gnd: true,
-                        up: false,
-                    });
+                    cell.push_wire(p.tip_pos, (ex, p.tip_pos.1), n.as_str());
+                    cell.push_wire((ex, p.tip_pos.1), gp, n.as_str());
+                    cell.push_pwr(ctx, gp, n.as_str(), true, false);
                 } else if ctx.is_power_rail(n) {
                     let ex = p.tip_pos.0 + 2 + extra_port_idx * 4;
                     extra_port_idx += 1;
                     let pp = (ex, p.tip_pos.1 - 2);
-                    cell.wires.push(SchWire {
-                        a: p.tip_pos,
-                        b: (ex, p.tip_pos.1),
-                        net: n.clone(),
-                    });
-                    cell.wires.push(SchWire {
-                        a: (ex, p.tip_pos.1),
-                        b: pp,
-                        net: n.clone(),
-                    });
-                    let pref = ctx.next_pwr_ref();
-                    cell.power_ports.push(SchPowerPort {
-                        refdes: pref,
-                        net: n.clone(),
-                        pos: pp,
-                        is_gnd: false,
-                        up: true,
-                    });
+                    cell.push_wire(p.tip_pos, (ex, p.tip_pos.1), n.as_str());
+                    cell.push_wire((ex, p.tip_pos.1), pp, n.as_str());
+                    cell.push_pwr(ctx, pp, n.as_str(), false, true);
                 } else {
                     let ep = (p.tip_pos.0 + 2, p.tip_pos.1);
-                    cell.wires.push(SchWire {
-                        a: p.tip_pos,
-                        b: ep,
-                        net: n.clone(),
-                    });
-                    cell.labels.push(SchLabel {
-                        pos: ep,
-                        text: n.clone(),
-                        dir: LabelDir::Right,
-                        cross_ref: None,
-                        badge: ctx.net_badge(n),
-                    });
+                    cell.push_wire(p.tip_pos, ep, n.as_str());
+                    cell.push_label(ctx, ep, n.as_str(), LabelDir::Right);
                 }
             }
         }
         cell.symbols.push(sw_sym);
-        cell.wires.push(SchWire {
-            a: (cx, sw_cy + 4),
-            b: (cx, sw_cy + 6),
-            net: gnd_net.clone(),
-        });
-        let pref = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref,
-            net: gnd_net,
-            pos: (cx, sw_cy + 6),
-            is_gnd: true,
-            up: false,
-        });
+        cell.push_wire((cx, sw_cy + 4), (cx, sw_cy + 6), gnd_net.as_str());
+        cell.push_pwr(ctx, (cx, sw_cy + 6), &gnd_net, true, false);
 
         cells.push(cell);
     }
@@ -4418,23 +3866,9 @@ fn build_led_chain_cells(
             let dsym = place_2pin_vertical(ctx, d, cx, d_cy, &a_pad, &k_pad);
             cell.symbols.push(rsym);
             cell.symbols.push(dsym);
-            cell.wires.push(SchWire {
-                a: (cx, r_cy + 4),
-                b: (cx, d_cy - 4),
-                net: mid_net.clone(),
-            });
-            cell.wires.push(SchWire {
-                a: (cx, mid_y),
-                b: (cx + 2, mid_y),
-                net: mid_net.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (cx + 2, mid_y),
-                text: mid_net.clone(),
-                dir: LabelDir::Right,
-                cross_ref: None,
-                badge: ctx.net_badge(&mid_net),
-            });
+            cell.push_wire((cx, r_cy + 4), (cx, d_cy - 4), mid_net.as_str());
+            cell.push_wire((cx, mid_y), (cx + 2, mid_y), mid_net.as_str());
+            cell.push_label(ctx, (cx + 2, mid_y), mid_net.as_str(), LabelDir::Right);
             attach_vertical_terminal(ctx, &mut cell, (cx, r_cy - 4), true, r_outer_net.as_deref());
             attach_vertical_terminal(ctx, &mut cell, (cx, d_cy + 4), false, k_net.as_deref());
         } else {
@@ -4447,23 +3881,9 @@ fn build_led_chain_cells(
             let rsym = place_2pin_vertical(ctx, &r_ref, cx, r_cy, &r_mid_pad, &r_outer_pad);
             cell.symbols.push(dsym);
             cell.symbols.push(rsym);
-            cell.wires.push(SchWire {
-                a: (cx, d_cy + 4),
-                b: (cx, r_cy - 4),
-                net: mid_net.clone(),
-            });
-            cell.wires.push(SchWire {
-                a: (cx, mid_y),
-                b: (cx + 2, mid_y),
-                net: mid_net.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (cx + 2, mid_y),
-                text: mid_net.clone(),
-                dir: LabelDir::Right,
-                cross_ref: None,
-                badge: ctx.net_badge(&mid_net),
-            });
+            cell.push_wire((cx, d_cy + 4), (cx, r_cy - 4), mid_net.as_str());
+            cell.push_wire((cx, mid_y), (cx + 2, mid_y), mid_net.as_str());
+            cell.push_label(ctx, (cx + 2, mid_y), mid_net.as_str(), LabelDir::Right);
             attach_vertical_terminal(ctx, &mut cell, (cx, d_cy - 4), true, a_net.as_deref());
             attach_vertical_terminal(ctx, &mut cell, (cx, r_cy + 4), false, r_outer_net.as_deref());
         }
@@ -4481,60 +3901,24 @@ fn attach_vertical_terminal(
     net: Option<&str>,
 ) {
     let Some(n) = net else {
-        cell.no_connects.push(SchNoConnect { pos: tip });
+        cell.push_nc(tip);
         return;
     };
     let dy = if is_top { -2 } else { 2 };
     if BoardState::is_ground_net_name(n) {
         let ep = (tip.0, tip.1 + dy);
-        cell.wires.push(SchWire {
-            a: tip,
-            b: ep,
-            net: n.to_string(),
-        });
-        let pref = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref,
-            net: n.to_string(),
-            pos: ep,
-            is_gnd: true,
-            up: false,
-        });
+        cell.push_wire(tip, ep, n);
+        cell.push_pwr(ctx, ep, n, true, false);
     } else if ctx.is_power_rail(n) {
         let ep = (tip.0, tip.1 + dy);
-        cell.wires.push(SchWire {
-            a: tip,
-            b: ep,
-            net: n.to_string(),
-        });
-        let pref = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref,
-            net: n.to_string(),
-            pos: ep,
-            is_gnd: false,
-            up: true,
-        });
+        cell.push_wire(tip, ep, n);
+        cell.push_pwr(ctx, ep, n, false, true);
     } else {
         let elbow = (tip.0, tip.1 + dy);
         let ep = (tip.0 - 2, elbow.1);
-        cell.wires.push(SchWire {
-            a: tip,
-            b: elbow,
-            net: n.to_string(),
-        });
-        cell.wires.push(SchWire {
-            a: elbow,
-            b: ep,
-            net: n.to_string(),
-        });
-        cell.labels.push(SchLabel {
-            pos: ep,
-            text: n.to_string(),
-            dir: LabelDir::Left,
-            cross_ref: None,
-            badge: ctx.net_badge(n),
-        });
+        cell.push_wire(tip, elbow, n);
+        cell.push_wire(elbow, ep, n);
+        cell.push_label(ctx, ep, n, LabelDir::Left);
     }
 }
 
@@ -4640,55 +4024,20 @@ fn build_series_bridge_cells(
         let jx = 8;
         let jy = 6;
         // Left label -> junction (jx, jy) -> horizontal R_GAIN -> Right label
-        cell.wires.push(SchWire {
-            a: (jx - 4, jy),
-            b: (jx + 4, jy),
-            net: shared_net.clone(),
-        });
-        cell.labels.push(SchLabel {
-            pos: (jx - 4, jy),
-            text: shared_net.clone(),
-            dir: LabelDir::Left,
-            cross_ref: None,
-            badge: ctx.net_badge(&shared_net),
-        });
+        cell.push_wire((jx - 4, jy), (jx + 4, jy), shared_net.as_str());
+        cell.push_label(ctx, (jx - 4, jy), shared_net.as_str(), LabelDir::Left);
         let ser_sym = place_2pin_horizontal(ctx, r_ser, jx + 8, jy, &ser_l_pad, &ser_r_pad);
         cell.symbols.push(ser_sym);
-        cell.wires.push(SchWire {
-            a: (jx + 12, jy),
-            b: (jx + 16, jy),
-            net: out_net.clone(),
-        });
-        cell.labels.push(SchLabel {
-            pos: (jx + 16, jy),
-            text: out_net.clone(),
-            dir: LabelDir::Right,
-            cross_ref: None,
-            badge: ctx.net_badge(&out_net),
-        });
+        cell.push_wire((jx + 12, jy), (jx + 16, jy), out_net.as_str());
+        cell.push_label(ctx, (jx + 16, jy), out_net.as_str(), LabelDir::Right);
 
         // Vertical R_SHNT hanging from (jx, jy) -> GND
         let sh_cy = jy + 8;
         let sh_sym = place_2pin_vertical(ctx, &r_sh, jx, sh_cy, &sh_top, &sh_bot);
         cell.symbols.push(sh_sym);
-        cell.wires.push(SchWire {
-            a: (jx, jy),
-            b: (jx, sh_cy - 4),
-            net: shared_net,
-        });
-        cell.wires.push(SchWire {
-            a: (jx, sh_cy + 4),
-            b: (jx, sh_cy + 6),
-            net: gnd_net.clone(),
-        });
-        let pref = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref,
-            net: gnd_net,
-            pos: (jx, sh_cy + 6),
-            is_gnd: true,
-            up: false,
-        });
+        cell.push_wire((jx, jy), (jx, sh_cy - 4), &shared_net);
+        cell.push_wire((jx, sh_cy + 4), (jx, sh_cy + 6), gnd_net.as_str());
+        cell.push_pwr(ctx, (jx, sh_cy + 6), &gnd_net, true, false);
 
         cells.push(cell);
     }
@@ -4848,80 +4197,29 @@ fn build_divider_and_rc_cells(
         cell.symbols.push(tsym);
         cell.symbols.push(bsym);
         attach_vertical_terminal(ctx, &mut cell, (x_r, top_cy - 4), true, Some(&top_net));
-        cell.wires.push(SchWire {
-            a: (x_r, top_cy + 4),
-            b: (x_r, bot_cy - 4),
-            net: mid_net.clone(),
-        });
+        cell.push_wire((x_r, top_cy + 4), (x_r, bot_cy - 4), mid_net.as_str());
 
         if let Some((c_ref, ct_p, cb_p, cap_gnd)) = c_filt {
             let x_c = x_r + 12;
             let csym = place_2pin_vertical(ctx, &c_ref, x_c, bot_cy, &ct_p, &cb_p);
             cell.symbols.push(csym);
-            cell.wires.push(SchWire {
-                a: (x_r, y_mid),
-                b: (x_c + 2, y_mid),
-                net: mid_net.clone(),
-            });
-            cell.wires.push(SchWire {
-                a: (x_c, y_mid),
-                b: (x_c, bot_cy - 4),
-                net: mid_net.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (x_c + 2, y_mid),
-                text: mid_net.clone(),
-                dir: LabelDir::Right,
-                cross_ref: None,
-                badge: ctx.net_badge(&mid_net),
-            });
+            cell.push_wire((x_r, y_mid), (x_c + 2, y_mid), mid_net.as_str());
+            cell.push_wire((x_c, y_mid), (x_c, bot_cy - 4), mid_net.as_str());
+            cell.push_label(ctx, (x_c + 2, y_mid), mid_net.as_str(), LabelDir::Right);
             if cap_gnd == gnd_net {
-                cell.wires.push(SchWire {
-                    a: (x_r, bot_cy + 4),
-                    b: (x_r, y_gnd),
-                    net: gnd_net.clone(),
-                });
-                cell.wires.push(SchWire {
-                    a: (x_c, bot_cy + 4),
-                    b: (x_c, y_gnd),
-                    net: gnd_net.clone(),
-                });
-                cell.wires.push(SchWire {
-                    a: (x_r, y_gnd),
-                    b: (x_c, y_gnd),
-                    net: gnd_net.clone(),
-                });
+                cell.push_wire((x_r, bot_cy + 4), (x_r, y_gnd), gnd_net.as_str());
+                cell.push_wire((x_c, bot_cy + 4), (x_c, y_gnd), gnd_net.as_str());
+                cell.push_wire((x_r, y_gnd), (x_c, y_gnd), gnd_net.as_str());
                 let gx = ceil_100mil((x_r + x_c) / 2);
-                cell.wires.push(SchWire {
-                    a: (gx, y_gnd),
-                    b: (gx, y_gnd + 2),
-                    net: gnd_net.clone(),
-                });
-                let pref = ctx.next_pwr_ref();
-                cell.power_ports.push(SchPowerPort {
-                    refdes: pref,
-                    net: gnd_net,
-                    pos: (gx, y_gnd + 2),
-                    is_gnd: true,
-                    up: false,
-                });
+                cell.push_wire((gx, y_gnd), (gx, y_gnd + 2), gnd_net.as_str());
+                cell.push_pwr(ctx, (gx, y_gnd + 2), &gnd_net, true, false);
             } else {
                 attach_vertical_terminal(ctx, &mut cell, (x_r, bot_cy + 4), false, Some(&gnd_net));
                 attach_vertical_terminal(ctx, &mut cell, (x_c, bot_cy + 4), false, Some(&cap_gnd));
             }
         } else {
-            cell.wires.push(SchWire {
-                a: (x_r, y_mid),
-                b: (x_r + 4, y_mid),
-                net: mid_net.clone(),
-            });
-            cell.labels.push(SchLabel {
-                pos: (x_r + 4, y_mid),
-                text: mid_net.clone(),
-                dir: LabelDir::Right,
-                cross_ref: None,
-                badge: ctx.net_badge(&mid_net),
-            });
+            cell.push_wire((x_r, y_mid), (x_r + 4, y_mid), mid_net.as_str());
+            cell.push_label(ctx, (x_r + 4, y_mid), mid_net.as_str(), LabelDir::Right);
             attach_vertical_terminal(ctx, &mut cell, (x_r, bot_cy + 4), false, Some(&gnd_net));
         }
 
@@ -4992,23 +4290,9 @@ fn build_divider_and_rc_cells(
         cell.symbols.push(rsym);
         cell.symbols.push(csym);
         attach_vertical_terminal(ctx, &mut cell, (cx, r_cy - 4), true, Some(&rail));
-        cell.wires.push(SchWire {
-            a: (cx, r_cy + 4),
-            b: (cx, c_cy - 4),
-            net: mid_net.clone(),
-        });
-        cell.wires.push(SchWire {
-            a: (cx, y_mid),
-            b: (cx + 4, y_mid),
-            net: mid_net.clone(),
-        });
-        cell.labels.push(SchLabel {
-            pos: (cx + 4, y_mid),
-            text: mid_net.clone(),
-            dir: LabelDir::Right,
-            cross_ref: None,
-            badge: ctx.net_badge(&mid_net),
-        });
+        cell.push_wire((cx, r_cy + 4), (cx, c_cy - 4), mid_net.as_str());
+        cell.push_wire((cx, y_mid), (cx + 4, y_mid), mid_net.as_str());
+        cell.push_label(ctx, (cx + 4, y_mid), mid_net.as_str(), LabelDir::Right);
         attach_vertical_terminal(ctx, &mut cell, (cx, c_cy + 4), false, Some(&gnd_net));
 
         cells.push(cell);
@@ -5285,58 +4569,20 @@ fn build_decoupling_ladder_cells(
             xs.push(cx);
             let sym = place_2pin_vertical(ctx, &item.cap_ref, cx, cy, &item.top_pad, &item.bot_pad);
             cell.symbols.push(sym);
-            cell.wires.push(SchWire {
-                a: (cx, y_top),
-                b: (cx, cy - 4),
-                net: rail.clone(),
-            });
-            cell.wires.push(SchWire {
-                a: (cx, cy + 4),
-                b: (cx, y_bot),
-                net: gnd_net.clone(),
-            });
+            cell.push_wire((cx, y_top), (cx, cy - 4), rail.as_str());
+            cell.push_wire((cx, cy + 4), (cx, y_bot), gnd_net.as_str());
         }
         let x_first = *xs.first().unwrap();
         let x_last = *xs.last().unwrap();
         if x_first < x_last {
-            cell.wires.push(SchWire {
-                a: (x_first, y_top),
-                b: (x_last, y_top),
-                net: rail.clone(),
-            });
-            cell.wires.push(SchWire {
-                a: (x_first, y_bot),
-                b: (x_last, y_bot),
-                net: gnd_net.clone(),
-            });
+            cell.push_wire((x_first, y_top), (x_last, y_top), rail.as_str());
+            cell.push_wire((x_first, y_bot), (x_last, y_bot), gnd_net.as_str());
         }
         let x_mid = ceil_100mil((x_first + x_last) / 2);
-        cell.wires.push(SchWire {
-            a: (x_mid, y_top),
-            b: (x_mid, y_top - 2),
-            net: rail.clone(),
-        });
-        let pref_top = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref_top,
-            net: rail,
-            pos: (x_mid, y_top - 2),
-            is_gnd: false,
-            up: true,
-        });
-        cell.wires.push(SchWire {
-            a: (x_mid, y_bot),
-            b: (x_mid, y_bot + 2),
-            net: gnd_net.clone(),
-        });
-        let pref_bot = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref_bot,
-            net: gnd_net,
-            pos: (x_mid, y_bot + 2),
-            is_gnd: true,
-            up: false,
-        });
+        cell.push_wire((x_mid, y_top), (x_mid, y_top - 2), rail.as_str());
+        cell.push_pwr(ctx, (x_mid, y_top - 2), &rail, false, true);
+        cell.push_wire((x_mid, y_bot), (x_mid, y_bot + 2), gnd_net.as_str());
+        cell.push_pwr(ctx, (x_mid, y_bot + 2), &gnd_net, true, false);
 
         cells.push(cell);
     }
@@ -5486,79 +4732,28 @@ fn build_pull_bank_cells(
             cell.symbols.push(sym);
 
             if is_pullup {
-                cell.wires.push(SchWire {
-                    a: (cx, y_rail),
-                    b: (cx, cy - 4),
-                    net: rail.clone(),
-                });
+                cell.push_wire((cx, y_rail), (cx, cy - 4), rail.as_str());
                 let sig_y = cy + 6;
-                cell.wires.push(SchWire {
-                    a: (cx, cy + 4),
-                    b: (cx, sig_y),
-                    net: sig.clone(),
-                });
-                cell.wires.push(SchWire {
-                    a: (cx, sig_y),
-                    b: (cx + 2, sig_y),
-                    net: sig.clone(),
-                });
-                cell.labels.push(SchLabel {
-                    pos: (cx + 2, sig_y),
-                    text: sig.clone(),
-                    dir: LabelDir::Right,
-                    cross_ref: None,
-                    badge: ctx.net_badge(sig),
-                });
+                cell.push_wire((cx, cy + 4), (cx, sig_y), sig.as_str());
+                cell.push_wire((cx, sig_y), (cx + 2, sig_y), sig.as_str());
+                cell.push_label(ctx, (cx + 2, sig_y), sig.as_str(), LabelDir::Right);
             } else {
                 let sig_y = cy - 6;
-                cell.wires.push(SchWire {
-                    a: (cx, cy - 4),
-                    b: (cx, sig_y),
-                    net: sig.clone(),
-                });
-                cell.wires.push(SchWire {
-                    a: (cx, sig_y),
-                    b: (cx + 2, sig_y),
-                    net: sig.clone(),
-                });
-                cell.labels.push(SchLabel {
-                    pos: (cx + 2, sig_y),
-                    text: sig.clone(),
-                    dir: LabelDir::Right,
-                    cross_ref: None,
-                    badge: ctx.net_badge(sig),
-                });
-                cell.wires.push(SchWire {
-                    a: (cx, cy + 4),
-                    b: (cx, y_rail),
-                    net: rail.clone(),
-                });
+                cell.push_wire((cx, cy - 4), (cx, sig_y), sig.as_str());
+                cell.push_wire((cx, sig_y), (cx + 2, sig_y), sig.as_str());
+                cell.push_label(ctx, (cx + 2, sig_y), sig.as_str(), LabelDir::Right);
+                cell.push_wire((cx, cy + 4), (cx, y_rail), rail.as_str());
             }
         }
         let x_first = *xs.first().unwrap();
         let x_last = *xs.last().unwrap();
         if x_first < x_last {
-            cell.wires.push(SchWire {
-                a: (x_first, y_rail),
-                b: (x_last, y_rail),
-                net: rail.clone(),
-            });
+            cell.push_wire((x_first, y_rail), (x_last, y_rail), rail.as_str());
         }
         let x_mid = ceil_100mil((x_first + x_last) / 2);
         let p_dy = if is_pullup { -2 } else { 2 };
-        cell.wires.push(SchWire {
-            a: (x_mid, y_rail),
-            b: (x_mid, y_rail + p_dy),
-            net: rail.clone(),
-        });
-        let pref = ctx.next_pwr_ref();
-        cell.power_ports.push(SchPowerPort {
-            refdes: pref,
-            net: rail.clone(),
-            pos: (x_mid, y_rail + p_dy),
-            is_gnd: !is_pullup,
-            up: is_pullup,
-        });
+        cell.push_wire((x_mid, y_rail), (x_mid, y_rail + p_dy), rail.as_str());
+        cell.push_pwr(ctx, (x_mid, y_rail + p_dy), rail.as_str(), !is_pullup, is_pullup);
 
         cells.push(cell);
     }
@@ -5611,20 +4806,10 @@ fn build_standalone_cells(
                 );
                 cell.symbols.push(sym);
                 if is_nc {
-                    cell.no_connects.push(SchNoConnect { pos: tip });
+                    cell.push_nc(tip);
                 } else if let Some(n) = net {
-                    cell.wires.push(SchWire {
-                        a: tip,
-                        b: (tip.0 - 2, tip.1),
-                        net: n.clone(),
-                    });
-                    cell.labels.push(SchLabel {
-                        pos: (tip.0 - 2, tip.1),
-                        text: n.clone(),
-                        dir: LabelDir::Left,
-                        cross_ref: None,
-                        badge: ctx.net_badge(&n),
-                    });
+                    cell.push_wire(tip, (tip.0 - 2, tip.1), n.as_str());
+                    cell.push_label(ctx, (tip.0 - 2, tip.1), n.as_str(), LabelDir::Left);
                 }
             }
             SymbolStyle::Mosfet => {
@@ -5662,7 +4847,7 @@ fn build_standalone_cells(
                     let q_sym = place_mosfet(ctx, r, 10, 10, &g_pad, &d_pad, &s_pad);
                     for p in &q_sym.pins {
                         if p.is_nc || p.net.is_none() {
-                            cell.no_connects.push(SchNoConnect { pos: p.tip_pos });
+                            cell.push_nc(p.tip_pos);
                             continue;
                         }
                         let n = p.net.as_deref().unwrap();
@@ -5671,18 +4856,8 @@ fn build_standalone_cells(
                             PinSide::Bottom => attach_vertical_terminal(ctx, &mut cell, p.tip_pos, false, Some(n)),
                             _ => {
                                 let ep = (p.tip_pos.0 - 2, p.tip_pos.1);
-                                cell.wires.push(SchWire {
-                                    a: p.tip_pos,
-                                    b: ep,
-                                    net: n.to_string(),
-                                });
-                                cell.labels.push(SchLabel {
-                                    pos: ep,
-                                    text: n.to_string(),
-                                    dir: LabelDir::Left,
-                                    cross_ref: None,
-                                    badge: ctx.net_badge(n),
-                                });
+                                cell.push_wire(p.tip_pos, ep, n);
+                                cell.push_label(ctx, ep, n, LabelDir::Left);
                             }
                         }
                     }
@@ -5724,45 +4899,21 @@ fn build_standalone_cells(
                 ] {
                     let sign = if dir == LabelDir::Left { -1 } else { 1 };
                     let Some(n) = net else {
-                        cell.no_connects.push(SchNoConnect { pos: tip });
+                        cell.push_nc(tip);
                         continue;
                     };
                     let ep = (tip.0 + sign * 2, tip.1);
-                    cell.wires.push(SchWire {
-                        a: tip,
-                        b: ep,
-                        net: n.clone(),
-                    });
+                    cell.push_wire(tip, ep, n.as_str());
                     if BoardState::is_ground_net_name(&n) {
                         let gp = (ep.0, ep.1 + 2);
-                        cell.wires.push(SchWire { a: ep, b: gp, net: n.clone() });
-                        let pref = ctx.next_pwr_ref();
-                        cell.power_ports.push(SchPowerPort {
-                            refdes: pref,
-                            net: n,
-                            pos: gp,
-                            is_gnd: true,
-                            up: false,
-                        });
+                        cell.push_wire(ep, gp, n.as_str());
+                        cell.push_pwr(ctx, gp, &n, true, false);
                     } else if ctx.is_power_rail(&n) {
                         let pp = (ep.0, ep.1 - 2);
-                        cell.wires.push(SchWire { a: ep, b: pp, net: n.clone() });
-                        let pref = ctx.next_pwr_ref();
-                        cell.power_ports.push(SchPowerPort {
-                            refdes: pref,
-                            net: n,
-                            pos: pp,
-                            is_gnd: false,
-                            up: true,
-                        });
+                        cell.push_wire(ep, pp, n.as_str());
+                        cell.push_pwr(ctx, pp, &n, false, true);
                     } else {
-                        cell.labels.push(SchLabel {
-                            pos: ep,
-                            text: n.clone(),
-                            dir,
-                            cross_ref: None,
-                            badge: ctx.net_badge(&n),
-                        });
+                        cell.push_label(ctx, ep, n.as_str(), dir);
                     }
                 }
             }
@@ -6549,7 +5700,7 @@ fn build_power_summary(ctx: &SchCtx<'_>) -> String {
     let mut rails: Vec<(i64, String)> = Vec::new();
     let mut has_gnd = false;
     for net in ctx.state.nets.keys() {
-        if ctx.net_degree(net) < 2 {
+        if ctx.net_degree(net) == 0 {
             continue;
         }
         if BoardState::is_ground_net_name(net) {
@@ -7800,8 +6951,15 @@ mod tests {
         assert_eq!(j_usb.pins.iter().filter(|p| p.side == PinSide::Right).count(), 8);
         assert_eq!(j_usb.body_rect.height(), 20); // 25.4 mm!
 
-        // 3. No 1-pin net label ever emitted
-        assert!(!sheet.labels.iter().any(|l| l.text == "DANGLING_1PIN"));
+        // 3. Named 1-pin net is preserved as a net label (never collapsed to SchNoConnect),
+        //    while genuinely unconnected / explicit NC pins still get SchNoConnect!
+        assert!(sheet.labels.iter().any(|l| l.text == "DANGLING_1PIN"));
+        let a5_pin = j_usb.pins.iter().find(|p| p.pad_id == "A5").unwrap();
+        assert!(!a5_pin.is_nc);
+        assert!(!sheet.no_connects.iter().any(|nc| nc.pos == a5_pin.tip_pos));
+        let a8_pin = j_usb.pins.iter().find(|p| p.pad_id == "A8").unwrap();
+        assert!(a8_pin.is_nc);
+        assert!(sheet.no_connects.iter().any(|nc| nc.pos == a8_pin.tip_pos));
 
         // 4. Hard ERC PinType invariants:
         //    - Zero PinType::Nc emitted (all NC downgraded to Passive + SchNoConnect)

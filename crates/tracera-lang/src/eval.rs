@@ -155,7 +155,7 @@ impl Val {
     fn as_num(&self, line: usize, ctx: &str) -> Result<f64, CoreError> {
         match *self {
             Val::Num(v) if v.is_finite() => Ok(v),
-            _ => Err(CoreError::new(format!("line {}: expected number for {}", line, ctx))),
+            _ => Err(line_err2(line, "expected number for ", ctx)),
         }
     }
 
@@ -163,7 +163,7 @@ impl Val {
     fn as_int(&self, line: usize, ctx: &str) -> Result<i64, CoreError> {
         let v = self.as_num(line, ctx)?;
         if (v - v.round()).abs() > 1e-6 || v.abs() > 1e12 {
-            return Err(CoreError::new(format!("line {}: expected integer for {}", line, ctx)));
+            return Err(line_err2(line, "expected integer for ", ctx));
         }
         Ok(v.round() as i64)
     }
@@ -172,13 +172,13 @@ impl Val {
     fn as_pos_usize(&self, line: usize, ctx: &str) -> Result<usize, CoreError> {
         let n = self.as_int(line, ctx)?;
         if n < 1 {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: {} must be >= 1 (got {})",
                 line, ctx, n
             )));
         }
         usize::try_from(n).map_err(|_| {
-            CoreError::new(format!("line {}: {} out of range ({})", line, ctx, n))
+            CoreError::fmt(format_args!("line {}: {} out of range ({})", line, ctx, n))
         })
     }
 
@@ -186,7 +186,7 @@ impl Val {
     fn as_bool(&self, line: usize, ctx: &str) -> Result<bool, CoreError> {
         match *self {
             Val::Bool(b) => Ok(b),
-            _ => Err(CoreError::new(format!("line {}: expected bool for {}", line, ctx))),
+            _ => Err(line_err2(line, "expected bool for ", ctx)),
         }
     }
 
@@ -194,7 +194,7 @@ impl Val {
     fn as_str(&self, line: usize, ctx: &str) -> Result<&str, CoreError> {
         match self {
             Val::Str(s) => Ok(s.as_str()),
-            _ => Err(CoreError::new(format!("line {}: expected string for {}", line, ctx))),
+            _ => Err(line_err2(line, "expected string for ", ctx)),
         }
     }
 
@@ -206,7 +206,7 @@ impl Val {
                 let y = mm_to_nm(v[1].as_num(line, ctx)?)?;
                 Ok(Pt::new(x, y))
             }
-            _ => Err(CoreError::new(format!("line {}: expected (x, y) tuple for {}", line, ctx))),
+            _ => Err(line_err2(line, "expected (x, y) tuple for ", ctx)),
         }
     }
 
@@ -270,12 +270,22 @@ fn auto_thermal_grid(comp: &Component, drill_nm: i64, rules: &DesignRules) -> (u
 
 #[inline(never)]
 fn line_err(line: usize, msg: &str) -> CoreError {
-    CoreError::new(format!("line {}: {}", line, msg))
+    CoreError::fmt(format_args!("line {}: {}", line, msg))
 }
 
 #[inline(never)]
 fn bad_args(line: usize, name: &str, msg: &str) -> CoreError {
-    CoreError::new(format!("line {}: {}{}", line, name, msg))
+    line_err2(line, name, msg)
+}
+
+#[inline(never)]
+fn line_err2(line: usize, a: &str, b: &str) -> CoreError {
+    CoreError::fmt(format_args!("line {}: {}{}", line, a, b))
+}
+
+#[inline(never)]
+fn line_err3(line: usize, a: &str, b: &str, c: &str) -> CoreError {
+    CoreError::fmt(format_args!("line {}: {}{}{}", line, a, b, c))
 }
 
 #[inline(never)]
@@ -383,7 +393,7 @@ fn pos_or_kw_req_str<'a>(
 
 fn exact_i64(n: f64, line: usize, ctx: &str) -> Result<i64, CoreError> {
     if !n.is_finite() || n.fract() != 0.0 || n < (i64::MIN as f64) || n >= 9223372036854775808.0 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "line {}: expected finite exact integer for {} (got {})",
             line, ctx, n
         )));
@@ -549,6 +559,9 @@ fn is_power_or_ground_atom(up: &str) -> bool {
             | "BAT"
             | "BAT+"
             | "BAT-"
+            | "BATT"
+            | "BATT+"
+            | "BATT-"
             | "SW"
             | "VSW"
             | "VSYS"
@@ -604,6 +617,12 @@ fn is_power_or_ground_atom(up: &str) -> bool {
             | "VBAT"
             | "VBATT"
             | "V_BAT"
+            | "V_IN"
+            | "V_OUT"
+            | "V_DD"
+            | "V_SS"
+            | "V_3V3"
+            | "V_5V"
             | "EPAD"
             | "EP"
             | "3V3"
@@ -627,10 +646,10 @@ fn is_power_or_ground_atom(up: &str) -> bool {
     }
     const BROAD_PFX: &[&str] = &[
         "GND", "VSS", "VDD", "VCC", "AVDD", "DVDD", "PVDD", "IOVDD", "DOVDD", "AVCC", "DVCC",
-        "PVCC", "AVSS", "DVSS", "AGND", "DGND", "PGND", "SGND", "EPAD", "VBUS", "VBAT", "VIN",
-        "VOUT", "VSYS", "VMOT", "VREF", "VREG", "VDDA", "VDDD", "VDDIO", "VCORE", "VDRV", "VSW",
-        "VEE", "VPP", "VPWR", "PVIN", "AVIN", "SVIN", "V3V3", "3V3", "5V", "1V8", "2V8", "2V5",
-        "1V2", "1V5", "12V", "24V",
+        "PVCC", "AVSS", "DVSS", "AGND", "DGND", "PGND", "SGND", "EPAD", "VBUS", "VBAT", "BATT",
+        "VIN", "VOUT", "V_IN", "V_OUT", "V_DD", "V_SS", "V_3V3", "V_5V", "VSYS", "VMOT", "VREF",
+        "VREG", "VDDA", "VDDD", "VDDIO", "VCORE", "VDRV", "VSW", "VEE", "VPP", "VPWR", "PVIN",
+        "AVIN", "SVIN", "V3V3", "3V3", "5V", "1V8", "2V8", "2V5", "1V2", "1V5", "12V", "24V",
     ];
     for pfx in BROAD_PFX {
         if no_sign.starts_with(pfx) {
@@ -654,7 +673,14 @@ fn is_power_or_ground_pin_name(name: &str) -> bool {
     if is_power_or_ground_atom(&up) {
         return true;
     }
-    up.split(['_', '-', '/'])
+    if up
+        .split(|c: char| matches!(c, '.' | ':' | '/') || c.is_ascii_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .any(is_power_or_ground_atom)
+    {
+        return true;
+    }
+    up.split(|c: char| matches!(c, '_' | '-' | '/' | '.' | ':') || c.is_ascii_whitespace())
         .filter(|tok| !tok.is_empty())
         .any(is_power_or_ground_atom)
 }
@@ -737,13 +763,22 @@ impl<'a> Evaluator<'a> {
             return;
         }
         let mut connected: Vec<(&str, &str)> = Vec::new();
+        let mut pwr_net_comps: Vec<&str> = Vec::new();
         for net in self.state.nets.values() {
+            let is_pwr_net = net.power_source
+                || BoardState::is_ground_net_name(&net.name)
+                || is_power_or_ground_pin_name(&net.name);
             for pr in &net.pads {
                 connected.push((pr.refdes.as_str(), pr.pad_id.as_str()));
+                if is_pwr_net {
+                    pwr_net_comps.push(pr.refdes.as_str());
+                }
             }
         }
         tracera_core::compact_sort(&mut connected);
         connected.dedup();
+        tracera_core::compact_sort(&mut pwr_net_comps);
+        pwr_net_comps.dedup();
         let comps = Arc::make_mut(&mut self.state.components);
         for refdes in &self.auto_unused_nc_comps {
             if let Some(comp) = comps.get_mut(refdes) {
@@ -766,10 +801,18 @@ impl<'a> Evaluator<'a> {
                         all_passive_or_nc = false;
                     }
                 }
-                // Guard: never waive all pads of a completely unwired >=4-pad generic IC/part
-                // that has no power/ground pad classification (prevents unpowered soic/qfn/lqfp/custom
-                // ICs from passing ERC=0 via `| unused_nc()`).
-                if copper_count >= 4 && wired_count == 0 && !has_pwr_or_gnd && all_passive_or_nc {
+                let has_pwr_or_gnd_net = pwr_net_comps.binary_search(&refdes.as_str()).is_ok();
+                let is_wired_header =
+                    comp.footprint_name.starts_with("Header_") && wired_count > 0;
+                // Guard: never waive remaining pads of a >=3-pad generic unnamed passive part
+                // that has no power/ground pad classification AND no connected power/ground rail
+                // (prevents unpowered soic/qfn/lqfp/sot23/custom ICs from passing ERC=0 via `unused_nc()`).
+                if copper_count >= 3
+                    && !has_pwr_or_gnd
+                    && all_passive_or_nc
+                    && !has_pwr_or_gnd_net
+                    && !is_wired_header
+                {
                     continue;
                 }
                 for pad in &comp.pads {
@@ -824,7 +867,7 @@ impl<'a> Evaluator<'a> {
     fn tick(&mut self, line: usize) -> Result<(), CoreError> {
         self.steps += 1;
         if self.steps > MAX_EVAL_STEPS {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: evaluation step limit ({}) exceeded",
                 line, MAX_EVAL_STEPS
             )));
@@ -860,15 +903,12 @@ impl<'a> Evaluator<'a> {
                     return Err(line_err(*line, "def is not allowed inside plugin trc_delta"));
                 }
                 if matches!(name.as_str(), "def" | "true" | "false") {
-                    return Err(CoreError::new(format!(
-                        "line {}: cannot shadow reserved keyword '{}'",
-                        line, name
-                    )));
+                    return Err(line_err3(*line, "cannot shadow reserved keyword '", name, "'"));
                 }
                 if !self.state.def_sources.contains_key(name)
                     && self.state.def_sources.len() >= MAX_DEF_SOURCES
                 {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: def limit ({}) exceeded",
                         line, MAX_DEF_SOURCES
                     )));
@@ -886,11 +926,14 @@ impl<'a> Evaluator<'a> {
                 Ok(())
             }
             Stmt::Assign { name, expr, line } => {
+                if self.in_trc_delta {
+                    return Err(line_err(
+                        *line,
+                        "assignment is not allowed inside plugin trc_delta",
+                    ));
+                }
                 if matches!(name.as_str(), "def" | "true" | "false") {
-                    return Err(CoreError::new(format!(
-                        "line {}: cannot assign to reserved keyword '{}'",
-                        line, name
-                    )));
+                    return Err(line_err3(*line, "cannot assign to reserved keyword '", name, "'"));
                 }
                 let val = self.eval_expr(expr)?;
                 self.bind_name(name, val, *line)
@@ -932,10 +975,7 @@ impl<'a> Evaluator<'a> {
                         });
                         return self.commit_component(refdes, *comp, constraint, unused_nc, *line);
                     }
-                    return Err(CoreError::new(format!(
-                        "line {}: unassigned component draft (assign to a refdes like `R1 = ...`)",
-                        line
-                    )));
+                    return Err(line_err(*line, "unassigned component draft (assign to a refdes like `R1 = ...`)"));
                 }
                 Ok(())
             }
@@ -1012,10 +1052,7 @@ impl<'a> Evaluator<'a> {
             Val::Unit | Val::BoardRef | Val::NetRef(_) => Ok(()),
             other => {
                 let sv = other.to_scalar().ok_or_else(|| {
-                    CoreError::new(format!(
-                        "line {}: cannot bind non-persistable value to '{}'",
-                        line, name
-                    ))
+                    line_err3(line, "cannot bind non-persistable value to '", name, "'")
                 })?;
                 if !name.starts_with('_') {
                     Arc::make_mut(&mut self.state.scalars).insert(name.to_string(), sv);
@@ -1040,25 +1077,22 @@ impl<'a> Evaluator<'a> {
         line: usize,
     ) -> Result<(), CoreError> {
         if refdes.trim().is_empty() {
-            return Err(CoreError::new(format!(
-                "line {}: component refdes cannot be empty",
-                line
-            )));
+            return Err(line_err(line, "component refdes cannot be empty"));
         }
         if self.state.components.contains_key(&refdes) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: component '{}' already exists (use `remove({})` before replacing, or `{} | ...` to modify)",
                 line, refdes, refdes, refdes
             )));
         }
         if self.state.components.len() >= MAX_COMPONENTS {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: component limit ({}) exceeded",
                 line, MAX_COMPONENTS
             )));
         }
         if self.state.total_pad_count() + comp.pads.len() > MAX_PADS {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: pad limit ({}) exceeded",
                 line, MAX_PADS
             )));
@@ -1085,7 +1119,7 @@ impl<'a> Evaluator<'a> {
             Expr::Bool(b, _) => Ok(Val::Bool(*b)),
             Expr::Str(s, _) => Ok(Val::Str(s.clone())),
             Expr::Ident(name, line) => self.lookup_var(name).ok_or_else(|| {
-                CoreError::new(format!("line {}: undefined identifier '{}'", line, name))
+                line_err3(*line, "undefined identifier '", name, "'")
             }),
             Expr::Tuple(items, _) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -1096,7 +1130,7 @@ impl<'a> Evaluator<'a> {
             }
             Expr::List(items, line) => {
                 if items.len() > MAX_LIST_LEN {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: list length exceeds {}",
                         line, MAX_LIST_LEN
                     )));
@@ -1117,14 +1151,11 @@ impl<'a> Evaluator<'a> {
                 let elems = match iter_val {
                     Val::List(xs) => xs,
                     _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: list comprehension iterable must be a list",
-                            line
-                        )))
+                        return Err(line_err(*line, "list comprehension iterable must be a list"))
                     }
                 };
                 if elems.len() > MAX_LIST_LEN {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: comprehension exceeds {} items",
                         line, MAX_LIST_LEN
                     )));
@@ -1160,7 +1191,7 @@ impl<'a> Evaluator<'a> {
                     if let (Val::Str(a), Val::Str(b)) = (&lv, &rv) {
                         const MAX_STR_CONCAT_BYTES: usize = 65_536;
                         if a.len().saturating_add(b.len()) > MAX_STR_CONCAT_BYTES {
-                            return Err(CoreError::new(format!(
+                            return Err(CoreError::fmt(format_args!(
                                 "line {}: string concatenation exceeds {} byte limit",
                                 line, MAX_STR_CONCAT_BYTES
                             )));
@@ -1176,22 +1207,19 @@ impl<'a> Evaluator<'a> {
                     BinOp::Mul => a * b,
                     BinOp::Div => {
                         if b == 0.0 {
-                            return Err(CoreError::new(format!("line {}: division by zero", line)));
+                            return Err(line_err(*line, "division by zero"));
                         }
                         a / b
                     }
                     BinOp::Mod => {
                         if b == 0.0 {
-                            return Err(CoreError::new(format!("line {}: modulo by zero", line)));
+                            return Err(line_err(*line, "modulo by zero"));
                         }
                         a % b
                     }
                 };
                 if !res.is_finite() {
-                    return Err(CoreError::new(format!(
-                        "line {}: arithmetic produced non-finite value",
-                        line
-                    )));
+                    return Err(line_err(*line, "arithmetic produced non-finite value"));
                 }
                 Ok(Val::Num(res))
             }
@@ -1213,7 +1241,7 @@ impl<'a> Evaluator<'a> {
                     (Val::List(xs), Val::Num(n)) => {
                         let idx = exact_i64(n, *line, "list index")?;
                         if idx < 0 || (idx as u64) >= (xs.len() as u64) {
-                            return Err(CoreError::new(format!(
+                            return Err(CoreError::fmt(format_args!(
                                 "line {}: list index {} out of bounds (len {})",
                                 line,
                                 idx,
@@ -1228,7 +1256,7 @@ impl<'a> Evaluator<'a> {
                             other => Ok(other),
                         }
                     }
-                    _ => Err(CoreError::new(format!("line {}: invalid index operation", line))),
+                    _ => Err(line_err(*line, "invalid index operation")),
                 }
             }
             Expr::Call { name, args, line } => self.eval_call(name, args, *line),
@@ -1250,18 +1278,15 @@ impl<'a> Evaluator<'a> {
             Val::CompRef(r) => r,
             Val::Str(s) if self.state.components.contains_key(&s) => s,
             _ => {
-                return Err(CoreError::new(format!(
-                    "line {}: cannot access '.{}' on non-component value",
-                    line, field
-                )))
+                return Err(line_err3(line, "cannot access '.", field, "' on non-component value"))
             }
         };
         let comp = self.state.components.get(&refdes).ok_or_else(|| {
-            CoreError::new(format!("line {}: unknown component '{}'", line, refdes))
+            line_err3(line, "unknown component '", &refdes, "'")
         })?;
         let idxs = comp.resolve_pad_indices(field);
         if idxs.is_empty() {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: component '{}' has no pin or alias '{}'{}",
                 line,
                 refdes,
@@ -1302,7 +1327,7 @@ impl<'a> Evaluator<'a> {
         self.rec_depth += 1;
         if self.rec_depth > MAX_DEF_RECURSION {
             self.rec_depth -= 1;
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: recursion depth limit ({}) exceeded in '{}'",
                 line, MAX_DEF_RECURSION, name
             )));
@@ -1317,7 +1342,7 @@ impl<'a> Evaluator<'a> {
         };
         if pos.len() > def.params.len() {
             self.rec_depth -= 1;
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: '{}' expects at most {} positional argument(s), got {}",
                 line,
                 name,
@@ -1328,7 +1353,7 @@ impl<'a> Evaluator<'a> {
         for (k, _) in &kw.0 {
             if !def.params.iter().any(|p| p.name == *k) {
                 self.rec_depth -= 1;
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "line {}: unknown keyword argument '{}' for '{}'",
                     line, k, name
                 )));
@@ -1343,7 +1368,7 @@ impl<'a> Evaluator<'a> {
                 if idx < pos.len() {
                     self.locals = saved_locals;
                     self.rec_depth -= 1;
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: '{}' got multiple values for argument '{}'",
                         line, name, p.name
                     )));
@@ -1363,7 +1388,7 @@ impl<'a> Evaluator<'a> {
             } else {
                 self.locals = saved_locals;
                 self.rec_depth -= 1;
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "line {}: missing argument '{}' for '{}'",
                     line, p.name, name
                 )));
@@ -1388,10 +1413,7 @@ impl<'a> Evaluator<'a> {
     #[inline(never)]
     fn require_board(&self, op: &str, line: usize) -> Result<(), CoreError> {
         if self.state.outline.is_none() {
-            return Err(CoreError::new(format!(
-                "line {}: board(...) required for {}()",
-                line, op
-            )));
+            return Err(line_err3(line, "board(...) required for ", op, "()"));
         }
         Ok(())
     }
@@ -1404,7 +1426,7 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(DesignRules, u8, StackupKind, u8, i64), CoreError> {
         let (rules_name, layer_count, stackup) = resolve_board_stackup_and_rules(kw, line)?;
         if state_has_layer_at_or_above(self.state, layer_count) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: cannot downgrade board to {}-layer while higher-layer copper/via/keepout geometry exists",
                 line, layer_count
             )));
@@ -1491,10 +1513,7 @@ impl<'a> Evaluator<'a> {
                     | "len"
             )
         {
-            return Err(CoreError::new(format!(
-                "line {}: {}() is not allowed inside plugin trc_delta",
-                line, name
-            )));
+            return Err(line_err3(line, "", name, "() is not allowed inside plugin trc_delta"));
         }
         let (pos, kw) = self.eval_args(args)?;
         match name {
@@ -1521,15 +1540,12 @@ impl<'a> Evaluator<'a> {
 
             other => {
                 if let Some(hint) = suggest_builtin_fn(other) {
-                    Err(CoreError::new(format!(
+                    Err(CoreError::fmt(format_args!(
                         "line {}: unknown function '{}'; did you mean '{}()'?",
                         line, other, hint
                     )))
                 } else {
-                    Err(CoreError::new(format!(
-                        "line {}: unknown function '{}'",
-                        line, other
-                    )))
+                    Err(line_err3(line, "unknown function '", other, "'"))
                 }
             }
         }
@@ -1723,10 +1739,7 @@ impl<'a> Evaluator<'a> {
                     "nsmd" | "NSMD" => false,
                     "smd" | "SMD" => true,
                     other => {
-                        return Err(CoreError::new(format!(
-                            "line {}: unknown bga mask '{}' (expected \"nsmd\" or \"smd\")",
-                            line, other
-                        )))
+                        return Err(line_err3(line, "unknown bga mask '", other, "' (expected \"nsmd\" or \"smd\")"))
                     }
                 };
                 let comp = bga(
@@ -1911,10 +1924,7 @@ impl<'a> Evaluator<'a> {
                 "pth" | "thru_hole" => HoleType::Pth,
                 "npth" | "np_thru_hole" => HoleType::Npth,
                 other => {
-                    return Err(CoreError::new(format!(
-                        "line {}: unknown pad hole type '{}' (expected none|pth|npth)",
-                        line, other
-                    )))
+                    return Err(line_err3(line, "unknown pad hole type '", other, "' (expected none|pth|npth)"))
                 }
             }
         } else if let Some(pl) = kw.get("plated") {
@@ -1945,10 +1955,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
             other => {
-                return Err(CoreError::new(format!(
-                    "line {}: unknown pad shape '{}' (expected rect|roundrect|circle|oval)",
-                    line, other
-                )))
+                return Err(line_err3(line, "unknown pad shape '", other, "' (expected rect|roundrect|circle|oval)"))
             }
         };
         let mask_expansion_nm = kw
@@ -2091,10 +2098,7 @@ impl<'a> Evaluator<'a> {
                 "tht" => MountType::Tht,
                 "mech" => MountType::Mech,
                 other => {
-                    return Err(CoreError::new(format!(
-                        "line {}: unknown mount type '{}' (expected smd|tht|mech)",
-                        line, other
-                    )))
+                    return Err(line_err3(line, "unknown mount type '", other, "' (expected smd|tht|mech)"))
                 }
             };
         }
@@ -2174,7 +2178,7 @@ impl<'a> Evaluator<'a> {
                     _ => return Err(line_err(line, "board_poly expects a list of (x, y) tuples")),
                 };
                 if list.len() < 3 || list.len() > MAX_OUTLINE_VERTS {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: board_poly requires 3..={} vertices",
                         line, MAX_OUTLINE_VERTS
                     )));
@@ -2237,11 +2241,7 @@ impl<'a> Evaluator<'a> {
                 let cols = pos_or_kw_opt_usize(pos, 0, kw, "cols", line, 2)?;
                 let rows = pos_or_kw_opt_usize(pos, 1, kw, "rows", line, 2)?;
                 if cols.saturating_mul(rows) > 64 {
-                    return Err(CoreError::new(format!(
-                        "line {}: panelize cols*rows ({}) exceeds limit (64)",
-                        line,
-                        cols.saturating_mul(rows)
-                    )));
+                    return Err(CoreError::fmt(format_args!("line {}: panelize cols*rows ({}) exceeds limit (64)", line, cols.saturating_mul(rows))));
                 }
                 let style_str = kw_opt_str(kw, "style", line)?.unwrap_or("vscore");
                 let style = match style_str.to_ascii_lowercase().as_str() {
@@ -2250,10 +2250,7 @@ impl<'a> Evaluator<'a> {
                         PanelStyle::MouseBite
                     }
                     other => {
-                        return Err(CoreError::new(format!(
-                            "line {}: unknown panelize style '{}' (expected \"vscore\" or \"mousebite\")",
-                            line, other
-                        )))
+                        return Err(line_err3(line, "unknown panelize style '", other, "' (expected \"vscore\" or \"mousebite\")"))
                     }
                 };
                 let rail_mm = kw_opt_num(kw, "rail", line, 5.0)?;
@@ -2429,7 +2426,7 @@ impl<'a> Evaluator<'a> {
                     .transpose()?
                     .unwrap_or(25);
                 if !(MIN_RIPUP as i64..=200).contains(&ripup_raw) {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: ripup must be in {}..={}",
                         line, MIN_RIPUP, MAX_RIPUP
                     )));
@@ -2437,7 +2434,7 @@ impl<'a> Evaluator<'a> {
                 let ripup = ripup_raw.min(MAX_RIPUP as i64);
                 let via_cost = kw_opt_num(kw, "via_cost", line, 8.0)?;
                 if !(MIN_VIA_COST..=MAX_VIA_COST).contains(&via_cost) {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: via_cost must be in {}..={}",
                         line, MIN_VIA_COST, MAX_VIA_COST
                     )));
@@ -2503,10 +2500,7 @@ impl<'a> Evaluator<'a> {
                     return Err(line_err(line, "stitch_vias pitch must be >= 1.0 mm"));
                 }
                 if !self.state.nets.contains_key(&net) {
-                    return Err(CoreError::new(format!(
-                        "line {}: stitch_vias: unknown net '{}'",
-                        line, net
-                    )));
+                    return Err(line_err3(line, "stitch_vias: unknown net '", &net, "'"));
                 }
                 if self.state.pours_dirty {
                     self.hooks.materialize_pours(self.state)?;
@@ -2529,7 +2523,7 @@ impl<'a> Evaluator<'a> {
                     intent_mask.count_ones()
                 };
                 if pour_layers == 0 {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: stitch_vias('{}') requires copper pours (none found for net '{}')",
                         line, net, net
                     )));
@@ -2557,13 +2551,13 @@ impl<'a> Evaluator<'a> {
                     .as_str(line, "text")?
                     .to_string();
                 if text.chars().count() > MAX_LABEL_CHARS {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: label exceeds {} chars",
                         line, MAX_LABEL_CHARS
                     )));
                 }
                 if self.state.labels.len() >= MAX_LABELS {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: label limit ({}) exceeded",
                         line, MAX_LABELS
                     )));
@@ -2671,10 +2665,7 @@ impl<'a> Evaluator<'a> {
             resolve_placement(self.state, false)?;
         }
         let Some(removed_comp) = Arc::make_mut(&mut self.state.components).remove(&refdes) else {
-            return Err(CoreError::new(format!(
-                "line {}: component '{}' does not exist",
-                line, refdes
-            )));
+            return Err(line_err3(line, "component '", &refdes, "' does not exist"));
         };
         let removed_pad_pts: Vec<Pt> = removed_comp
             .pads
@@ -2843,7 +2834,7 @@ impl<'a> Evaluator<'a> {
                     && self.module_nets.iter().any(|m| m == &net_name);
                 if name == "net" && !merge_module_net {
                     if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: net limit ({}) exceeded",
                             line, MAX_NETS
                         )));
@@ -2858,7 +2849,7 @@ impl<'a> Evaluator<'a> {
                     nets.insert(net_name.clone(), net);
                 } else if name == "net_add" || merge_module_net {
                     if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: net limit ({}) exceeded",
                             line, MAX_NETS
                         )));
@@ -2876,10 +2867,7 @@ impl<'a> Evaluator<'a> {
                     }
                 } else {
                     let Some(entry) = nets.get_mut(&net_name) else {
-                        return Err(CoreError::new(format!(
-                            "line {}: net_remove: unknown net '{}'",
-                            line, net_name
-                        )));
+                        return Err(line_err3(line, "net_remove: unknown net '", &net_name, "'"));
                     };
                     entry.pads.retain(|p| !pads.contains(p));
                 }
@@ -2912,7 +2900,7 @@ impl<'a> Evaluator<'a> {
                             return Err(line_err(line, "diff_pair gap must be > 0"));
                         }
                         if g < self.state.rules.min_clearance_nm {
-                            return Err(CoreError::new(format!(
+                            return Err(CoreError::fmt(format_args!(
                                 "line {}: diff_pair gap ({}mm) must be >= rules min_clearance ({}mm)",
                                 line,
                                 fmt_nm_mm(g, 4),
@@ -3080,10 +3068,7 @@ impl<'a> Evaluator<'a> {
                 };
                 let explicit_kind = match kw_opt_str(kw, "kind", line)? {
                     Some(s) => Some(ViaKind::parse(s).ok_or_else(|| {
-                        CoreError::new(format!(
-                            "line {}: unknown via kind '{}' (expected through|blind|buried|micro)",
-                            line, s
-                        ))
+                        line_err3(line, "unknown via kind '", s, "' (expected through|blind|buried|micro)")
                     })?),
                     None => None,
                 };
@@ -3269,7 +3254,7 @@ impl<'a> Evaluator<'a> {
                         .max(0) as i128;
                     let req2 = (req_sep as i128) * (req_sep as i128);
                     if dx * dx + dy * dy < req2 {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: bounded pour '{}' on layer '{}' overlaps or violates {}mm clearance with existing '{}' pour; separate rect bounds by >= {}mm or call unpour(\"{}\", layer=\"{}\")",
                             line,
                             net_name,
@@ -3283,7 +3268,7 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 _ => {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: layer '{}' already has a full-board pour for net '{}'; call unpour(\"{}\", layer=\"{}\") first or pour \"{}\" on layer=\"{}\" (or use disjoint rect=(x1,y1,x2,y2) split pours)",
                         line,
                         layer.as_str(),
@@ -3409,7 +3394,7 @@ impl<'a> Evaluator<'a> {
                         .first()
                         .ok_or_else(|| line_err(line, "empty pad ref in route()"))?;
                     let (_, _, pt) = self.state.resolve_pad(pr).ok_or_else(|| {
-                        CoreError::new(format!(
+                        CoreError::fmt(format_args!(
                             "line {}: unresolved pad {}.{}",
                             line, pr.refdes, pr.pad_id
                         ))
@@ -3483,7 +3468,7 @@ impl<'a> Evaluator<'a> {
                         filled_capped: *filled_capped,
                     };
                     if !via_obj.spans_layer(cur_layer, lc) {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: route current layer '{}' is outside via span ({}..{})",
                             line,
                             cur_layer.as_str(),
@@ -3493,7 +3478,7 @@ impl<'a> Evaluator<'a> {
                     }
                     let next_layer = if let Some(tl) = *to_layer {
                         if !via_obj.spans_layer(tl, lc) {
-                            return Err(CoreError::new(format!(
+                            return Err(CoreError::fmt(format_args!(
                                 "line {}: via target layer '{}' is outside via span ({}..{})",
                                 line,
                                 tl.as_str(),
@@ -3575,11 +3560,7 @@ impl<'a> Evaluator<'a> {
                     Val::CompRef(r) => r.clone(),
                     Val::NetRef(n) => n.clone(),
                     other => {
-                        return Err(CoreError::new(format!(
-                            "line {}: str() cannot format {}",
-                            line,
-                            other.kind_name()
-                        )))
+                        return Err(line_err2(line, "str() cannot format ", other.kind_name()))
                     }
                 };
                 Ok(Val::Str(s))
@@ -3705,7 +3686,7 @@ impl<'a> Evaluator<'a> {
                 let mut cur = start;
                 while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
                     if out.len() >= MAX_LIST_LEN {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: range() exceeds {} items",
                             line, MAX_LIST_LEN
                         )));
@@ -3783,10 +3764,7 @@ impl<'a> Evaluator<'a> {
         line: usize,
     ) -> Result<Val, CoreError> {
         if !is_top_mod || self.rec_depth > 0 || !self.locals.is_empty() {
-            return Err(CoreError::new(format!(
-                "line {}: {}() is only allowed as a top-level statement",
-                line, name
-            )));
+            return Err(line_err3(line, "", name, "() is only allowed as a top-level statement"));
         }
         let arg_key = if name == "use" { "id" } else { "path" };
         reject_unknown_kwargs(kw, &[arg_key], name, line)?;
@@ -3804,13 +3782,10 @@ impl<'a> Evaluator<'a> {
         )?;
         if name == "use" {
             if !validate_use_id(spec) {
-                return Err(CoreError::new(format!(
-                    "line {}: invalid use() module id '{}' (expected [a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*)",
-                    line, spec
-                )));
+                return Err(line_err3(line, "invalid use() module id '", spec, "' (expected [a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*)"));
             }
         } else if let Err(reason) = validate_import_path(spec) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: invalid import() path '{}': {}",
                 line, spec, reason
             )));
@@ -3819,7 +3794,7 @@ impl<'a> Evaluator<'a> {
         // library ID lookups from relative file imports without ambiguity.
         let key = format!("{}:{}", name, spec);
         if self.active_imports.contains(&key) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: circular {}('{}') detected",
                 line, name, spec
             )));
@@ -3828,20 +3803,20 @@ impl<'a> Evaluator<'a> {
             return Ok(Val::Unit);
         }
         if self.import_depth >= MAX_IMPORT_DEPTH {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: import depth limit ({}) exceeded",
                 line, MAX_IMPORT_DEPTH
             )));
         }
         if self.import_count >= MAX_IMPORTS_PER_EVAL {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: import count limit ({}) exceeded",
                 line, MAX_IMPORTS_PER_EVAL
             )));
         }
         let src = self.hooks.load_module(&key)?;
         if src.len() > MAX_MODULE_BYTES {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: module '{}' size ({} bytes) exceeds {} byte limit",
                 line,
                 spec,
@@ -3850,7 +3825,7 @@ impl<'a> Evaluator<'a> {
             )));
         }
         if self.import_total_bytes.saturating_add(src.len()) > MAX_PAYLOAD_BYTES {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: cumulative imported module bytes exceed {} byte limit",
                 line, MAX_PAYLOAD_BYTES
             )));
@@ -3896,7 +3871,7 @@ impl<'a> Evaluator<'a> {
             ));
         }
         if self.plugin_calls >= MAX_PLUGIN_CALLS_PER_EVAL {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: plugin() call limit ({}) exceeded",
                 line, MAX_PLUGIN_CALLS_PER_EVAL
             )));
@@ -3916,7 +3891,7 @@ impl<'a> Evaluator<'a> {
         };
         if out.trc_delta.len() > MAX_TRC_DELTA_BYTES {
             *self.state = snapshot;
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: plugin '{}' trc_delta ({} bytes) exceeds {} byte limit",
                 line,
                 op,
@@ -4065,11 +4040,7 @@ impl<'a> Evaluator<'a> {
         }
 
         if strict && !warnings.is_empty() {
-            return Err(CoreError::new(format!(
-                "line {}: {}",
-                line,
-                warnings.join("; ")
-            )));
+            return Err(line_err2(line, "", &warnings.join("; ")));
         }
 
         if !nc_marks.is_empty() {
@@ -4085,7 +4056,7 @@ impl<'a> Evaluator<'a> {
             let nets = Arc::make_mut(&mut self.state.nets);
             for (net_name, pads, has_pwr_out) in resolved_nets {
                 if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: net limit ({}) exceeded during import_netlist()",
                         line, MAX_NETS
                     )));
@@ -4121,10 +4092,7 @@ impl<'a> Evaluator<'a> {
         line: usize,
     ) -> Result<Val, CoreError> {
         if self.in_trc_delta {
-            return Err(CoreError::new(format!(
-                "line {}: pipe mutation '| {}()' is not allowed inside plugin trc_delta",
-                line, op
-            )));
+            return Err(line_err3(line, "pipe mutation '| ", op, "()' is not allowed inside plugin trc_delta"));
         }
         let (pos, kw) = self.eval_args(args)?;
         match target {
@@ -4169,10 +4137,7 @@ impl<'a> Evaluator<'a> {
                         return Err(line_err(line, "unused_nc() takes no arguments"));
                     }
                     if !self.state.components.contains_key(&refdes) {
-                        return Err(CoreError::new(format!(
-                            "line {}: unknown component '{}'",
-                            line, refdes
-                        )));
+                        return Err(line_err3(line, "unknown component '", &refdes, "'"));
                     }
                     self.auto_unused_nc_comps.insert(refdes.clone());
                     return Ok(Val::CompRef(refdes));
@@ -4184,7 +4149,7 @@ impl<'a> Evaluator<'a> {
                     .state
                     .components
                     .get(&refdes)
-                    .ok_or_else(|| CoreError::new(format!("line {}: unknown component '{}'", line, refdes)))?
+                    .ok_or_else(|| line_err3(line, "unknown component '", &refdes, "'"))?
                     .clone();
                 let prev_pos = comp.pos;
                 let prev_rot = comp.rot_mdeg;
@@ -4238,10 +4203,7 @@ impl<'a> Evaluator<'a> {
                 self.apply_net_pipe(&net_name, op, &pos, &kw, line)?;
                 Ok(Val::NetRef(net_name))
             }
-            _ => Err(CoreError::new(format!(
-                "line {}: cannot pipe '| {}(...)' onto this value",
-                line, op
-            ))),
+            _ => Err(line_err3(line, "cannot pipe '| ", op, "(...)' onto this value")),
         }
     }
 
@@ -4253,20 +4215,17 @@ impl<'a> Evaluator<'a> {
         line: usize,
     ) -> Result<(), CoreError> {
         if new_ref.is_empty() {
-            return Err(CoreError::new(format!(
-                "line {}: ref() name cannot be empty",
-                line
-            )));
+            return Err(line_err(line, "ref() name cannot be empty"));
         }
         if self.state.components.contains_key(new_ref) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: cannot rename '{}' to '{}': target refdes already exists",
                 line, old_ref, new_ref
             )));
         }
         let comps = Arc::make_mut(&mut self.state.components);
         let mut comp = comps.remove(old_ref).ok_or_else(|| {
-            CoreError::new(format!("line {}: unknown component '{}'", line, old_ref))
+            CoreError::fmt(format_args!("line {}: unknown component '{}'", line, old_ref))
         })?;
         comp.refdes = new_ref.to_string();
         comps.insert(new_ref.to_string(), comp);
@@ -4337,10 +4296,7 @@ impl<'a> Evaluator<'a> {
         line: usize,
     ) -> Result<(), CoreError> {
         if self.state.outline.is_none() {
-            return Err(CoreError::new(format!(
-                "line {}: board(...) required for {}()",
-                line, op
-            )));
+            return Err(line_err3(line, "board(...) required for ", op, "()"));
         }
         if op == "teardrops" {
             let cfg = parse_teardrop_cfg(pos, kw, line)?;
@@ -4355,7 +4311,7 @@ impl<'a> Evaluator<'a> {
             .state
             .outline
             .as_mut()
-            .ok_or_else(|| CoreError::new(format!("line {}: no active board", line)))?;
+            .ok_or_else(|| line_err(line, "no active board"))?;
         let outline = Arc::make_mut(outline_arc);
         match op {
             "corner_radius" => {
@@ -4370,14 +4326,11 @@ impl<'a> Evaluator<'a> {
                     pos.first()
                         .or_else(|| kw.get("r"))
                         .or_else(|| kw.get("radius"))
-                        .ok_or_else(|| CoreError::new(format!("line {}: corner_radius(r) requires radius", line)))?
+                        .ok_or_else(|| line_err(line, "corner_radius(r) requires radius"))?
                         .as_num(line, "radius")?,
                 )?;
                 if r < 0 || 2 * r > outline.width_nm.min(outline.height_nm) {
-                    return Err(CoreError::new(format!(
-                        "line {}: corner_radius must satisfy 0 <= 2*r <= min(w, h)",
-                        line
-                    )));
+                    return Err(line_err(line, "corner_radius must satisfy 0 <= 2*r <= min(w, h)"));
                 }
                 let bb = outline.bbox();
                 let mut poly = rect_with_corner_radius_poly(outline.width_nm, outline.height_nm, r);
@@ -4423,10 +4376,7 @@ impl<'a> Evaluator<'a> {
                         .unwrap_or(3.5),
                 )?;
                 if head_dia <= 0 || inset <= 0 {
-                    return Err(CoreError::new(format!(
-                        "line {}: mount_holes head_dia and inset must be > 0",
-                        line
-                    )));
+                    return Err(line_err(line, "mount_holes head_dia and inset must be > 0"));
                 }
                 let plated = kw
                     .get("plated")
@@ -4458,21 +4408,18 @@ impl<'a> Evaluator<'a> {
                         "nw" => Pt::new(bb.min_x + inset, bb.max_y - inset),
                         "ne" => Pt::new(bb.max_x - inset, bb.max_y - inset),
                         other => {
-                            return Err(CoreError::new(format!(
-                                "line {}: unknown corner '{}' (expected nw|ne|sw|se)",
-                                line, other
-                            )))
+                            return Err(line_err3(line, "unknown corner '", other, "' (expected nw|ne|sw|se)"))
                         }
                     };
                     let mut hcomp = hole(dia, plated, &rules)?;
                     if self.state.components.len() >= MAX_COMPONENTS {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: component limit ({}) exceeded",
                             line, MAX_COMPONENTS
                         )));
                     }
                     if self.state.total_pad_count() + hcomp.pads.len() > MAX_PADS {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: pad limit ({}) exceeded",
                             line, MAX_PADS
                         )));
@@ -4506,7 +4453,7 @@ impl<'a> Evaluator<'a> {
             "cutout" => {
                 reject_unknown_kwargs(kw, &["w", "width", "h", "height", "at"], "cutout", line)?;
                 if outline.cutouts.len() >= MAX_CUTOUTS {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: cutout limit ({}) exceeded",
                         line, MAX_CUTOUTS
                     )));
@@ -4515,27 +4462,24 @@ impl<'a> Evaluator<'a> {
                     pos.first()
                         .or_else(|| kw.get("w"))
                         .or_else(|| kw.get("width"))
-                        .ok_or_else(|| CoreError::new(format!("line {}: cutout(w, h, at=(x,y))", line)))?
+                        .ok_or_else(|| line_err(line, "cutout(w, h, at=(x,y))"))?
                         .as_num(line, "w")?,
                 )?;
                 let ch = mm_to_nm(
                     pos.get(1)
                         .or_else(|| kw.get("h"))
                         .or_else(|| kw.get("height"))
-                        .ok_or_else(|| CoreError::new(format!("line {}: cutout(w, h, at=(x,y))", line)))?
+                        .ok_or_else(|| line_err(line, "cutout(w, h, at=(x,y))"))?
                         .as_num(line, "h")?,
                 )?;
                 if cw < self.state.rules.min_cutout_width_nm
                     || ch < self.state.rules.min_cutout_width_nm
                 {
-                    return Err(CoreError::new(format!(
-                        "line {}: cutout dimensions must be >= 1.0 mm",
-                        line
-                    )));
+                    return Err(line_err(line, "cutout dimensions must be >= 1.0 mm"));
                 }
                 let at = kw
                     .get("at")
-                    .ok_or_else(|| CoreError::new(format!("line {}: cutout requires at=(x,y)", line)))?
+                    .ok_or_else(|| line_err(line, "cutout requires at=(x,y)"))?
                     .as_pt_mm(line, "at")?;
                 let r = RectNm::from_center_size(at, cw, ch);
                 let cut_pts = vec![
@@ -4545,10 +4489,7 @@ impl<'a> Evaluator<'a> {
                     Pt::new(r.min_x, r.max_y),
                 ];
                 if !cut_pts.iter().all(|&p| point_in_polygon(p, &outline.outer)) {
-                    return Err(CoreError::new(format!(
-                        "line {}: cutout must lie strictly inside board outline",
-                        line
-                    )));
+                    return Err(line_err(line, "cutout must lie strictly inside board outline"));
                 }
                 const MIN_CUTOUT_WEB_NM: i64 = 500_000;
                 let min_web_sq = (MIN_CUTOUT_WEB_NM as i128) * (MIN_CUTOUT_WEB_NM as i128);
@@ -4582,23 +4523,14 @@ impl<'a> Evaluator<'a> {
                 if ring_too_close(&outline.outer)
                     || outline.cutouts.iter().any(|c| ring_too_close(c))
                 {
-                    return Err(CoreError::new(format!(
-                        "line {}: cutout must leave at least 0.50 mm web thickness to board outline and other cutouts",
-                        line
-                    )));
+                    return Err(line_err(line, "cutout must leave at least 0.50 mm web thickness to board outline and other cutouts"));
                 }
                 outline.cutouts.push(cut_pts);
                 self.state.pours_dirty = true;
                 Ok(())
             }
-            "fiducial" => Err(CoreError::new(format!(
-                "line {}: fiducial() is a standalone component constructor, not a board pipe — write FID1 = fiducial() | at(5, 5)",
-                line
-            ))),
-            other => Err(CoreError::new(format!(
-                "line {}: unknown board pipe operator '{}'",
-                line, other
-            ))),
+            "fiducial" => Err(line_err(line, "fiducial() is a standalone component constructor, not a board pipe — write FID1 = fiducial() | at(5, 5)")),
+            other => Err(line_err3(line, "unknown board pipe operator '", other, "'")),
         }
     }
 
@@ -4619,14 +4551,11 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &[], "ref", line)?;
                 let r = pos
                     .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: ref(name) requires string", line)))?
+                    .ok_or_else(|| line_err(line, "ref(name) requires string"))?
                     .as_str(line, "ref")?
                     .to_string();
                 if r.trim().is_empty() {
-                    return Err(CoreError::new(format!(
-                        "line {}: ref(name) cannot be empty",
-                        line
-                    )));
+                    return Err(line_err(line, "ref(name) cannot be empty"));
                 }
                 *custom_ref = Some(r);
                 Ok(())
@@ -4635,7 +4564,7 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &[], "value", line)?;
                 comp.value = pos
                     .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: value(s) requires string", line)))?
+                    .ok_or_else(|| line_err(line, "value(s) requires string"))?
                     .as_str(line, "value")?
                     .to_string();
                 Ok(())
@@ -4644,7 +4573,7 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &[], "lcsc", line)?;
                 comp.lcsc = Some(
                     pos.first()
-                        .ok_or_else(|| CoreError::new(format!("line {}: lcsc(s) requires string", line)))?
+                        .ok_or_else(|| line_err(line, "lcsc(s) requires string"))?
                         .as_str(line, "lcsc")?
                         .to_string(),
                 );
@@ -4654,7 +4583,7 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &[], "mpn", line)?;
                 comp.mpn = Some(
                     pos.first()
-                        .ok_or_else(|| CoreError::new(format!("line {}: mpn(s) requires string", line)))?
+                        .ok_or_else(|| line_err(line, "mpn(s) requires string"))?
                         .as_str(line, "mpn")?
                         .to_string(),
                 );
@@ -4663,34 +4592,22 @@ impl<'a> Evaluator<'a> {
             "rating" => {
                 reject_unknown_kwargs(kw, &["v", "mw"], "rating", line)?;
                 if !pos.is_empty() {
-                    return Err(CoreError::new(format!(
-                        "line {}: rating() expects keyword arguments v=... and/or mw=...",
-                        line
-                    )));
+                    return Err(line_err(line, "rating() expects keyword arguments v=... and/or mw=..."));
                 }
                 if !kw.contains_key("v") && !kw.contains_key("mw") {
-                    return Err(CoreError::new(format!(
-                        "line {}: rating() requires at least one of v=... or mw=...",
-                        line
-                    )));
+                    return Err(line_err(line, "rating() requires at least one of v=... or mw=..."));
                 }
                 if let Some(vv) = kw.get("v") {
                     let volts = vv.as_num(line, "v")?;
                     if !volts.is_finite() || volts <= 0.0 || volts > 1_000_000.0 {
-                        return Err(CoreError::new(format!(
-                            "line {}: rating v must be > 0",
-                            line
-                        )));
+                        return Err(line_err(line, "rating v must be > 0"));
                     }
                     comp.voltage_rating_mv = Some((volts * 1000.0).round() as i64);
                 }
                 if let Some(mwv) = kw.get("mw") {
                     let mw = mwv.as_num(line, "mw")?;
                     if !mw.is_finite() || mw <= 0.0 || mw > 1_000_000_000.0 {
-                        return Err(CoreError::new(format!(
-                            "line {}: rating mw must be > 0",
-                            line
-                        )));
+                        return Err(line_err(line, "rating mw must be > 0"));
                     }
                     comp.power_rating_mw = Some(mw.round() as i64);
                 }
@@ -4701,15 +4618,12 @@ impl<'a> Evaluator<'a> {
                 let g = pos
                     .first()
                     .ok_or_else(|| {
-                        CoreError::new(format!("line {}: group(name) requires string", line))
+                        line_err(line, "group(name) requires string")
                     })?
                     .as_str(line, "group")?
                     .to_string();
                 if g.trim().is_empty() {
-                    return Err(CoreError::new(format!(
-                        "line {}: group(name) cannot be empty",
-                        line
-                    )));
+                    return Err(line_err(line, "group(name) cannot be empty"));
                 }
                 comp.sch_group = Some(g);
                 Ok(())
@@ -4784,7 +4698,7 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &[], "side", line)?;
                 let s = pos
                     .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: side(\"top\"|\"bottom\")", line)))?
+                    .ok_or_else(|| line_err(line, "side(\"top\"|\"bottom\")"))?
                     .as_str(line, "side")?;
                 comp.side = parse_outer_layer(s, line, "side")?;
                 Ok(())
@@ -4798,7 +4712,7 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &[], "rot", line)?;
                 let deg = pos
                     .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: rot(deg) requires degrees", line)))?
+                    .ok_or_else(|| line_err(line, "rot(deg) requires degrees"))?
                     .as_num(line, "rot")?;
                 comp.rot_mdeg = norm_mdeg(comp.rot_mdeg + deg_to_mdeg(deg)?);
                 Ok(())
@@ -4807,7 +4721,7 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &[], "cpl_rot", line)?;
                 let deg = pos
                     .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: cpl_rot(deg) requires degrees", line)))?
+                    .ok_or_else(|| line_err(line, "cpl_rot(deg) requires degrees"))?
                     .as_num(line, "cpl_rot")?;
                 comp.cpl_rot_offset_mdeg = deg_to_mdeg(deg)?;
                 Ok(())
@@ -4816,12 +4730,12 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &[], "cpl_offset", line)?;
                 let x = mm_to_nm(
                     pos.first()
-                        .ok_or_else(|| CoreError::new(format!("line {}: cpl_offset(x, y)", line)))?
+                        .ok_or_else(|| line_err(line, "cpl_offset(x, y)"))?
                         .as_num(line, "x")?,
                 )?;
                 let y = mm_to_nm(
                     pos.get(1)
-                        .ok_or_else(|| CoreError::new(format!("line {}: cpl_offset(x, y)", line)))?
+                        .ok_or_else(|| line_err(line, "cpl_offset(x, y)"))?
                         .as_num(line, "y")?,
                 )?;
                 comp.cpl_xy_offset_nm = Pt::new(x, y);
@@ -4837,7 +4751,7 @@ impl<'a> Evaluator<'a> {
                         } else {
                             ""
                         };
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: footprint '{}' has no physical pad '{}'{} {}",
                             line,
                             comp.footprint_name,
@@ -4864,15 +4778,12 @@ impl<'a> Evaluator<'a> {
                         "pwr_out" => PinType::PwrOut,
                         "nc" => PinType::Nc,
                         other => {
-                            return Err(CoreError::new(format!(
-                                "line {}: unknown pin type '{}'",
-                                line, other
-                            )))
+                            return Err(line_err3(line, "unknown pin type '", other, "'"))
                         }
                     };
                     let idxs = comp.resolve_pad_indices(pin_key);
                     if idxs.is_empty() {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: pin_types: footprint '{}' has no pin or alias '{}'{}",
                             line,
                             comp.footprint_name,
@@ -4906,15 +4817,12 @@ impl<'a> Evaluator<'a> {
                         Val::Str(s) => s.clone(),
                         Val::Num(n) => (n.round() as i64).to_string(),
                         _ => {
-                            return Err(CoreError::new(format!(
-                                "line {}: nc() items must be pin names or integers",
-                                line
-                            )))
+                            return Err(line_err(line, "nc() items must be pin names or integers"))
                         }
                     };
                     let idxs = comp.resolve_pad_indices(&key);
                     if idxs.is_empty() {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: nc() pin '{}' not found on '{}'{}",
                             line,
                             key,
@@ -4983,10 +4891,7 @@ impl<'a> Evaluator<'a> {
                 } else if let Some(v) = pos.first() {
                     v.as_pt_mm(line, "at")?
                 } else {
-                    return Err(CoreError::new(format!(
-                        "line {}: at(x, y) or at(\"center\") expected",
-                        line
-                    )));
+                    return Err(line_err(line, "at(x, y) or at(\"center\") expected"));
                 };
                 comp.pos = pt;
                 *constraint = Some(PlacementConstraint::Fixed(pt));
@@ -4997,10 +4902,10 @@ impl<'a> Evaluator<'a> {
                 let side_s = pos
                     .first()
                     .or_else(|| kw.get("side"))
-                    .ok_or_else(|| CoreError::new(format!("line {}: edge(side, ...) requires side", line)))?
+                    .ok_or_else(|| line_err(line, "edge(side, ...) requires side"))?
                     .as_str(line, "side")?;
                 let side = CardinalDir::parse(side_s).ok_or_else(|| {
-                    CoreError::new(format!("line {}: invalid edge side '{}'", line, side_s))
+                    line_err3(line, "invalid edge side '", side_s, "'")
                 })?;
                 let inset = mm_to_nm(
                     kw.get("inset")
@@ -5029,10 +4934,7 @@ impl<'a> Evaluator<'a> {
                     }
                     Some(Val::CompRef(r)) => (r.clone(), None),
                     _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: near(target, gap=..., side=...) requires component or pad",
-                            line
-                        )))
+                        return Err(line_err(line, "near(target, gap=..., side=...) requires component or pad"))
                     }
                 };
                 let gap = mm_to_nm(
@@ -5051,7 +4953,7 @@ impl<'a> Evaluator<'a> {
                 {
                     None | Some("auto") => None,
                     Some(s) => Some(CardinalDir::parse(s).ok_or_else(|| {
-                        CoreError::new(format!("line {}: invalid side '{}'", line, s))
+                        line_err3(line, "invalid side '", s, "'")
                     })?),
                 };
                 *constraint = Some(PlacementConstraint::Near {
@@ -5068,10 +4970,7 @@ impl<'a> Evaluator<'a> {
                     Some(Val::CompRef(r)) => r.clone(),
                     Some(Val::PadRefs(prs)) if !prs.is_empty() => prs[0].refdes.clone(),
                     _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: beside(comp, gap=..., dir=...) requires component",
-                            line
-                        )))
+                        return Err(line_err(line, "beside(comp, gap=..., dir=...) requires component"))
                     }
                 };
                 let gap = mm_to_nm(
@@ -5089,7 +4988,7 @@ impl<'a> Evaluator<'a> {
                     .transpose()?
                     .unwrap_or("east");
                 let dir = CardinalDir::parse(dir_s).ok_or_else(|| {
-                    CoreError::new(format!("line {}: invalid dir '{}'", line, dir_s))
+                    line_err3(line, "invalid dir '", dir_s, "'")
                 })?;
                 *constraint = Some(PlacementConstraint::Beside {
                     target_ref,
@@ -5102,26 +5001,20 @@ impl<'a> Evaluator<'a> {
                 reject_unknown_kwargs(kw, &["to"], "align", line)?;
                 let axis = pos
                     .first()
-                    .ok_or_else(|| CoreError::new(format!("line {}: align(\"x\"|\"y\", to=comp)", line)))?
+                    .ok_or_else(|| line_err(line, "align(\"x\"|\"y\", to=comp)"))?
                     .as_str(line, "axis")?;
                 let axis_x = match axis {
                     "x" => true,
                     "y" => false,
                     _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: align axis must be \"x\" or \"y\"",
-                            line
-                        )))
+                        return Err(line_err(line, "align axis must be \"x\" or \"y\""))
                     }
                 };
                 let target_ref = match kw.get("to") {
                     Some(Val::CompRef(r)) => r.clone(),
                     Some(Val::PadRefs(prs)) if !prs.is_empty() => prs[0].refdes.clone(),
                     _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: align() requires to=<component>",
-                            line
-                        )))
+                        return Err(line_err(line, "align() requires to=<component>"))
                     }
                 };
                 let base = constraint
@@ -5151,14 +5044,11 @@ impl<'a> Evaluator<'a> {
                 line,
                 "unknown component pipe operator 'part' — part() is a constructor, not a pipe: write R1 = part(\"basic:...\") | at(...)",
             )),
-            "net_add" | "net_remove" => Err(CoreError::new(format!(
+            "net_add" | "net_remove" => Err(CoreError::fmt(format_args!(
                 "line {}: unknown component pipe operator '{}' — {}() is a top-level statement, not a pipe",
                 line, op, op
             ))),
-            other => Err(CoreError::new(format!(
-                "line {}: unknown component pipe operator '{}'",
-                line, other
-            ))),
+            other => Err(line_err3(line, "unknown component pipe operator '", other, "'")),
         }
     }
 
@@ -5183,7 +5073,7 @@ impl<'a> Evaluator<'a> {
             let nets = Arc::make_mut(&mut self.state.nets);
             let net = nets
                 .get_mut(net_name)
-                .ok_or_else(|| CoreError::new(format!("line {}: unknown net '{}'", line, net_name)))?;
+                .ok_or_else(|| line_err3(line, "unknown net '", net_name, "'"))?;
             match op {
                 "class" => {
                     reject_unknown_kwargs(
@@ -5210,10 +5100,7 @@ impl<'a> Evaluator<'a> {
                         .map(|v| {
                             let w = mm_to_nm(v.as_num(line, "width")?)?;
                             if w <= 0 {
-                                return Err(CoreError::new(format!(
-                                    "line {}: width must be > 0",
-                                    line
-                                )));
+                                return Err(line_err(line, "width must be > 0"));
                             }
                             Ok(w)
                         })
@@ -5221,10 +5108,7 @@ impl<'a> Evaluator<'a> {
                     let ipc_w = if let Some(v) = kw.get("current") {
                         let current_a = v.as_num(line, "current")?;
                         if !current_a.is_finite() || current_a < 0.0 {
-                            return Err(CoreError::new(format!(
-                                "line {}: current must be >= 0",
-                                line
-                            )));
+                            return Err(line_err(line, "current must be >= 0"));
                         }
                         let temp_rise_c = kw
                             .get("temp_rise")
@@ -5260,10 +5144,7 @@ impl<'a> Evaluator<'a> {
                         .map(|v| {
                             let c = mm_to_nm(v.as_num(line, "clearance")?)?;
                             if c <= 0 {
-                                return Err(CoreError::new(format!(
-                                    "line {}: clearance must be > 0",
-                                    line
-                                )));
+                                return Err(line_err(line, "clearance must be > 0"));
                             }
                             Ok(c)
                         })
@@ -5271,10 +5152,7 @@ impl<'a> Evaluator<'a> {
                     let ipc_c = if let Some(v) = kw.get("voltage") {
                         let voltage_v = v.as_num(line, "voltage")?;
                         if !voltage_v.is_finite() || voltage_v < 0.0 {
-                            return Err(CoreError::new(format!(
-                                "line {}: voltage must be >= 0",
-                                line
-                            )));
+                            return Err(line_err(line, "voltage must be >= 0"));
                         }
                         let coated = kw
                             .get("coated")
@@ -5315,10 +5193,7 @@ impl<'a> Evaluator<'a> {
                         .map(|v| {
                             let vd = mm_to_nm(v.as_num(line, "via_drill")?)?;
                             if vd <= 0 {
-                                return Err(CoreError::new(format!(
-                                    "line {}: via_drill must be > 0",
-                                    line
-                                )));
+                                return Err(line_err(line, "via_drill must be > 0"));
                             }
                             Ok(vd)
                         })
@@ -5329,10 +5204,7 @@ impl<'a> Evaluator<'a> {
                         .map(|v| {
                             let vo = mm_to_nm(v.as_num(line, "via_dia")?)?;
                             if vo <= 0 {
-                                return Err(CoreError::new(format!(
-                                    "line {}: via_dia must be > 0",
-                                    line
-                                )));
+                                return Err(line_err(line, "via_dia must be > 0"));
                             }
                             Ok(vo)
                         })
@@ -5341,7 +5213,7 @@ impl<'a> Evaluator<'a> {
                     let eff_od = new_via_od.or(net.class.via_od_nm);
                     if let (Some(d), Some(o)) = (eff_drill, eff_od) {
                         if d >= o {
-                            return Err(CoreError::new(format!(
+                            return Err(CoreError::fmt(format_args!(
                                 "line {}: via_drill ({}) must be < via_dia ({})",
                                 line,
                                 fmt_nm_mm(d, 3),
@@ -5360,10 +5232,10 @@ impl<'a> Evaluator<'a> {
                     reject_unknown_kwargs(kw, &[], "priority", line)?;
                     let p = pos
                         .first()
-                        .ok_or_else(|| CoreError::new(format!("line {}: priority(n) requires int", line)))?
+                        .ok_or_else(|| line_err(line, "priority(n) requires int"))?
                         .as_int(line, "priority")?;
                     net.class.priority = i32::try_from(p).map_err(|_| {
-                        CoreError::new(format!("line {}: priority {} out of i32 range", line, p))
+                        CoreError::fmt(format_args!("line {}: priority {} out of i32 range", line, p))
                     })?;
                 }
                 "power_source" => {
@@ -5375,10 +5247,7 @@ impl<'a> Evaluator<'a> {
                         .unwrap_or(true);
                 }
                 other => {
-                    return Err(CoreError::new(format!(
-                        "line {}: unknown net pipe operator '{}'",
-                        line, other
-                    )))
+                    return Err(line_err3(line, "unknown net pipe operator '", other, "'"))
                 }
             }
         }
@@ -5398,7 +5267,7 @@ fn reject_unknown_kwargs(
 ) -> Result<(), CoreError> {
     for (k, _) in &kw.0 {
         if !allowed.contains(&k.as_str()) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: unknown keyword argument '{}' for {}() (allowed: {})",
                 line,
                 k,
@@ -5426,10 +5295,7 @@ fn parse_size_or_pair(val: &Val, line: usize, ctx: &str) -> Result<(i64, i64), C
             let h = mm_to_nm(xs[1].as_num(line, ctx)?)?;
             Ok((w, h))
         }
-        _ => Err(CoreError::new(format!(
-            "line {}: expected number or (w, h) tuple for {}",
-            line, ctx
-        ))),
+        _ => Err(line_err2(line, "expected number or (w, h) tuple for ", ctx)),
     }
 }
 
@@ -5448,10 +5314,7 @@ fn parse_rect_mm(val: &Val, line: usize, ctx: &str) -> Result<RectNm, CoreError>
             let y1 = mm_to_nm(xs[3].as_num(line, ctx)?)?;
             Ok(RectNm::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
         }
-        _ => Err(CoreError::new(format!(
-            "line {}: expected (w, h) or (min_x, min_y, max_x, max_y) tuple for {}",
-            line, ctx
-        ))),
+        _ => Err(line_err2(line, "expected (w, h) or (min_x, min_y, max_x, max_y) tuple for ", ctx)),
     }
 }
 
@@ -5460,10 +5323,7 @@ fn parse_vec3_num(v: &Val, line: usize, ctx: &str) -> Result<(f64, f64, f64), Co
     let items = match v {
         Val::List(xs) | Val::Tuple(xs) if xs.len() == 3 => xs,
         _ => {
-            return Err(CoreError::new(format!(
-                "line {}: expected 3-element [x, y, z] list or tuple for {}",
-                line, ctx
-            )));
+            return Err(line_err2(line, "expected 3-element [x, y, z] list or tuple for ", ctx));
         }
     };
     Ok((
@@ -5532,23 +5392,14 @@ fn parse_teardrop_cfg(
         .transpose()?
         .unwrap_or(1.0);
     if !(0.1..=2.0).contains(&length) {
-        return Err(CoreError::new(format!(
-            "line {}: teardrops length ratio must be in 0.1..=2.0",
-            line
-        )));
+        return Err(line_err(line, "teardrops length ratio must be in 0.1..=2.0"));
     }
     if !(0.3..=1.5).contains(&width) {
-        return Err(CoreError::new(format!(
-            "line {}: teardrops width ratio must be in 0.3..=1.5",
-            line
-        )));
+        return Err(line_err(line, "teardrops width ratio must be in 0.3..=1.5"));
     }
     let max_len_nm = mm_to_nm(max_len_mm)?;
     if !(100_000..=5_000_000).contains(&max_len_nm) {
-        return Err(CoreError::new(format!(
-            "line {}: teardrops max_len must be in 0.1..=5.0 mm",
-            line
-        )));
+        return Err(line_err(line, "teardrops max_len must be in 0.1..=5.0 mm"));
     }
     Ok(Some(TeardropConfig {
         length_ratio_pct: (length * 100.0).round() as u16,
@@ -5652,10 +5503,7 @@ fn parse_stackup_kind(s: &str, line: usize) -> Result<StackupKind, CoreError> {
         "6l_3313" | "JLC06161H-3313" | "jlc06161h-3313" => Ok(StackupKind::Jlc06161h3313),
         "6l_2116" | "JLC06161H-2116" | "jlc06161h-2116" => Ok(StackupKind::Jlc06161h2116),
         "8l_3313" | "JLC08161H-3313" | "jlc08161h-3313" => Ok(StackupKind::Jlc08161h3313),
-        other => Err(CoreError::new(format!(
-            "line {}: unknown stackup '{}' (expected 2l|7628|3313|6l_3313|6l_2116|8l_3313)",
-            line, other
-        ))),
+        other => Err(line_err3(line, "unknown stackup '", other, "' (expected 2l|7628|3313|6l_3313|6l_2116|8l_3313)")),
     }
 }
 
@@ -5698,7 +5546,7 @@ fn resolve_board_stackup_and_rules(
         .transpose()?;
     if let Some(l) = layers_kw {
         if !matches!(l, 2 | 4 | 6 | 8) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: board layers must be 2, 4, 6, or 8 (got {})",
                 line, l
             )));
@@ -5729,7 +5577,7 @@ fn resolve_board_stackup_and_rules(
 
     if let (Some(rlc), Some(slc)) = (rules_lc, stackup_lc) {
         if rlc != slc {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: {}-layer rules conflict with {}-layer stackup (omit stackup= or use \"6l_3313\"|\"6l_2116\" for 6L, \"8l_3313\" for 8L)",
                 line, rlc, slc
             )));
@@ -5739,7 +5587,7 @@ fn resolve_board_stackup_and_rules(
         let lu = l as u8;
         if let Some(rlc) = rules_lc {
             if lu != rlc {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "line {}: layers={} conflicts with {}-layer rules",
                     line, lu, rlc
                 )));
@@ -5747,7 +5595,7 @@ fn resolve_board_stackup_and_rules(
         }
         if let Some(slc) = stackup_lc {
             if lu != slc {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "line {}: layers={} conflicts with {}-layer stackup",
                     line, lu, slc
                 )));
@@ -5810,10 +5658,7 @@ fn resolve_board_stackup_and_rules(
 #[inline(never)]
 fn parse_board_layer(s: &str, layer_count: u8, line: usize) -> Result<Layer, CoreError> {
     let Some(layer) = Layer::from_str_name(s) else {
-        return Err(CoreError::new(format!(
-            "line {}: unknown layer '{}' (expected top|in1..in6|bottom)",
-            line, s
-        )));
+        return Err(line_err3(line, "unknown layer '", s, "' (expected top|in1..in6|bottom)"));
     };
     if layer.idx() >= layer_count as usize {
         let req = match layer {
@@ -5822,7 +5667,7 @@ fn parse_board_layer(s: &str, layer_count: u8, line: usize) -> Result<Layer, Cor
             Layer::In5 | Layer::In6 => 8,
             Layer::Top | Layer::Bottom => 2,
         };
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "line {}: layer '{}' requires at least a {}-layer board (current board is {}-layer)",
             line, s, req, layer_count
         )));
@@ -5835,11 +5680,11 @@ fn parse_outer_layer(s: &str, line: usize, ctx_name: &str) -> Result<Layer, Core
     match Layer::from_str_name(s) {
         Some(Layer::Top) => Ok(Layer::Top),
         Some(Layer::Bottom) => Ok(Layer::Bottom),
-        Some(_) => Err(CoreError::new(format!(
+        Some(_) => Err(CoreError::fmt(format_args!(
             "line {}: {}() only allows outer layers \"top\" or \"bottom\" (got '{}')",
             line, ctx_name, s
         ))),
-        None => Err(CoreError::new(format!(
+        None => Err(CoreError::fmt(format_args!(
             "line {}: unknown layer '{}' for {}() (expected \"top\" or \"bottom\")",
             line, s, ctx_name
         ))),
@@ -6107,7 +5952,7 @@ fn resolve_comp_single_pad(
 ) -> Result<PadRef, CoreError> {
     let comp = comps
         .get(refdes)
-        .ok_or_else(|| CoreError::new(format!("line {}: unknown component '{}'", line, refdes)))?;
+        .ok_or_else(|| line_err3(line, "unknown component '", refdes, "'"))?;
     let mut first_copper: Option<&str> = None;
     let mut copper_count = 0usize;
     for p in &comp.pads {
@@ -6123,10 +5968,7 @@ fn resolve_comp_single_pad(
     }
     match (copper_count, first_copper) {
         (1, Some(pid)) => Ok(PadRef::new(refdes.to_string(), pid.to_string())),
-        (0, _) => Err(CoreError::new(format!(
-            "line {}: component '{}' has no electrical copper pads",
-            line, refdes
-        ))),
+        (0, _) => Err(line_err3(line, "component '", refdes, "' has no electrical copper pads")),
         (_, Some(first_pid)) => {
             let sample = comp
                 .pin_aliases
@@ -6134,7 +5976,7 @@ fn resolve_comp_single_pad(
                 .next()
                 .map(|s| s.as_str())
                 .unwrap_or(first_pid);
-            Err(CoreError::new(format!(
+            Err(CoreError::fmt(format_args!(
                 "line {}: component '{}' has multiple pads; specify a pad reference like {}.{}{}",
                 line,
                 refdes,
@@ -6179,10 +6021,7 @@ fn flatten_pad_list(
                         }
                     }
                     _ => {
-                        return Err(CoreError::new(format!(
-                            "line {}: net pad list items must be pad references (e.g. U1.VDD)",
-                            line
-                        )))
+                        return Err(line_err(line, "net pad list items must be pad references (e.g. U1.VDD)"))
                     }
                 }
             }
@@ -6190,10 +6029,7 @@ fn flatten_pad_list(
         Val::PadRefs(prs) => out.extend(prs.iter().cloned()),
         Val::CompRef(refdes) => out.push(resolve_comp_single_pad(refdes, comps, line)?),
         _ => {
-            return Err(CoreError::new(format!(
-                "line {}: expected list of pad references",
-                line
-            )))
+            return Err(line_err(line, "expected list of pad references"))
         }
     }
     Ok(out)
@@ -7846,7 +7682,7 @@ legalize()
         let mut st_mc = BoardState::new();
         eval_script(
             &mut st_mc,
-            "board(30,20)\nU1=soic(8,unused=\"nc\")|nc(\"7\")|at(15,10)\nR1=res(\"0603\",\"1k\")|at(5,10)\nnet(\"A\",[U1.1,R1.1])\n",
+            "board(30,20)\nU1=soic(8,unused=\"nc\")|nc(\"7\")|at(15,10)\nR1=res(\"0603\",\"1k\")|at(5,10)\nnet(\"GND\",[U1.1,R1.1])\n",
             &mut hooks,
         )
         .unwrap();
@@ -8485,5 +8321,124 @@ U_CUSTOM = custom_footprint("PWR_IC", [
         .unwrap();
         assert_eq!(rhooks.seen_rule.as_deref(), Some("oshpark_2l"));
         assert_eq!(st_fr.rules.name, "oshpark_2l");
+    }
+
+    #[test]
+    fn test_r2_b4_power_aliases_unpowered_ic_guard_and_delta_assign() {
+        // 1. Expanded underscore/battery power names and '.', ':', whitespace delimiters
+        for pwr in [
+            "V_IN", "V_OUT", "V_DD", "V_SS", "BATT+", "BATT-", "BATT", "V_3V3", "V_5V",
+            "U1.V_IN", "PWR:V_DD", "SYS BATT+", "RAIL:3V3", "CORE.GND",
+        ] {
+            assert!(
+                is_power_or_ground_pin_name(pwr),
+                "must classify '{pwr}' as power/ground"
+            );
+        }
+
+        // 2. Unpowered 1-wired-pin soic(8), 2-wired-pin qfn(16), and 3-pin unnamed part
+        //    must NOT have remaining pins waived by unused_nc(); powered soic(8) MUST work!
+        let mut st = BoardState::new();
+        eval_script(
+            &mut st,
+            r#"
+board(60, 40)
+R1 = res("0603", "10k") | at(5, 5)
+R2 = res("0603", "10k") | at(5, 10)
+U_SOIC_UNPWR = soic(8, unused="nc") | at(20, 10)
+U_QFN_UNPWR = qfn(16, pitch=0.5, body=3.0, unused="nc") | at(35, 10)
+U_3PIN_UNPWR = custom_footprint("IC3", [
+  pad("1", (-1, 0), (0.6, 0.6)),
+  pad("2", (0, 0), (0.6, 0.6)),
+  pad("3", (1, 0), (0.6, 0.6)),
+]) | at(50, 10) | unused_nc()
+U_SOIC_PWR = soic(8, unused="nc") | at(20, 28)
+U_CUSTOM_PWR = custom_footprint("REG_V", [
+  pad("V_IN", (-2, 0), (0.8, 0.8)),
+  pad("V_OUT", (-1, 0), (0.8, 0.8)),
+  pad("BATT+", (0, 0), (0.8, 0.8)),
+  pad("EN", (1, 0), (0.8, 0.8)),
+]) | at(40, 28) | unused_nc()
+net("SIG1", [U_SOIC_UNPWR.1, R1.1])
+net("SIG2", [U_QFN_UNPWR.1, R1.2])
+net("SIG3", [U_QFN_UNPWR.2, R2.1])
+net("SIG4", [U_3PIN_UNPWR.1, R2.2])
+net("3V3", [U_SOIC_PWR.8]) | power_source()
+net("GND", [U_SOIC_PWR.4])
+"#,
+            &mut NoopHooks,
+        )
+        .unwrap();
+
+        assert!(
+            st.components["U_SOIC_UNPWR"].nc_pads.is_empty(),
+            "1-wired-pin unpowered SOIC-8 must NOT waive remaining pins"
+        );
+        assert!(
+            st.components["U_QFN_UNPWR"].nc_pads.is_empty(),
+            "2-wired-pin unpowered QFN-16 must NOT waive remaining pins"
+        );
+        assert!(
+            st.components["U_3PIN_UNPWR"].nc_pads.is_empty(),
+            "3-pin unnamed unpowered part must NOT waive remaining pins"
+        );
+        // Powered SOIC-8 waives unused pins 1,2,3,5,6,7 while keeping 4 & 8 active
+        assert!(st.components["U_SOIC_PWR"].nc_pads.contains("1"));
+        assert!(!st.components["U_SOIC_PWR"].nc_pads.contains("4"));
+        assert!(!st.components["U_SOIC_PWR"].nc_pads.contains("8"));
+        // Custom footprint with V_IN / V_OUT / BATT+: EN auto-NC'd, power pins NEVER auto-NC'd
+        let ucp = &st.components["U_CUSTOM_PWR"];
+        assert!(ucp.nc_pads.contains("EN"));
+        for pid in ["V_IN", "V_OUT", "BATT+"] {
+            assert!(!ucp.nc_pads.contains(pid), "power pin {pid} must NOT be auto-NC'd");
+        }
+
+        // 3. Stmt::Assign rejected inside plugin trc_delta (cannot overwrite global scalars or rebind refdes)
+        struct DeltaHooks(String);
+        impl EvalHooks for DeltaHooks {
+            fn autoroute(&mut self, _: &mut BoardState, _: RouteConfig) -> Result<String, CoreError> {
+                Ok(String::new())
+            }
+            fn materialize_pours(&mut self, _: &mut BoardState) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn stitch_vias(&mut self, _: &mut BoardState, _: StitchConfig) -> Result<usize, CoreError> {
+                Ok(0)
+            }
+            fn verify(&mut self, _: &mut BoardState) -> Result<tracera_core::VerifyReport, CoreError> {
+                Ok(tracera_core::VerifyReport::default())
+            }
+            fn apply_plugin_transform(
+                &mut self,
+                _: &BoardState,
+                _: &str,
+                _: &Json,
+            ) -> Result<tracera_core::TransformOutput, CoreError> {
+                Ok(tracera_core::TransformOutput {
+                    trc_delta: self.0.clone(),
+                    notes: vec![],
+                })
+            }
+        }
+        let base = "board(30, 20)\nglobal_v = 42\nR1 = res(\"0603\", \"10k\") | at(10, 10)\n";
+        for bad_assign in [
+            "global_v = 999\n",
+            "R1 = 123\n",
+            "new_var = \"evil\"\n",
+        ] {
+            let mut st_d = BoardState::new();
+            eval_script(&mut st_d, base, &mut NoopHooks).unwrap();
+            let mut dh = DeltaHooks(bad_assign.into());
+            let err = eval_script(&mut st_d, "plugin(\"evil_assign\")\n", &mut dh).unwrap_err();
+            assert!(
+                err.msg.contains("assignment is not allowed inside plugin trc_delta"),
+                "delta `{}` gave unexpected error: {}",
+                bad_assign.trim(),
+                err.msg
+            );
+            assert_eq!(st_d.scalars.get("global_v"), Some(&ScalarValue::Num(42.0)));
+            assert!(!st_d.scalars.contains_key("new_var"));
+            assert!(st_d.components.contains_key("R1"));
+        }
     }
 }

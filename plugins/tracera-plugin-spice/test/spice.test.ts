@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { analyzeBoard } from "../src/checks.ts";
 import { handleRpcRequest, PLUGIN_INFO, processNdjsonLine } from "../src/index.ts";
 import type { BoardIr, ComponentIr } from "../src/ir.ts";
-import { buildCircuit, Circuit, diodeModelFor, emitDeck, ldoFixedVoltage, mosfetModelFor, regulatorSpecFor } from "../src/models.ts";
+import { buildCircuit, Circuit, diodeModelFor, emitDeck, ldoFixedVoltage, looksLikeGroundTypo, mosfetModelFor, regulatorSpecFor } from "../src/models.ts";
 import { renderJson, violationsOf } from "../src/report.ts";
 import {
   chooseBackend,
@@ -884,5 +884,185 @@ describe("Round 1 adversarial hardening fixes (D2)", () => {
         message: expect.stringMatching(/U1 VM/),
       }),
     );
+  });
+});
+
+describe("Round 2 adversarial hardening fixes (R2-D1 - spice)", () => {
+  test("R2-D1: only <= 0.5 Ω jumpers/beads/ties bond to ideal node 0; 10 Ω bond is simulated directly and never bonds transitively through signal nets", async () => {
+    // 1. Direct 10 Ω resistor between GND and AGND -> AGND stays on its own node (NOT node 0) and voltage drop / power are simulated directly!
+    const r10Board: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "10V IN", [["1", "10V"], ["2", "GND"]]),
+        comp("R_LOAD", "R_2512", "10R", [["1", "10V"], ["2", "AGND"]], {}, { power_rating_mw: 10000 }),
+        comp("R_BOND", "R_0603", "10R", [["1", "AGND"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "10V", power_source: true }, { name: "AGND" }, { name: "GND" }],
+    };
+    const circR10 = buildCircuit(r10Board);
+    expect(circR10.netToNode.get("GND")).toBe("0");
+    expect(circR10.netToNode.get("AGND")).not.toBe("0");
+    const aR10 = await analyzeBoard(r10Board, MNA);
+    // 10 V across 10 Ω + 10 Ω -> V(AGND) = 5.0 V, R_BOND dissipates 2.5 W > 0.1 W (0603) -> FAIL!
+    expect(railV(aR10, "AGND")).toBeCloseTo(5.0, 2);
+    expect(aR10.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.power_stress", refdes: "R_BOND" }),
+    );
+
+    // 2. <= 0.5 Ω resistor (0.5R) directly between GND and AGND IS treated as an ideal node-0 bond
+    const r05Board: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "5V IN", [["1", "5V"], ["2", "GND"]]),
+        comp("R_LOAD", "R_0603", "1k", [["1", "5V"], ["2", "AGND"]]),
+        comp("R_TIE", "R_0603", "0R5", [["1", "AGND"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "AGND" }, { name: "GND" }],
+    };
+    expect(buildCircuit(r05Board).netToNode.get("AGND")).toBe("0");
+
+    // 3. Transitive non-ground signal net (GND --10Ω--> SIG --10Ω--> AGND and even GND --0R--> SIG --0R--> AGND) MUST NOT bond AGND to node 0!
+    for (const val of ["10R", "0R"]) {
+      const transitiveBoard: BoardIr = {
+        components: [
+          comp("J1", "TerminalBlock_2P", "5V IN", [["1", "5V"], ["2", "GND"]]),
+          comp("R1", "R_0603", val, [["1", "GND"], ["2", "SIG"]]),
+          comp("R2", "R_0603", val, [["1", "SIG"], ["2", "AGND"]]),
+          comp("R3", "R_0603", "1k", [["1", "5V"], ["2", "AGND"]]),
+        ],
+        nets: [{ name: "5V", power_source: true }, { name: "SIG" }, { name: "AGND" }, { name: "GND" }],
+      };
+      const circTrans = buildCircuit(transitiveBoard);
+      expect(circTrans.netToNode.get("AGND")).not.toBe("0");
+      expect(circTrans.isolatedGrounds).toEqual([{ net: "AGND", primary: "GND" }]);
+      const aTrans = await analyzeBoard(transitiveBoard, MNA);
+      expect(aTrans.checks[0].findings).toContainEqual(
+        expect.objectContaining({ status: "FAIL", code: "spice.split_ground", net: "AGND" }),
+      );
+    }
+  });
+
+  test("R2-D1: looksLikeGroundTypo catches GNDA1, AGND1, DGND1, PGND1, GMD and flags unbonded ones", async () => {
+    for (const bad of ["GNDA1", "AGND1", "DGND1", "PGND1", "SGND2", "AGND_1", "GNDD2", "GMD", "AGMD", "GRND1", "AVSS1"]) {
+      expect(looksLikeGroundTypo(bad)).toBe(true);
+    }
+    for (const ok of ["GND", "AGND", "DGND", "PGND", "5V", "3V3", "SIG_A", "SPI_CLK", "GRD"]) {
+      expect(looksLikeGroundTypo(ok)).toBe(false);
+    }
+    const board: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "5V IN", [["1", "5V"], ["2", "GND"]]),
+        comp("R1", "R_0603", "1k", [["1", "5V"], ["2", "AGND1"]]),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "GND" }, { name: "AGND1" }],
+    };
+    const a = await analyzeBoard(board, MNA);
+    expect(a.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.floating_ground", net: "AGND1" }),
+    );
+  });
+
+  test("R2-D1: railShorts detects low-Z shorts between two distinct regulator output rails (5V LDO <-> 3V3 LDO via 0R)", async () => {
+    const shortedRegs: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "12V IN", [["1", "12V"], ["2", "GND"]]),
+        comp("U1", "SOT-223", "AMS1117-5.0", [
+          ["1", "GND"], ["2", "5V", "pwr_out"], ["3", "12V", "pwr_in"],
+        ], { GND: ["1"], VOUT: ["2"], VIN: ["3"] }),
+        comp("U2", "SOT-223", "AMS1117-3.3", [
+          ["1", "GND"], ["2", "3V3", "pwr_out"], ["3", "12V", "pwr_in"],
+        ], { GND: ["1"], VOUT: ["2"], VIN: ["3"] }),
+        comp("R_SHORT", "R_0603", "0R", [["1", "5V"], ["2", "3V3"]]),
+      ],
+      nets: [{ name: "12V", power_source: true }, { name: "5V" }, { name: "3V3" }, { name: "GND" }],
+    };
+    const circ = buildCircuit(shortedRegs);
+    expect(circ.railShorts).toContainEqual({ netA: "3V3", voltsA: 3.3, netB: "5V", voltsB: 5 });
+    const a = await analyzeBoard(shortedRegs, MNA);
+    expect(a.checks[0].status).toBe("FAIL");
+    expect(a.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "FAIL", code: "spice.rail_short" }),
+    );
+    expect(violationsOf(a)).toContainEqual(
+      expect.objectContaining({ severity: "error", code: "spice:rail_short" }),
+    );
+  });
+
+  test("R2-D1: regulatorSpecFor matches REG_A, VR_MAIN, PS_5V, U_LDO refdes patterns", () => {
+    for (const ref of ["REG_A", "VR_MAIN", "PS_5V", "U_LDO", "IC_REG", "REG", "VR1", "U1"]) {
+      const spec = regulatorSpecFor(comp(ref, "SOT-223", "AMS1117-3.3", []));
+      expect(spec).not.toBeNull();
+      expect(spec?.kind).toBe("ldo");
+    }
+    // Non-regulator prefixes still rejected
+    for (const bad of ["R1", "USB1", "PSW1", "VREF1", "RES_A"]) {
+      expect(regulatorSpecFor(comp(bad, "SOT-223", "AMS1117-3.3", []))).toBeNull();
+    }
+  });
+
+  test("R2-D1: SMD LED MPN prefixes detected AND KiCad IPC-7351 2-pin diode/LED footprints map 1=Cathode, 2=Anode", async () => {
+    // Common SMD LED MPN prefixes
+    for (const mpn of ["LTST-C190KRKT", "QTLP690C", "SML-D12U1WT86", "KPT-2012CGCK", "KP-2012SRC", "APTD2012SEC", "WS2812B"]) {
+      const { model } = diodeModelFor(comp("D1", "D_0603", mpn, [["1", "GND"], ["2", "PLED"]], {}, { mpn }), "D_D1");
+      expect(model.kind).toBe("led");
+    }
+    // TVS SMLJ15A must NOT be misclassified as SML- LED
+    expect(diodeModelFor(comp("D2", "D_SMC", "SMLJ15A", [["1", "A"], ["2", "B"]]), "D_D2").model.kind).toBe("tvs");
+
+    // KiCad IPC-7351 2-pin LED_0603 with NO pin aliases: pad "1" = Cathode (GND), pad "2" = Anode (PLED -> R1 -> 5V)
+    const kicadLedBoard: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "5V IN", [["1", "5V"], ["2", "GND"]]),
+        comp("R1", "R_0603", "1k", [["1", "5V"], ["2", "PLED"]]),
+        comp("D1", "LED_0603_1608Metric", "LTST-C190KRKT", [["1", "GND"], ["2", "PLED"]]),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "PLED" }, { name: "GND" }],
+    };
+    const cLed = buildCircuit(kicadLedBoard);
+    const d1Part = cLed.parts.get("D1")!;
+    expect(d1Part.role).toBe("led");
+    expect(d1Part.nets).toEqual({ a: "PLED", k: "GND" });
+    const aLed = await analyzeBoard(kicadLedBoard, MNA);
+    const ledFind = aLed.checks[0].findings.find((f) => f.refdes === "D1" && f.code === "spice.led_current")!;
+    expect(ledFind.status).toBe("PASS");
+
+    // KiCad IPC-7351 2-pin D_SMA with NO pin aliases: pad "1" = Cathode (5V), pad "2" = Anode (GND) -> reverse biased (blocking, NOT shorted!)
+    const kicadDiodeBoard: BoardIr = {
+      components: [
+        comp("J1", "TerminalBlock_2P", "5V IN", [["1", "5V"], ["2", "GND"]]),
+        comp("D1", "Diode_SMD:D_SMA", "SS34", [["1", "5V"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "GND" }],
+    };
+    const cDio = buildCircuit(kicadDiodeBoard);
+    expect(cDio.parts.get("D1")!.nets).toEqual({ a: "GND", k: "5V" });
+    const aDio = await analyzeBoard(kicadDiodeBoard, MNA);
+    expect(aDio.checks[0].findings.some((f) => f.code === "spice.short_circuit")).toBe(false);
+  });
+
+  test("R2-D1: connectorKeyed rejects unkeyed blocks/2-pin headers containing USB (e.g. My_USB_2Pin_Block)", async () => {
+    for (const fp of ["My_USB_2Pin_Block", "USB_2P_Header", "Power_USB_Block", "Conn_USB_2Pin"]) {
+      const board: BoardIr = {
+        components: [
+          comp("J1", fp, "USB 5V", [["1", "5V"], ["2", "GND"]]),
+          comp("U1", "SOT-23-5", "AP2112K-3.3TRG1", [
+            ["1", "5V", "pwr_in"], ["2", "GND"], ["3", "5V"], ["5", "3V3", "pwr_out"],
+          ], { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }),
+          comp("R1", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+        ],
+        nets: [{ name: "5V", power_source: true }, { name: "3V3" }, { name: "GND" }],
+      };
+      const circ = buildCircuit(board);
+      expect(circ.sources[0].keyed).toBe(false);
+      const a = await analyzeBoard(board, MNA);
+      expect(a.checks[2].status).toBe("FAIL");
+    }
+    // Genuine USB-C receptacle remains keyed
+    const usbcBoard: BoardIr = {
+      components: [
+        comp("J1", "USB_C_Receptacle_16P", "USB-C", [["A4", "VBUS"], ["A1", "GND"]]),
+        comp("R1", "R_0603", "1k", [["1", "VBUS"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "VBUS", power_source: true }, { name: "GND" }],
+    };
+    expect(buildCircuit(usbcBoard).sources[0].keyed).toBe(true);
   });
 });

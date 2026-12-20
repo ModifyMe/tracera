@@ -123,7 +123,7 @@ impl EvalHooks for EngineHooks<'_> {
     #[cfg(feature = "native")]
     fn load_module(&mut self, spec: &str) -> Result<String, CoreError> {
         let Some(loader) = self.loader.as_mut() else {
-            return Err(CoreError::new("module loader not enabled"));
+            return Err(CoreError::from_str("module loader not enabled"));
         };
         loader.load_module(spec)
     }
@@ -131,7 +131,7 @@ impl EvalHooks for EngineHooks<'_> {
     #[cfg(feature = "native")]
     fn resolve_part(&mut self, uri: &str, params: &Json) -> Result<Component, CoreError> {
         let Some(host) = self.host else {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "no part plugin enabled for '{}' (pass --plugin-dir & --allow-plugins)",
                 uri
             )));
@@ -147,7 +147,7 @@ impl EvalHooks for EngineHooks<'_> {
         params: &Json,
     ) -> Result<TransformOutput, CoreError> {
         let Some(host) = self.host else {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "no transform plugin enabled for '{}' (pass --plugin-dir & --allow-plugins)",
                 op
             )));
@@ -456,7 +456,7 @@ impl Session {
                 &["kicad_sch"],
             )?;
             let ksrc = read_bounded_utf8_file(&safe, MAX_KICAD_INPUT_BYTES)
-                .map_err(|e| CoreError::new(format!("failed to read {}: {}", path_str, e.msg)))?;
+                .map_err(|e| CoreError::fmt(format_args!("failed to read {}: {}", path_str, e.msg)))?;
             return self.eval_kicad_sch(&ksrc, strict, targets, view);
         }
         #[cfg(feature = "native")]
@@ -467,7 +467,7 @@ impl Session {
                 &["kicad_pcb"],
             )?;
             let ksrc = read_bounded_utf8_file(&safe, MAX_KICAD_INPUT_BYTES)
-                .map_err(|e| CoreError::new(format!("failed to read {}: {}", path_str, e.msg)))?;
+                .map_err(|e| CoreError::fmt(format_args!("failed to read {}: {}", path_str, e.msg)))?;
             let read_optional_sibling =
                 |sibling: PathBuf, ext: &str| -> Result<Option<String>, CoreError> {
                     if std::fs::symlink_metadata(&sibling).is_err() {
@@ -475,7 +475,7 @@ impl Session {
                     }
                     let sib_str = sibling
                         .to_str()
-                        .ok_or_else(|| CoreError::new("non-UTF-8 sibling file path"))?;
+                        .ok_or_else(|| CoreError::from_str("non-UTF-8 sibling file path"))?;
                     let safe_sib =
                         resolve_safe_input_file(sib_str, self.sandbox_root.as_deref(), &[ext])?;
                     let content = read_bounded_utf8_file(&safe_sib, MAX_KICAD_INPUT_BYTES)?;
@@ -560,7 +560,7 @@ impl Session {
         let explicit_rules = rules_preset.is_some();
         let base_rules = match rules_preset {
             Some(name) => tracera_core::DesignRules::from_preset(name)?,
-            None => self.state.rules.as_ref().clone(),
+            None => tracera_core::DesignRules::from_preset("jlcpcb_2l").unwrap(),
         };
         let (mut candidate, parse_notes) =
             tracera_fp::parse_kicad_pcb_with_options(kicad_src, &base_rules, !explicit_rules)?;
@@ -667,7 +667,7 @@ impl Session {
             #[cfg(not(feature = "native"))]
             {
                 let _ = (strict, view);
-                return Err(CoreError::new("file exports disabled without 'native' feature"));
+                return Err(CoreError::from_str("file exports disabled without 'native' feature"));
             }
         };
 
@@ -697,7 +697,14 @@ impl Session {
 
         let changed = !board_state_unchanged(&prev, &candidate);
         let prev_metrics = self.last_metrics;
-        let undo_tag = self.push_undo(prev, prev_metrics);
+        let undo_tag = if changed {
+            self.push_undo(prev, prev_metrics)
+        } else {
+            self.undo_stack
+                .back()
+                .map(|(t, _, _)| t.clone())
+                .unwrap_or_else(|| "none".to_string())
+        };
         self.state = candidate;
         if changed {
             self.state_rev += 1;
@@ -751,7 +758,7 @@ impl Session {
         strict: bool,
     ) -> Result<ExportBatchResult, CoreError> {
         if self.state.outline.is_none() {
-            return Err(CoreError::new("board(...) required for plugin export"));
+            return Err(CoreError::from_str("board(...) required for plugin export"));
         }
         let report = self.verify()?;
         let is_fab_fmt = format.eq_ignore_ascii_case("ipc356")
@@ -764,7 +771,7 @@ impl Session {
             });
         }
         let host = self.ensure_plugin_host()?.ok_or_else(|| {
-            CoreError::new(format!(
+            CoreError::fmt(format_args!(
                 "no plugins enabled for export format '{}' (pass --plugin-dir & --allow-plugins)",
                 format
             ))
@@ -840,7 +847,7 @@ impl Session {
         report: &VerifyReport,
     ) -> Result<(ExportBatchResult, Vec<String>), CoreError> {
         if targets.len() > MAX_EXPORT_PATHS_PER_CALL {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "export path count {} exceeds limit ({})",
                 targets.len(),
                 MAX_EXPORT_PATHS_PER_CALL
@@ -936,7 +943,7 @@ impl Session {
                                 ResolvedExport::GerberLayer
                             }
                             _ => {
-                                return Err(CoreError::new(format!(
+                                return Err(CoreError::fmt(format_args!(
                                     "unsupported export target '{}'",
                                     t.path
                                 )));
@@ -954,7 +961,7 @@ impl Session {
                     | ResolvedExport::BomCsv
             );
             if state.outline.is_none() && requires_board {
-                return Err(CoreError::new("board(...) required for PCB export"));
+                return Err(CoreError::from_str("board(...) required for PCB export"));
             }
             resolved.push((t, safe, ext, fname_lower, action));
         }
@@ -1033,7 +1040,9 @@ impl Session {
                     if let Some(pro_str) = pro_raw.to_str() {
                         if let Ok(pro_safe) = resolve_safe_output_path(pro_str, root_ref) {
                             let pro = export_kicad_pro(state);
-                            let _ = write_atomic(&pro_safe, pro.as_bytes());
+                            if write_atomic(&pro_safe, pro.as_bytes()).is_ok() {
+                                norm_keys.push(normalize_export_key(pro_str, &pro_safe, root_ref));
+                            }
                         }
                     }
                 }
@@ -1063,7 +1072,7 @@ impl Session {
                             .find(|(n, _)| n.to_ascii_lowercase().ends_with(&span_suffix))
                             .map(|(_, c)| c)
                             .ok_or_else(|| {
-                                CoreError::new(format!(
+                                CoreError::fmt(format_args!(
                                     "Drill span '{}' is not present on this {}L board",
                                     raw,
                                     state.layer_count()
@@ -1081,7 +1090,7 @@ impl Session {
                         .into_iter()
                         .find(|(name, _)| name.to_ascii_uppercase().ends_with(&want_suffix))
                         .ok_or_else(|| {
-                            CoreError::new(format!(
+                            CoreError::fmt(format_args!(
                                 "Gerber layer '.{}' is not available on this {}L board",
                                 ext,
                                 state.layer_count()
@@ -1113,7 +1122,7 @@ impl Session {
                     entry.1 = (self.state.clone(), self.last_metrics);
                 } else {
                     if self.checkpoints.len() >= MAX_CHECKPOINTS {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "checkpoint limit ({}) reached",
                             MAX_CHECKPOINTS
                         )));
@@ -1124,29 +1133,37 @@ impl Session {
                 Ok(format!("checkpoint saved: {}", name))
             }
             "rollback" => {
-                let name = tag.ok_or_else(|| CoreError::new("rollback requires tag"))?;
+                let name = tag.ok_or_else(|| CoreError::from_str("rollback requires tag"))?;
                 let (snap_state, snap_metrics) = self
                     .checkpoints
                     .iter()
                     .find(|(k, _)| k == name)
                     .map(|(_, v)| v.clone())
-                    .ok_or_else(|| CoreError::new(format!("unknown checkpoint '{}'", name)))?;
-                let prev_state = self.state.clone();
-                let prev_metrics = self.last_metrics;
-                self.push_undo(prev_state, prev_metrics);
-                self.state = snap_state;
-                self.last_metrics = snap_metrics;
-                self.state_rev += 1;
+                    .ok_or_else(|| CoreError::fmt(format_args!("unknown checkpoint '{}'", name)))?;
+                let changed = !board_state_unchanged(&self.state, &snap_state);
+                if changed {
+                    let prev_state = self.state.clone();
+                    let prev_metrics = self.last_metrics;
+                    self.push_undo(prev_state, prev_metrics);
+                    self.state = snap_state;
+                    self.last_metrics = snap_metrics;
+                    self.state_rev += 1;
+                } else {
+                    self.last_metrics = snap_metrics;
+                }
                 Ok(format!("rolled back to checkpoint: {}", name))
             }
             "undo" => {
                 let (utag, prev, prev_metrics) = self
                     .undo_stack
                     .pop_back()
-                    .ok_or_else(|| CoreError::new("undo stack is empty"))?;
+                    .ok_or_else(|| CoreError::from_str("undo stack is empty"))?;
+                let changed = !board_state_unchanged(&prev, &self.state);
                 self.state = prev;
                 self.last_metrics = prev_metrics;
-                self.state_rev += 1;
+                if changed {
+                    self.state_rev += 1;
+                }
                 Ok(format!("undid to {}", utag))
             }
             "reset" => {
@@ -1160,7 +1177,7 @@ impl Session {
                 self.exported_revs.clear();
                 Ok("board state reset".to_string())
             }
-            other => Err(CoreError::new(format!(
+            other => Err(CoreError::fmt(format_args!(
                 "unknown tx action '{}' (expected checkpoint|rollback|undo|reset)",
                 other
             ))),
@@ -1447,7 +1464,7 @@ impl Session {
                 .state
                 .components
                 .get(p_name)
-                .ok_or_else(|| CoreError::new(format!("unknown component '{}'", p_name)))?;
+                .ok_or_else(|| CoreError::fmt(format_args!("unknown component '{}'", p_name)))?;
             let mut out = format!(
                 "{} ({}) val=\"{}\" pos=({},{}) rot={}deg side={} dnp={}\n",
                 comp.refdes,
@@ -1478,7 +1495,7 @@ impl Session {
                 .state
                 .nets
                 .get(n_name)
-                .ok_or_else(|| CoreError::new(format!("unknown net '{}'", n_name)))?;
+                .ok_or_else(|| CoreError::fmt(format_args!("unknown net '{}'", n_name)))?;
             let len: i64 = self
                 .state
                 .tracks
@@ -1554,7 +1571,7 @@ impl Session {
                     return Ok(out);
                 }
                 other => {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "unknown inspect view '{}' (expected parts|nets)",
                         other
                     )))
@@ -1868,7 +1885,7 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
             Tier 1 (.trc Modules): `use(\"std/usbc_5v\"|\"std/ldo_3v3\"|\"std/xtal_3225\"|\"std/i2c_pullups\"|\"std/can_bus\"|\"std/mosfet_lowside\")`, `import(\"rel.trc\")`.\n\
             CLI: `tracera plugin list|info|init|run|check`.",
         ),
-        other => Err(CoreError::new(format!(
+        other => Err(CoreError::fmt(format_args!(
             "unknown spec topic '{}' (expected core|workflow|footprints|routing|assembly|rules|schematic|plugins)",
             other
         ))),
@@ -2780,5 +2797,124 @@ route("GND", layer="top", width=0.15, pts=[R1.2, R2.2])
                 tok
             );
         }
+    }
+
+    #[test]
+    fn test_r2_c3_cross_board_kicad_dru_non_leakage() {
+        let pcb_a = r#"(kicad_pcb (version 20240108)
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+            (44 "Edge.Cuts" user)
+          )
+          (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+          (segment (start 105 110) (end 115 110) (width 0.30) (layer "F.Cu") (net "SIG"))
+        )"#;
+        let tight_dru = r#"(version 1)
+(rule "strict_300um"
+  (constraint track_width (min 0.30mm))
+)"#;
+        let pcb_b = r#"(kicad_pcb (version 20240108)
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+            (44 "Edge.Cuts" user)
+          )
+          (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+          (segment (start 105 110) (end 115 110) (width 0.18) (layer "F.Cu") (net "SIG"))
+        )"#;
+
+        let mut s = Session::new(None);
+        s.eval_kicad_with_dru(pcb_a, None, Some(tight_dru), None, false, &[], RenderView::Both)
+            .unwrap();
+        assert_eq!(s.state.rules.min_trace_nm, 300_000);
+
+        // Importing a clean second board without rules_preset must NOT inherit pcb_a's 0.30 mm DRU!
+        let res_b = s
+            .eval_kicad_with_dru(pcb_b, None, None, None, false, &[], RenderView::Both)
+            .unwrap();
+        assert_eq!(s.state.rules.name, "jlcpcb_2l");
+        assert_eq!(
+            s.state.rules.min_trace_nm, 150_000,
+            "previous board .kicad_dru leaked into subsequent clean .kicad_pcb!"
+        );
+        assert_eq!(
+            res_b.report.drc_errors.len(),
+            0,
+            "0.18 mm trace on clean board must pass jlcpcb_2l without leaked DRU: {:?}",
+            res_b.report.drc_errors
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_r2_c3_noop_undo_rollback_and_sidecar_kicad_pro_staleness() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_r2_c3_staleness_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut s = Session::new(Some(dir.clone()));
+        let res1 = s
+            .eval(
+                MINI_2L,
+                true,
+                &["board.kicad_pcb".into(), "preview.png".into()],
+                RenderView::Both,
+            )
+            .unwrap();
+        assert_eq!(res1.status, EvalStatus::Ok);
+        assert!(s.stale_exports().is_empty());
+        let undo_depth_after_first = s.undo_stack.len();
+
+        // Comment-only eval must NOT push a phantom undo step and must NOT mark exports stale
+        s.eval("# just a comment", true, &[], RenderView::Both)
+            .unwrap();
+        assert_eq!(
+            s.undo_stack.len(),
+            undo_depth_after_first,
+            "comment-only eval must not push a phantom undo step"
+        );
+        assert!(
+            s.stale_exports().is_empty(),
+            "comment-only eval must not mark clean exports stale"
+        );
+
+        // No-op rollback to a checkpoint of the current state must NOT mark exports stale
+        s.tx("checkpoint", Some("clean")).unwrap();
+        s.tx("rollback", Some("clean")).unwrap();
+        assert!(
+            s.stale_exports().is_empty(),
+            "no-op rollback must not mark clean exports stale"
+        );
+        assert_eq!(s.undo_stack.len(), undo_depth_after_first);
+
+        // No-op undo (where top undo snapshot equals current state) must NOT bump state_rev
+        let cur_snap = s.state.clone();
+        s.push_undo(cur_snap, s.last_metrics);
+        s.tx("undo", None).unwrap();
+        assert!(
+            s.stale_exports().is_empty(),
+            "no-op undo must not mark clean exports stale"
+        );
+
+        // Now mutate the board -> BOTH board.kicad_pcb AND its sidecar board.kicad_pro must be stale!
+        s.eval("R9 = res(\"0603\", \"1k\") | at(15, 10)", false, &[], RenderView::Both)
+            .unwrap();
+        let stale = s.stale_exports();
+        assert!(
+            stale.iter().any(|p| p.ends_with("board.kicad_pcb")),
+            "board.kicad_pcb must be stale: {:?}",
+            stale
+        );
+        assert!(
+            stale.iter().any(|p| p.ends_with("board.kicad_pro")),
+            "sidecar board.kicad_pro must also be tracked as stale: {:?}",
+            stale
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

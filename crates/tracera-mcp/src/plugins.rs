@@ -249,9 +249,9 @@ fn extract_str_list(obj: &Json, key: &str, max_items: usize) -> Result<Vec<Strin
     }
     let arr = v
         .as_arr()
-        .ok_or_else(|| CoreError::new(format!("manifest '{}' must be an array", key)))?;
+        .ok_or_else(|| CoreError::fmt(format_args!("manifest '{}' must be an array", key)))?;
     if arr.len() > max_items {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "manifest '{}' exceeds {} items",
             key, max_items
         )));
@@ -260,9 +260,9 @@ fn extract_str_list(obj: &Json, key: &str, max_items: usize) -> Result<Vec<Strin
     for item in arr {
         let s = item
             .as_str()
-            .ok_or_else(|| CoreError::new(format!("manifest '{}' entries must be strings", key)))?;
+            .ok_or_else(|| CoreError::fmt(format_args!("manifest '{}' entries must be strings", key)))?;
         if s.len() > 128 || s.bytes().any(|b| b < 0x20) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "manifest '{}' entry invalid or too long",
                 key
             )));
@@ -309,7 +309,7 @@ fn validate_arg_path_contained(val: &str, canon_dir: &Path) -> Result<Option<Str
     let p = Path::new(val);
     if is_abs {
         let canon_arg = fs::canonicalize(p)
-            .map_err(|_| CoreError::new("manifest command argument escapes plugin directory"))?;
+            .map_err(|_| CoreError::from_str("manifest command argument escapes plugin directory"))?;
         if !canon_arg.starts_with(canon_dir) || has_git_component(&canon_arg) {
             return Err(CoreError::new(
                 "manifest command argument escapes plugin directory",
@@ -328,7 +328,7 @@ fn validate_arg_path_contained(val: &str, canon_dir: &Path) -> Result<Option<Str
     let cand = canon_dir.join(val);
     if fs::symlink_metadata(&cand).is_ok() {
         let canon_arg = fs::canonicalize(&cand)
-            .map_err(|_| CoreError::new("manifest command argument escapes plugin directory"))?;
+            .map_err(|_| CoreError::from_str("manifest command argument escapes plugin directory"))?;
         if !canon_arg.starts_with(canon_dir) || has_git_component(&canon_arg) {
             return Err(CoreError::new(
                 "manifest command argument escapes plugin directory",
@@ -344,9 +344,9 @@ fn validate_arg_path_contained(val: &str, canon_dir: &Path) -> Result<Option<Str
 #[inline(never)]
 pub fn load_manifest_from_dir(dir: &Path) -> Result<PluginManifest, CoreError> {
     let canon_dir = fs::canonicalize(dir)
-        .map_err(|e| CoreError::new(format!("cannot open plugin dir '{}': {}", dir.display(), e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("cannot open plugin dir '{}': {}", dir.display(), e)))?;
     if !canon_dir.is_dir() || has_git_component(&canon_dir) {
-        return Err(CoreError::new("invalid plugin directory"));
+        return Err(CoreError::from_str("invalid plugin directory"));
     }
     let raw_mp = canon_dir.join("tracera-plugin.json");
     load_manifest_bounded(&raw_mp, &canon_dir)
@@ -358,9 +358,9 @@ fn load_manifest_bounded(
     allowed_parent: &Path,
 ) -> Result<PluginManifest, CoreError> {
     let _lmeta = fs::symlink_metadata(raw_mp)
-        .map_err(|e| CoreError::new(format!("missing tracera-plugin.json: {}", e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("missing tracera-plugin.json: {}", e)))?;
     let canon_mp = fs::canonicalize(raw_mp)
-        .map_err(|e| CoreError::new(format!("cannot resolve tracera-plugin.json: {}", e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("cannot resolve tracera-plugin.json: {}", e)))?;
     if !canon_mp.starts_with(allowed_parent) || has_git_component(&canon_mp) {
         return Err(CoreError::new(
             "tracera-plugin.json escapes plugin directory or touches .git",
@@ -368,27 +368,27 @@ fn load_manifest_bounded(
     }
     let canon_dir = canon_mp
         .parent()
-        .ok_or_else(|| CoreError::new("invalid manifest parent"))?
+        .ok_or_else(|| CoreError::from_str("invalid manifest parent"))?
         .to_path_buf();
     let src = read_bounded_utf8_file(&canon_mp, MAX_MANIFEST_BYTES)?;
     let doc = parse_json_with_limit(&src, MAX_MANIFEST_BYTES)?;
     if doc.as_obj().is_none() {
-        return Err(CoreError::new("tracera-plugin.json must be a JSON object"));
+        return Err(CoreError::from_str("tracera-plugin.json must be a JSON object"));
     }
 
     if doc.get("schema_version").and_then(Json::as_i64) != Some(1) {
-        return Err(CoreError::new("manifest requires schema_version == 1"));
+        return Err(CoreError::from_str("manifest requires schema_version == 1"));
     }
     let name = doc
         .get("name")
         .and_then(Json::as_str)
-        .ok_or_else(|| CoreError::new("manifest missing 'name'"))?;
+        .ok_or_else(|| CoreError::from_str("manifest missing 'name'"))?;
     if !is_valid_plugin_name(name) {
-        return Err(CoreError::new(format!("invalid plugin name '{}'", name)));
+        return Err(CoreError::fmt(format_args!("invalid plugin name '{}'", name)));
     }
     if let Some(proto) = doc.get("protocol").and_then(Json::as_str) {
         if proto != "jsonrpc-2.0-stdio" {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "unsupported plugin protocol '{}'",
                 proto
             )));
@@ -413,21 +413,21 @@ fn load_manifest_bounded(
     let cmd_arr = doc
         .get("command")
         .and_then(Json::as_arr)
-        .ok_or_else(|| CoreError::new("manifest missing 'command' array"))?;
+        .ok_or_else(|| CoreError::from_str("manifest missing 'command' array"))?;
     if cmd_arr.is_empty() || cmd_arr.len() > 16 {
-        return Err(CoreError::new("manifest 'command' must have 1..=16 args"));
+        return Err(CoreError::from_str("manifest 'command' must have 1..=16 args"));
     }
     let mut command = Vec::with_capacity(cmd_arr.len());
     for (idx, item) in cmd_arr.iter().enumerate() {
         let s = item
             .as_str()
-            .ok_or_else(|| CoreError::new("manifest 'command' entries must be strings"))?;
+            .ok_or_else(|| CoreError::from_str("manifest 'command' entries must be strings"))?;
         if s.is_empty() || s.len() > 1024 || s.contains('\0') {
-            return Err(CoreError::new("invalid manifest command argument"));
+            return Err(CoreError::from_str("invalid manifest command argument"));
         }
         if idx == 0 {
             if is_forbidden_shell_cmd(s) {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "manifest command[0] '{}' shell interpreter refused",
                     s
                 )));
@@ -435,7 +435,7 @@ fn load_manifest_bounded(
             if s.contains('/') || s.contains('\\') || s.starts_with('.') {
                 let cand = canon_dir.join(s);
                 let canon_cmd = fs::canonicalize(&cand).map_err(|e| {
-                    CoreError::new(format!("cannot resolve plugin command '{}': {}", s, e))
+                    CoreError::fmt(format_args!("cannot resolve plugin command '{}': {}", s, e))
                 })?;
                 if !canon_cmd.starts_with(&canon_dir) || has_git_component(&canon_cmd) {
                     return Err(CoreError::new(
@@ -443,9 +443,9 @@ fn load_manifest_bounded(
                     ));
                 }
                 let meta = fs::metadata(&canon_cmd)
-                    .map_err(|e| CoreError::new(format!("cannot stat command[0]: {}", e)))?;
+                    .map_err(|e| CoreError::fmt(format_args!("cannot stat command[0]: {}", e)))?;
                 if !meta.is_file() {
-                    return Err(CoreError::new("manifest command[0] must be a regular file"));
+                    return Err(CoreError::from_str("manifest command[0] must be a regular file"));
                 }
                 command.push(canon_cmd.to_string_lossy().into_owned());
             } else {
@@ -453,7 +453,7 @@ fn load_manifest_bounded(
             }
         } else {
             if is_forbidden_exec_flag(s) || (idx == 1 && s.eq_ignore_ascii_case("eval")) {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "manifest command argument '{}' inline execution refused",
                     s
                 )));
@@ -1062,7 +1062,7 @@ impl StdioPluginHost {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        Err(CoreError::new(format!(
+        Err(CoreError::fmt(format_args!(
             "unknown or undiscovered plugin(s) in --allow-plugins: [{}] (available: [{}]; searched dirs: [{}]; check --plugin-dir)",
             missing.join(", "),
             avail,
@@ -1094,9 +1094,9 @@ impl StdioPluginHost {
             .plugins
             .iter()
             .find(|p| p.name == name)
-            .ok_or_else(|| CoreError::new(format!("plugin '{}' not found", name)))?;
+            .ok_or_else(|| CoreError::fmt(format_args!("plugin '{}' not found", name)))?;
         if !self.is_allowed(name) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "plugin '{}' is not enabled (pass --allow-plugins {})",
                 name, name
             )));
@@ -1444,7 +1444,7 @@ impl StdioPluginHost {
                     && p.part_prefixes.iter().any(|pref| uri.starts_with(pref))
             })
             .ok_or_else(|| {
-                CoreError::new(format!(
+                CoreError::fmt(format_args!(
                     "no enabled part plugin handles '{}' (use --plugin-dir & --allow-plugins)",
                     uri
                 ))
@@ -1527,7 +1527,7 @@ impl StdioPluginHost {
                 .get("violations")
                 .and_then(Json::as_arr)
                 .ok_or_else(|| {
-                    CoreError::new(format!(
+                    CoreError::fmt(format_args!(
                         "plugin '{}' drc/check missing 'violations' array",
                         p.name
                     ))
@@ -1567,7 +1567,7 @@ impl StdioPluginHost {
                         .any(|f| f.eq_ignore_ascii_case(format))
             })
             .ok_or_else(|| {
-                CoreError::new(format!(
+                CoreError::fmt(format_args!(
                     "no enabled export plugin supports format '{}' (use --plugin-dir & --allow-plugins)",
                     format
                 ))
@@ -1586,13 +1586,13 @@ impl StdioPluginHost {
             .get("files")
             .and_then(Json::as_arr)
             .ok_or_else(|| {
-                CoreError::new(format!(
+                CoreError::fmt(format_args!(
                     "plugin '{}' export/generate missing 'files' array",
                     plugin.name
                 ))
             })?;
         if files.is_empty() || files.len() > MAX_PLUGIN_EXPORT_FILES {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "plugin '{}' export file count {} must be in 1..={}",
                 plugin.name,
                 files.len(),
@@ -1608,10 +1608,10 @@ impl StdioPluginHost {
             let rel_path = item
                 .get("rel_path")
                 .and_then(Json::as_str)
-                .ok_or_else(|| CoreError::new("plugin export file missing 'rel_path'"))?;
+                .ok_or_else(|| CoreError::from_str("plugin export file missing 'rel_path'"))?;
             let lower = rel_path.to_ascii_lowercase();
             if seen_lower.iter().any(|s| s == &lower) {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "duplicate plugin export rel_path '{}'",
                     rel_path
                 )));
@@ -1653,7 +1653,7 @@ impl StdioPluginHost {
                     && p.transform_ops.iter().any(|o| o == op)
             })
             .ok_or_else(|| {
-                CoreError::new(format!(
+                CoreError::fmt(format_args!(
                     "no enabled transform plugin supports op '{}' (use --plugin-dir & --allow-plugins)",
                     op
                 ))
@@ -1675,13 +1675,13 @@ impl StdioPluginHost {
             .get("trc_delta")
             .and_then(Json::as_str)
             .ok_or_else(|| {
-                CoreError::new(format!(
+                CoreError::fmt(format_args!(
                     "plugin '{}' transform/apply missing 'trc_delta' string",
                     plugin.name
                 ))
             })?;
         if trc_delta.len() > MAX_TRC_DELTA_BYTES {
-            return Err(CoreError::new("plugin trc_delta exceeds 256 KiB limit"));
+            return Err(CoreError::from_str("plugin trc_delta exceeds 256 KiB limit"));
         }
         let mut notes = Vec::new();
         if let Some(arr) = res.get("notes").and_then(Json::as_arr) {
@@ -1705,7 +1705,7 @@ impl StdioPluginHost {
         let s1 = r1.to_json_line();
         let s2 = r2.to_json_line();
         if s1 != s2 {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "plugin '{}' plugin/info is non-deterministic across two calls",
                 manifest.name
             )));
@@ -1773,7 +1773,7 @@ fn decode_export_file_bytes(item: &Json) -> Result<Vec<u8>, CoreError> {
             Some("base64") => return decode_base64(content),
             None | Some("utf8") => return Ok(content.as_bytes().to_vec()),
             Some(other) => {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "unsupported plugin export encoding '{}'",
                     other
                 )));
@@ -1801,7 +1801,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, CoreError> {
             continue;
         }
         if saw_pad {
-            return Err(CoreError::new("invalid base64 data after '=' padding"));
+            return Err(CoreError::from_str("invalid base64 data after '=' padding"));
         }
         let val = match b {
             b'A'..=b'Z' => b - b'A',
@@ -1809,7 +1809,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, CoreError> {
             b'0'..=b'9' => b - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            _ => return Err(CoreError::new("invalid base64 character")),
+            _ => return Err(CoreError::from_str("invalid base64 character")),
         };
         buf = (buf << 6) | (val as u32);
         bits += 6;
@@ -1819,7 +1819,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, CoreError> {
         }
     }
     if bits >= 6 || (bits > 0 && (buf & ((1u32 << bits) - 1)) != 0) {
-        return Err(CoreError::new("truncated or malformed base64 payload"));
+        return Err(CoreError::from_str("truncated or malformed base64 payload"));
     }
     Ok(out)
 }
@@ -1846,7 +1846,7 @@ impl SandboxModuleLoader {
             || id.ends_with('/')
             || id.contains("//")
         {
-            return Err(CoreError::new(format!("invalid use() module id '{}'", id)));
+            return Err(CoreError::fmt(format_args!("invalid use() module id '{}'", id)));
         }
         for seg in id.split('/') {
             if seg.is_empty()
@@ -1854,7 +1854,7 @@ impl SandboxModuleLoader {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             {
-                return Err(CoreError::new(format!("invalid use() module id '{}'", id)));
+                return Err(CoreError::fmt(format_args!("invalid use() module id '{}'", id)));
             }
         }
 
@@ -1895,15 +1895,15 @@ impl SandboxModuleLoader {
                     continue;
                 };
                 if !canon_file.starts_with(&canon_dir) || has_git_component(&canon_file) {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "module '{}' escapes module directory",
                         id
                     )));
                 }
                 let meta = fs::metadata(&canon_file)
-                    .map_err(|e| CoreError::new(format!("cannot stat module '{}': {}", id, e)))?;
+                    .map_err(|e| CoreError::fmt(format_args!("cannot stat module '{}': {}", id, e)))?;
                 if !meta.is_file() {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "module '{}' is not a regular file",
                         id
                     )));
@@ -1911,7 +1911,7 @@ impl SandboxModuleLoader {
                 return read_bounded_utf8_file(&canon_file, MAX_MODULE_BYTES);
             }
         }
-        Err(CoreError::new(format!(
+        Err(CoreError::fmt(format_args!(
             "module '{}' not found (searched .tracera/modules, --module-dir, $TRACERA_PATH, ~/.tracera/modules)",
             id
         )))
@@ -1920,7 +1920,7 @@ impl SandboxModuleLoader {
     #[inline(never)]
     fn load_import(&self, rel: &str) -> Result<String, CoreError> {
         let base = self.base_dir.as_deref().ok_or_else(|| {
-            CoreError::new("import() requires a file or workspace root directory")
+            CoreError::from_str("import() requires a file or workspace root directory")
         })?;
         if rel.is_empty()
             || rel.len() > 255
@@ -1929,19 +1929,19 @@ impl SandboxModuleLoader {
                 .bytes()
                 .any(|b| b < 0x20 || b == b'\\' || b == b':')
         {
-            return Err(CoreError::new(format!("invalid import() path '{}'", rel)));
+            return Err(CoreError::fmt(format_args!("invalid import() path '{}'", rel)));
         }
         let p = Path::new(rel);
         for comp in p.components() {
             match comp {
                 PathComp::Normal(os) => {
                     if os.to_string_lossy().eq_ignore_ascii_case(".git") {
-                        return Err(CoreError::new("refusing to import inside .git/"));
+                        return Err(CoreError::from_str("refusing to import inside .git/"));
                     }
                 }
                 PathComp::CurDir => {}
                 _ => {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "import() path '{}' cannot traverse outside base directory",
                         rel
                     )));
@@ -1953,26 +1953,26 @@ impl SandboxModuleLoader {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("trc"));
         if !ext_ok {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "import() path '{}' must end with .trc",
                 rel
             )));
         }
         let canon_base = fs::canonicalize(base)
-            .map_err(|e| CoreError::new(format!("invalid import base dir: {}", e)))?;
+            .map_err(|e| CoreError::fmt(format_args!("invalid import base dir: {}", e)))?;
         let target = canon_base.join(p);
         let canon_file = fs::canonicalize(&target)
-            .map_err(|e| CoreError::new(format!("cannot open import '{}': {}", rel, e)))?;
+            .map_err(|e| CoreError::fmt(format_args!("cannot open import '{}': {}", rel, e)))?;
         if !canon_file.starts_with(&canon_base) || has_git_component(&canon_file) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "import() path '{}' escapes base directory",
                 rel
             )));
         }
         let meta = fs::metadata(&canon_file)
-            .map_err(|e| CoreError::new(format!("cannot stat import '{}': {}", rel, e)))?;
+            .map_err(|e| CoreError::fmt(format_args!("cannot stat import '{}': {}", rel, e)))?;
         if !meta.is_file() {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "import() path '{}' is not a regular file",
                 rel
             )));
@@ -1989,7 +1989,7 @@ impl ModuleLoader for SandboxModuleLoader {
         } else if let Some(rel) = spec.strip_prefix("import:") {
             self.load_import(rel)
         } else {
-            Err(CoreError::new(format!(
+            Err(CoreError::fmt(format_args!(
                 "invalid module specifier '{}'",
                 spec
             )))

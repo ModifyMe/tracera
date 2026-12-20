@@ -1877,6 +1877,7 @@ import {
   _clearParseCacheForTest,
   _getParseCacheSizeForTest,
   decimateModel,
+  loadMeshFile,
   MAX_VRML_TRIANGLES,
   MAX_VRML_VISITED_NODES,
   ModelError,
@@ -2341,5 +2342,37 @@ Shape {
     // Genuine VRML97 meters file (e.g. 5 mm part = 0.005 m) still auto-scales x1000
     const meterPart = `#VRML V2.0 utf8\nShape { geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0, 0.005 0 0, 0 0.003 0 ] } coordIndex [ 0 1 2 -1 ] } }`;
     expect(parseVrml(meterPart).unitScaleMm).toBe(1000);
+  });
+});
+
+describe("Round 2 adversarial hardening fixes (R2-D3 - 3d)", () => {
+  test("R2-D3: OBJ mtllib skips non-regular files (FIFO / directory) without hanging", () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "tracera3d-mtl-fifo-"));
+    const objPath = resolve(dir, "tri.obj");
+    const fifoPath = resolve(dir, "evil.mtl");
+    writeFileSync(
+      objPath,
+      [
+        "mtllib evil.mtl",
+        "usemtl red",
+        "v 0 0 0",
+        "v 1 0 0",
+        "v 0 1 0",
+        "f 1 2 3",
+      ].join("\n"),
+    );
+
+    if (process.platform !== "win32") {
+      const mk = Bun.spawnSync(["mkfifo", fifoPath]);
+      expect(mk.exitCode).toBe(0);
+    } else {
+      mkdirSync(fifoPath);
+    }
+
+    const t0 = performance.now();
+    const model = loadMeshFile({ path: objPath, root: dir });
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(500);
+    expect(model.triangleCount).toBe(1);
   });
 });

@@ -24,7 +24,21 @@ const MANIFEST_INFO = {
   persistent: true,
 };
 
+const ALLOWED_DELTA_CALLS = new Set([
+  "route",
+  "via",
+  "unroute",
+  "label",
+  "keepout",
+  "stitch_vias",
+  "teardrops",
+]);
 const ALLOWED_DELTA_CALL_RE = /^(?:route|via|unroute|label|keepout|stitch_vias|teardrops)\(/;
+
+export interface AssertSafeTrcDeltaOptions {
+  /** Explicitly allow `include_locked=true` (rejected by default so locked routing cannot be wiped). */
+  allowIncludeLocked?: boolean;
+}
 
 /**
  * Strip string literals and trailing `# ...` comments from a single `.trc` line,
@@ -59,7 +73,10 @@ function stripQuotedAndComment(line: string): string {
   return out.trim();
 }
 
-export function assertSafeTrcDelta(trcDelta: string): void {
+export function assertSafeTrcDelta(
+  trcDelta: string,
+  opts: AssertSafeTrcDeltaOptions = {},
+): void {
   const lines = trcDelta.split("\n");
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -68,8 +85,33 @@ export function assertSafeTrcDelta(trcDelta: string): void {
       throw new Error(`Disallowed statement in trc_delta (strict allowlist): '${line.slice(0, 40)}'`);
     }
     const stripped = stripQuotedAndComment(line);
+    if (!ALLOWED_DELTA_CALL_RE.test(stripped)) {
+      throw new Error(`Disallowed statement in trc_delta (strict allowlist): '${line.slice(0, 40)}'`);
+    }
     if (stripped.includes("|") || stripped.includes(";")) {
       throw new Error(`Forbidden pipe or statement chaining in trc_delta: '${line.slice(0, 40)}'`);
+    }
+    if (!opts.allowIncludeLocked && /\binclude_locked\s*=\s*true\b/i.test(stripped)) {
+      throw new Error(
+        `Disallowed 'include_locked=true' in trc_delta (must be explicitly allowed): '${line.slice(0, 60)}'`,
+      );
+    }
+    // Scan EVERY identifier followed by '(' anywhere inside the quote-stripped statement
+    // so nested calls like label(remove(R1), at=(0,0)) or via(0, 0, net=import_kicad("x")) are rejected.
+    const callRe = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    let callMatch: RegExpExecArray | null;
+    while ((callMatch = callRe.exec(stripped)) !== null) {
+      const fnName = callMatch[1]!;
+      if (!ALLOWED_DELTA_CALLS.has(fnName)) {
+        throw new Error(
+          `Disallowed call '${fnName}()' in trc_delta (strict allowlist): '${line.slice(0, 60)}'`,
+        );
+      }
+      if (callMatch.index !== 0) {
+        throw new Error(
+          `Disallowed nested call '${fnName}()' in trc_delta: '${line.slice(0, 60)}'`,
+        );
+      }
     }
     // Verify the single allowed call spans the full statement with balanced parentheses
     let depth = 0;
@@ -154,7 +196,8 @@ function dispatchTransform(params: Record<string, unknown>): TransformResult {
       );
   }
 
-  assertSafeTrcDelta(result.trc_delta);
+  const allowIncludeLocked = op === "bus_match" && opParamsRaw.include_locked === true;
+  assertSafeTrcDelta(result.trc_delta, { allowIncludeLocked });
   return result;
 }
 

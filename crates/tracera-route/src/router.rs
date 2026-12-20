@@ -1512,7 +1512,21 @@ fn route_single_net(
         let start_comp = comp_counts
             .iter()
             .copied()
-            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+            .max_by(|a, b| {
+                let a_heavy = ctx.is_high_current
+                    && sd
+                        .term_comp
+                        .iter()
+                        .enumerate()
+                        .any(|(ti, &tc)| tc == a.0 && !terms[ti].fine_pitch);
+                let b_heavy = ctx.is_high_current
+                    && sd
+                        .term_comp
+                        .iter()
+                        .enumerate()
+                        .any(|(ti, &tc)| tc == b.0 && !terms[ti].fine_pitch);
+                a_heavy.cmp(&b_heavy).then(a.1.cmp(&b.1)).then(b.0.cmp(&a.0))
+            })
             .map(|(c, _)| c)
             .unwrap_or(sd.term_comp[0]);
         let mut done_comps: Vec<usize> = vec![start_comp];
@@ -1578,9 +1592,27 @@ fn route_single_net(
 
     for dst_idx in target_indices {
         let target = terms[dst_idx];
+        let has_heavy_done = net_pads_done.iter().any(|t| !t.fine_pitch);
+        let target_fine = [(target.layer_mask, target.pos)];
+        let pair_ctx = if ctx.is_high_current && !target.fine_pitch && has_heavy_done {
+            // High-current spine between heavy terminals: NEVER allow neckdown anywhere.
+            RouteCtx {
+                neck_w: ctx.full_w,
+                fine_pads: &[],
+                ..*ctx
+            }
+        } else if ctx.is_high_current && target.fine_pitch && has_heavy_done {
+            // High-current leaf branch to a fine-pitch pad: allow neckdown ONLY at THIS pad.
+            RouteCtx {
+                fine_pads: &target_fine,
+                ..*ctx
+            }
+        } else {
+            *ctx
+        };
         let mut route_res = route_reversed_multi_terminal(
             grid,
-            ctx,
+            &pair_ctx,
             &net_pads_done,
             &net_copper_nodes,
             &target,
@@ -1601,7 +1633,7 @@ fn route_single_net(
         {
             if let Some(res) = try_dogbone_signal_escape(
                 grid,
-                ctx,
+                &pair_ctx,
                 &net_pads_done,
                 &net_copper_nodes,
                 &target,
@@ -1643,7 +1675,7 @@ fn route_single_net(
                     );
                     pinned.extend(out_vias.iter().map(|v| v.pos));
                     pinned.extend(vias.iter().map(|v| v.pos));
-                    smooth_path_drc_gated(grid, ctx, segs, &pinned, dyn_grid, dyn_vias, scratch)
+                    smooth_path_drc_gated(grid, &pair_ctx, segs, &pinned, dyn_grid, dyn_vias, scratch)
                 };
                 rasterize_copper_nodes(grid, &polished, &mut net_copper_nodes);
                 out_tracks.extend(polished);
@@ -1880,16 +1912,28 @@ fn prune_ping_pong_vias(
                     {
                         continue;
                     }
+                    let chain_min_w = chain
+                        .iter()
+                        .map(|&c| tracks[c].width_nm)
+                        .min()
+                        .unwrap_or(ctx.full_w);
                     let segs: Vec<TrackSegment> = cand
                         .windows(2)
-                        .map(|w| TrackSegment {
-                            layer: la,
-                            a: w[0],
-                            b: w[1],
-                            width_nm: ctx.seg_width_pts(la, w[0], w[1]),
-                            net: ctx.net.to_string(),
-                            origin: CopperOrigin::Auto,
-                            locked: false,
+                        .map(|w| {
+                            let seg_w = ctx.seg_width_pts(la, w[0], w[1]);
+                            TrackSegment {
+                                layer: la,
+                                a: w[0],
+                                b: w[1],
+                                width_nm: if ctx.is_high_current {
+                                    seg_w.max(chain_min_w)
+                                } else {
+                                    seg_w
+                                },
+                                net: ctx.net.to_string(),
+                                origin: CopperOrigin::Auto,
+                                locked: false,
+                            }
                         })
                         .collect();
                     if !segs.iter().all(|s| {
@@ -3488,7 +3532,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     let outline = state
         .outline
         .as_ref()
-        .ok_or_else(|| CoreError::new("board(...) required before autoroute()"))?
+        .ok_or_else(|| CoreError::from_str("board(...) required before autoroute()"))?
         .clone();
     let board_bb = outline.bbox();
     let rules = state.rules.clone();
@@ -4057,7 +4101,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         } else {
             full_w.min(rules.min_trace_nm)
         };
-        let fine_r = 1_200_000;
+        let fine_r = if is_high_current { 800_000 } else { 1_200_000 };
         let clr = state.net_clearance(net_name).max(rules.min_clearance_nm);
         let (v_drill, v_od) = state.net_via_spec(net_name);
         net_specs.push((
@@ -5887,6 +5931,22 @@ fn route_plane_via_drop_pass(
     necks: bool,
 ) -> Option<(Vec<TrackSegment>, Option<Via>)> {
     let li_esc = escape_layer.idx();
+    let term_fine = [(term.layer_mask, term.pos)];
+    let drop_ctx = if ctx.is_high_current && !term.fine_pitch {
+        RouteCtx {
+            neck_w: ctx.full_w,
+            fine_pads: &[],
+            ..*ctx
+        }
+    } else if ctx.is_high_current && term.fine_pitch {
+        RouteCtx {
+            fine_pads: &term_fine,
+            ..*ctx
+        }
+    } else {
+        *ctx
+    };
+    let ctx = &drop_ctx;
     let stub_w = if term.fine_pitch { ctx.neck_w } else { ctx.full_w };
     let via_in_bounds = |p: Pt| -> bool {
         let Some(b) = plane_bounds else {
@@ -10833,6 +10893,171 @@ mod tests {
             "3A net parallel vias must carry >= 3000 mA (got {} mA across {} vias)",
             via_cap_ma,
             st.vias.iter().filter(|v| v.net == "PWR_3A").count()
+        );
+    }
+
+    #[test]
+    fn test_r2_c1_3a_qfn_j1_j2_trunk_no_elbow_neckdown() {
+        let mut st = base_board(30, 20);
+        // J1 (left) <-> J2 (right) 3 A trunk with a QFN-16 (U1) directly between them,
+        // and U1.1 tapped onto the same 3 A net.
+        s1_comp(&mut st, "J1", Layer::Top, 5, 10, 2_000_000);
+        s1_comp(&mut st, "J2", Layer::Top, 25, 10, 2_000_000);
+        let mut qfn_pads = Vec::new();
+        for side in 0..4 {
+            for k in 0..4 {
+                let off = (-750_000 + k * 500_000) as i64;
+                let (pos, w, h) = match side {
+                    0 => (Pt::new(-1_600_000, off), 700_000, 250_000),
+                    1 => (Pt::new(off, 1_600_000), 250_000, 700_000),
+                    2 => (Pt::new(1_600_000, -off), 700_000, 250_000),
+                    _ => (Pt::new(-off, -1_600_000), 250_000, 700_000),
+                };
+                let mut p = make_smd_pad(&format!("{}", side * 4 + k + 1), pos, w, h);
+                p.fine_pitch = true;
+                qfn_pads.push(p);
+            }
+        }
+        Arc::make_mut(&mut st.components).insert(
+            "U1".into(),
+            make_comp(
+                "U1",
+                Layer::Top,
+                Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+                qfn_pads,
+            ),
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "PWR_3A".into(),
+            Net {
+                name: "PWR_3A".into(),
+                pads: vec![
+                    PadRef::new("J1", "1"),
+                    PadRef::new("U1", "1"),
+                    PadRef::new("J2", "1"),
+                ],
+                class: NetClass {
+                    width_nm: Some(1_050_000),
+                    current_ma: Some(3_000),
+                    ..Default::default()
+                },
+                power_source: true,
+            },
+        );
+
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0, "unrouted: {:?}", rep.airwires);
+        assert_eq!(rep.drc_count(), 0, "drc: {:?}", rep.drc_errors);
+        assert!(
+            !rep.lint_warnings
+                .iter()
+                .any(|w| matches!(w.kind, tracera_core::ViolationKind::LintPowerNeckdown)),
+            "3A trunk must not trip LintPowerNeckdown: {:?}",
+            rep.lint_warnings
+        );
+
+        let j1_pos = st.components["J1"].pad_world_pos(&st.components["J1"].pads[0]);
+        let j2_pos = st.components["J2"].pad_world_pos(&st.components["J2"].pads[0]);
+        let u1_pos = st.components["U1"].pad_world_pos(&st.components["U1"].pads[0]);
+
+        // Every necked segment must stay tightly around U1.1 and >= 250 um
+        for t in st.tracks.iter().filter(|t| t.net == "PWR_3A") {
+            if t.width_nm < 1_050_000 {
+                assert!(
+                    t.width_nm >= 250_000,
+                    "3A leaf necked below fine-pitch pad width: {:?}",
+                    t
+                );
+                let da = isqrt128(dist_sq128(t.a, u1_pos));
+                let db = isqrt128(dist_sq128(t.b, u1_pos));
+                assert!(
+                    da <= 1_100_000 && db <= 1_100_000,
+                    "necked 3A segment extends too far from U1.1 (da={}, db={}): {:?}",
+                    da,
+                    db,
+                    t
+                );
+            }
+        }
+
+        // Removing ALL necked segments (< 1.05 mm) must STILL leave J1 <-> J2 connected:
+        // proving ZERO trunk segments between J1 and J2 are necked below full_w!
+        let mut full_only = st.clone();
+        Arc::make_mut(&mut full_only.tracks)
+            .retain(|t| t.net != "PWR_3A" || t.width_nm >= 1_050_000);
+        // Check connectivity between J1.1 and J2.1 using only full-width tracks + vias
+        let full_segs: Vec<&TrackSegment> = full_only
+            .tracks
+            .iter()
+            .filter(|t| t.net == "PWR_3A")
+            .collect();
+        let full_vias: Vec<&Via> = full_only
+            .vias
+            .iter()
+            .filter(|v| v.net == "PWR_3A")
+            .collect();
+        let n_seg = full_segs.len();
+        let n_via = full_vias.len();
+        let mut visited = vec![false; n_seg + n_via];
+        let mut queue = std::collections::VecDeque::new();
+        let pad_r = 1_000_000_i64;
+        for (i, s) in full_segs.iter().enumerate() {
+            if s.layer == Layer::Top
+                && point_to_segment_dist_sq(j1_pos, s.a, s.b)
+                    <= ((pad_r + s.width_nm / 2) as i128).pow(2)
+            {
+                visited[i] = true;
+                queue.push_back(i);
+            }
+        }
+        let mut reached_j2 = false;
+        while let Some(u) = queue.pop_front() {
+            if u < n_seg {
+                let s = full_segs[u];
+                if s.layer == Layer::Top
+                    && point_to_segment_dist_sq(j2_pos, s.a, s.b)
+                        <= ((pad_r + s.width_nm / 2) as i128).pow(2)
+                {
+                    reached_j2 = true;
+                    break;
+                }
+                for (j, o) in full_segs.iter().enumerate() {
+                    if !visited[j]
+                        && o.layer == s.layer
+                        && segment_to_segment_dist_sq(s.a, s.b, o.a, o.b)
+                            <= ((s.width_nm / 2 + o.width_nm / 2) as i128).pow(2)
+                    {
+                        visited[j] = true;
+                        queue.push_back(j);
+                    }
+                }
+                for (vi, v) in full_vias.iter().enumerate() {
+                    let idx = n_seg + vi;
+                    if !visited[idx]
+                        && point_to_segment_dist_sq(v.pos, s.a, s.b)
+                            <= ((s.width_nm / 2 + v.outer_dia_nm / 2) as i128).pow(2)
+                    {
+                        visited[idx] = true;
+                        queue.push_back(idx);
+                    }
+                }
+            } else {
+                let v = full_vias[u - n_seg];
+                for (j, o) in full_segs.iter().enumerate() {
+                    if !visited[j]
+                        && point_to_segment_dist_sq(v.pos, o.a, o.b)
+                            <= ((o.width_nm / 2 + v.outer_dia_nm / 2) as i128).pow(2)
+                    {
+                        visited[j] = true;
+                        queue.push_back(j);
+                    }
+                }
+            }
+        }
+        assert!(
+            reached_j2,
+            "J1 <-> J2 3A spine MUST connect at full 1.05 mm width with zero necked trunk segments!"
         );
     }
 }

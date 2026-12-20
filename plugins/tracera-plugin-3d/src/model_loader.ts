@@ -1058,8 +1058,11 @@ export function loadMeshFile(resolved: { path: string; root: string }, opts: Mod
       const mtlPath = join(dirname(resolved.path), lib);
       try {
         const real = realpathSync(mtlPath);
-        if (within(real, resolved.root) && statSync(real).size <= 1024 * 1024) {
-          mtl = parseMtl(readFileSync(real, "utf8"));
+        if (within(real, resolved.root)) {
+          const st = statSync(real);
+          if (st.isFile() && st.size <= 1024 * 1024) {
+            mtl = parseMtl(readFileSync(real, "utf8"));
+          }
         }
       } catch {
         // missing .mtl -> keyword/default colors

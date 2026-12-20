@@ -216,7 +216,7 @@ export function generateIpc356(board: BoardIrV1): string {
       const drillNm = effectivePadDrillNm(pad);
       if (drillNm > maxDrillNm) maxDrillNm = drillNm;
 
-      const isCircle = pad.shape === "circle";
+      const isCircle = pad.shape === "circle" && pad.size[0] === pad.size[1];
       const padXNm = pad.size[0];
       const padYNm = isCircle ? 0 : pad.size[1];
 

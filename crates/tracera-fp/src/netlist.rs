@@ -49,13 +49,13 @@ pub fn parse_kicad_netlist(src: &str) -> Result<KicadNetlist, CoreError> {
         .map_err(|e| CoreError::new(e.msg.replacen("kicad_mod:", "kicad_net:", 1)))?;
     let items = root
         .as_list()
-        .ok_or_else(|| CoreError::new("kicad_net: root must be an S-expression list"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_net: root must be an S-expression list"))?;
     let head = items
         .first()
         .and_then(|e| e.as_atom())
-        .ok_or_else(|| CoreError::new("kicad_net: empty root expression"))?;
+        .ok_or_else(|| CoreError::from_str("kicad_net: empty root expression"))?;
     if head != "export" {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "kicad_net: expected (export ...), found ({} ...)",
             head
         )));

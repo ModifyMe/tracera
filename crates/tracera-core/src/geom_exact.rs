@@ -201,11 +201,11 @@ impl OrientedRoundRect {
 /// Convert millimeters (f64) to exact i64 nanometers with finiteness & +/-1000 mm bounds check.
 pub fn mm_to_nm(mm: f64) -> Result<i64, CoreError> {
     if !mm.is_finite() {
-        return Err(CoreError::new("non-finite coordinate/dimension"));
+        return Err(CoreError::from_str("non-finite coordinate/dimension"));
     }
     let scaled = (mm * (NM_PER_MM as f64)).round();
     if scaled.abs() > MAX_COORD_NM as f64 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "coordinate/dimension {:.3} mm exceeds +/-1000 mm limit",
             mm
         )));
@@ -216,7 +216,7 @@ pub fn mm_to_nm(mm: f64) -> Result<i64, CoreError> {
 /// Validate a nanometer coordinate stays within +/-1000 mm.
 pub fn check_coord_nm(nm: i64) -> Result<i64, CoreError> {
     if nm.abs() > MAX_COORD_NM {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "coordinate {} nm exceeds +/-1000 mm limit",
             nm
         )));
@@ -233,7 +233,7 @@ pub fn norm_mdeg(mdeg: i32) -> i32 {
 /// Convert degrees (f64) to normalized millidegrees.
 pub fn deg_to_mdeg(deg: f64) -> Result<i32, CoreError> {
     if !deg.is_finite() || deg.abs() > 1e7 {
-        return Err(CoreError::new("invalid rotation angle"));
+        return Err(CoreError::from_str("invalid rotation angle"));
     }
     let m = (deg * 1000.0).round() as i64;
     Ok(m.rem_euclid(360_000) as i32)

@@ -564,7 +564,7 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     let outline = state
         .outline
         .as_ref()
-        .ok_or_else(|| CoreError::new("board(...) required before .kicad_pcb export"))?;
+        .ok_or_else(|| CoreError::from_str("board(...) required before .kicad_pcb export"))?;
     let board_bb = outline.bbox();
 
     let to_k = |p: Pt| -> (String, String) {
@@ -941,11 +941,20 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 HoleType::Pth => "thru_hole",
                 HoleType::Npth => "np_thru_hole",
             };
-            let shape_s = match pad.shape {
-                PadShape::Rect => "rect",
-                PadShape::RoundedRect { .. } => "roundrect",
-                PadShape::Circle if pad.size.0 == pad.size.1 => "circle",
-                PadShape::Circle | PadShape::Obround => "oval",
+            let shape_s = match (pad.hole_type, pad.slot_nm.filter(|&(w, l)| w > 0 && l > 0)) {
+                (HoleType::Npth, Some((sw, sl))) => {
+                    if sw == sl {
+                        "circle"
+                    } else {
+                        "oval"
+                    }
+                }
+                _ => match pad.shape {
+                    PadShape::Rect => "rect",
+                    PadShape::RoundedRect { .. } => "roundrect",
+                    PadShape::Circle if pad.size.0 == pad.size.1 => "circle",
+                    PadShape::Circle | PadShape::Obround => "oval",
+                },
             };
             let custom_paste = !comp.dnp
                 && pad.hole_type == HoleType::None
@@ -985,10 +994,12 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                     let _ = write!(extra, " (drill {})", fmt_nm_mm(pad.drill_nm, 4));
                 }
             }
-            if let PadShape::RoundedRect { radius_nm } = pad.shape {
-                let min_d = pad.size.0.min(pad.size.1).max(1) as f64;
-                let ratio = ((radius_nm as f64) / min_d).clamp(0.0, 0.5);
-                let _ = write!(extra, " (roundrect_rratio {:.3})", ratio);
+            if shape_s == "roundrect" {
+                if let PadShape::RoundedRect { radius_nm } = pad.shape {
+                    let min_d = pad.size.0.min(pad.size.1).max(1) as f64;
+                    let ratio = ((radius_nm as f64) / min_d).clamp(0.0, 0.5);
+                    let _ = write!(extra, " (roundrect_rratio {:.3})", ratio);
+                }
             }
             if let Some(mexp) = pad.mask_expansion_nm {
                 let _ = write!(extra, " (solder_mask_margin {})", fmt_nm_mm(mexp, 4));
@@ -1464,7 +1475,7 @@ pub fn export_kicad_pro(state: &BoardState) -> String {
         if allow_microvias { "true" } else { "false" },
         fmt_nm_mm(r.min_copper_to_edge_nm, 4),
         fmt_nm_mm(r.min_pth_to_copper_nm, 4),
-        fmt_nm_mm(r.min_drill_to_drill_diff_nm, 4),
+        fmt_nm_mm(r.min_drill_to_drill_same_nm, 4),
         fmt_nm_mm(r.min_microvia_od_nm, 4),
         fmt_nm_mm(r.min_microvia_drill_nm, 4),
         fmt_nm_mm(r.min_silk_to_mask_nm, 4),

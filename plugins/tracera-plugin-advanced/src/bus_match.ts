@@ -527,6 +527,7 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
 
   const emitUnroute =
     typeof rawParams.emit_unroute === "boolean" ? rawParams.emit_unroute : true;
+  const includeLocked = rawParams.include_locked === true;
 
   const statsList = nets.map((n) => computeNetLengthStats(board, n));
   let targetNm: number;
@@ -575,6 +576,7 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
     for (let i = 0; i < board.tracks.length; i++) {
       const seg = board.tracks[i]!;
       if (seg.net !== st.net) continue;
+      if (!includeLocked && seg.locked) continue;
       const isH = seg.a[1] === seg.b[1];
       const isV = seg.a[0] === seg.b[0];
       if (!isH && !isV) continue;
@@ -649,7 +651,7 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
     );
 
     if (emitUnroute) {
-      lines.push(`unroute(${quoteTrcStr(st.net)}, include_locked=true)`);
+      lines.push(`unroute(${quoteTrcStr(st.net)}, include_locked=${includeLocked ? "true" : "false"})`);
       // Re-emit all tracks of this net with replaced spans swapped to trombone meanders
       for (let i = 0; i < board.tracks.length; i++) {
         const seg = board.tracks[i]!;

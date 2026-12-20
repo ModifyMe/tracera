@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyBgaFanout } from "../src/bga_fanout.ts";
 import { applyBusMatch, computeNetLengthStats } from "../src/bus_match.ts";
-import { distPt, NM_PER_MM, pointInPolygon, pointToRectDist, pointToSegmentDist } from "../src/geom.ts";
+import { distPt, fmtMm, NM_PER_MM, pointInPolygon, pointToRectDist, pointToSegmentDist } from "../src/geom.ts";
 import { assertSafeTrcDelta, handleRequest } from "../src/index.ts";
 import { applyRfViaFence } from "../src/rf_fence.ts";
 import { applyFreeroutingImport, exportSpecctraDsn } from "../src/specctra.ts";
@@ -1337,5 +1337,127 @@ describe("Round 1 adversarial hardening fixes (D3 - advanced)", () => {
     expect(caught).toBeInstanceOf(Error);
     expect(caught).not.toBeInstanceOf(RangeError);
     expect((caught as Error).message).toMatch(/nesting depth exceeds maximum/i);
+  });
+});
+
+describe("Round 2 adversarial hardening fixes (R2-D2 - advanced)", () => {
+  test("R2-D2: assertSafeTrcDelta rejects nested calls and unapproved include_locked=true", () => {
+    const nestedBypasses = [
+      'label(remove(R1), at=(0,0))',
+      'via(0, 0, net=import_kicad("x"))',
+      'route("SPI_CLK", layer="top", width=0.2, pts=[(0,0), (10,0)], tag=remove("U1"))',
+      'via(0, 0, net=remove ("U1"))',
+      'label(unroute("VCC"), x=1, y=2)',
+      'unroute("SPI_CLK", include_locked=true)',
+      'unroute("SPI_CLK", include_locked = true)',
+    ];
+    for (const bad of nestedBypasses) {
+      expect(() => assertSafeTrcDelta(bad)).toThrow();
+    }
+
+    // Explicitly allowing include_locked=true permits it while still rejecting nested calls
+    expect(() =>
+      assertSafeTrcDelta('unroute("SPI_CLK", include_locked=true)', { allowIncludeLocked: true }),
+    ).not.toThrow();
+    expect(() =>
+      assertSafeTrcDelta('unroute(remove("U1"), include_locked=true)', { allowIncludeLocked: true }),
+    ).toThrow();
+
+    // Quoted strings containing call-like text or include_locked=true remain safe
+    expect(() =>
+      assertSafeTrcDelta('label("remove(R1) include_locked=true", x=1, y=2)'),
+    ).not.toThrow();
+  });
+
+  test("R2-D2: fmtMm throws on non-finite values and Specctra .ses rejects 1e-308 / 1e308 overflow/underflow", () => {
+    expect(() => fmtMm(Infinity)).toThrow(/non-finite/i);
+    expect(() => fmtMm(-Infinity)).toThrow(/non-finite/i);
+    expect(() => fmtMm(Number.NaN)).toThrow(/non-finite/i);
+
+    const board = makeBaseBoard(40, 30, 2, "2l");
+
+    // 1e-308 resolution divisor -> nmPerUnit = Infinity -> rejected!
+    const sesTinyDiv = `
+(session "evil1.ses"
+  (routes
+    (resolution mm 1e-308)
+    (network_out
+      (net "N1"
+        (wire (path F.Cu 10 0 0 100 0))
+      )
+    )
+  )
+)`;
+    expect(() => applyFreeroutingImport(board, { ses: sesTinyDiv })).toThrow(/resolution/i);
+
+    // 1e308 resolution divisor -> nmPerUnit underflows wire width to 0 -> rejected!
+    const sesHugeDiv = `
+(session "evil2.ses"
+  (routes
+    (resolution mm 1e308)
+    (network_out
+      (net "N1"
+        (wire (path F.Cu 100 0 0 100 0))
+      )
+    )
+  )
+)`;
+    expect(() => applyFreeroutingImport(board, { ses: sesHugeDiv })).toThrow(/out of valid nanometer range|resolution/i);
+
+    // 1e308 wire coordinate under normal resolution -> Infinity -> rejected!
+    const sesHugeCoord = `
+(session "evil3.ses"
+  (routes
+    (resolution um 10)
+    (network_out
+      (net "N1"
+        (wire (path F.Cu 1500 0 0 1e308 0))
+      )
+    )
+  )
+)`;
+    expect(() => applyFreeroutingImport(board, { ses: sesHugeCoord })).toThrow(/out of valid nanometer range/i);
+
+    // 1e308 wire width under normal resolution -> Infinity -> rejected!
+    const sesHugeWidth = `
+(session "evil4.ses"
+  (routes
+    (resolution um 10)
+    (network_out
+      (net "N1"
+        (wire (path F.Cu 1e308 0 0 1000 0))
+      )
+    )
+  )
+)`;
+    expect(() => applyFreeroutingImport(board, { ses: sesHugeWidth })).toThrow(/out of valid nanometer range/i);
+
+    // 1e308 via coordinate -> rejected!
+    const sesHugeVia = `
+(session "evil5.ses"
+  (routes
+    (resolution um 10)
+    (network_out
+      (net "N1"
+        (via "Via[0-1]_600:300_um" 1e308 0)
+      )
+    )
+  )
+)`;
+    expect(() => applyFreeroutingImport(board, { ses: sesHugeVia })).toThrow(/out of valid nanometer range/i);
+
+    // Coordinate > 10m (10_000_000_000 nm) -> rejected!
+    const sesOutOfBounds = `
+(session "evil6.ses"
+  (routes
+    (resolution mm 1)
+    (network_out
+      (net "N1"
+        (wire (path F.Cu 1 0 0 20000 0))
+      )
+    )
+  )
+)`;
+    expect(() => applyFreeroutingImport(board, { ses: sesOutOfBounds })).toThrow(/out of valid nanometer range/i);
   });
 });

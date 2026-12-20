@@ -80,6 +80,17 @@ impl CoreError {
     pub fn new(msg: impl Into<String>) -> Self {
         Self { msg: msg.into() }
     }
+
+    #[inline(never)]
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(msg: &str) -> Self {
+        Self { msg: msg.to_owned() }
+    }
+
+    #[inline]
+    pub fn fmt(args: fmt::Arguments<'_>) -> Self {
+        Self { msg: std::fmt::format(args) }
+    }
 }
 
 impl fmt::Display for CoreError {

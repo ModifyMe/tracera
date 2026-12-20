@@ -598,10 +598,10 @@ pub struct Model3dRef {
 #[inline(never)]
 pub fn validate_model3d_path(path: &str) -> Result<(), CoreError> {
     if path.trim().is_empty() {
-        return Err(CoreError::new("model3d path must be non-empty"));
+        return Err(CoreError::from_str("model3d path must be non-empty"));
     }
     if path.chars().count() > 256 {
-        return Err(CoreError::new("model3d path exceeds 256 characters"));
+        return Err(CoreError::from_str("model3d path exceeds 256 characters"));
     }
     for c in path.chars() {
         let code = c as u32;

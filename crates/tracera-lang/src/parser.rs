@@ -57,7 +57,7 @@ impl<'a> Parser<'a> {
     fn enter(&mut self, line: usize) -> Result<(), CoreError> {
         self.depth += 1;
         if self.depth > MAX_AST_DEPTH {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "line {}: AST nesting depth exceeds limit ({})",
                 line, MAX_AST_DEPTH
             )));
@@ -75,7 +75,7 @@ impl<'a> Parser<'a> {
             self.advance();
             Ok(tok)
         } else {
-            Err(CoreError::new(format!(
+            Err(CoreError::fmt(format_args!(
                 "line {}: expected {}, got {}",
                 tok.line,
                 label,
@@ -94,7 +94,7 @@ impl<'a> Parser<'a> {
             }
             if !matches!(self.peek().kind, TokenKind::Newline | TokenKind::Semi) {
                 let tok = self.peek();
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "line {}: expected newline or ';' after statement, got {}",
                     tok.line,
                     tok.kind.kind_name()
@@ -131,7 +131,7 @@ impl<'a> Parser<'a> {
         let name = match self.advance().kind {
             TokenKind::Ident(s) => s,
             other => {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "line {}: expected function name after 'def', got {}",
                     def_tok.line,
                     other.kind_name()
@@ -145,7 +145,7 @@ impl<'a> Parser<'a> {
             let pname = match self.advance().kind {
                 TokenKind::Ident(s) => s,
                 other => {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: expected parameter name, got {}",
                         self.peek().line,
                         other.kind_name()
@@ -205,7 +205,7 @@ impl<'a> Parser<'a> {
                     TokenKind::Ident(s) => s,
                     other => {
                         self.leave();
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "line {}: expected pipe operator name after '|', got {}",
                             pipe_tok.line,
                             other.kind_name()
@@ -215,7 +215,7 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek().kind, TokenKind::Eq) {
                     let line = self.peek().line;
                     self.leave();
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "line {}: expected '(' after pipe operator '{}', got '=' (use '| {}(...)' without '=')",
                         line, op_name, op_name
                     )));
@@ -340,7 +340,7 @@ impl<'a> Parser<'a> {
                         TokenKind::Ident(s) => s,
                         TokenKind::Int(n) => n.to_string(),
                         other => {
-                            return Err(CoreError::new(format!(
+                            return Err(CoreError::fmt(format_args!(
                                 "line {}: expected pin name or number after '.', got {}",
                                 dot.line,
                                 other.kind_name()
@@ -433,7 +433,7 @@ impl<'a> Parser<'a> {
                     let var = match self.advance().kind {
                         TokenKind::Ident(s) => s,
                         other => {
-                            return Err(CoreError::new(format!(
+                            return Err(CoreError::fmt(format_args!(
                                 "line {}: expected loop variable after 'for', got {}",
                                 tok.line,
                                 other.kind_name()
@@ -446,7 +446,7 @@ impl<'a> Parser<'a> {
                             self.advance();
                         }
                         other => {
-                            return Err(CoreError::new(format!(
+                            return Err(CoreError::fmt(format_args!(
                                 "line {}: expected 'in' in list comprehension, got {}",
                                 tok.line,
                                 other.kind_name()
@@ -477,7 +477,7 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RBracket, "']'")?;
                 Ok(Expr::List(items, tok.line))
             }
-            other => Err(CoreError::new(format!(
+            other => Err(CoreError::fmt(format_args!(
                 "line {}: unexpected token {}",
                 tok.line,
                 other.kind_name()

@@ -988,3 +988,26 @@ describe("Round 1 adversarial hardening fixes (D1)", () => {
     expect(s1.slot_nm![0]).toBeGreaterThan(s1.slot_nm![1]);
   });
 });
+
+describe("Round 2 adversarial hardening fixes (R2-D3 - parts)", () => {
+  test("R2-D3: EasyEDA unwrapDataStr rejects null, arrays, and malformed dataStr JSON with clean Error (no TypeError/SyntaxError)", () => {
+    const assertCleanError = (fn: () => unknown) => {
+      let caught: unknown = null;
+      try {
+        fn();
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught).not.toBeInstanceOf(TypeError);
+      expect(caught).not.toBeInstanceOf(SyntaxError);
+    };
+
+    assertCleanError(() => parseEasyEdaFootprint(null as unknown as string));
+    assertCleanError(() => parseEasyEdaFootprint("null"));
+    assertCleanError(() => parseEasyEdaFootprint([] as unknown as string));
+    assertCleanError(() => parseEasyEdaFootprint("{broken"));
+    assertCleanError(() => parseEasyEdaFootprint({ dataStr: "{broken" }));
+    assertCleanError(() => parseEasyEdaFootprint({ dataStr: "null" }));
+  });
+});

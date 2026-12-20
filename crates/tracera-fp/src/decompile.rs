@@ -619,7 +619,7 @@ fn emit_non_default_pin_aliases(out: &mut String, comp: &Component, is_default_c
             continue;
         }
         for pid in pad_ids {
-            if pid == alias {
+            if pad_ids.len() == 1 && pid == alias {
                 continue;
             }
             if is_default_cap && ((alias == "P" && pid == "1") || (alias == "N" && pid == "2")) {
@@ -1474,6 +1474,87 @@ mod tests {
         assert!(
             trc.contains("route(\"SIG\", layer=\"in2\", pts=[via(14, 15, drill=0.15, dia=0.35, span=(\"in2\", \"in4\"), kind=\"buried\")], lock=true)"),
             "{}",
+            trc
+        );
+    }
+
+    #[test]
+    fn test_r2_a3_decompile_preserves_multipad_self_alias() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            20 * NM_PER_MM,
+            20 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let mk_pad = |id: &str, x: i64| Pad {
+            id: id.into(),
+            pos: Pt::new(x, 0),
+            size: (600_000, 600_000),
+            rot_mdeg: 0,
+            shape: PadShape::Rect,
+            hole_type: HoleType::None,
+            drill_nm: 0,
+            slot_nm: None,
+            mask_expansion_nm: None,
+            paste_apertures: vec![],
+            pin_type: PinType::Passive,
+            thermal_relief: true,
+            fine_pitch: false,
+        };
+        let mut aliases = BTreeMap::new();
+        aliases.insert(
+            "S1".into(),
+            vec!["S1".into(), "S1_2".into(), "S1_3".into(), "S1_4".into()],
+        );
+        aliases.insert("SELF".into(), vec!["SELF".into()]);
+        let comp = Component {
+            refdes: "J_USB".into(),
+            footprint_name: "USB_CONN".into(),
+            value: String::new(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            rot_mdeg: 0,
+            locked: true,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::new(-2_000_000, -1_000_000, 5_000_000, 1_000_000),
+            courtyard_extra: Vec::new(),
+            body: RectNm::new(-2_000_000, -1_000_000, 5_000_000, 1_000_000),
+            pads: vec![
+                mk_pad("S1", 0),
+                mk_pad("S1_2", 1_000_000),
+                mk_pad("S1_3", 2_000_000),
+                mk_pad("S1_4", 3_000_000),
+                mk_pad("SELF", 4_000_000),
+            ],
+            pin_aliases: aliases,
+            nc_pads: BTreeSet::new(),
+            silk: Vec::new(),
+            thermal_vias: Vec::new(),
+        };
+        Arc::make_mut(&mut st.components).insert("J_USB".into(), comp);
+        let trc = decompile_board_to_trc(&st);
+        assert!(
+            trc.contains("S1=\"S1\""),
+            "multi-pad alias S1 -> [S1, S1_2, ...] must keep S1=\"S1\" in pins():\n{}",
+            trc
+        );
+        assert!(trc.contains("S1_2=\"S1\""), "{}", trc);
+        assert!(
+            !trc.contains("SELF=\"SELF\""),
+            "single-pad identity alias must still be omitted:\n{}",
             trc
         );
     }

@@ -40,7 +40,7 @@ pub fn resolve_safe_output_path(
     sandbox_root: Option<&Path>,
 ) -> Result<PathBuf, CoreError> {
     if path_str.is_empty() || path_str.contains('\0') {
-        return Err(CoreError::new("empty or invalid output path"));
+        return Err(CoreError::from_str("empty or invalid output path"));
     }
     let p = Path::new(path_str);
     // Check extension whitelist
@@ -48,16 +48,16 @@ pub fn resolve_safe_output_path(
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
-        .ok_or_else(|| CoreError::new(format!("output path '{}' has no extension", path_str)))?;
+        .ok_or_else(|| CoreError::fmt(format_args!("output path '{}' has no extension", path_str)))?;
     if !ALLOWED_EXTS.contains(&ext.as_str()) {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "output extension '.{}' is not allowed",
             ext
         )));
     }
     // Reject `.git` components everywhere (case-insensitive for macOS/Windows)
     if has_git_component(p) {
-        return Err(CoreError::new("refusing to write inside .git/"));
+        return Err(CoreError::from_str("refusing to write inside .git/"));
     }
 
     let Some(root) = sandbox_root else {
@@ -68,11 +68,11 @@ pub fn resolve_safe_output_path(
                 match fs::canonicalize(cur) {
                     Ok(canon) => {
                         if has_git_component(&canon) {
-                            return Err(CoreError::new("refusing to write inside .git/"));
+                            return Err(CoreError::from_str("refusing to write inside .git/"));
                         }
                     }
                     Err(e) if meta.file_type().is_symlink() => {
-                        return Err(CoreError::new(format!(
+                        return Err(CoreError::fmt(format_args!(
                             "refusing dangling symlink in '{}': {}",
                             path_str, e
                         )));
@@ -90,12 +90,12 @@ pub fn resolve_safe_output_path(
     };
 
     let canon_root = fs::canonicalize(root)
-        .map_err(|e| CoreError::new(format!("invalid sandbox root: {}", e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("invalid sandbox root: {}", e)))?;
 
     // Reject explicit parent-dir traversals
     for comp in p.components() {
         if matches!(comp, Component::ParentDir) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "path traversal '..' refused in '{}'",
                 path_str
             )));
@@ -113,22 +113,22 @@ pub fn resolve_safe_output_path(
     while fs::symlink_metadata(anc).is_err() {
         anc = anc
             .parent()
-            .ok_or_else(|| CoreError::new("invalid output path"))?;
+            .ok_or_else(|| CoreError::from_str("invalid output path"))?;
     }
     let canon_anc = fs::canonicalize(anc).map_err(|e| {
-        CoreError::new(format!(
+        CoreError::fmt(format_args!(
             "cannot canonicalize target path '{}' (dangling symlink?): {}",
             path_str, e
         ))
     })?;
     if !canon_anc.starts_with(&canon_root) {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "output path '{}' escapes workspace root",
             path_str
         )));
     }
     if has_git_component(&canon_anc) {
-        return Err(CoreError::new("refusing to write inside .git/"));
+        return Err(CoreError::from_str("refusing to write inside .git/"));
     }
     Ok(target)
 }
@@ -149,7 +149,7 @@ pub fn resolve_plugin_export_path(
             .bytes()
             .any(|b| b < 0x20 || b == b'\\' || b == b':')
     {
-        return Err(CoreError::new("invalid plugin export rel_path"));
+        return Err(CoreError::from_str("invalid plugin export rel_path"));
     }
     let rel = Path::new(rel_path);
     let mut comp_count = 0usize;
@@ -158,9 +158,9 @@ pub fn resolve_plugin_export_path(
             Component::Normal(os) => {
                 let s = os
                     .to_str()
-                    .ok_or_else(|| CoreError::new("non-UTF-8 plugin export path"))?;
+                    .ok_or_else(|| CoreError::from_str("non-UTF-8 plugin export path"))?;
                 if s.is_empty() || s.starts_with('.') {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "plugin export path '{}' cannot contain dot-prefixed segments",
                         rel_path
                     )));
@@ -168,7 +168,7 @@ pub fn resolve_plugin_export_path(
                 comp_count += 1;
             }
             _ => {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "plugin export path '{}' must be a simple relative path",
                     rel_path
                 )));
@@ -176,7 +176,7 @@ pub fn resolve_plugin_export_path(
         }
     }
     if comp_count == 0 || comp_count > 4 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "plugin export path '{}' depth {} must be in 1..=4",
             rel_path, comp_count
         )));
@@ -187,28 +187,28 @@ pub fn resolve_plugin_export_path(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .ok_or_else(|| {
-            CoreError::new(format!("plugin export path '{}' has no extension", rel_path))
+            CoreError::fmt(format_args!("plugin export path '{}' has no extension", rel_path))
         })?;
     if !PLUGIN_EXPORT_EXTS.contains(&ext.as_str()) {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "plugin export extension '.{}' is not allowed",
             ext
         )));
     }
 
     if out_dir.as_os_str().is_empty() || has_git_component(out_dir) {
-        return Err(CoreError::new("invalid plugin export output directory"));
+        return Err(CoreError::from_str("invalid plugin export output directory"));
     }
 
     let canon_root_opt = if let Some(root) = sandbox_root {
         for comp in out_dir.components() {
             if matches!(comp, Component::ParentDir) {
-                return Err(CoreError::new("path traversal '..' refused in out_dir"));
+                return Err(CoreError::from_str("path traversal '..' refused in out_dir"));
             }
         }
         Some(
             fs::canonicalize(root)
-                .map_err(|e| CoreError::new(format!("invalid sandbox root: {}", e)))?,
+                .map_err(|e| CoreError::fmt(format_args!("invalid sandbox root: {}", e)))?,
         )
     } else {
         None
@@ -231,31 +231,31 @@ pub fn resolve_plugin_export_path(
         }
     }
     let canon_out_anc = fs::canonicalize(anc)
-        .map_err(|e| CoreError::new(format!("invalid plugin out_dir ancestor: {}", e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("invalid plugin out_dir ancestor: {}", e)))?;
     if has_git_component(&canon_out_anc) {
-        return Err(CoreError::new("refusing plugin export inside .git/"));
+        return Err(CoreError::from_str("refusing plugin export inside .git/"));
     }
     if let Some(cr) = &canon_root_opt {
         if !canon_out_anc.starts_with(cr) {
-            return Err(CoreError::new("plugin export out_dir escapes workspace root"));
+            return Err(CoreError::from_str("plugin export out_dir escapes workspace root"));
         }
     }
 
     if fs::symlink_metadata(&out_target).is_err() {
         fs::create_dir_all(&out_target)
-            .map_err(|e| CoreError::new(format!("failed to create out_dir: {}", e)))?;
+            .map_err(|e| CoreError::fmt(format_args!("failed to create out_dir: {}", e)))?;
     }
     let canon_out_dir = fs::canonicalize(&out_target)
-        .map_err(|e| CoreError::new(format!("cannot canonicalize out_dir: {}", e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("cannot canonicalize out_dir: {}", e)))?;
     if !canon_out_dir.is_dir() {
-        return Err(CoreError::new("plugin export out_dir is not a directory"));
+        return Err(CoreError::from_str("plugin export out_dir is not a directory"));
     }
     if has_git_component(&canon_out_dir) {
-        return Err(CoreError::new("refusing plugin export inside .git/"));
+        return Err(CoreError::from_str("refusing plugin export inside .git/"));
     }
     if let Some(cr) = &canon_root_opt {
         if !canon_out_dir.starts_with(cr) {
-            return Err(CoreError::new("plugin export out_dir escapes workspace root"));
+            return Err(CoreError::from_str("plugin export out_dir escapes workspace root"));
         }
     }
 
@@ -265,30 +265,30 @@ pub fn resolve_plugin_export_path(
     while fs::symlink_metadata(t_anc).is_err() {
         t_anc = t_anc
             .parent()
-            .ok_or_else(|| CoreError::new("invalid plugin export target"))?;
+            .ok_or_else(|| CoreError::from_str("invalid plugin export target"))?;
     }
     let canon_t_anc = fs::canonicalize(t_anc).map_err(|e| {
-        CoreError::new(format!(
+        CoreError::fmt(format_args!(
             "cannot canonicalize plugin export target '{}' (dangling symlink?): {}",
             rel_path, e
         ))
     })?;
     if !canon_t_anc.starts_with(&canon_out_dir) {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "plugin export path '{}' escapes output directory",
             rel_path
         )));
     }
     if let Some(cr) = &canon_root_opt {
         if !canon_t_anc.starts_with(cr) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "plugin export path '{}' escapes workspace root",
                 rel_path
             )));
         }
     }
     if has_git_component(&canon_t_anc) {
-        return Err(CoreError::new("refusing plugin export inside .git/"));
+        return Err(CoreError::from_str("refusing plugin export inside .git/"));
     }
     Ok(target)
 }
@@ -301,7 +301,7 @@ pub fn resolve_safe_input_file(
     allowed_exts: &[&str],
 ) -> Result<PathBuf, CoreError> {
     if path_str.is_empty() || path_str.contains('\0') {
-        return Err(CoreError::new("empty or invalid input path"));
+        return Err(CoreError::from_str("empty or invalid input path"));
     }
     let p = Path::new(path_str);
     if !allowed_exts.is_empty() {
@@ -311,36 +311,36 @@ pub fn resolve_safe_input_file(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if !allowed_exts.iter().any(|a| a.eq_ignore_ascii_case(&ext)) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "input path '{}' does not have an allowed extension",
                 path_str
             )));
         }
     }
     if has_git_component(p) {
-        return Err(CoreError::new("refusing to read inside .git/"));
+        return Err(CoreError::from_str("refusing to read inside .git/"));
     }
 
     let canon = if let Some(root) = sandbox_root {
         for comp in p.components() {
             if matches!(comp, Component::ParentDir) {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "path traversal '..' refused in '{}'",
                     path_str
                 )));
             }
         }
         let canon_root = fs::canonicalize(root)
-            .map_err(|e| CoreError::new(format!("invalid sandbox root: {}", e)))?;
+            .map_err(|e| CoreError::fmt(format_args!("invalid sandbox root: {}", e)))?;
         let target = if p.is_absolute() {
             p.to_path_buf()
         } else {
             canon_root.join(p)
         };
         let canon = fs::canonicalize(&target)
-            .map_err(|e| CoreError::new(format!("cannot open '{}': {}", path_str, e)))?;
+            .map_err(|e| CoreError::fmt(format_args!("cannot open '{}': {}", path_str, e)))?;
         if !canon.starts_with(&canon_root) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "input path '{}' escapes workspace root",
                 path_str
             )));
@@ -348,16 +348,16 @@ pub fn resolve_safe_input_file(
         canon
     } else {
         fs::canonicalize(p)
-            .map_err(|e| CoreError::new(format!("cannot open '{}': {}", path_str, e)))?
+            .map_err(|e| CoreError::fmt(format_args!("cannot open '{}': {}", path_str, e)))?
     };
 
     if has_git_component(&canon) {
-        return Err(CoreError::new("refusing to read inside .git/"));
+        return Err(CoreError::from_str("refusing to read inside .git/"));
     }
     let meta = fs::metadata(&canon)
-        .map_err(|e| CoreError::new(format!("cannot stat '{}': {}", path_str, e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("cannot stat '{}': {}", path_str, e)))?;
     if !meta.is_file() {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "refusing non-regular input file '{}'",
             path_str
         )));
@@ -368,27 +368,27 @@ pub fn resolve_safe_input_file(
 /// Read a verified regular input file into a UTF-8 `String` bounded by `max_bytes`.
 pub fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, CoreError> {
     let meta = fs::metadata(path)
-        .map_err(|e| CoreError::new(format!("cannot stat '{}': {}", path.display(), e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("cannot stat '{}': {}", path.display(), e)))?;
     if !meta.is_file() {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "refusing non-regular input file '{}'",
             path.display()
         )));
     }
     if meta.len() > max_bytes as u64 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "input file '{}' exceeds {} byte limit",
             path.display(),
             max_bytes
         )));
     }
     let file = File::open(path)
-        .map_err(|e| CoreError::new(format!("failed to open '{}': {}", path.display(), e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("failed to open '{}': {}", path.display(), e)))?;
     let fmeta = file
         .metadata()
-        .map_err(|e| CoreError::new(format!("cannot stat open file: {}", e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("cannot stat open file: {}", e)))?;
     if !fmeta.is_file() {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "refusing non-regular input file '{}'",
             path.display()
         )));
@@ -396,16 +396,16 @@ pub fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, C
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| CoreError::new(format!("failed to read '{}': {}", path.display(), e)))?;
+        .map_err(|e| CoreError::fmt(format_args!("failed to read '{}': {}", path.display(), e)))?;
     if buf.len() > max_bytes {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "input file '{}' exceeds {} byte limit",
             path.display(),
             max_bytes
         )));
     }
     String::from_utf8(buf)
-        .map_err(|_| CoreError::new(format!("input file '{}' is not valid UTF-8", path.display())))
+        .map_err(|_| CoreError::fmt(format_args!("input file '{}' is not valid UTF-8", path.display())))
 }
 
 /// Normalize an exported path to a canonical workspace-relative key so `"out.zip"`,
@@ -470,7 +470,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
-                .map_err(|e| CoreError::new(format!("mkdir failed: {}", e)))?;
+                .map_err(|e| CoreError::fmt(format_args!("mkdir failed: {}", e)))?;
         }
     }
     let fname = path
@@ -495,19 +495,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
                 break;
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(CoreError::new(format!("write failed: {}", e))),
+            Err(e) => return Err(CoreError::fmt(format_args!("write failed: {}", e))),
         }
     }
-    let mut file = file.ok_or_else(|| CoreError::new("failed to allocate unique temp file"))?;
+    let mut file = file.ok_or_else(|| CoreError::from_str("failed to allocate unique temp file"))?;
     if let Err(e) = file.write_all(bytes).and_then(|_| file.flush()) {
         drop(file);
         let _ = fs::remove_file(&tmp);
-        return Err(CoreError::new(format!("write failed: {}", e)));
+        return Err(CoreError::fmt(format_args!("write failed: {}", e)));
     }
     drop(file);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        CoreError::new(format!("atomic rename failed: {}", e))
+        CoreError::fmt(format_args!("atomic rename failed: {}", e))
     })?;
     Ok(())
 }

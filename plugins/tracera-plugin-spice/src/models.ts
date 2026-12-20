@@ -182,6 +182,7 @@ function diodePackageLimits(footprint: string): { ifMax: number; pMaxW: number }
 
 const LED_BLUE_WHITE = /\b(BLUE|BLU|WHITE|WHT|WH|BL|UV|PINK|PURPLE|VIOLET|COOL|WARM|CYAN)\b|RGBW|W\d{4}K/;
 const LED_COLOR_KW = /\b(RED|GREEN|GRN|BLUE|BLU|WHITE|WHT|YELLOW|YEL|AMBER|AMB|ORANGE|ORG|WARM_?WHITE|COOL_?WHITE|CYAN|PINK|PURPLE|IR|UV)\b/;
+const LED_MPN_RE = /(?:^|[^A-Z0-9])(LTST-|QTLP|SML-|KPT-|KP-|APTD|WS2812)/;
 const SMD_CHIP_LED_FP = /(?:^|[^0-9])(0402|0603|0805|1206)(?![0-9])/;
 
 export function diodeModelFor(comp: ComponentIr, name: string): { model: DiodeModel; bidirectional: boolean } {
@@ -192,6 +193,7 @@ export function diodeModelFor(comp: ComponentIr, name: string): { model: DiodeMo
     /^LED/.test(fp) ||
     /\bLED\b|^LED|_LED/.test(t) ||
     /^(LED|D_LED)/i.test(comp.refdes) ||
+    LED_MPN_RE.test(t) ||
     (SMD_CHIP_LED_FP.test(fp) && LED_COLOR_KW.test(t));
   if (isLed) {
     const blue = LED_BLUE_WHITE.test(t);
@@ -322,7 +324,7 @@ export function ldoFixedVoltage(text: string): number | null {
 }
 
 export function regulatorSpecFor(comp: ComponentIr): LdoSpec | BuckSpec | null {
-  if (!/^(U|IC|VR|REG|PS)\d/i.test(comp.refdes)) return null;
+  if (!/^(U|IC|VR|REG|PS)(?:[\d_]|$)/i.test(comp.refdes)) return null;
   const t = partText(comp);
   const ratedV = comp.voltage_rating_mv && comp.voltage_rating_mv > 0 ? comp.voltage_rating_mv / 1000 : undefined;
   const buck = BUCK_TABLE.find((b) => b.re.test(t));
@@ -466,20 +468,21 @@ const GROUND_RE = /^(GND|AGND|DGND|PGND|SGND|GNDA|GNDD|GNDPWR|VSS|GROUND|0|EARTH
 const GROUND_PIN_ALIAS_RE = /^(GND|AGND|DGND|PGND|SGND|GNDA|GNDD|GNDPWR|VSS|AVSS|DVSS|EPAD|GND_EP|GROUND)$/i;
 const CONNECTOR_REF = /^(J|P|CN|CON|X|BT|BAT|USB|PWR)\d/i;
 const CONNECTOR_FP = /TERMINAL|BARREL|JACK|CONN|USB|HEADER|PINHEADER|JST|SCREW|BATTERY|BATT|LIPO|XT30|XT60|MOLEX|PHOENIX|DC_?JACK/i;
-const UNKEYED_FP = /TERMINAL|SCREW|PINHEADER|PIN_HEADER|HEADER|BARREL|DC_?JACK|TESTPOINT|PAD|WIRE|SOLDER|JST/i;
-const KEYED_FP = /USB|TYPE[-_]?C|MICRO[-_]?USB|MINI[-_]?USB|XT30|XT60|XT90|HDMI|RJ45|RJ11/i;
+const UNKEYED_FP = /TERMINAL|BLOCK|SCREW|PINHEADER|PIN_HEADER|HEADER|BARREL|DC_?JACK|TESTPOINT|PAD|WIRE|SOLDER|JST|(?:^|[^A-Z0-9])2P(?:IN)?(?:[^A-Z0-9]|$)|1X0?2\b/i;
+const KEYED_FP = /USB[23]?[-_]?(?:C|A|B|MICRO|MINI|OTG|RECEPTACLE|PLUG)|(?:MICRO|MINI|TYPE)[-_]?USB|TYPE[-_]?C|XT30|XT60|XT90|HDMI|RJ45|RJ11/i;
 
 export function isGroundNet(name: string): boolean {
   return GROUND_RE.test(name.trim());
 }
 
-/** Non-GROUND_RE net names that look like ground typos (e.g. `GMD`) or unbonded compound grounds (`MOTOR_GND`, `AVSS`). */
+/** Non-GROUND_RE net names that look like ground typos (e.g. `GMD`) or unbonded compound/numbered grounds (`AGND1`, `GNDA1`, `MOTOR_GND`, `AVSS`). */
 export function looksLikeGroundTypo(name: string): boolean {
   if (isGroundNet(name)) return false;
   const u = name.trim().toUpperCase();
-  if (/^(GMD|GNB|GNF|GNS|GNC|GNV|GRND|GNND|GDN|NGD)(?:_?\d+)?$/.test(u)) return true;
-  if (/(?:^|_)(?:GND|GMD|GRND|VSS)(?:_|$)/.test(u)) return true;
-  if (/^[ADPS]?VSS(?:_?\d+)?$/.test(u)) return true;
+  if (/^[ADPS]?GND[ADPS]?(?:_?\d+)?$/.test(u)) return true;
+  if (/^[ADPS]?(?:GMD|GNB|GNF|GNS|GNC|GNV|GRND|GNND|GDN|NGD)(?:_?\d+)?$/.test(u)) return true;
+  if (/(?:^|_)(?:[ADPS]?GND[ADPS]?\d*|GMD|GRND|[ADPS]?VSS\d*)(?:_|$)/.test(u)) return true;
+  if (/^[ADPS]?VSS[ADPS]?(?:_?\d+)?$/.test(u)) return true;
   return false;
 }
 
@@ -533,13 +536,23 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     return [cu[0].net ?? null, cu[1].net ?? null];
   };
 
-  // Detect low-Z ground bonding paths (0R / low-R <= 10 Ω resistor, ferrite bead, fuse, inductor, net-tie / jumper)
-  // so only secondary grounds physically bonded to primary GND are merged into node "0".
-  const bondAdj = new Map<string, string[]>();
-  const addBond = (a: string, b: string) => {
+  // Detect ideal node-0 ground bonds (<= 0.5 Ω jumper/resistor, ferrite bead, fuse, inductor, net-tie)
+  // strictly between ground nets so non-zero bond resistors (e.g. 10 Ω) are simulated directly and
+  // bonding never traverses transitively through non-ground signal nets (e.g. GND --10Ω--> SIG --10Ω--> AGND).
+  const idealBondAdj = new Map<string, string[]>();
+  const dcGroundBondAdj = new Map<string, string[]>();
+  const directBondAdj = new Map<string, string[]>();
+  const addEdge = (adj: Map<string, string[]>, a: string, b: string) => {
     if (a === b) return;
-    bondAdj.set(a, [...(bondAdj.get(a) ?? []), b]);
-    bondAdj.set(b, [...(bondAdj.get(b) ?? []), a]);
+    adj.set(a, [...(adj.get(a) ?? []), b]);
+    adj.set(b, [...(adj.get(b) ?? []), a]);
+  };
+  const addBond = (a: string, b: string, ideal: boolean) => {
+    if (a === b) return;
+    addEdge(directBondAdj, a, b);
+    if (!isGroundNet(a) || !isGroundNet(b)) return;
+    addEdge(dcGroundBondAdj, a, b);
+    if (ideal) addEdge(idealBondAdj, a, b);
   };
   for (const c of comps) {
     const ref = c.refdes.toUpperCase();
@@ -549,7 +562,7 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     const isNetTie = pref === "NT" || pref === "JP" || /NET.?TIE|STAR.?TIE|SOLDER.?JUMPER/.test(`${fp} ${text}`);
     if (isNetTie) {
       const cuNets = [...new Set(c.pads.filter((p) => p.hole_type !== "npth" && p.net).map((p) => p.net!))];
-      for (let i = 1; i < cuNets.length; i++) addBond(cuNets[0], cuNets[i]);
+      for (let i = 1; i < cuNets.length; i++) addBond(cuNets[0], cuNets[i], true);
       continue;
     }
     if (pref === "R" || pref === "F" || pref === "FB" || pref === "PTC" || /^(RES|R)_/.test(fp)) {
@@ -558,12 +571,13 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
       const isFuse = pref === "F" || pref === "PTC" || /PTC|FUSE|POLY/.test(text);
       const isBead = pref === "FB" || /FERRITE|BEAD|@\s*100\s*MHZ/.test(text);
       const r = parsePassiveValue(c.value, "R");
-      if (isFuse || isBead || (r !== null && r <= 10)) addBond(pn[0], pn[1]);
+      if (isFuse || isBead || (r !== null && r <= 0.5)) addBond(pn[0], pn[1], true);
+      else if (r !== null && r <= 100) addBond(pn[0], pn[1], false);
       continue;
     }
     if (pref === "L" || /^(IND|L)_/.test(fp)) {
       const pn = twoPads(c);
-      if (pn && pn[0] && pn[1]) addBond(pn[0], pn[1]);
+      if (pn && pn[0] && pn[1]) addBond(pn[0], pn[1], true);
     }
   }
 
@@ -576,20 +590,23 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     groundNets[0] ??
     null;
 
-  const bondedToPrimary = new Set<string>();
-  if (primaryGround) {
-    bondedToPrimary.add(primaryGround);
-    const st = [primaryGround];
+  const groundReach = (adj: Map<string, string[]>, start: string | null): Set<string> => {
+    const seen = new Set<string>();
+    if (!start) return seen;
+    seen.add(start);
+    const st = [start];
     while (st.length) {
       const cur = st.pop()!;
-      for (const nb of bondAdj.get(cur) ?? []) {
-        if (!bondedToPrimary.has(nb)) {
-          bondedToPrimary.add(nb);
-          st.push(nb);
-        }
+      for (const nb of adj.get(cur) ?? []) {
+        if (!isGroundNet(nb) || seen.has(nb)) continue;
+        seen.add(nb);
+        st.push(nb);
       }
     }
-  }
+    return seen;
+  };
+  const bondedToPrimary = groundReach(idealBondAdj, primaryGround);
+  const dcBondedToPrimary = groundReach(dcGroundBondAdj, primaryGround);
 
   const netToNode = new Map<string, string>();
   const nodeToNet = new Map<string, string>();
@@ -600,7 +617,7 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     if (g === primaryGround || bondedToPrimary.has(g)) {
       netToNode.set(g, "0");
       bondedGrounds.push(g);
-    } else if (primaryGround) {
+    } else if (primaryGround && !dcBondedToPrimary.has(g)) {
       isolatedGrounds.push({ net: g, primary: primaryGround });
     }
   }
@@ -710,8 +727,26 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
 
     if (pref === "D" || pref === "LED" || pref === "ZD" || pref === "TVS" || /^(DIODE|LED|D)_/.test(fp)) {
       const cu = c.pads.filter((p) => p.hole_type !== "npth");
-      const aPad = aliasPads(c, "A", "ANODE", "+")[0] ?? (cu.length === 2 ? cu[0].id : null);
-      const kPad = aliasPads(c, "K", "CATHODE", "C", "-")[0] ?? (cu.length === 2 ? cu[1].id : null);
+      const aAlias = aliasPads(c, "A", "ANODE", "+")[0] ?? null;
+      const kAlias = aliasPads(c, "K", "CATHODE", "C", "-")[0] ?? null;
+      let aPad = aAlias;
+      let kPad = kAlias;
+      if (cu.length === 2 && !aAlias && !kAlias) {
+        // KiCad IPC-7351 2-pin diode/LED footprints (`D_*`, `LED_*`) use pad "1" = Cathode (K), pad "2" = Anode (A).
+        const fpBase = fp.includes(":") ? fp.slice(fp.lastIndexOf(":") + 1) : fp;
+        const p1 = cu.find((p) => p.id === "1");
+        const p2 = cu.find((p) => p.id === "2");
+        if (/^(D|LED)_/.test(fpBase) && p1 && p2) {
+          kPad = p1.id;
+          aPad = p2.id;
+        } else {
+          aPad = cu[0].id;
+          kPad = cu[1].id;
+        }
+      } else if (cu.length === 2) {
+        if (!aPad) aPad = cu.find((p) => p.id !== kPad)?.id ?? null;
+        if (!kPad) kPad = cu.find((p) => p.id !== aPad)?.id ?? null;
+      }
       if (!aPad || !kPad || cu.length > 2) {
         notModeled.push({ refdes: c.refdes, reason: `multi-pin diode package (${cu.length} pads) not modeled` });
         continue;
@@ -1049,6 +1084,30 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
       }
     }
   }
+  // Detect low-Z shorts between two distinct regulator output rails (e.g. 5V LDO output bridged via 0R to 3V3 LDO output)
+  for (let i = 0; i < regulators.length; i++) {
+    const rA = regulators[i];
+    const vA = rA.vsetExpected ?? rA.targetFromName;
+    if (vA === null) continue;
+    const lzRail = lowZReach(rA.railNet);
+    const lzOut = rA.outNet === rA.railNet ? lzRail : lowZReach(rA.outNet);
+    for (let j = i + 1; j < regulators.length; j++) {
+      const rB = regulators[j];
+      const vB = rB.vsetExpected ?? rB.targetFromName;
+      if (vB === null || Math.abs(vA - vB) <= 0.25) continue;
+      if (
+        rA.railNet === rB.railNet ||
+        rA.outNet === rB.outNet ||
+        lzRail.has(rB.railNet) ||
+        lzRail.has(rB.outNet) ||
+        lzOut.has(rB.railNet) ||
+        lzOut.has(rB.outNet)
+      ) {
+        const labelB = rA.railNet === rB.railNet ? `${rB.refdes} (${rB.railNet})` : rB.railNet;
+        recordRailShort(rA.railNet, vA, labelB, vB);
+      }
+    }
+  }
   sources.sort((a, b) => (a.name < b.name ? -1 : 1));
   if (bondedGrounds.length > 1) assumptions.push(`ground nets ${bondedGrounds.join(", ")} bonded to primary ${primaryGround} and mapped to node 0`);
 
@@ -1068,7 +1127,8 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     }
   }
   for (const name of [...netByName.keys()].sort()) {
-    if (netToNode.get(name) === "0" || isolatedSet.has(name) || bondedToPrimary.has(name)) continue;
+    if (netToNode.get(name) === "0" || isolatedSet.has(name) || bondedToPrimary.has(name) || dcBondedToPrimary.has(name)) continue;
+    if ((directBondAdj.get(name) ?? []).some((nb) => dcBondedToPrimary.has(nb))) continue;
     const pinRefs = groundPinNets.get(name);
     const typo = looksLikeGroundTypo(name);
     if (typo || (pinRefs && pinRefs.length > 0)) {

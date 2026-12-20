@@ -258,7 +258,7 @@ pub fn smd_chip(
         "2512" => (1_300_000, 3_200_000, 5_900_000, 6_300_000, 3_200_000),
         "SOD-123" | "sod123" => (1_000_000, 1_200_000, 3_250_000, 2_700_000, 1_600_000),
         other => {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "unknown 2-pin SMD package '{}' (expected 0402|0603|0805|1206|1210|2512|SOD-123)",
                 other
             )))
@@ -325,7 +325,7 @@ pub fn smd_chip(
 /// SOT-23 (3, 5, or 6 pins).
 pub fn sot23(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> {
     if !matches!(pins, 3 | 5 | 6) {
-        return Err(CoreError::new("sot23 supports 3, 5, or 6 pins"));
+        return Err(CoreError::from_str("sot23 supports 3, 5, or 6 pins"));
     }
     let pitch = 950_000;
     let pad_w = 600_000;
@@ -425,13 +425,13 @@ pub fn gullwing_ic(
     rules: &DesignRules,
 ) -> Result<Component, CoreError> {
     if pins < 4 || !pins.is_multiple_of(2) || pins > 128 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "{} pin count must be even in 4..=128 (got {})",
             family, pins
         )));
     }
     if pitch_nm <= 200_000 || body_w_nm <= 1_000_000 {
-        return Err(CoreError::new("invalid pitch or body_w"));
+        return Err(CoreError::from_str("invalid pitch or body_w"));
     }
     let half = pins / 2;
     let fine = pitch_nm < 800_000;
@@ -496,13 +496,13 @@ pub fn qfn(
     rules: &DesignRules,
 ) -> Result<Component, CoreError> {
     if pins < 4 || !pins.is_multiple_of(4) || pins > 128 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "qfn pin count must be a multiple of 4 in 4..=128 (got {})",
             pins
         )));
     }
     if pitch_nm <= 200_000 || body_nm <= 1_000_000 {
-        return Err(CoreError::new("invalid qfn pitch or body"));
+        return Err(CoreError::from_str("invalid qfn pitch or body"));
     }
     if epad_nm < 0 || (epad_nm > 0 && epad_nm > body_nm - 700_000 - 2 * rules.min_clearance_nm) {
         return Err(CoreError::new(
@@ -517,7 +517,7 @@ pub fn qfn(
     let pad_center_r = body_nm / 2 + 10_000; // inner edge at body/2 - 0.35 mm, outer at body/2 + 0.37 mm
     let span_half = ((per_side as i64 - 1) * pitch_nm) / 2;
     if span_half + pad_w / 2 >= pad_center_r - pad_len / 2 - rules.min_clearance_nm {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "qfn {} pins at {} nm pitch cannot fit inside {} nm body without corner pad clearance violation",
             pins, pitch_nm, body_nm
         )));
@@ -625,7 +625,7 @@ pub fn qfn(
             width_nm: SILK_W,
         },
     ];
-    Ok(base_component(
+    let mut comp = base_component(
         format!("QFN-{}", pins),
         "",
         MountType::Smd,
@@ -633,7 +633,11 @@ pub fn qfn(
         pads,
         silk,
         rules,
-    ))
+    );
+    if epad_nm > 0 {
+        comp.pin_aliases.insert("EPAD".into(), vec!["epad".into()]);
+    }
+    Ok(comp)
 }
 
 /// True 2-sided DFN leadless IC (DFN-6, DFN-8, DFN-10, DFN-12, etc.) with optional exposed
@@ -649,13 +653,13 @@ pub fn dfn(
     rules: &DesignRules,
 ) -> Result<Component, CoreError> {
     if pins < 2 || !pins.is_multiple_of(2) || pins > 128 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "dfn pin count must be even in 2..=128 (got {})",
             pins
         )));
     }
     if pitch_nm <= 200_000 || body_w_nm <= 500_000 || body_h_nm <= 500_000 {
-        return Err(CoreError::new("invalid dfn pitch or body dimensions"));
+        return Err(CoreError::from_str("invalid dfn pitch or body dimensions"));
     }
     if epad_w_nm < 0 || epad_h_nm < 0 || (epad_w_nm == 0) != (epad_h_nm == 0) {
         return Err(CoreError::new(
@@ -754,6 +758,9 @@ pub fn dfn(
     );
     comp.courtyard.min_y = comp.courtyard.min_y.min(-silk_y - SILK_W / 2);
     comp.courtyard.max_y = comp.courtyard.max_y.max(silk_y + SILK_W / 2);
+    if epad_w_nm > 0 && epad_h_nm > 0 {
+        comp.pin_aliases.insert("EPAD".into(), vec!["epad".into()]);
+    }
     Ok(comp)
 }
 
@@ -989,13 +996,13 @@ pub fn configure_thermal_vias(
     rules: &DesignRules,
 ) -> Result<(), CoreError> {
     if rows == 0 || cols == 0 || rows.saturating_mul(cols) > MAX_THERMAL_VIAS_PER_PART {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "thermal_vias grid ({}x{}) must be 1..={} total vias",
             rows, cols, MAX_THERMAL_VIAS_PER_PART
         )));
     }
     if drill_nm < rules.min_via_drill_nm {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "thermal_vias drill {} nm < min_via_drill {} nm",
             drill_nm, rules.min_via_drill_nm
         )));
@@ -1011,7 +1018,7 @@ pub fn configure_thermal_vias(
         .iter()
         .position(|p| p.id == "epad" || ep_alias_id == Some(p.id.as_str()))
         .ok_or_else(|| {
-            CoreError::new(format!(
+            CoreError::fmt(format_args!(
                 "thermal_vias requires a component with an 'epad' (only qfn/dfn with epad=... support it; remove | thermal_vias(...) on '{}')",
                 comp.footprint_name
             ))
@@ -1024,7 +1031,7 @@ pub fn configure_thermal_vias(
         let avail = ep_w - od;
         let max_p = avail / (cols as i64 - 1);
         if max_p < min_pitch {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "thermal_vias {}x{} cannot fit inside {} nm epad with >= {} nm pitch",
                 rows, cols, ep_w, min_pitch
             )));
@@ -1037,7 +1044,7 @@ pub fn configure_thermal_vias(
         let avail = ep_h - od;
         let max_p = avail / (rows as i64 - 1);
         if max_p < min_pitch {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "thermal_vias {}x{} cannot fit inside {} nm epad with >= {} nm pitch",
                 rows, cols, ep_h, min_pitch
             )));
@@ -1047,7 +1054,7 @@ pub fn configure_thermal_vias(
         0
     };
     if od > ep_w || od > ep_h {
-        return Err(CoreError::new("thermal via outer diameter exceeds epad size"));
+        return Err(CoreError::from_str("thermal via outer diameter exceeds epad size"));
     }
 
     let ep_center = comp.pads[ep_idx].pos;
@@ -1078,10 +1085,10 @@ pub fn configure_thermal_vias(
 /// Pin header (rows x cols, default pitch=2.54 mm).
 pub fn header(rows: usize, cols: usize, pitch_nm: i64, rules: &DesignRules) -> Result<Component, CoreError> {
     if rows == 0 || cols == 0 || rows.saturating_mul(cols) > 128 {
-        return Err(CoreError::new("header rows/cols must be >= 1 and total <= 128"));
+        return Err(CoreError::from_str("header rows/cols must be >= 1 and total <= 128"));
     }
     if pitch_nm < 1_000_000 {
-        return Err(CoreError::new("header pitch must be >= 1.0 mm"));
+        return Err(CoreError::from_str("header pitch must be >= 1.0 mm"));
     }
     let min_gap = rules.min_clearance_nm.max(300_000);
     let max_od = pitch_nm - min_gap;
@@ -1093,14 +1100,14 @@ pub fn header(rows: usize, cols: usize, pitch_nm: i64, rules: &DesignRules) -> R
         nominal_drill
     };
     if drill < rules.min_via_drill_nm {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "header pitch {} nm cannot fit manufacturable drill >= {} nm with {} nm annular ring",
             pitch_nm, rules.min_via_drill_nm, min_annular
         )));
     }
     let od = (drill + 700_000).min(max_od);
     if od < drill + 2 * min_annular {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "header pitch {} nm leaves insufficient annular ring (od={} nm, drill={} nm)",
             pitch_nm, od, drill
         )));
@@ -1134,7 +1141,7 @@ pub fn header(rows: usize, cols: usize, pitch_nm: i64, rules: &DesignRules) -> R
 /// SMD Testpoint (no solder paste).
 pub fn testpoint(dia_nm: i64, rules: &DesignRules) -> Result<Component, CoreError> {
     if !(400_000..=10 * NM_PER_MM).contains(&dia_nm) {
-        return Err(CoreError::new("testpoint diameter must be 0.4..=10.0 mm"));
+        return Err(CoreError::from_str("testpoint diameter must be 0.4..=10.0 mm"));
     }
     let mut p = smd_pad("1", Pt::new(0, 0), dia_nm, dia_nm, false);
     p.shape = PadShape::Circle;
@@ -1169,7 +1176,7 @@ pub fn fiducial(rules: &DesignRules) -> Component {
 /// Standalone mounting hole (NPTH or PTH).
 pub fn hole(dia_nm: i64, plated: bool, rules: &DesignRules) -> Result<Component, CoreError> {
     if !(300_000..=50 * NM_PER_MM).contains(&dia_nm) {
-        return Err(CoreError::new("hole diameter must be 0.3..=50.0 mm"));
+        return Err(CoreError::from_str("hole diameter must be 0.3..=50.0 mm"));
     }
     let (od, hole_type) = if plated {
         (dia_nm + 1_200_000, HoleType::Pth)
@@ -1235,7 +1242,7 @@ pub fn custom_footprint(
     rules: &DesignRules,
 ) -> Result<Component, CoreError> {
     if name.trim().is_empty() {
-        return Err(CoreError::new("custom_footprint name must not be empty"));
+        return Err(CoreError::from_str("custom_footprint name must not be empty"));
     }
     if pads.is_empty() {
         return Err(CoreError::new(
@@ -1251,10 +1258,10 @@ pub fn custom_footprint(
 
     for spec in pads {
         if spec.id.trim().is_empty() {
-            return Err(CoreError::new("custom_footprint pad id must not be empty"));
+            return Err(CoreError::from_str("custom_footprint pad id must not be empty"));
         }
         if !seen_ids.insert(spec.id.clone()) {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "custom_footprint duplicate pad id '{}'",
                 spec.id
             )));
@@ -1267,7 +1274,7 @@ pub fn custom_footprint(
                     .map(|(sx, sy)| sx.max(sy))
                     .unwrap_or(spec.drill_nm);
                 if d <= 0 {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "NPTH pad '{}' requires drill_nm > 0 or slot_nm",
                         spec.id
                     )));
@@ -1278,7 +1285,7 @@ pub fn custom_footprint(
             }
             HoleType::Pth => {
                 if spec.size.0 <= 0 || spec.size.1 <= 0 {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "PTH pad '{}' requires positive copper size",
                         spec.id
                     )));
@@ -1286,7 +1293,7 @@ pub fn custom_footprint(
                 let has_hole = spec.drill_nm > 0
                     || spec.slot_nm.is_some_and(|(sx, sy)| sx > 0 && sy > 0);
                 if !has_hole {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "PTH pad '{}' requires drill_nm > 0 or valid slot_nm",
                         spec.id
                     )));
@@ -1296,7 +1303,7 @@ pub fn custom_footprint(
             }
             HoleType::None => {
                 if spec.size.0 <= 0 || spec.size.1 <= 0 {
-                    return Err(CoreError::new(format!(
+                    return Err(CoreError::fmt(format_args!(
                         "SMD pad '{}' requires positive copper size",
                         spec.id
                     )));
@@ -1413,7 +1420,7 @@ pub fn lqfp(
     rules: &DesignRules,
 ) -> Result<Component, CoreError> {
     if pins < 16 || !pins.is_multiple_of(4) || pins > 256 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "lqfp pin count must be a multiple of 4 in 16..=256 (got {})",
             pins
         )));
@@ -1430,7 +1437,7 @@ pub fn lqfp(
     let pad_len = 1_500_000_i64; // 1.50 mm IPC-7351B nominal gull-wing pad
     let span_half = ((per_side as i64 - 1) * pitch_nm) / 2;
     if span_half + pad_w / 2 >= body_nm / 2 - 150_000 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "lqfp-{} pitch {} nm does not fit inside {} nm body",
             pins, pitch_nm, body_nm
         )));
@@ -1625,7 +1632,7 @@ pub fn diode_pkg(pkg: &str, val: &str, rules: &DesignRules) -> Result<Component,
             ("SOD-123", 1_000_000, 1_200_000, 3_250_000, 2_700_000, 1_600_000)
         }
         other => {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "unknown diode package '{}' (expected SMA|SMB|SOD-323|SOD-123)",
                 other
             )))
@@ -1711,7 +1718,7 @@ fn parse_jedec_ball_id(s: &str, rows: usize, cols: usize) -> Result<(usize, usiz
         || col_part[0] == b'0'
         || !col_part.iter().all(|b| b.is_ascii_digit())
     {
-        return Err(CoreError::new(format!("invalid JEDEC BGA ball id '{}'", s)));
+        return Err(CoreError::fmt(format_args!("invalid JEDEC BGA ball id '{}'", s)));
     }
     let letter_idx = |b: u8| -> Option<usize> {
         JEDEC_BGA_ROWS.iter().position(|&c| c == b)
@@ -1725,7 +1732,7 @@ fn parse_jedec_ball_id(s: &str, rows: usize, cols: usize) -> Result<(usize, usiz
         }
     }
     .ok_or_else(|| {
-        CoreError::new(format!(
+        CoreError::fmt(format_args!(
             "invalid JEDEC BGA row in '{}' (letters I, O, Q, S, X, Z are forbidden)",
             s
         ))
@@ -1733,9 +1740,9 @@ fn parse_jedec_ball_id(s: &str, rows: usize, cols: usize) -> Result<(usize, usiz
     let col_1based: usize = std::str::from_utf8(col_part)
         .ok()
         .and_then(|cs| cs.parse().ok())
-        .ok_or_else(|| CoreError::new(format!("invalid BGA column in '{}'", s)))?;
+        .ok_or_else(|| CoreError::fmt(format_args!("invalid BGA column in '{}'", s)))?;
     if r >= rows || col_1based == 0 || col_1based > cols {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "BGA ball '{}' out of bounds for {}x{} array",
             s, rows, cols
         )));
@@ -1760,26 +1767,26 @@ pub fn bga(
     rules: &DesignRules,
 ) -> Result<Component, CoreError> {
     if rows == 0 || rows > 64 || cols == 0 || cols > 64 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "bga rows ({}) and cols ({}) must be in 1..=64",
             rows, cols
         )));
     }
     let total_sites = rows.saturating_mul(cols);
     if total_sites > MAX_PADS {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "bga {}x{} ({}) exceeds MAX_PADS ({})",
             rows, cols, total_sites, MAX_PADS
         )));
     }
     if pitch_nm < 350_000 {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "bga pitch {} nm must be >= 0.35 mm",
             pitch_nm
         )));
     }
     if ball_nm <= 0 || ball_nm >= pitch_nm {
-        return Err(CoreError::new(format!(
+        return Err(CoreError::fmt(format_args!(
             "bga ball diameter {} nm must be in (0, pitch {} nm)",
             ball_nm, pitch_nm
         )));
@@ -1790,7 +1797,7 @@ pub fn bga(
     for spec in depop {
         if let Some((lhs, rhs)) = spec.split_once(':') {
             if rhs.contains(':') {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "invalid BGA depop range '{}'",
                     spec
                 )));
@@ -1798,7 +1805,7 @@ pub fn bga(
             let (r0, c0) = parse_jedec_ball_id(lhs, rows, cols)?;
             let (r1, c1) = parse_jedec_ball_id(rhs, rows, cols)?;
             if r0 > r1 || c0 > c1 {
-                return Err(CoreError::new(format!(
+                return Err(CoreError::fmt(format_args!(
                     "inverted BGA depop range '{}' (start must precede end in JEDEC order)",
                     spec
                 )));
@@ -1815,7 +1822,7 @@ pub fn bga(
     }
     let depop_count = depop_mask.iter().filter(|&&d| d).count();
     if depop_count >= total_sites {
-        return Err(CoreError::new("bga cannot depopulate 100% of balls"));
+        return Err(CoreError::from_str("bga cannot depopulate 100% of balls"));
     }
 
     // Pad copper diameter & solder mask expansion (NSMD vs SMD)
@@ -1824,7 +1831,7 @@ pub fn bga(
             (ball_nm * 108 / 100).min(pitch_nm - rules.min_clearance_nm)
         });
         if cu <= 0 || cu >= pitch_nm {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "bga SMD pad diameter {} nm must be in (0, pitch {} nm)",
                 cu, pitch_nm
             )));
@@ -1843,7 +1850,7 @@ pub fn bga(
                 .max(150_000)
         });
         if cu <= 0 || cu >= pitch_nm {
-            return Err(CoreError::new(format!(
+            return Err(CoreError::fmt(format_args!(
                 "bga NSMD pad diameter {} nm must be in (0, pitch {} nm)",
                 cu, pitch_nm
             )));
@@ -1894,7 +1901,7 @@ pub fn bga(
     let (body_w, body_h) = match body_nm_opt {
         Some((bw, bh)) => {
             if bw <= 0 || bh <= 0 {
-                return Err(CoreError::new("bga body dimensions must be > 0"));
+                return Err(CoreError::from_str("bga body dimensions must be > 0"));
             }
             (bw, bh)
         }
@@ -2634,6 +2641,10 @@ pub(crate) mod tests {
         assert_eq!(sot23(3, &rules).unwrap().cpl_rot_offset_mdeg, 0);
         assert_eq!(sot223(&rules).cpl_rot_offset_mdeg, 0);
         assert_eq!(gullwing_ic("soic", 8, 1_270_000, 3_900_000, &rules).unwrap().cpl_rot_offset_mdeg, 0);
-        assert_eq!(qfn(16, 500_000, 3_000_000, 1_600_000, &rules).unwrap().cpl_rot_offset_mdeg, 0);
+        let q = qfn(16, 500_000, 3_000_000, 1_600_000, &rules).unwrap();
+        assert_eq!(q.cpl_rot_offset_mdeg, 0);
+        assert_eq!(q.pin_aliases.get("EPAD"), Some(&vec!["epad".to_string()]));
+        let d = dfn(8, 500_000, 2_000_000, 2_000_000, 1_000_000, 1_200_000, &rules).unwrap();
+        assert_eq!(d.pin_aliases.get("EPAD"), Some(&vec!["epad".to_string()]));
     }
 }
