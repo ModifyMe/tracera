@@ -1292,7 +1292,9 @@ fn placement_keepouts(
                 block_copper: true,
                 block_vias: true,
                 block_components: true,
-            });
+            block_pour: true,
+            owner_ref: None,
+        });
         }
     }
     keepouts

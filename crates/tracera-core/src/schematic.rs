@@ -303,6 +303,8 @@ pub struct SchSymbol {
     pub refdes: String,
     pub kicad_ref: String,
     pub value: String,
+    pub lcsc: Option<String>,
+    pub mpn: Option<String>,
     pub rating_text: Option<String>,
     pub pkg_lcsc_text: String,
     pub footprint_name: String,
@@ -552,13 +554,14 @@ struct SchCtx<'a> {
     included: Vec<String>,
     styles: Vec<SymbolStyle>,
     kicad_refs: Vec<String>,
-    /// Per-component `(pad_id, net_name)` pairs for non-NC copper pads.
+    /// Per-component `(pad_id, net_name)` pairs for copper pads (including wired NC so `ErcShort` survives).
     comp_pad_nets: Vec<Vec<(String, String)>>,
     /// Sorted `(net_name, copper_pad_count)` table.
     net_counts: Vec<(String, usize)>,
     /// Compact list of `(net_name, badge_text)` pairs.
     net_badges: Vec<(String, String)>,
-    pwr_out_claimed: Vec<String>,
+    /// `(net_name, claiming_refdes)` pairs for `PinType::PwrOut` deduplication within the same component.
+    pwr_out_claimed: Vec<(String, String)>,
     pwr_port_seq: usize,
 }
 
@@ -600,18 +603,10 @@ impl<'a> SchCtx<'a> {
             }
             let mut filtered_pads = Vec::new();
             for (pid, net_name) in std::mem::take(&mut raw_comp_pads[ci]) {
-                let is_nc = comp.nc_pads.contains(&pid)
-                    || comp
-                        .pads
-                        .iter()
-                        .find(|pd| pd.id == pid)
-                        .is_some_and(|pd| pd.pin_type == PinType::Nc);
-                if !is_nc {
-                    if let Ok(ni) = net_counts.binary_search_by(|(k, _)| k.as_str().cmp(net_name.as_str())) {
-                        net_counts[ni].1 += 1;
-                    }
-                    filtered_pads.push((pid, net_name));
+                if let Ok(ni) = net_counts.binary_search_by(|(k, _)| k.as_str().cmp(net_name.as_str())) {
+                    net_counts[ni].1 += 1;
                 }
+                filtered_pads.push((pid, net_name));
             }
             included.push(refdes.clone());
             styles.push(classify_style(comp));
@@ -714,24 +709,37 @@ impl<'a> SchCtx<'a> {
             .map(|(_, n)| n.as_str())
     }
 
-    /// Resolve KiCad-ERC-safe PinType for a pad (downgrades NC -> Passive, GND PwrOut -> Passive,
-    /// and duplicate PwrOut on the same net -> Passive).
+    /// Resolve KiCad-ERC-safe PinType and `no_connect` marker flag for a pad:
+    /// - `explicit_nc && net.is_none()` -> `(PinType::Passive, true)` (emits `(no_connect ...)`).
+    /// - `!explicit_nc && net.is_none()` -> `(pad.pin_type, false)` (genuinely unconnected; preserves `ErcUnconnectedPin`).
+    /// - `explicit_nc && net.is_some()` -> `(PinType::Nc, false)` (keeps wire/label & `no_connect` pin type so wired-NC `ErcShort` survives).
+    /// - GND `PwrOut` -> `(PinType::Passive, false)`.
+    /// - Duplicate `PwrOut` on the **same** component on the same net -> `(PinType::Passive, false)`;
+    ///   distinct components driving the same rail both keep `PinType::PwrOut` so `ErcPowerConflict` survives!
     fn effective_pin_type(&mut self, comp: &Component, pad: &Pad, net: Option<&str>) -> (PinType, bool) {
         let explicit_nc = comp.nc_pads.contains(&pad.id) || pad.pin_type == PinType::Nc;
-        let is_nc = explicit_nc || net.is_none();
-        if is_nc {
+        if explicit_nc && net.is_none() {
             return (PinType::Passive, true);
         }
-        let n = net.unwrap();
+        let Some(n) = net else {
+            return (pad.pin_type, false);
+        };
+        if explicit_nc {
+            return (PinType::Nc, false);
+        }
         if pad.pin_type == PinType::PwrOut {
             if BoardState::is_ground_net_name(n) {
                 return (PinType::Passive, false);
             }
-            if !self.pwr_out_claimed.iter().any(|s| s == n) {
-                self.pwr_out_claimed.push(n.to_string());
-                return (PinType::PwrOut, false);
+            if self
+                .pwr_out_claimed
+                .iter()
+                .any(|(net_name, owner)| net_name == n && owner == &comp.refdes)
+            {
+                return (PinType::Passive, false);
             }
-            return (PinType::Passive, false);
+            self.pwr_out_claimed.push((n.to_string(), comp.refdes.clone()));
+            return (PinType::PwrOut, false);
         }
         (pad.pin_type, false)
     }
@@ -794,6 +802,8 @@ impl<'a> SchCtx<'a> {
             } else {
                 comp.value.clone()
             },
+            lcsc: comp.lcsc.clone(),
+            mpn: comp.mpn.clone(),
             rating_text,
             pkg_lcsc_text,
             footprint_name: comp.footprint_name.clone(),
@@ -1565,7 +1575,7 @@ fn place_2pin_vertical(
                 side,
                 tip_pos: tip,
                 body_pos: body,
-                net: if is_nc { None } else { net },
+                net,
                 is_nc,
             });
         }
@@ -1582,7 +1592,7 @@ fn place_2pin_vertical(
             side: PinSide::Right,
             tip_pos: (cx + 4, extra_y),
             body_pos: (cx + 2, extra_y),
-            net: if is_nc { None } else { net },
+            net,
             is_nc,
         });
         extra_y += 4;
@@ -1617,7 +1627,7 @@ fn place_2pin_horizontal(
                 side,
                 tip_pos: tip,
                 body_pos: body,
-                net: if is_nc { None } else { net },
+                net,
                 is_nc,
             });
         }
@@ -1657,7 +1667,7 @@ fn place_mosfet(
                 side,
                 tip_pos: tip,
                 body_pos: body,
-                net: if is_nc { None } else { net },
+                net,
                 is_nc,
             });
         }
@@ -1724,13 +1734,12 @@ fn emit_box_symbol(
     for pad in comp.pads.iter().filter(|p| p.has_copper()) {
         let net = ctx.pad_net(refdes, &pad.id).map(|s| s.to_string());
         let (pin_type, is_nc) = ctx.effective_pin_type(comp, pad, net.as_deref());
-        let eff_net = if is_nc { None } else { net };
-        let rail_mv = eff_net.as_deref().map_or(0, |n| ctx.rail_mv(n));
+        let rail_mv = net.as_deref().map_or(0, |n| ctx.rail_mv(n));
         raw_pins.push(RawPin {
             pad_id: pad.id.clone(),
             display: pad_display_name(comp, &pad.id),
             pin_type,
-            net: eff_net,
+            net,
             is_nc,
             rail_mv,
         });
@@ -2134,7 +2143,7 @@ fn wire_box_side(
             continue;
         }
         let Some(net) = p.net.as_deref() else {
-            cell.push_nc(p.tip_pos);
+            // Genuinely unconnected pin: omit no_connect so ErcUnconnectedPin survives round-trip.
             i += 1;
             continue;
         };
@@ -3447,16 +3456,8 @@ fn build_crystal_cells(
             .iter()
             .find(|p| p.id == x2_pad)
             .is_some_and(|p| comp.nc_pads.contains(&p.id) || p.pin_type == PinType::Nc);
-        let n1 = if x1_explicit_nc {
-            None
-        } else {
-            ctx.pad_net(r, &x1_pad).map(|s| s.to_string())
-        };
-        let n2 = if x2_explicit_nc {
-            None
-        } else {
-            ctx.pad_net(r, &x2_pad).map(|s| s.to_string())
-        };
+        let n1 = ctx.pad_net(r, &x1_pad).map(|s| s.to_string());
+        let n2 = ctx.pad_net(r, &x2_pad).map(|s| s.to_string());
         if n1.is_none() && n2.is_none() {
             continue;
         }
@@ -3558,7 +3559,6 @@ fn build_crystal_cells(
             let net = ctx.pad_net(r, &gp.id).map(|s| s.to_string());
             let (pt, is_nc) = ctx.effective_pin_type(comp, gp, net.as_deref());
             let tip = (gx, cy + 4);
-            let eff_net = if is_nc { None } else { net };
             xtal_pins.push(SchPin {
                 pad_id: gp.id.clone(),
                 display_name: pad_display_name(comp, &gp.id),
@@ -3566,12 +3566,12 @@ fn build_crystal_cells(
                 side: PinSide::Bottom,
                 tip_pos: tip,
                 body_pos: (gx, cy + 2),
-                net: eff_net.clone(),
+                net: net.clone(),
                 is_nc,
             });
-            if is_nc || eff_net.is_none() {
+            if is_nc {
                 cell.push_nc(tip);
-            } else if let Some(gn) = eff_net {
+            } else if let Some(gn) = net {
                 if BoardState::is_ground_net_name(&gn)
                     && xtal_gnd_net.as_deref() == Some(gn.as_str())
                 {
@@ -3630,11 +3630,11 @@ fn build_crystal_cells(
                 }
                 cell.symbols.push(csym);
             }
-        } else if has_x1_pad {
+        } else if has_x1_pad && x1_explicit_nc {
             cell.push_nc((cx - 4, cy));
         }
 
-        // Right load cap & OSC_OUT label (or SchNoConnect if X2 is NC/unconnected/degree-1)
+        // Right load cap & OSC_OUT label (or SchNoConnect ONLY if X2 is explicit NC)
         if let Some(ref on2) = n2 {
             let cap_x = cx + 8;
             cell.push_wire((cx + 4, cy), (cap_x + 2, cy), on2.as_str());
@@ -3659,7 +3659,7 @@ fn build_crystal_cells(
                 }
                 cell.symbols.push(csym);
             }
-        } else if has_x2_pad {
+        } else if has_x2_pad && x2_explicit_nc {
             cell.push_nc((cx + 4, cy));
         }
 
@@ -3768,7 +3768,7 @@ fn build_button_pull_cells(
                 }
                 continue;
             }
-            if p.is_nc || p.net.is_none() {
+            if p.is_nc {
                 cell.push_nc(p.tip_pos);
             } else if let Some(ref n) = p.net {
                 if BoardState::is_ground_net_name(n) {
@@ -3864,13 +3864,15 @@ fn build_led_chain_cells(
             let mid_net = a_net.unwrap();
             let rsym = place_2pin_vertical(ctx, &r_ref, cx, r_cy, &r_outer_pad, &r_mid_pad);
             let dsym = place_2pin_vertical(ctx, d, cx, d_cy, &a_pad, &k_pad);
+            let r_outer_nc = rsym.pins.iter().any(|p| p.pad_id == r_outer_pad && p.is_nc);
+            let k_nc = dsym.pins.iter().any(|p| p.pad_id == k_pad && p.is_nc);
             cell.symbols.push(rsym);
             cell.symbols.push(dsym);
             cell.push_wire((cx, r_cy + 4), (cx, d_cy - 4), mid_net.as_str());
             cell.push_wire((cx, mid_y), (cx + 2, mid_y), mid_net.as_str());
             cell.push_label(ctx, (cx + 2, mid_y), mid_net.as_str(), LabelDir::Right);
-            attach_vertical_terminal(ctx, &mut cell, (cx, r_cy - 4), true, r_outer_net.as_deref());
-            attach_vertical_terminal(ctx, &mut cell, (cx, d_cy + 4), false, k_net.as_deref());
+            attach_vertical_terminal(ctx, &mut cell, (cx, r_cy - 4), true, r_outer_net.as_deref(), r_outer_nc);
+            attach_vertical_terminal(ctx, &mut cell, (cx, d_cy + 4), false, k_net.as_deref(), k_nc);
         } else {
             // Vertical stack: a_net -> LED(A->K) -> mid_net -> R -> r_outer_net
             let d_cy = 10;
@@ -3879,13 +3881,15 @@ fn build_led_chain_cells(
             let mid_net = k_net.unwrap();
             let dsym = place_2pin_vertical(ctx, d, cx, d_cy, &a_pad, &k_pad);
             let rsym = place_2pin_vertical(ctx, &r_ref, cx, r_cy, &r_mid_pad, &r_outer_pad);
+            let a_nc = dsym.pins.iter().any(|p| p.pad_id == a_pad && p.is_nc);
+            let r_outer_nc = rsym.pins.iter().any(|p| p.pad_id == r_outer_pad && p.is_nc);
             cell.symbols.push(dsym);
             cell.symbols.push(rsym);
             cell.push_wire((cx, d_cy + 4), (cx, r_cy - 4), mid_net.as_str());
             cell.push_wire((cx, mid_y), (cx + 2, mid_y), mid_net.as_str());
             cell.push_label(ctx, (cx + 2, mid_y), mid_net.as_str(), LabelDir::Right);
-            attach_vertical_terminal(ctx, &mut cell, (cx, d_cy - 4), true, a_net.as_deref());
-            attach_vertical_terminal(ctx, &mut cell, (cx, r_cy + 4), false, r_outer_net.as_deref());
+            attach_vertical_terminal(ctx, &mut cell, (cx, d_cy - 4), true, a_net.as_deref(), a_nc);
+            attach_vertical_terminal(ctx, &mut cell, (cx, r_cy + 4), false, r_outer_net.as_deref(), r_outer_nc);
         }
 
         cells.push(cell);
@@ -3899,9 +3903,12 @@ fn attach_vertical_terminal(
     tip: (i32, i32),
     is_top: bool,
     net: Option<&str>,
+    is_nc: bool,
 ) {
     let Some(n) = net else {
-        cell.push_nc(tip);
+        if is_nc {
+            cell.push_nc(tip);
+        }
         return;
     };
     let dy = if is_top { -2 } else { 2 };
@@ -4196,7 +4203,7 @@ fn build_divider_and_rc_cells(
         let bsym = place_2pin_vertical(ctx, &r_bot, x_r, bot_cy, &bot_top_p, &bot_gnd_p);
         cell.symbols.push(tsym);
         cell.symbols.push(bsym);
-        attach_vertical_terminal(ctx, &mut cell, (x_r, top_cy - 4), true, Some(&top_net));
+        attach_vertical_terminal(ctx, &mut cell, (x_r, top_cy - 4), true, Some(&top_net), false);
         cell.push_wire((x_r, top_cy + 4), (x_r, bot_cy - 4), mid_net.as_str());
 
         if let Some((c_ref, ct_p, cb_p, cap_gnd)) = c_filt {
@@ -4214,13 +4221,13 @@ fn build_divider_and_rc_cells(
                 cell.push_wire((gx, y_gnd), (gx, y_gnd + 2), gnd_net.as_str());
                 cell.push_pwr(ctx, (gx, y_gnd + 2), &gnd_net, true, false);
             } else {
-                attach_vertical_terminal(ctx, &mut cell, (x_r, bot_cy + 4), false, Some(&gnd_net));
-                attach_vertical_terminal(ctx, &mut cell, (x_c, bot_cy + 4), false, Some(&cap_gnd));
+                attach_vertical_terminal(ctx, &mut cell, (x_r, bot_cy + 4), false, Some(&gnd_net), false);
+                attach_vertical_terminal(ctx, &mut cell, (x_c, bot_cy + 4), false, Some(&cap_gnd), false);
             }
         } else {
             cell.push_wire((x_r, y_mid), (x_r + 4, y_mid), mid_net.as_str());
             cell.push_label(ctx, (x_r + 4, y_mid), mid_net.as_str(), LabelDir::Right);
-            attach_vertical_terminal(ctx, &mut cell, (x_r, bot_cy + 4), false, Some(&gnd_net));
+            attach_vertical_terminal(ctx, &mut cell, (x_r, bot_cy + 4), false, Some(&gnd_net), false);
         }
 
         cells.push(cell);
@@ -4289,11 +4296,11 @@ fn build_divider_and_rc_cells(
         let csym = place_2pin_vertical(ctx, &c_ref, cx, c_cy, &ct_p, &cb_p);
         cell.symbols.push(rsym);
         cell.symbols.push(csym);
-        attach_vertical_terminal(ctx, &mut cell, (cx, r_cy - 4), true, Some(&rail));
+        attach_vertical_terminal(ctx, &mut cell, (cx, r_cy - 4), true, Some(&rail), false);
         cell.push_wire((cx, r_cy + 4), (cx, c_cy - 4), mid_net.as_str());
         cell.push_wire((cx, y_mid), (cx + 4, y_mid), mid_net.as_str());
         cell.push_label(ctx, (cx + 4, y_mid), mid_net.as_str(), LabelDir::Right);
-        attach_vertical_terminal(ctx, &mut cell, (cx, c_cy + 4), false, Some(&gnd_net));
+        attach_vertical_terminal(ctx, &mut cell, (cx, c_cy + 4), false, Some(&gnd_net), false);
 
         cells.push(cell);
     }
@@ -4846,14 +4853,16 @@ fn build_standalone_cells(
                         });
                     let q_sym = place_mosfet(ctx, r, 10, 10, &g_pad, &d_pad, &s_pad);
                     for p in &q_sym.pins {
-                        if p.is_nc || p.net.is_none() {
+                        if p.is_nc {
                             cell.push_nc(p.tip_pos);
                             continue;
                         }
-                        let n = p.net.as_deref().unwrap();
+                        let Some(n) = p.net.as_deref() else {
+                            continue;
+                        };
                         match p.side {
-                            PinSide::Top => attach_vertical_terminal(ctx, &mut cell, p.tip_pos, true, Some(n)),
-                            PinSide::Bottom => attach_vertical_terminal(ctx, &mut cell, p.tip_pos, false, Some(n)),
+                            PinSide::Top => attach_vertical_terminal(ctx, &mut cell, p.tip_pos, true, Some(n), false),
+                            PinSide::Bottom => attach_vertical_terminal(ctx, &mut cell, p.tip_pos, false, Some(n), false),
                             _ => {
                                 let ep = (p.tip_pos.0 - 2, p.tip_pos.1);
                                 cell.push_wire(p.tip_pos, ep, n);
@@ -4886,20 +4895,29 @@ fn build_standalone_cells(
                         cu.get(1).cloned().unwrap_or_else(|| "2".into()),
                     )
                 };
-                let n0 = ctx.pad_net(r, &p0).map(|s| s.to_string());
-                let n1 = ctx.pad_net(r, &p1).map(|s| s.to_string());
                 let cx = 10;
                 let cy = 6;
                 let sym = place_2pin_horizontal(ctx, r, cx, cy, &p0, &p1);
+                let pin_meta: Vec<_> = sym
+                    .pins
+                    .iter()
+                    .map(|p| {
+                        let dir = if p.side == PinSide::Left {
+                            LabelDir::Left
+                        } else {
+                            LabelDir::Right
+                        };
+                        (p.tip_pos, dir, p.net.clone(), p.is_nc)
+                    })
+                    .collect();
                 cell.symbols.push(sym);
 
-                for (tip, dir, net) in [
-                    ((cx - 4, cy), LabelDir::Left, n0),
-                    ((cx + 4, cy), LabelDir::Right, n1),
-                ] {
+                for (tip, dir, net, is_nc) in pin_meta {
                     let sign = if dir == LabelDir::Left { -1 } else { 1 };
                     let Some(n) = net else {
-                        cell.push_nc(tip);
+                        if is_nc {
+                            cell.push_nc(tip);
+                        }
                         continue;
                     };
                     let ep = (tip.0 + sign * 2, tip.1);
@@ -7576,20 +7594,19 @@ mod tests {
                 &[("OSC_IN", &["1"]), ("SIG_AUX", &["2"])],
             ),
         );
-        comps.insert(
-            "Y1".into(),
-            mk_comp(
-                "Y1",
-                "XTAL_HC49_2P",
-                "32.768kHz",
-                MountType::Tht,
-                vec![
-                    mk_pad("1", PinType::Passive, HoleType::Pth),
-                    mk_pad("2", PinType::Passive, HoleType::Pth),
-                ],
-                &[],
-            ),
+        let mut y1_comp = mk_comp(
+            "Y1",
+            "XTAL_HC49_2P",
+            "32.768kHz",
+            MountType::Tht,
+            vec![
+                mk_pad("1", PinType::Passive, HoleType::Pth),
+                mk_pad("2", PinType::Passive, HoleType::Pth),
+            ],
+            &[],
         );
+        y1_comp.nc_pads.insert("2".into());
+        comps.insert("Y1".into(), y1_comp);
         // 4-pin crystal with non-GND extra pad 4 wired to SIG_AUX and pad 2 on AGND
         comps.insert(
             "Y2".into(),
@@ -8936,6 +8953,106 @@ mod tests {
                 p.pad_id, p.net, p.tip_pos
             );
         }
+    }
+
+    #[test]
+    fn test_r3_b2_schematic_preserves_unconnected_wired_nc_and_distinct_pwr_out() {
+        let mut st = BoardState::new();
+        let comps = Arc::make_mut(&mut st.components);
+        // U_A: pin 1 unconnected (NOT in nc_pads -> ErcUnconnectedPin), pin 2 explicit NC wired to SIG (ErcShort),
+        //      pin 3 explicit NC unconnected (gets SchNoConnect), pins 4 & 5 PwrOut on 3V3 (same comp -> 1 PwrOut + 1 Passive)
+        let mut ua = mk_comp(
+            "U_A",
+            "SOIC-8",
+            "REG_A",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::In, HoleType::None),
+                mk_pad("2", PinType::Passive, HoleType::None),
+                mk_pad("3", PinType::Passive, HoleType::None),
+                mk_pad("4", PinType::PwrOut, HoleType::None),
+                mk_pad("5", PinType::PwrOut, HoleType::None),
+                mk_pad("6", PinType::PwrIn, HoleType::None),
+            ],
+            &[],
+        );
+        ua.nc_pads.insert("2".into());
+        ua.nc_pads.insert("3".into());
+        ua.lcsc = Some("C11111".into());
+        ua.mpn = Some("MPN-A".into());
+        comps.insert("U_A".into(), ua);
+
+        // U_B: distinct regulator with PwrOut on the SAME 3V3 rail -> must keep PinType::PwrOut (ErcPowerConflict)
+        let ub = mk_comp(
+            "U_B",
+            "SOT-223",
+            "REG_B",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::PwrIn, HoleType::None),
+                mk_pad("2", PinType::PwrOut, HoleType::None),
+                mk_pad("3", PinType::PwrIn, HoleType::None),
+            ],
+            &[("GND", &["1"]), ("VOUT", &["2"]), ("VIN", &["3"])],
+        );
+        comps.insert("U_B".into(), ub);
+
+        // R1: passive resistor with pin 1 on SIG and pin 2 genuinely unconnected
+        comps.insert(
+            "R1".into(),
+            mk_comp(
+                "R1",
+                "RES_0603",
+                "10k",
+                MountType::Smd,
+                vec![
+                    mk_pad("1", PinType::Passive, HoleType::None),
+                    mk_pad("2", PinType::Passive, HoleType::None),
+                ],
+                &[],
+            ),
+        );
+
+        add_net(&mut st, "SIG", &[("U_A", "2"), ("R1", "1")], false, None);
+        add_net(&mut st, "3V3", &[("U_A", "4"), ("U_A", "5"), ("U_B", "2")], true, Some(3_300));
+        add_net(&mut st, "GND", &[("U_A", "6"), ("U_B", "1")], false, Some(0));
+        add_net(&mut st, "5V", &[("U_B", "3")], true, Some(5_000));
+
+        let sheet = build_schematic(&st, None);
+        let sym_a = sheet.symbols.iter().find(|s| s.refdes == "U_A").unwrap();
+        let sym_b = sheet.symbols.iter().find(|s| s.refdes == "U_B").unwrap();
+        let sym_r1 = sheet.symbols.iter().find(|s| s.refdes == "R1").unwrap();
+
+        assert_eq!(sym_a.lcsc.as_deref(), Some("C11111"));
+        assert_eq!(sym_a.mpn.as_deref(), Some("MPN-A"));
+
+        // 1. Genuinely unconnected pins U_A.1 and R1.2 must NOT emit no_connect
+        let ua_p1 = sym_a.pins.iter().find(|p| p.pad_id == "1").unwrap();
+        assert!(!ua_p1.is_nc && ua_p1.net.is_none());
+        assert!(!sheet.no_connects.iter().any(|nc| nc.pos == ua_p1.tip_pos));
+        let r1_p2 = sym_r1.pins.iter().find(|p| p.pad_id == "2").unwrap();
+        assert!(!r1_p2.is_nc && r1_p2.net.is_none());
+        assert!(!sheet.no_connects.iter().any(|nc| nc.pos == r1_p2.tip_pos));
+
+        // 2. Explicit NC unconnected pin U_A.3 DOES emit no_connect
+        let ua_p3 = sym_a.pins.iter().find(|p| p.pad_id == "3").unwrap();
+        assert!(ua_p3.is_nc && ua_p3.net.is_none());
+        assert!(sheet.no_connects.iter().any(|nc| nc.pos == ua_p3.tip_pos));
+
+        // 3. Explicit NC wired pin U_A.2 keeps wire/label, PinType::Nc, and NO no_connect
+        let ua_p2 = sym_a.pins.iter().find(|p| p.pad_id == "2").unwrap();
+        assert!(!ua_p2.is_nc);
+        assert_eq!(ua_p2.net.as_deref(), Some("SIG"));
+        assert_eq!(ua_p2.pin_type, PinType::Nc);
+        assert!(!sheet.no_connects.iter().any(|nc| nc.pos == ua_p2.tip_pos));
+        assert!(sheet.wires.iter().any(|w| w.net == "SIG" && (w.a == ua_p2.tip_pos || w.b == ua_p2.tip_pos)));
+
+        // 4. Same-comp duplicate PwrOut on U_A downgraded to 1 PwrOut + 1 Passive,
+        //    while distinct comp U_B keeps PwrOut so ErcPowerConflict survives!
+        let ua_pwr_outs = sym_a.pins.iter().filter(|p| p.pin_type == PinType::PwrOut).count();
+        let ub_pwr_outs = sym_b.pins.iter().filter(|p| p.pin_type == PinType::PwrOut).count();
+        assert_eq!(ua_pwr_outs, 1, "same component duplicate PwrOut must downgrade");
+        assert_eq!(ub_pwr_outs, 1, "distinct regulator on same 3V3 rail must preserve PwrOut");
     }
 }
 

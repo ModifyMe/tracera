@@ -555,6 +555,9 @@ export async function cacheForTracera(args: Record<string, unknown>): Promise<To
   } catch (err) {
     return text(`cache_for_tracera: ${errMsg(err)}`, true);
   }
+  if (args.cache_dir !== undefined && typeof args.cache_dir !== "string") {
+    return text("cache_for_tracera: cache_dir must be a non-empty absolute path", true);
+  }
   const rawDir = typeof args.cache_dir === "string" ? args.cache_dir : undefined;
   if (rawDir !== undefined && (rawDir.includes("\u0000") || rawDir.trim().length === 0 || rawDir.length > 4096 || !isAbsolute(rawDir.trim()))) {
     return text("cache_for_tracera: cache_dir must be a non-empty absolute path", true);
@@ -612,10 +615,12 @@ export async function cacheForTracera(args: Record<string, unknown>): Promise<To
     const spec = parseEasyEdaFootprint(envelope as never, { lcsc: code });
     validateComponentSpec(spec);
 
-    const dest = safeJoin(resolve(dir), "lcsc", `${code}.json`);
-    atomicWrite(dest, JSON.stringify(envelope, null, 1) + "\n", resolve(dir), true);
+    const resolvedDir = resolve(dir);
+    const dest = safeJoin(resolvedDir, "lcsc", `${code}.json`);
+    atomicWrite(dest, JSON.stringify(envelope, null, 1) + "\n", resolvedDir, true);
 
-    const hostDir = traceraHostPartsCacheDir() ?? "(none: HOME/LOCALAPPDATA unset)";
+    const rawHostDir = traceraHostPartsCacheDir();
+    const hostDir = rawHostDir ?? "(none: HOME/LOCALAPPDATA unset)";
     const lines = [
       `cached ${code} (${info.mpn ?? "?"}) → ${dest}`,
       `footprint_name: ${spec.footprint_name} · pads: ${spec.pads.length} (${info.padNumbers.length} unique numbers) · mount: ${spec.mount_type}`,
@@ -629,9 +634,9 @@ export async function cacheForTracera(args: Record<string, unknown>): Promise<To
       `U1 = part("lcsc:${code}")`,
       `# eval: tracera eval --plugin-dir ./plugins --allow-plugins parts board.trc`,
     ];
-    if (resolve(dir) !== resolve(hostDir)) {
+    if (!rawHostDir || resolvedDir !== resolve(rawHostDir)) {
       lines.push(
-        `⚠ Tracera's plugin host sets TRACERA_CACHE_DIR=${hostDir} for the parts plugin; files in ${resolve(dir)} are only seen if you copy them there or run the parts plugin with this TRACERA_CACHE_DIR.`
+        `⚠ Tracera's plugin host sets TRACERA_CACHE_DIR=${hostDir} for the parts plugin; files in ${resolvedDir} are only seen if you copy them there or run the parts plugin with this TRACERA_CACHE_DIR.`
       );
     }
     return text(lines.join("\n"));

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
-import { PROTOCOL_VERSION, handleLine, handleMessage } from "../src/server.ts";
+import { MAX_BATCH_SIZE, PROTOCOL_VERSION, handleLine, handleMessage } from "../src/server.ts";
 import { type Sandbox, forbidNetwork, sandbox } from "./helpers.ts";
 
 const PKG = join(import.meta.dir, "..");
@@ -39,6 +39,44 @@ describe("in-process JSON-RPC handling", () => {
     const batch = (await handleLine(JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "ping" }, { jsonrpc: "2.0", method: "notifications/initialized" }]))) as unknown[];
     expect(batch).toEqual([{ jsonrpc: "2.0", id: 1, result: {} }]);
     expect(await handleMessage({ jsonrpc: "2.0", id: 5, result: {} })).toBeNull(); // client response: ignored
+  });
+
+  test("R3-D4: batch size > 64 is rejected with -32600; batch of 64 succeeds sequentially", async () => {
+    const tooBig = Array.from({ length: MAX_BATCH_SIZE + 1 }, (_, i) => ({ jsonrpc: "2.0", id: i + 1, method: "ping" }));
+    expect(await handleLine(JSON.stringify(tooBig))).toMatchObject({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: expect.stringContaining("batch too large") },
+    });
+
+    const maxOk = Array.from({ length: MAX_BATCH_SIZE }, (_, i) => ({ jsonrpc: "2.0", id: i + 1, method: "ping" }));
+    const res = (await handleLine(JSON.stringify(maxOk))) as Array<{ id: number; result: unknown }>;
+    expect(Array.isArray(res)).toBe(true);
+    expect(res.length).toBe(MAX_BATCH_SIZE);
+    expect(res[0]).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+    expect(res[MAX_BATCH_SIZE - 1]).toEqual({ jsonrpc: "2.0", id: MAX_BATCH_SIZE, result: {} });
+  });
+
+  test("R3-D4: non-object params or params.arguments return -32602 Invalid params", async () => {
+    for (const bad of [null, [], [1, 2], "str", 42, true]) {
+      expect(await handleMessage({ jsonrpc: "2.0", id: 10, method: "ping", params: bad })).toMatchObject({
+        jsonrpc: "2.0",
+        id: 10,
+        error: { code: -32602 },
+      });
+      expect(await handleMessage({ jsonrpc: "2.0", id: 11, method: "initialize", params: bad })).toMatchObject({
+        jsonrpc: "2.0",
+        id: 11,
+        error: { code: -32602 },
+      });
+      expect(
+        await handleMessage({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "resolve_part", arguments: bad } })
+      ).toMatchObject({
+        jsonrpc: "2.0",
+        id: 12,
+        error: { code: -32602 },
+      });
+    }
   });
 });
 

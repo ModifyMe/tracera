@@ -57,13 +57,19 @@ impl SpatialHash {
             self.overflow.push(id);
             return;
         }
-        if c0 < 0 || r0 < 0 || c1 >= self.cols as isize || r1 >= self.rows as isize {
-            self.overflow.push(id);
-        }
+        let clipped = c0 < 0 || r0 < 0 || c1 >= self.cols as isize || r1 >= self.rows as isize;
         let cx0 = c0.max(0) as usize;
         let cx1 = c1.min(self.cols as isize - 1) as usize;
         let cy0 = r0.max(0) as usize;
         let cy1 = r1.min(self.rows as isize - 1) as usize;
+        let span_cells = (cx1 - cx0 + 1).saturating_mul(cy1 - cy0 + 1);
+        if span_cells > 64 {
+            self.overflow.push(id);
+            return;
+        }
+        if clipped {
+            self.overflow.push(id);
+        }
         for r in cy0..=cy1 {
             let row_off = r * self.cols;
             for c in cx0..=cx1 {

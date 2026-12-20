@@ -9,6 +9,7 @@
  */
 
 import { lookup as dnsLookup } from "node:dns/promises";
+import { type RequestOptions, request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 
 import { SERVER_NAME, SERVER_VERSION, isOffline } from "./config.ts";
@@ -20,23 +21,34 @@ export const API_MAX_BYTES = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 export const DNS_TIMEOUT_MS = 5_000;
 
-export type FetchImpl = (url: string, init: RequestInit) => Promise<Response>;
+export interface ValidatedUrl {
+  url: URL;
+  address: string;
+  family: 4 | 6;
+}
+
+export type FetchImpl = (url: string, init: RequestInit, resolved?: ValidatedUrl) => Promise<Response>;
 export type LookupImpl = (host: string) => Promise<string[]>;
+export type HttpsRequestImpl = typeof httpsRequest;
 
 const defaultLookup: LookupImpl = async (host) => {
   const res = await dnsLookup(host, { all: true, verbatim: true });
   return res.map((r) => r.address);
 };
 
-let fetchImpl: FetchImpl = (url, init) => fetch(url, init);
+let customFetchImpl: FetchImpl | null = null;
 let lookupImpl: LookupImpl = defaultLookup;
+let httpsRequestImpl: HttpsRequestImpl = httpsRequest;
 
 let dnsTimeoutMs = 5_000;
 
 /** Test hook: swap the network layer (pass undefined to restore defaults). */
-export function setNetworkHooks(hooks: { fetch?: FetchImpl; lookup?: LookupImpl; dnsTimeoutMs?: number } | undefined): void {
-  fetchImpl = hooks?.fetch ?? ((url, init) => fetch(url, init));
+export function setNetworkHooks(
+  hooks: { fetch?: FetchImpl; lookup?: LookupImpl; httpsRequest?: HttpsRequestImpl; dnsTimeoutMs?: number } | undefined
+): void {
+  customFetchImpl = hooks?.fetch ?? null;
   lookupImpl = hooks?.lookup ?? defaultLookup;
+  httpsRequestImpl = hooks?.httpsRequest ?? httpsRequest;
   dnsTimeoutMs = hooks?.dnsTimeoutMs ?? DNS_TIMEOUT_MS;
 }
 
@@ -95,26 +107,36 @@ export function isPrivateAddress(ip: string): boolean {
   if (!g) return true;
   if (g.every((x) => x === 0)) return true; // ::
   if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true; // ::1
-  // IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::/96)
   const embedded = (hi: number, lo: number) =>
     `${hi >>> 8}.${hi & 0xff}.${lo >>> 8}.${lo & 0xff}`;
-  if (g.slice(0, 5).every((x) => x === 0) && (g[5] === 0xffff || g[5] === 0)) {
+  // IPv4-mapped (::ffff:a.b.c.d/96) — check embedded IPv4
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
     return isPrivateAddress(embedded(g[6], g[7]));
   }
-  // IPv4-translated (SIIT, ::ffff:0:a.b.c.d/96)
-  if (g.slice(0, 4).every((x) => x === 0) && g[4] === 0xffff && g[5] === 0) return isPrivateAddress(embedded(g[6], g[7]));
-  if (g[0] === 0x64 && g[1] === 0xff9b) return isPrivateAddress(embedded(g[6], g[7]));
-  if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-  if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((g[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local (deprecated)
-  if ((g[0] & 0xff00) === 0xff00) return true; // multicast
-  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
-  if (g[0] === 0x2002) return isPrivateAddress(embedded(g[1], g[2])); // 6to4
+  // Well-known NAT64 prefix (64:ff9b::/96) — check embedded IPv4; local-use 64:ff9b:1::/48 is blocked below
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return isPrivateAddress(embedded(g[6], g[7]));
+  }
+  // Explicit IANA special-use non-global ranges (also covered by 2000::/3 check below):
+  // ::/96 (IPv4-compatible), ::ffff:0:0/96 (SIIT), 64:ff9b:1::/48 (local-use NAT64),
+  // 100::/64 (discard-only), fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
+  if ((g[0] & 0xe000) !== 0x2000) return true; // enforce global unicast 2000::/3
+  // IANA special-purpose ranges inside 2000::/3:
+  if (g[0] === 0x2001 && g[1] === 0x0000) return true; // 2001::/32 Teredo
+  if (g[0] === 0x2001 && g[1] === 0x0002 && g[2] === 0x0000) return true; // 2001:2::/48 Benchmarking
+  if (g[0] === 0x2001 && g[1] === 0x0003) return true; // 2001:3::/32 AMT
+  if (g[0] === 0x2001 && g[1] === 0x0004 && g[2] === 0x0112) return true; // 2001:4:112::/48 AS112-v6
+  if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0010) return true; // 2001:10::/28 ORCHID
+  if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0020) return true; // 2001:20::/28 ORCHIDv2
+  if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0030) return true; // 2001:30::/28 Drone Remote ID
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // 2001:db8::/32 Documentation
+  if (g[0] === 0x2002) return isPrivateAddress(embedded(g[1], g[2])); // 2002::/16 6to4
+  if (g[0] === 0x3fff && (g[1] & 0xf000) === 0x0000) return true; // 3fff::/20 Documentation (RFC 9637)
   return false;
 }
 
-/** Validate URL syntax + resolved addresses. Throws on anything unsafe. */
-export async function assertSafeUrl(raw: string): Promise<URL> {
+/** Validate URL syntax + resolved addresses, returning the validated URL and pinned IP. Throws on anything unsafe. */
+export async function assertSafeUrl(raw: string): Promise<ValidatedUrl> {
   let u: URL;
   try {
     u = new URL(raw);
@@ -124,9 +146,16 @@ export async function assertSafeUrl(raw: string): Promise<URL> {
   if (u.protocol !== "https:") throw new Error(`blocked URL (HTTPS only): ${u.protocol}//${u.host}`);
   if (u.username || u.password) throw new Error("blocked URL (embedded credentials)");
   if (u.port && u.port !== "443") throw new Error(`blocked URL (non-default port ${u.port})`);
-  const host = u.hostname.replace(/^\[|\]$/g, "");
-  if (!host || host.toLowerCase() === "localhost" || host.toLowerCase().endsWith(".localhost")) {
-    throw new Error(`blocked URL (loopback host ${host})`);
+  const rawHost = u.hostname.replace(/^\[|\]$/g, "");
+  const host = rawHost.replace(/\.+$/, "").toLowerCase();
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    throw new Error(`blocked URL (loopback/local host ${rawHost})`);
   }
   let addrs: string[];
   if (isIP(host)) {
@@ -148,7 +177,162 @@ export async function assertSafeUrl(raw: string): Promise<URL> {
   for (const a of addrs) {
     if (isPrivateAddress(a)) throw new Error(`blocked URL (private/loopback address ${a} for ${host})`);
   }
-  return u;
+  const address = addrs[0];
+  const fam = isIP(address.split("%")[0]);
+  if (fam !== 4 && fam !== 6) {
+    throw new Error(`blocked URL (unrecognized resolved address ${address} for ${host})`);
+  }
+  return { url: u, address, family: fam };
+}
+
+/**
+ * Perform an HTTPS request strictly pinned to the pre-validated IP address
+ * (no second OS DNS lookup, full TLS SNI + certificate verification for the original host).
+ */
+export function pinnedHttpsFetch(validated: ValidatedUrl, init: RequestInit): Promise<Response> {
+  const { url: u, address, family } = validated;
+  const rawHost = u.hostname.replace(/^\[|\]$/g, "");
+  const host = rawHost.replace(/\.+$/, "");
+  const signal = init.signal ?? undefined;
+  const reqHeaders: Record<string, string> = {};
+  if (init.headers) {
+    const h = new Headers(init.headers);
+    h.forEach((v, k) => {
+      reqHeaders[k] = v;
+    });
+  }
+  const opts: RequestOptions = {
+    protocol: "https:",
+    hostname: host,
+    port: 443,
+    path: `${u.pathname}${u.search}`,
+    method: init.method ?? "GET",
+    headers: reqHeaders,
+    agent: false,
+    servername: isIP(host) ? undefined : host,
+    lookup: (_h, lookupOpts, cb) => {
+      const fn = typeof lookupOpts === "function" ? lookupOpts : cb;
+      const all = typeof lookupOpts === "object" && lookupOpts !== null && "all" in lookupOpts && Boolean(lookupOpts.all);
+      if (all) {
+        (fn as (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void)(null, [
+          { address, family },
+        ]);
+      } else {
+        (fn as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(null, address, family);
+      }
+    },
+  };
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const fail = (e: unknown) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      reject(e);
+    };
+    const abortErr = () => {
+      if (signal?.reason instanceof Error) return signal.reason;
+      return Object.assign(new Error("aborted"), { name: "AbortError" });
+    };
+    if (signal?.aborted) {
+      fail(abortErr());
+      return;
+    }
+    const req = httpsRequestImpl(opts, (res) => {
+      if (settled) {
+        res.destroy();
+        return;
+      }
+      const status = res.statusCode ?? 500;
+      if (status < 200 || status > 599) {
+        res.destroy();
+        fail(new Error(`invalid HTTP status ${status}`));
+        return;
+      }
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else if (v !== undefined) {
+          headers.set(k, v);
+        }
+      }
+      const nullBody = status === 204 || status === 205 || status === 304;
+      if (nullBody) {
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        res.resume();
+        resolve(new Response(null, { status, headers }));
+        return;
+      }
+      let closed = false;
+      let streamCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+      const onBodyAbort = () => {
+        if (closed) return;
+        closed = true;
+        const err = abortErr();
+        res.destroy();
+        req.destroy();
+        try {
+          streamCtrl?.error(err);
+        } catch {
+          /* ignore */
+        }
+      };
+      signal?.removeEventListener("abort", onAbort);
+      signal?.addEventListener("abort", onBodyAbort, { once: true });
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          streamCtrl = ctrl;
+          res.on("data", (chunk: Buffer | Uint8Array) => {
+            if (closed) return;
+            ctrl.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+            if (ctrl.desiredSize !== null && ctrl.desiredSize <= 0) res.pause();
+          });
+          res.on("end", () => {
+            if (closed) return;
+            closed = true;
+            signal?.removeEventListener("abort", onBodyAbort);
+            ctrl.close();
+          });
+          res.on("error", (err) => {
+            if (closed) return;
+            closed = true;
+            signal?.removeEventListener("abort", onBodyAbort);
+            ctrl.error(err);
+          });
+          res.on("close", () => {
+            if (closed) return;
+            closed = true;
+            signal?.removeEventListener("abort", onBodyAbort);
+            if (res.complete) ctrl.close();
+            else ctrl.error(new Error("connection closed prematurely"));
+          });
+        },
+        pull() {
+          if (!closed) res.resume();
+        },
+        cancel() {
+          closed = true;
+          signal?.removeEventListener("abort", onBodyAbort);
+          res.destroy();
+          req.destroy();
+        },
+      });
+      settled = true;
+      resolve(new Response(stream, { status, headers }));
+    });
+    const onAbort = () => {
+      const err = abortErr();
+      req.destroy();
+      fail(err);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => {
+      fail(signal?.aborted ? abortErr() : err);
+    });
+    req.end();
+  });
 }
 
 export interface SafeFetchOptions {
@@ -164,7 +348,7 @@ export interface SafeFetchResult {
   body: Uint8Array;
 }
 
-/** SSRF-safe GET with manual redirect handling and streaming size cap. */
+/** SSRF-safe GET with pinned IP connection, manual redirect handling, and streaming size cap. */
 export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Promise<SafeFetchResult> {
   if (isOffline()) throw new OfflineError(rawUrl);
   const timeoutMs = opts.timeoutMs ?? API_TIMEOUT_MS;
@@ -173,18 +357,20 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
 
   let current = rawUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const u = await assertSafeUrl(current);
+    const validated = await assertSafeUrl(current);
+    const u = validated.url;
+    const init: RequestInit = {
+      method: "GET",
+      redirect: "manual",
+      signal,
+      headers: {
+        "User-Agent": `${SERVER_NAME}/${SERVER_VERSION}`,
+        Accept: opts.accept ?? "application/json, */*;q=0.5",
+      },
+    };
     let resp: Response;
     try {
-      resp = await fetchImpl(u.toString(), {
-        method: "GET",
-        redirect: "manual",
-        signal,
-        headers: {
-          "User-Agent": `${SERVER_NAME}/${SERVER_VERSION}`,
-          Accept: opts.accept ?? "application/json, */*;q=0.5",
-        },
-      });
+      resp = customFetchImpl ? await customFetchImpl(u.toString(), init, validated) : await pinnedHttpsFetch(validated, init);
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
       if (name === "TimeoutError" || name === "AbortError") {

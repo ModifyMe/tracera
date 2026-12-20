@@ -9,7 +9,8 @@ use tracera_core::{
     deg_to_mdeg, fmt_nm_mm, imp_width_on_layer_nm, ipc2152_width_nm, ipc2221_clearance_nm,
     mm_to_nm, norm_mdeg, point_in_polygon, polygon_area_2x, polygon_is_self_intersecting,
     rect_with_corner_radius_poly, refresh_auto_refdes, segment_to_segment_dist_sq,
-    validate_model3d_path, BoardOutline, BoardState, CardinalDir, Component, CopperOrigin,
+    validate_model3d_path, validate_panel_config, BoardOutline, BoardState, CardinalDir, Component,
+    CopperOrigin,
     CoreError, DesignRules, DiffPair, EvalHooks, HoleType, Keepout, KeepoutLayers, KeepoutShape,
     Layer, Model3dRef, MountType, Net, NetClass, Pad, PadRef, PadShape, PanelConfig, PanelStyle,
     PinType, PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue, SilkLabel,
@@ -2267,19 +2268,17 @@ impl<'a> Evaluator<'a> {
                 }
                 let rail_nm = mm_to_nm(rail_mm)?;
                 let gap_nm = mm_to_nm(gap_mm)?;
-                if style == PanelStyle::MouseBite && gap_nm < NM_PER_MM {
-                    return Err(line_err(
-                        line,
-                        "panelize style=\"mousebite\" requires gap >= 1.0 mm",
-                    ));
-                }
-                self.state.panel = Some(PanelConfig {
+                let cfg = PanelConfig {
                     cols,
                     rows,
                     rail_nm,
                     gap_nm,
                     style,
-                });
+                };
+                validate_panel_config(self.state, cfg).map_err(|e| {
+                    CoreError::fmt(format_args!("line {}: {}", line, e))
+                })?;
+                self.state.panel = Some(cfg);
                 Ok(Val::Unit)
             }
             "keepout" => {
@@ -2354,7 +2353,9 @@ impl<'a> Evaluator<'a> {
                     block_copper,
                     block_vias,
                     block_components,
-                });
+            block_pour: true,
+            owner_ref: None,
+        });
                 self.state.pours_dirty = true;
                 Ok(Val::Unit)
             }
@@ -2914,10 +2915,10 @@ impl<'a> Evaluator<'a> {
                 let impedance_ohm = match kw.get("impedance") {
                     Some(v) => {
                         let z = v.as_num(line, "impedance")?;
-                        if !z.is_finite() || !(30.0..=200.0).contains(&z) {
+                        if !z.is_finite() || !(60.0..=150.0).contains(&z) {
                             return Err(line_err(
                                 line,
-                                "diff_pair impedance must be in 30..=200 ohm",
+                                "diff_pair impedance must be in 60..=150 ohm",
                             ));
                         }
                         Some(z.round() as u16)
@@ -2937,20 +2938,20 @@ impl<'a> Evaluator<'a> {
                         gap_nm = Some(eff_gap);
                     }
                     if self.state.layer_count() >= 4 {
-                        if let Ok(w_nm) = imp_width_on_layer_nm(
+                        let w_nm = imp_width_on_layer_nm(
                             self.state.stackup(),
                             Layer::Top,
                             z as f64,
                             true,
                             eff_gap,
-                        ) {
-                            let eff_w = w_nm.max(self.state.rules.min_trace_nm);
-                            let nets = Arc::make_mut(&mut self.state.nets);
-                            for nm in [&np, &nn] {
-                                if let Some(net) = nets.get_mut(nm) {
-                                    if net.class.width_nm.is_none() {
-                                        net.class.width_nm = Some(eff_w);
-                                    }
+                        )
+                        .map_err(|e| CoreError::fmt(format_args!("line {}: {}", line, e)))?;
+                        let eff_w = w_nm.max(self.state.rules.min_trace_nm);
+                        let nets = Arc::make_mut(&mut self.state.nets);
+                        for nm in [&np, &nn] {
+                            if let Some(net) = nets.get_mut(nm) {
+                                if net.class.width_nm.is_none() {
+                                    net.class.width_nm = Some(eff_w);
                                 }
                             }
                         }
@@ -3980,6 +3981,17 @@ impl<'a> Evaluator<'a> {
         let mut wired_nets = 0usize;
         let mut nc_marks: Vec<(String, String)> = Vec::new();
         let mut resolved_nets: Vec<(String, Vec<PadRef>, bool)> = Vec::new();
+        let mut resolved_idx: BTreeMap<String, usize> = BTreeMap::new();
+        let mut seen_in_file: BTreeSet<String> = BTreeSet::new();
+        let mut file_pad_net: BTreeMap<PadRef, String> = BTreeMap::new();
+        let mut existing_pad_net: BTreeMap<PadRef, String> = BTreeMap::new();
+        for existing_net in self.state.nets.values() {
+            for pr in &existing_net.pads {
+                existing_pad_net
+                    .entry(pr.clone())
+                    .or_insert_with(|| existing_net.name.clone());
+            }
+        }
 
         for nl_net in &netlist.nets {
             let is_nc_net = nl_net.nodes.len() == 1
@@ -3999,6 +4011,13 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 continue;
+            }
+
+            if !seen_in_file.insert(nl_net.name.clone()) {
+                warnings.push(format!(
+                    "import_netlist: duplicate net '{}' in netlist (merging pads)",
+                    nl_net.name
+                ));
             }
 
             let mut pads: Vec<PadRef> = Vec::new();
@@ -4029,13 +4048,42 @@ impl<'a> Evaluator<'a> {
                 }
                 for idx in idxs {
                     let pr = PadRef::new(node.refdes.clone(), comp.pads[idx].id.clone());
+                    if let Some(other) = file_pad_net.get(&pr) {
+                        if other != &nl_net.name {
+                            warnings.push(format!(
+                                "import_netlist: pad '{}.{}' conflicts across nets '{}' and '{}'",
+                                pr.refdes, pr.pad_id, other, nl_net.name
+                            ));
+                        }
+                    } else if let Some(other) = existing_pad_net.get(&pr) {
+                        if other != &nl_net.name {
+                            warnings.push(format!(
+                                "import_netlist: pad '{}.{}' already on net '{}', conflicts with '{}'",
+                                pr.refdes, pr.pad_id, other, nl_net.name
+                            ));
+                        }
+                    }
+                    file_pad_net
+                        .entry(pr.clone())
+                        .or_insert_with(|| nl_net.name.clone());
                     if !pads.contains(&pr) {
                         pads.push(pr);
                     }
                 }
             }
             if !pads.is_empty() {
-                resolved_nets.push((nl_net.name.clone(), pads, has_pwr_out));
+                if let Some(&idx) = resolved_idx.get(&nl_net.name) {
+                    let (_, ref mut existing_pads, ref mut existing_pwr) = resolved_nets[idx];
+                    for pr in pads {
+                        if !existing_pads.contains(&pr) {
+                            existing_pads.push(pr);
+                        }
+                    }
+                    *existing_pwr = *existing_pwr || has_pwr_out;
+                } else {
+                    resolved_idx.insert(nl_net.name.clone(), resolved_nets.len());
+                    resolved_nets.push((nl_net.name.clone(), pads, has_pwr_out));
+                }
             }
         }
 
@@ -4055,20 +4103,30 @@ impl<'a> Evaluator<'a> {
         {
             let nets = Arc::make_mut(&mut self.state.nets);
             for (net_name, pads, has_pwr_out) in resolved_nets {
-                if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
-                    return Err(CoreError::fmt(format_args!(
-                        "line {}: net limit ({}) exceeded during import_netlist()",
-                        line, MAX_NETS
-                    )));
+                if let Some(existing) = nets.get_mut(&net_name) {
+                    for pr in pads {
+                        if !existing.pads.contains(&pr) {
+                            existing.pads.push(pr);
+                        }
+                    }
+                    existing.power_source = existing.power_source || has_pwr_out;
+                } else {
+                    if nets.len() >= MAX_NETS {
+                        return Err(CoreError::fmt(format_args!(
+                            "line {}: net limit ({}) exceeded during import_netlist()",
+                            line, MAX_NETS
+                        )));
+                    }
+                    nets.insert(
+                        net_name.clone(),
+                        Net {
+                            name: net_name,
+                            pads,
+                            class: NetClass::default(),
+                            power_source: has_pwr_out,
+                        },
+                    );
                 }
-                let existing = nets.get(&net_name).cloned();
-                let net = Net {
-                    name: net_name.clone(),
-                    pads,
-                    class: existing.as_ref().map(|n| n.class.clone()).unwrap_or_default(),
-                    power_source: existing.map(|n| n.power_source).unwrap_or(false) || has_pwr_out,
-                };
-                nets.insert(net_name, net);
                 wired_nets += 1;
             }
         }
@@ -4443,8 +4501,10 @@ impl<'a> Evaluator<'a> {
                         },
                         layers: KeepoutLayers::Both,
                         block_copper: !plated,
+                        block_pour: !plated,
                         block_vias: true,
                         block_components: true,
+                        owner_ref: None,
                     });
                 }
                 self.state.pours_dirty = true;
@@ -5185,7 +5245,13 @@ impl<'a> Evaluator<'a> {
                             .max(rules.min_clearance_nm);
                         net.class.clearance_nm = Some(ic.max(base));
                     } else if let Some(ec) = explicit_c {
-                        net.class.clearance_nm = Some(ec);
+                        if let Some(v_mv) = net.class.voltage_mv {
+                            let coated = net.class.voltage_coated_warn_v.is_some();
+                            let ipc_floor = ipc2221_clearance_nm((v_mv as f64) / 1000.0, coated)?;
+                            net.class.clearance_nm = Some(ec.max(ipc_floor));
+                        } else {
+                            net.class.clearance_nm = Some(ec);
+                        }
                     }
 
                     let new_via_drill = kw
@@ -7214,9 +7280,9 @@ diff_pair("PCIE_P", "PCIE_N", max_skew=0.2, gap=0.18, impedance=85)
         let usb = &st.diff_pairs[0];
         assert_eq!(usb.gap_nm, Some(150_000));
         assert_eq!(usb.impedance_ohm, Some(90));
-        // On JLC04161H-7628, 90 ohm diff at 0.15 mm gap = 0.23 mm (230_000 nm)
-        assert_eq!(st.nets["USB_DP"].class.width_nm, Some(230_000));
-        assert_eq!(st.nets["USB_DN"].class.width_nm, Some(230_000));
+        // On JLC04161H-7628, Hammerstad-Jensen + IPC-2141 90 ohm diff at 0.15 mm gap = 0.26 mm (260_000 nm)
+        assert_eq!(st.nets["USB_DP"].class.width_nm, Some(260_000));
+        assert_eq!(st.nets["USB_DN"].class.width_nm, Some(260_000));
         // Explicit class(width=0.25) on PCIE_P/N must NOT be overwritten
         let pcie = &st.diff_pairs[1];
         assert_eq!(pcie.gap_nm, Some(180_000));
@@ -8439,6 +8505,109 @@ net("GND", [U_SOIC_PWR.4])
             assert_eq!(st_d.scalars.get("global_v"), Some(&ScalarValue::Num(42.0)));
             assert!(!st_d.scalars.contains_key("new_var"));
             assert!(st_d.components.contains_key("R1"));
+        }
+    }
+
+    #[test]
+    fn test_r3_b1_hv_class_floor_diff_pair_bounds_and_r3_b3_import_netlist_vscore() {
+        let mut hooks = NoopHooks;
+
+        // 1. HV class() downgrade protection: | class(voltage=250) | class(clearance=0.2)
+        //    must NEVER wipe out 250V bare IPC-2221 clearance (1.25 mm)!
+        let mut st = BoardState::new();
+        eval_script(
+            &mut st,
+            r#"
+board(40, 30)
+R1 = res("0603", "10k") | at(10, 15)
+R2 = res("0603", "10k") | at(20, 15)
+net("HV_BARE", [R1.1, R2.1]) | class(voltage=250) | class(clearance=0.2)
+net("HV_COAT", [R1.2, R2.2]) | class(voltage=250, coated=true) | class(clearance=0.1)
+net("HV_RAISE", [R1.1]) | class(voltage=250) | class(clearance=2.0)
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+        assert_eq!(st.nets["HV_BARE"].class.clearance_nm, Some(1_250_000));
+        assert_eq!(st.nets["HV_COAT"].class.clearance_nm, Some(400_000));
+        assert_eq!(st.nets["HV_RAISE"].class.clearance_nm, Some(2_000_000));
+
+        // 2. diff_pair impedance bounds aligned with imp_width_on_layer_nm (60..=150 ohm)
+        let mut st_dp = BoardState::new();
+        eval_script(&mut st_dp, "board(40, 30, rules=\"jlcpcb_4l\", layers=4)\n", &mut hooks).unwrap();
+        for bad_z in [40, 59, 151, 180] {
+            let src = format!("diff_pair(\"DP\", \"DN\", impedance={})\n", bad_z);
+            assert!(
+                eval_script(&mut st_dp, &src, &mut hooks).is_err(),
+                "diff_pair impedance={} must return Err",
+                bad_z
+            );
+        }
+        assert!(eval_script(&mut st_dp, "diff_pair(\"DP\", \"DN\", impedance=90)\n", &mut hooks).is_ok());
+
+        // 3. import_netlist merges pads (dedup) on existing nets, warns on dup nets & cross-net conflicts,
+        //    and errors in strict=true mode!
+        let mut st_nl = BoardState::new();
+        eval_script(
+            &mut st_nl,
+            r#"
+board(40, 30)
+R1 = res("0603", "10k") | at(10, 15)
+R2 = res("0603", "10k") | at(20, 15)
+R3 = res("0603", "10k") | at(30, 15)
+net("SIG", [R1.1])
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+        let dup_net = r#"(export (version "E") (nets
+            (net (code "1") (name "SIG") (node (ref "R1") (pin "1")) (node (ref "R2") (pin "1")))
+            (net (code "2") (name "SIG") (node (ref "R3") (pin "1")))
+            (net (code "3") (name "OTHER") (node (ref "R2") (pin "1")) (node (ref "R3") (pin "2")))
+        ))"#;
+        // strict=true rejects duplicate net & cross-net pad conflict cleanly
+        let strict_call = format!("import_netlist(\"{}\", strict=true)\n", dup_net.replace('"', "\\\"").replace('\n', " "));
+        assert!(eval_script(&mut st_nl, &strict_call, &mut hooks).is_err());
+        // strict=false merges all pads into SIG without dropping prior R1.1 and emits warnings
+        let loose_call = format!("import_netlist(\"{}\", strict=false)\n", dup_net.replace('"', "\\\"").replace('\n', " "));
+        let out = eval_script(&mut st_nl, &loose_call, &mut hooks).unwrap();
+        let sig_pads = &st_nl.nets["SIG"].pads;
+        assert_eq!(sig_pads.len(), 3, "SIG must merge R1.1 + R2.1 + R3.1 without duplicates: {:?}", sig_pads);
+        assert!(sig_pads.contains(&PadRef::new("R1", "1")));
+        assert!(sig_pads.contains(&PadRef::new("R2", "1")));
+        assert!(sig_pads.contains(&PadRef::new("R3", "1")));
+        assert!(out.notes.iter().any(|n| n.contains("duplicate net 'SIG'")));
+        assert!(out.notes.iter().any(|n| n.contains("conflicts across nets")));
+
+        // 4. panelize(style="vscore") rejects rounded corners, shatter gaps, and overhanging connectors
+        for bad_panel in [
+            "board(30, 20, corner_radius=2)\npanelize(cols=2, rows=2, style=\"vscore\")\n",
+            "board(30, 20)\npanelize(cols=2, rows=2, style=\"vscore\", gap=1.0)\n",
+            "board(30, 20)\nJ_USB = usb_c(\"16p_m12\") | edge(\"west\", inset=0)\npanelize(cols=2, rows=1, rail=0, gap=0, style=\"vscore\")\n",
+        ] {
+            let mut st_p = BoardState::new();
+            assert!(
+                eval_script(&mut st_p, bad_panel, &mut hooks).is_err(),
+                "expected panelize VScore error for:\n{}",
+                bad_panel
+            );
+        }
+
+        // 5. modules/std/usbc_5v.trc evaluates cleanly with U_ESD at gap=4.5 (zero courtyard overlap)
+        let mut st_usb = BoardState::new();
+        let usbc_mod = include_str!("../../../modules/std/usbc_5v.trc");
+        let full_src = format!("board(45, 30)\n{}\n", usbc_mod);
+        eval_script(&mut st_usb, &full_src, &mut hooks).unwrap();
+        let cy_esd = st_usb.components["U_ESD"].world_courtyard_bbox();
+        for other in ["J_USB", "R_CC1", "R_CC2"] {
+            let cy_o = st_usb.components[other].world_courtyard_bbox();
+            assert!(
+                !cy_esd.intersects(&cy_o),
+                "U_ESD courtyard {:?} must not overlap {} courtyard {:?}",
+                cy_esd,
+                other,
+                cy_o
+            );
         }
     }
 }

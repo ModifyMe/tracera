@@ -1723,6 +1723,8 @@ mod tests {
             block_copper: true,
             block_vias: true,
             block_components: false,
+            block_pour: true,
+            owner_ref: None,
         });
         Arc::make_mut(&mut st.nets).insert(
             "SIG".into(),

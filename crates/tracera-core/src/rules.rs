@@ -293,50 +293,46 @@ pub fn ipc2221_clearance_nm(voltage_peak_v: f64, coated: bool) -> Result<i64, Co
     Ok((mm * 1_000_000.0).ceil() as i64)
 }
 
-/// Calibrated controlled-impedance outer-layer microstrip trace width (nm) for JLCPCB stackups.
-/// - `Jlc04161h7628`: `50 Ω = 0.31 mm`, `90 Ω diff = 0.23 mm` (at `0.15 mm` gap)
-/// - `Jlc04161h3313`: `50 Ω = 0.16 mm`, `90 Ω diff = 0.13 mm` (at `0.15 mm` gap)
-/// - `Standard2L`: Wheeler/IPC-2141 1.6 mm FR-4 microstrip (`50 Ω ≈ 2.90 mm`)
+/// Exact Hammerstad-Jensen (1980) finite-thickness microstrip characteristic impedance (ohms).
+/// Accurate to <0.2% across all practical w/h ratios.
+fn hammerstad_jensen_microstrip_z0(w_mm: f64, h_mm: f64, er: f64, t_mm: f64) -> f64 {
+    let u = w_mm / h_mm;
+    let ur = if t_mm > 0.0 {
+        let th = t_mm / h_mm;
+        let th_tanh = (6.517 * u).sqrt().tanh();
+        let coth_sq = 1.0 / (th_tanh * th_tanh);
+        let du1 = (th / core::f64::consts::PI)
+            * (1.0 + (4.0 * core::f64::consts::E) / (th * coth_sq)).ln();
+        let dur = 0.5 * (1.0 + 1.0 / (er - 1.0).sqrt().cosh()) * du1;
+        u + dur
+    } else {
+        u
+    };
+    let f = 6.0 + (2.0 * core::f64::consts::PI - 6.0) * (-(30.666 / ur).powf(0.7528)).exp();
+    let eta0_over_2pi = 376.730_313_668 / (2.0 * core::f64::consts::PI);
+    let z01 = eta0_over_2pi * (f / ur + (1.0 + (2.0 / ur) * (2.0 / ur)).sqrt()).ln();
+    let ur4 = ur * ur * ur * ur;
+    let u52 = ur / 52.0;
+    let u18 = ur / 18.1;
+    let a = 1.0
+        + (1.0 / 49.0) * ((ur4 + u52 * u52) / (ur4 + 0.432)).ln()
+        + (1.0 / 18.7) * (1.0 + u18 * u18 * u18).ln();
+    let b = 0.564 * ((er - 0.9) / (er + 3.0)).powf(0.053);
+    let er_eff = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) * (1.0 + 10.0 / ur).powf(-a * b);
+    z01 / er_eff.sqrt()
+}
+
+/// Controlled-impedance outer-layer microstrip trace width (nm) via Hammerstad-Jensen (1980)
+/// and IPC-2141 edge-coupled differential bisection at default `gap = 0.15 mm`.
 ///
 /// Rounded to nearest 10 µm.
 pub fn imp_width_nm(stackup: StackupKind, z_ohm: f64, diff: bool) -> Result<i64, CoreError> {
-    if !z_ohm.is_finite() {
-        return Err(CoreError::from_str("impedance z_ohm must be finite"));
-    }
-    let (z_min, z_max) = if diff { (60.0, 150.0) } else { (25.0, 120.0) };
-    if !(z_min..=z_max).contains(&z_ohm) {
-        return Err(CoreError::fmt(format_args!(
-            "impedance z_ohm must be in [{}, {}] ohm for {} traces",
-            z_min,
-            z_max,
-            if diff { "differential" } else { "single-ended" }
-        )));
-    }
-    // Exact JLCPCB factory-verified stackup anchors + smooth Hammerstad-Jensen exponential scaling
-    // around each anchor (w(Z) = w_ref * exp(-k * (Z - Z_ref))).
-    let w_mm = match (stackup, diff) {
-        (StackupKind::Jlc04161h7628, false) => 0.31 * (-0.032 * (z_ohm - 50.0)).exp(),
-        (StackupKind::Jlc04161h7628, true) => 0.23 * (-0.029 * (z_ohm - 90.0)).exp(),
-        (
-            StackupKind::Jlc04161h3313 | StackupKind::Jlc06161h3313 | StackupKind::Jlc08161h3313,
-            false,
-        ) => 0.16 * (-0.032 * (z_ohm - 50.0)).exp(),
-        (
-            StackupKind::Jlc04161h3313 | StackupKind::Jlc06161h3313 | StackupKind::Jlc08161h3313,
-            true,
-        ) => 0.13 * (-0.024 * (z_ohm - 90.0)).exp(),
-        (StackupKind::Jlc06161h2116, false) => 0.18 * (-0.032 * (z_ohm - 50.0)).exp(),
-        (StackupKind::Jlc06161h2116, true) => 0.15 * (-0.025 * (z_ohm - 90.0)).exp(),
-        (StackupKind::Standard2L, false) => 2.90 * (-0.032 * (z_ohm - 50.0)).exp(),
-        (StackupKind::Standard2L, true) => 1.85 * (-0.025 * (z_ohm - 90.0)).exp(),
-    };
-    let nm = (w_mm * 1_000_000.0).round() as i64;
-    Ok(((nm + 5_000) / 10_000) * 10_000)
+    imp_width_on_layer_nm(stackup, Layer::Top, z_ohm, diff, 150_000)
 }
 
-/// Calibrated controlled-impedance trace width (nm) on any active layer of `stackup`:
-/// - Outer layers (`Top`, `Bottom`): calibrated microstrip (matching `imp_width_nm` at default
-///   `gap_nm = 150_000`, plus edge-coupling adjustment for custom `gap_nm`).
+/// Controlled-impedance trace width (nm) on any active layer of `stackup`:
+/// - Outer layers (`Top`, `Bottom`): Hammerstad-Jensen (1980) finite-thickness microstrip
+///   + IPC-2141 edge-coupled differential bisection using `stackup.dielectrics()`.
 /// - Inner layers (`In1..In6`): Wadell asymmetric stripline bisection using adjacent dielectric
 ///   heights and permittivities from `stackup.dielectrics()`.
 ///
@@ -378,29 +374,51 @@ pub fn imp_width_on_layer_nm(
     } else {
         0.15
     };
+    let d = stackup.dielectrics();
     if layer.is_outer() {
-        if !diff || gap_nm == 0 || gap_nm == 150_000 {
-            return imp_width_nm(stackup, z_ohm, diff);
-        }
-        // Edge-coupled microstrip adjustment relative to the calibrated 0.15 mm gap anchor.
-        let h_mm = (stackup.dielectrics()[0].thickness_nm as f64) / 1_000_000.0;
-        let k_ref = 1.0 - 0.48 * (-0.96 * 0.15 / h_mm).exp();
-        let k_cur = 1.0 - 0.48 * (-0.96 * s_mm / h_mm).exp();
-        let z_eq = z_ohm * k_ref / k_cur;
-        if !(60.0..=150.0).contains(&z_eq) {
+        // Hammerstad-Jensen (1980) microstrip + IPC-2141 edge-coupled differential bisection.
+        let dl = if layer == Layer::Top {
+            d[0]
+        } else {
+            d[d.len() - 1]
+        };
+        let h_mm = (dl.thickness_nm as f64) / 1_000_000.0;
+        let er = (dl.er_x100 as f64) / 100.0;
+        let t_mm = 0.035_f64; // 1 oz outer copper
+        let diff_factor = if diff {
+            2.0 * (1.0 - 0.48 * (-0.96 * s_mm / h_mm).exp())
+        } else {
+            1.0
+        };
+        let z_eval =
+            |w: f64| -> f64 { hammerstad_jensen_microstrip_z0(w, h_mm, er, t_mm) * diff_factor };
+        let mut lo = 0.005_f64;
+        let mut hi = 50.0_f64;
+        let z_ach_min = z_eval(hi);
+        let z_ach_max = z_eval(lo);
+        if z_ohm < z_ach_min || z_ohm > z_ach_max {
             return Err(CoreError::fmt(format_args!(
-                "target differential impedance {:.1} ohm with gap {:.3} mm is outside achievable range on outer layer '{}' of stackup '{}'",
+                "target impedance {:.1} ohm is outside achievable [{:.1}, {:.1}] ohm on layer '{}' of stackup '{}'",
                 z_ohm,
-                s_mm,
+                z_ach_min,
+                z_ach_max,
                 layer.as_str(),
                 stackup.as_str()
             )));
         }
-        return imp_width_nm(stackup, z_eq, true);
+        for _ in 0..50 {
+            let mid = 0.5 * (lo + hi);
+            if z_eval(mid) > z_ohm {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let nm = (0.5 * (lo + hi) * 1_000_000.0).round() as i64;
+        return Ok(((nm + 5_000) / 10_000) * 10_000);
     }
 
     // Wadell asymmetric stripline bisection for inner layers (In1..In6).
-    let d = stackup.dielectrics();
     let k = (layer.phys_pos(lc) - 1) as usize;
     let h1 = (d[k - 1].thickness_nm as f64) / 1_000_000.0;
     let h2 = (d[k].thickness_nm as f64) / 1_000_000.0;
@@ -564,11 +582,48 @@ mod tests {
         let r4_3313 = DesignRules::from_preset("jlcpcb_4l_3313").unwrap();
         assert_eq!(r4_3313.name, "jlcpcb_4l_3313");
 
-        assert_eq!(imp_width_nm(StackupKind::Jlc04161h7628, 50.0, false).unwrap(), 310_000);
-        assert_eq!(imp_width_nm(StackupKind::Jlc04161h7628, 90.0, true).unwrap(), 230_000);
-        assert_eq!(imp_width_nm(StackupKind::Jlc04161h3313, 50.0, false).unwrap(), 160_000);
-        assert_eq!(imp_width_nm(StackupKind::Jlc04161h3313, 90.0, true).unwrap(), 130_000);
+        // Hammerstad-Jensen microstrip & IPC-2141 edge-coupled differential widths (nearest 10 um)
+        assert_eq!(imp_width_nm(StackupKind::Jlc04161h7628, 50.0, false).unwrap(), 360_000);
+        assert_eq!(imp_width_nm(StackupKind::Jlc04161h7628, 90.0, true).unwrap(), 260_000);
+        assert_eq!(imp_width_nm(StackupKind::Jlc04161h3313, 50.0, false).unwrap(), 180_000);
+        assert_eq!(imp_width_nm(StackupKind::Jlc04161h3313, 90.0, true).unwrap(), 170_000);
         assert!(imp_width_nm(StackupKind::Jlc04161h7628, 10.0, false).is_err());
+    }
+
+    #[test]
+    fn test_hammerstad_jensen_physics_all_stackups() {
+        let check_pct = |got_nm: i64, ref_mm: f64, label: &str| {
+            let got_mm = (got_nm as f64) / 1_000_000.0;
+            let err_pct = ((got_mm - ref_mm).abs() / ref_mm) * 100.0;
+            assert!(
+                err_pct <= 5.0,
+                "{}: got {:.3} mm vs ref {:.3} mm (err {:.2}% > 5%)",
+                label,
+                got_mm,
+                ref_mm,
+                err_pct
+            );
+        };
+        // Standard2L (h=1.53 mm, er=4.50, t=0.035 mm, s=0.15 mm)
+        check_pct(imp_width_nm(StackupKind::Standard2L, 90.0, true).unwrap(), 1.114, "Standard2L 90D");
+        check_pct(imp_width_nm(StackupKind::Standard2L, 50.0, false).unwrap(), 2.835, "Standard2L 50SE");
+        check_pct(imp_width_nm(StackupKind::Standard2L, 25.0, false).unwrap(), 7.853, "Standard2L 25SE");
+        // JLC04161H-7628 (h=0.2104 mm, er=4.60)
+        check_pct(imp_width_nm(StackupKind::Jlc04161h7628, 25.0, false).unwrap(), 1.041, "7628 25SE");
+        check_pct(imp_width_nm(StackupKind::Jlc04161h7628, 50.0, false).unwrap(), 0.359, "7628 50SE");
+        check_pct(imp_width_nm(StackupKind::Jlc04161h7628, 90.0, true).unwrap(), 0.258, "7628 90D");
+        // JLC04161H-3313 (h=0.0994 mm, er=4.05)
+        check_pct(imp_width_nm(StackupKind::Jlc04161h3313, 25.0, false).unwrap(), 0.521, "3313 25SE");
+        check_pct(imp_width_nm(StackupKind::Jlc04161h3313, 50.0, false).unwrap(), 0.177, "3313 50SE");
+        check_pct(imp_width_nm(StackupKind::Jlc04161h3313, 90.0, true).unwrap(), 0.172, "3313 90D");
+        // JLC06161H-2116 (h=0.1160 mm, er=4.16)
+        check_pct(imp_width_nm(StackupKind::Jlc06161h2116, 25.0, false).unwrap(), 0.601, "6l_2116 25SE");
+        check_pct(imp_width_nm(StackupKind::Jlc06161h2116, 50.0, false).unwrap(), 0.205, "6l_2116 50SE");
+        check_pct(imp_width_nm(StackupKind::Jlc06161h2116, 90.0, true).unwrap(), 0.188, "6l_2116 90D");
+        // Monotonicity with gap: wider gap -> weaker coupling -> wider trace for same Z_diff
+        let w_tight = imp_width_on_layer_nm(StackupKind::Jlc04161h7628, Layer::Top, 90.0, true, 120_000).unwrap();
+        let w_wide = imp_width_on_layer_nm(StackupKind::Jlc04161h7628, Layer::Top, 90.0, true, 250_000).unwrap();
+        assert!(w_wide > w_tight, "wider gap ({}) must require wider trace than tighter gap ({})", w_wide, w_tight);
     }
 
     #[test]
@@ -643,10 +698,10 @@ mod tests {
         assert_eq!(r8.min_microvia_annular_nm, 50_000);
         assert_eq!(r8.min_microvia_drill_to_drill_nm, 200_000);
 
-        // Calibrated outer & Wadell stripline impedance widths
+        // Hammerstad-Jensen outer & Wadell stripline impedance widths
         assert_eq!(
             imp_width_on_layer_nm(StackupKind::Jlc06161h3313, Layer::Top, 50.0, false, 0).unwrap(),
-            160_000
+            180_000
         );
         let w_in2_50 = imp_width_on_layer_nm(StackupKind::Jlc06161h3313, Layer::In2, 50.0, false, 0).unwrap();
         assert!((120_000..=300_000).contains(&w_in2_50), "6L In2 50 ohm stripline got {}", w_in2_50);

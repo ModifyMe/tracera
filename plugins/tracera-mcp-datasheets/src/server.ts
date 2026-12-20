@@ -27,6 +27,8 @@ const ERR_METHOD = -32601;
 const ERR_PARAMS = -32602;
 const ERR_INTERNAL = -32603;
 
+export const MAX_BATCH_SIZE = 64;
+
 const INSTRUCTIONS =
   "Datasheet grounding for PCB design. Before writing pins(...) for ANY IC: call resolve_part, then query_datasheet(part_id, topic='pinout'), and copy pin numbers ONLY from the verified pin table. Use topic='abs_max' before choosing rail voltages, and cache_for_tracera before using part(\"lcsc:Cxxxx\").";
 
@@ -34,9 +36,13 @@ function err(id: JsonRpcResponse["id"], code: number, message: string): JsonRpcR
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
 /** Handle one parsed JSON-RPC message. Returns null for notifications / responses. */
 export async function handleMessage(msg: unknown): Promise<JsonRpcResponse | null> {
-  if (typeof msg !== "object" || msg === null || Array.isArray(msg)) {
+  if (!isPlainObject(msg)) {
     return err(null, ERR_INVALID_REQ, "Request must be a JSON object");
   }
   const m = msg as JsonRpcMessage;
@@ -54,13 +60,17 @@ export async function handleMessage(msg: unknown): Promise<JsonRpcResponse | nul
     return hasId ? err(id, ERR_INVALID_REQ, "Invalid Request: jsonrpc must be '2.0' and method a string") : null;
   }
   const method = m.method;
-  const params = m.params && typeof m.params === "object" && !Array.isArray(m.params) ? (m.params as Record<string, unknown>) : {};
 
   // Notifications: never respond.
   if (!hasId) {
     if (method === "notifications/initialized" || method.startsWith("notifications/")) return null;
     return null;
   }
+
+  if ("params" in m && m.params !== undefined && !isPlainObject(m.params)) {
+    return err(id, ERR_PARAMS, "Invalid params: params must be a JSON object");
+  }
+  const params: Record<string, unknown> = m.params !== undefined ? (m.params as Record<string, unknown>) : {};
 
   try {
     switch (method) {
@@ -85,10 +95,10 @@ export async function handleMessage(msg: unknown): Promise<JsonRpcResponse | nul
       case "tools/call": {
         const name = params.name;
         if (typeof name !== "string") return err(id, ERR_PARAMS, "tools/call requires params.name (string)");
-        const args =
-          params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
-            ? (params.arguments as Record<string, unknown>)
-            : {};
+        if ("arguments" in params && params.arguments !== undefined && !isPlainObject(params.arguments)) {
+          return err(id, ERR_PARAMS, "Invalid params: params.arguments must be a JSON object");
+        }
+        const args: Record<string, unknown> = params.arguments !== undefined ? (params.arguments as Record<string, unknown>) : {};
         try {
           const result = await callTool(name, args);
           return { jsonrpc: "2.0", id, result };
@@ -124,7 +134,14 @@ export async function handleLine(line: string): Promise<JsonRpcResponse | JsonRp
   }
   if (Array.isArray(parsed)) {
     if (parsed.length === 0) return err(null, ERR_INVALID_REQ, "Empty batch");
-    const out = (await Promise.all(parsed.map((p) => handleMessage(p)))).filter((r): r is JsonRpcResponse => r !== null);
+    if (parsed.length > MAX_BATCH_SIZE) {
+      return err(null, ERR_INVALID_REQ, `Invalid Request: batch too large (${parsed.length} > ${MAX_BATCH_SIZE})`);
+    }
+    const out: JsonRpcResponse[] = [];
+    for (const item of parsed) {
+      const res = await handleMessage(item);
+      if (res !== null) out.push(res);
+    }
     return out.length ? out : null;
   }
   return handleMessage(parsed);

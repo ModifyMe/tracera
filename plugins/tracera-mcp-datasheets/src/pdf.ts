@@ -12,7 +12,7 @@
  *   - total extracted text and page count are capped
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 
 import { atomicWrite, readJson, safeJoin, sha256Hex, writeJson } from "./cache.ts";
@@ -23,6 +23,7 @@ export const MAX_TEXT_CHARS = 24 * 1024 * 1024; // total extracted text kept per
 export const MAX_PAGES = 2000;
 export const MAX_STREAM_INFLATE = 8 * 1024 * 1024; // per content stream
 export const MAX_TOTAL_INFLATE = 64 * 1024 * 1024; // across the whole document
+export const MAX_STREAMS = 4096; // max PDF streams scanned per document
 const PDFTOTEXT_TIMEOUT_MS = 30_000;
 const PAGES_JSON_MAX_BYTES = 64 * 1024 * 1024;
 
@@ -108,11 +109,11 @@ async function runPdftotext(file: string): Promise<{ pages: string[]; truncated:
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    proc.kill();
+    proc.kill("SIGKILL");
   }, PDFTOTEXT_TIMEOUT_MS);
   try {
     const [out, err, code] = await Promise.all([
-      readCappedStream(proc.stdout, MAX_TEXT_CHARS * 2, () => proc.kill()),
+      readCappedStream(proc.stdout, MAX_TEXT_CHARS * 2, () => proc.kill("SIGKILL")),
       readCappedStream(proc.stderr, 64 * 1024, () => {}),
       proc.exited,
     ]);
@@ -140,7 +141,7 @@ function isWs(c: string): boolean {
 type Tok = { k: "str"; v: string } | { k: "num"; v: number } | { k: "op"; v: string } | { k: "["; v: "" } | { k: "]"; v: "" };
 
 /** Linear lexer for PDF content streams (strings with nesting/escapes, hex strings, names, numbers, operators). */
-export function* lexContent(src: string): Generator<Tok> {
+export function* lexContent(src: string, maxStringLen = Infinity): Generator<Tok> {
   const n = src.length;
   let i = 0;
   while (i < n) {
@@ -161,11 +162,13 @@ export function* lexContent(src: string): Generator<Tok> {
             let j = i + 1;
             let oct = "";
             while (j < n && j < i + 4 && /[0-7]/.test(src[j])) oct += src[j++];
-            out += String.fromCharCode(Number.parseInt(oct, 8) & 0xff);
+            if (out.length < maxStringLen) out += String.fromCharCode(Number.parseInt(oct, 8) & 0xff);
             i = j;
             continue;
           }
-          out += ({ n: "\n", r: "", t: " ", b: "", f: "" } as Record<string, string>)[nx] ?? nx;
+          if (out.length < maxStringLen) {
+            out += ({ n: "\n", r: "", t: " ", b: "", f: "" } as Record<string, string>)[nx] ?? nx;
+          }
           i += 2;
           continue;
         }
@@ -177,7 +180,7 @@ export function* lexContent(src: string): Generator<Tok> {
             break;
           }
         }
-        out += ch;
+        if (out.length < maxStringLen) out += ch;
         i++;
       }
       yield { k: "str", v: out };
@@ -189,11 +192,17 @@ export function* lexContent(src: string): Generator<Tok> {
       const end = src.indexOf(">", i + 1);
       const stop = end < 0 ? n : end;
       let t = "";
-      let hex = "";
-      for (let j = i + 1; j < stop; j++) if (!isWs(src[j])) hex += src[j];
-      for (let j = 0; j + 1 < hex.length; j += 2) {
-        const code = Number.parseInt(hex.slice(j, j + 2), 16);
-        if (code >= 32 && code < 127) t += String.fromCharCode(code);
+      let hi = -1;
+      for (let j = i + 1; j < stop; j++) {
+        if (isWs(src[j])) continue;
+        const nib = Number.parseInt(src[j], 16);
+        if (hi < 0) {
+          hi = nib;
+        } else {
+          const code = (hi << 4) | nib;
+          hi = -1;
+          if (code >= 32 && code < 127 && t.length < maxStringLen) t += String.fromCharCode(code);
+        }
       }
       i = stop + 1;
       yield { k: "str", v: t };
@@ -217,51 +226,140 @@ export function* lexContent(src: string): Generator<Tok> {
   }
 }
 
-export function extractTextFromContentStream(content: string, maxChars = 4 * 1024 * 1024): string {
+export function extractTextFromContentStreamWithStatus(
+  content: string,
+  maxChars = 4 * 1024 * 1024
+): { text: string; truncated: boolean } {
+  if (maxChars <= 0) return { text: "", truncated: content.length > 0 };
   const out: string[] = [];
   let line = "";
   let produced = 0;
+  let truncated = false;
   let arr: string[] | null = null;
+  let arrChars = 0;
   const strs: string[] = [];
+  let strsChars = 0;
   const nums: number[] = [];
-  const flush = () => {
+  const itemCap = Math.max(64, maxChars);
+  const numCap = Math.min(itemCap, 1024);
+
+  const appendToLine = (piece: string): boolean => {
+    if (!piece) return produced + line.length >= maxChars;
+    const remaining = maxChars - (produced + line.length);
+    if (remaining <= 0) {
+      truncated = true;
+      return true;
+    }
+    if (piece.length >= remaining) {
+      line += piece.slice(0, remaining);
+      truncated = true;
+      return true;
+    }
+    line += piece;
+    return false;
+  };
+
+  const flush = (): boolean => {
     out.push(line);
     produced += line.length + 1;
     line = "";
+    if (produced >= maxChars) {
+      truncated = true;
+      return true;
+    }
+    return false;
   };
-  for (const t of lexContent(content)) {
-    if (produced > maxChars) break;
+
+  const pushStr = (s: string): boolean => {
+    const remaining = maxChars - (produced + line.length);
+    if (remaining <= 0 || strsChars >= remaining || strs.length >= itemCap) {
+      truncated = true;
+      return true;
+    }
+    const room = remaining - strsChars;
+    const take = s.length > room ? s.slice(0, room) : s;
+    strs.push(take);
+    strsChars += take.length;
+    return false;
+  };
+
+  const pushArr = (s: string): boolean => {
+    if (!arr) return false;
+    const remaining = maxChars - (produced + line.length);
+    if (remaining <= 0 || arrChars >= remaining || arr.length >= itemCap) {
+      truncated = true;
+      return true;
+    }
+    const room = remaining - arrChars;
+    const take = s.length > room ? s.slice(0, room) : s;
+    arr.push(take);
+    arrChars += take.length;
+    return false;
+  };
+
+  for (const t of lexContent(content, maxChars + 1)) {
+    if (produced + line.length >= maxChars) {
+      truncated = true;
+      break;
+    }
     if (t.k === "str") {
-      if (arr) arr.push(t.v);
-      else strs.push(t.v);
+      if (arr) {
+        if (pushArr(t.v)) break;
+      } else {
+        if (pushStr(t.v)) break;
+      }
     } else if (t.k === "[") {
       arr = [];
+      arrChars = 0;
     } else if (t.k === "]") {
-      if (arr) strs.push(arr.join(""));
-      arr = null;
+      if (arr) {
+        const joined = arr.join("");
+        arr = null;
+        arrChars = 0;
+        if (pushStr(joined)) break;
+      }
     } else if (t.k === "num") {
-      if (arr && t.v < -200) arr.push(" ");
-      else if (!arr) nums.push(t.v);
+      if (arr && t.v < -200) {
+        if (pushArr(" ")) break;
+      } else if (!arr) {
+        if (nums.length >= numCap) {
+          truncated = true;
+          break;
+        }
+        nums.push(t.v);
+      }
     } else {
       const op = t.v;
-      if (op === "Tj" || op === "TJ") line += strs.join("");
-      else if (op === "'" || op === '"') {
-        flush();
-        line = strs.join("");
+      if (op === "Tj" || op === "TJ") {
+        if (appendToLine(strs.join(""))) break;
+      } else if (op === "'" || op === '"') {
+        if (flush()) break;
+        if (appendToLine(strs.join(""))) break;
       } else if (op === "Td" || op === "TD") {
         const ty = nums[nums.length - 1] ?? 0;
-        if (Math.abs(ty) > 0.01) flush();
-        else if (line && !line.endsWith(" ")) line += " ";
-      } else if (op === "T*" || op === "ET") flush();
+        if (Math.abs(ty) > 0.01) {
+          if (flush()) break;
+        } else if (line && !line.endsWith(" ")) {
+          if (appendToLine(" ")) break;
+        }
+      } else if (op === "T*" || op === "ET") {
+        if (flush()) break;
+      }
       strs.length = 0;
+      strsChars = 0;
       nums.length = 0;
     }
   }
   if (line) out.push(line);
-  return out
+  const text = out
     .map((l) => l.replace(/\s+$/g, ""))
     .filter((l, i, a) => l.length > 0 || (i > 0 && a[i - 1].length > 0))
     .join("\n");
+  return { text, truncated };
+}
+
+export function extractTextFromContentStream(content: string, maxChars = 4 * 1024 * 1024): string {
+  return extractTextFromContentStreamWithStatus(content, maxChars).text;
 }
 
 /** Linear scan for `<<dict>> stream … endstream` objects (no backtracking regex). */
@@ -296,8 +394,13 @@ export function jsFallbackExtract(pdf: Uint8Array): { pages: string[]; truncated
   const bin = Buffer.from(pdf).toString("latin1");
   const pages: string[] = [];
   let inflatedTotal = 0;
+  let streamsScanned = 0;
   let truncated = false;
   for (const { dict, data } of scanStreams(bin)) {
+    if (++streamsScanned > MAX_STREAMS) {
+      truncated = true;
+      break;
+    }
     if (/\/Subtype\s*\/(Image|XML)|\/Type\s*\/(XObject|Metadata|XRef|ObjStm)|\/Length1|\/FontFile/.test(dict)) continue;
     let buf = Buffer.from(data, "latin1");
     if (/\/FlateDecode/.test(dict)) {
@@ -308,17 +411,30 @@ export function jsFallbackExtract(pdf: Uint8Array): { pages: string[]; truncated
       }
       try {
         buf = inflateSync(buf, { maxOutputLength: budget });
+        inflatedTotal += buf.byteLength;
       } catch {
-        continue; // corrupt or over budget (zip bomb) -> skip this stream
+        // Charge the attempted budget so repeated zip-bomb streams cannot bypass MAX_TOTAL_INFLATE.
+        inflatedTotal += budget;
+        if (inflatedTotal >= MAX_TOTAL_INFLATE) {
+          truncated = true;
+          break;
+        }
+        continue;
       }
-      inflatedTotal += buf.byteLength;
     } else if (/\/Filter/.test(dict)) {
       continue;
+    } else {
+      if (inflatedTotal + buf.byteLength > MAX_TOTAL_INFLATE) {
+        truncated = true;
+        break;
+      }
+      inflatedTotal += buf.byteLength;
     }
     const content = buf.toString("latin1");
     if (!content.includes("BT") || !/T[jJ]/.test(content)) continue;
-    const text = extractTextFromContentStream(content);
-    if (text.replace(/\s/g, "").length > 20) pages.push(text);
+    const extracted = extractTextFromContentStreamWithStatus(content);
+    if (extracted.truncated) truncated = true;
+    if (extracted.text.replace(/\s/g, "").length > 20) pages.push(extracted.text);
     if (pages.length >= MAX_PAGES) {
       truncated = true;
       break;
@@ -329,6 +445,9 @@ export function jsFallbackExtract(pdf: Uint8Array): { pages: string[]; truncated
 }
 
 export async function extractPages(file: string): Promise<{ pages: string[]; extractor: PagesDoc["extractor"]; warnings: string[] }> {
+  const st0 = statSync(file);
+  if (!st0.isFile()) throw new Error(`refusing to read non-regular PDF file: ${file}`);
+  if (st0.size > PDF_MAX_BYTES) throw new Error(`PDF file too large (${st0.size} > ${PDF_MAX_BYTES} bytes)`);
   const warnings: string[] = [];
   if (hasPdftotext()) {
     try {
@@ -344,6 +463,9 @@ export async function extractPages(file: string): Promise<{ pages: string[]; ext
       "pdftotext not found on PATH; used built-in JS fallback (page numbers approximate, CID-font text may be missing). Install poppler-utils for best results."
     );
   }
+  const st = statSync(file);
+  if (!st.isFile()) throw new Error(`refusing to read non-regular PDF file: ${file}`);
+  if (st.size > PDF_MAX_BYTES) throw new Error(`PDF file too large (${st.size} > ${PDF_MAX_BYTES} bytes)`);
   const r = jsFallbackExtract(new Uint8Array(readFileSync(file)));
   if (r.truncated) warnings.push("datasheet text truncated (size/page/inflate cap)");
   if (r.pages.length === 0) warnings.push("JS fallback extracted no text from this PDF");

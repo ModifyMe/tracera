@@ -4,8 +4,9 @@
  * IMPORTANT: stdout is reserved for MCP JSON-RPC frames. Everything here logs to stderr.
  */
 
+import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, posix, resolve, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const SERVER_NAME = "tracera-mcp-datasheets";
@@ -69,13 +70,128 @@ export function traceraHostPartsCacheDir(platform: string = process.platform, en
   return platform === "win32" ? win32.join(root, "parts") : posix.join(root, "parts");
 }
 
-/** Target dir for cache_for_tracera: explicit arg > $TRACERA_CACHE_DIR > host parts plugin dir. */
+/**
+ * Trusted root directories inside which `cache_for_tracera` is allowed to write:
+ *   - operator-configured `TRACERA_ALLOWED_CACHE_ROOT`
+ *   - operator-configured `TRACERA_CACHE_DIR`
+ *   - the host's default Tracera parts plugin cache (`traceraHostPartsCacheDir()`)
+ */
+export function allowedPartsCacheRoots(platform: string = process.platform, env: Env = process.env): string[] {
+  const roots: string[] = [];
+  const add = (p: string | null | undefined) => {
+    if (!p || !p.trim()) return;
+    const abs = resolve(p.trim());
+    if (!roots.includes(abs)) roots.push(abs);
+  };
+  add(env.TRACERA_ALLOWED_CACHE_ROOT);
+  add(env.TRACERA_CACHE_DIR);
+  add(traceraHostPartsCacheDir(platform, env));
+  return roots;
+}
+
+/**
+ * Resolve `p` via `realpathSync` on its deepest existing ancestor so non-existent
+ * leaf subdirectories can still be confined against a canonical root.
+ * Throws if any dangling symlink is encountered while walking up.
+ */
+function canonicalizeViaDeepestAncestor(p: string, rejectDanglingSymlink: boolean): string {
+  let cur = resolve(p);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      if (rejectDanglingSymlink) {
+        try {
+          if (lstatSync(cur).isSymbolicLink()) {
+            throw new Error(`refusing to write through symlink ${cur}`);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("refusing to write through symlink")) throw err;
+        }
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return tail.length ? join(cur, ...tail.reverse()) : cur;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isWithinDir(root: string, candidate: string): boolean {
+  if (candidate === root) return true;
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return candidate.startsWith(prefix);
+}
+
+/** Reject any symlink component from `root` down to `target` (inclusive of existing `target`). */
+function assertNoSymlinksInSubpath(root: string, target: string): void {
+  const absRoot = resolve(root);
+  const absTarget = resolve(target);
+  if (!isWithinDir(absRoot, absTarget)) return;
+  const rel = absTarget.slice(absRoot.length).split(sep).filter(Boolean);
+  let cur = absRoot;
+  for (const part of ["", ...rel]) {
+    if (part) cur = join(cur, part);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) throw new Error(`refusing to write through symlink ${cur}`);
+      if (!st.isDirectory()) throw new Error(`not a directory: ${cur}`);
+    } catch (err) {
+      if (err instanceof Error && (err.message.startsWith("refusing to write through symlink") || err.message.startsWith("not a directory:"))) {
+        throw err;
+      }
+      return;
+    }
+  }
+}
+
+/**
+ * Target dir for `cache_for_tracera`:
+ *   - without `explicit`: `$TRACERA_CACHE_DIR`, else host parts plugin dir.
+ *   - with `explicit`: strictly confined inside an operator-allowed root
+ *     (`traceraHostPartsCacheDir()`, `$TRACERA_CACHE_DIR`, or `$TRACERA_ALLOWED_CACHE_ROOT`),
+ *     rejecting outside paths and symlink escapes.
+ */
 export function traceraPartsCacheDir(explicit?: string): string {
-  if (explicit && explicit.trim()) return resolve(explicit.trim());
+  if (explicit !== undefined) {
+    const trimmed = explicit.trim();
+    if (!trimmed || explicit.includes("\u0000") || explicit.length > 4096 || !isAbsolute(trimmed)) {
+      throw new Error("cache_dir must be a non-empty absolute path");
+    }
+    const target = resolve(trimmed);
+    const roots = allowedPartsCacheRoots();
+    if (roots.length === 0) {
+      throw new Error("cache_dir rejected: no allowed Tracera cache root configured (set TRACERA_CACHE_DIR or TRACERA_ALLOWED_CACHE_ROOT)");
+    }
+    const realTarget = canonicalizeViaDeepestAncestor(target, true);
+    let matchedRoot: string | null = null;
+    for (const root of roots) {
+      const realRoot = canonicalizeViaDeepestAncestor(root, false);
+      if (isWithinDir(realRoot, realTarget)) {
+        matchedRoot = root;
+        break;
+      }
+    }
+    if (!matchedRoot) {
+      throw new Error(`cache_dir '${target}' is outside allowed Tracera cache root (${roots.join(", ")})`);
+    }
+    // Reject symlinks on target or intermediate components inside the allowed root even if they point inside the root.
+    try {
+      if (lstatSync(target).isSymbolicLink()) {
+        throw new Error(`refusing to write through symlink ${target}`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("refusing to write through symlink")) throw err;
+    }
+    assertNoSymlinksInSubpath(matchedRoot, target);
+    return target;
+  }
   const tc = process.env.TRACERA_CACHE_DIR;
   if (tc && tc.trim()) return resolve(tc.trim());
   const host = traceraHostPartsCacheDir();
-  if (!host) throw new Error("no persistent Tracera cache location (HOME/LOCALAPPDATA unset); pass cache_dir");
+  if (!host) throw new Error("no persistent Tracera cache location (HOME/LOCALAPPDATA unset); set TRACERA_CACHE_DIR or TRACERA_ALLOWED_CACHE_ROOT");
   return host;
 }
 

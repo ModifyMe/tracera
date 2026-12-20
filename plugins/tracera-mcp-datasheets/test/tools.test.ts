@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import { resolveLcscUri } from "../../tracera-plugin-parts/src/resolver.ts";
@@ -186,6 +186,7 @@ describe("cache_for_tracera", () => {
 
   test("writes a validated envelope that tracera-plugin-parts resolves with named pins", async () => {
     const dir = join(sb.root, "tracera-cache");
+    process.env.TRACERA_CACHE_DIR = dir;
     const r = await cacheForTracera({ lcsc_id: "C9864", cache_dir: dir });
     const t = textOf(r);
     expect(r.isError).toBeUndefined();
@@ -198,24 +199,18 @@ describe("cache_for_tracera", () => {
     expect(t).toContain('U1 = part("lcsc:C9864")');
 
     // End-to-end with the real parts plugin resolver (same code Tracera's plugin host runs)
-    const prev = process.env.TRACERA_CACHE_DIR;
-    process.env.TRACERA_CACHE_DIR = dir;
-    try {
-      const spec = resolveLcscUri("lcsc:C9864");
-      expect(spec.lcsc).toBe("C9864");
-      expect(spec.mpn).toBe("TPS5430DDAR");
-      expect(spec.pads.length).toBe(9);
-      expect(spec.pin_aliases.VIN).toEqual(["7"]);
-      expect(spec.pin_aliases.VSENSE).toEqual(["4"]);
-      expect(spec.pin_aliases.NC).toBeUndefined();
-    } finally {
-      if (prev === undefined) delete process.env.TRACERA_CACHE_DIR;
-      else process.env.TRACERA_CACHE_DIR = prev;
-    }
+    const spec = resolveLcscUri("lcsc:C9864");
+    expect(spec.lcsc).toBe("C9864");
+    expect(spec.mpn).toBe("TPS5430DDAR");
+    expect(spec.pads.length).toBe(9);
+    expect(spec.pin_aliases.VIN).toEqual(["7"]);
+    expect(spec.pin_aliases.VSENSE).toEqual(["4"]);
+    expect(spec.pin_aliases.NC).toBeUndefined();
   });
 
   test("duplicate pad groups expand (ESP32 GND → 1/40/41 + EP copies)", async () => {
     const dir = join(sb.root, "c2");
+    process.env.TRACERA_CACHE_DIR = dir;
     await cacheForTracera({ lcsc_id: "C2913201", cache_dir: dir });
     const env = JSON.parse(readFileSync(join(dir, "lcsc", "C2913201.json"), "utf8"));
     expect(env.pin_aliases.GND.slice(0, 3)).toEqual(["1", "40", "41"]);
@@ -229,9 +224,39 @@ describe("cache_for_tracera", () => {
     expect(t).not.toContain("⚠");
   });
 
-  test("non-host cache_dir produces a visibility warning", async () => {
+  test("non-host cache_dir inside TRACERA_ALLOWED_CACHE_ROOT produces a visibility warning", async () => {
+    process.env.TRACERA_ALLOWED_CACHE_ROOT = sb.root;
     const t = textOf(await cacheForTracera({ lcsc_id: "C6186", cache_dir: join(sb.root, "elsewhere") }));
     expect(t).toContain("⚠ Tracera's plugin host sets TRACERA_CACHE_DIR=");
+  });
+
+  test("R3-D2: rejects arbitrary outside-root cache_dir (/tmp/outside_arbitrary_dir)", async () => {
+    const outside = "/tmp/outside_arbitrary_dir";
+    rmSync(outside, { recursive: true, force: true });
+    const r = await cacheForTracera({ lcsc_id: "C6186", cache_dir: outside });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("outside allowed Tracera cache root");
+    expect(existsSync(outside)).toBe(false);
+  });
+
+  test("R3-D2: rejects symlink inside allowed root escaping outside root (existing and dangling)", async () => {
+    const allowedRoot = join(sb.xdg, "tracera", "plugins", "parts");
+    const outsideExisting = join(sb.root, "outside-victim");
+    const outsideDangling = join(sb.root, "outside-dangling-new");
+    mkdirSync(allowedRoot, { recursive: true });
+    mkdirSync(outsideExisting, { recursive: true });
+    symlinkSync(outsideExisting, join(allowedRoot, "escape-existing"));
+    symlinkSync(outsideDangling, join(allowedRoot, "escape-dangling"));
+
+    const r1 = await cacheForTracera({ lcsc_id: "C6186", cache_dir: join(allowedRoot, "escape-existing", "sub") });
+    expect(r1.isError).toBe(true);
+    expect(textOf(r1)).toMatch(/outside allowed Tracera cache root|symlink/);
+    expect(readdirSync(outsideExisting)).toEqual([]);
+
+    const r2 = await cacheForTracera({ lcsc_id: "C6186", cache_dir: join(allowedRoot, "escape-dangling", "sub") });
+    expect(r2.isError).toBe(true);
+    expect(textOf(r2)).toMatch(/outside allowed Tracera cache root|symlink/);
+    expect(existsSync(outsideDangling)).toBe(false);
   });
 
   test("rejects traversal / invalid ids / unknown parts", async () => {

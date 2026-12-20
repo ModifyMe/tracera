@@ -199,6 +199,8 @@ mod tests {
             block_copper: true,
             block_vias: true,
             block_components: false,
+            block_pour: true,
+            owner_ref: None,
         }]);
 
         let rep = VerifyReport {
@@ -1027,5 +1029,136 @@ mod tests {
             "A2 aspect ratio height expected ~2369 px, got {}",
             h
         );
+    }
+
+    #[test]
+    fn test_r3_b2_schematic_svg_sanitizes_xml_control_bytes_and_r3_b3_svg_views() {
+        // 1. XML 1.0 illegal control bytes sanitized in schematic SVG
+        let mut st_sch = build_rich_phase1_circuit();
+        Arc::make_mut(&mut st_sch.components)
+            .values_mut()
+            .next()
+            .unwrap()
+            .value = "10k\x00\x01\x0B\x1F".into();
+        let sch_svg = render_schematic_svg(&st_sch, None).unwrap();
+        assert!(
+            !sch_svg
+                .chars()
+                .any(|c| c < '\x20' && !matches!(c, '\t' | '\n' | '\r')),
+            "schematic SVG must contain zero XML 1.0 illegal control bytes"
+        );
+
+        // 2. render_svg_view honors Top, Bottom (mirrored X), Both, Layers, and In1..In2
+        let mut st = BoardState::new();
+        let mut ol = BoardOutline::rect(40 * NM_PER_MM, 25 * NM_PER_MM, 1_600_000, 1);
+        ol.layer_count = 4;
+        ol.stackup = tracera_core::StackupKind::Jlc04161h7628;
+        st.outline = Some(Arc::new(ol));
+        let mk_r = |refdes: &str, side: Layer, pos: Pt| Component {
+            refdes: refdes.into(),
+            footprint_name: "0603".into(),
+            value: "10k".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side,
+            pos,
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::from_center_size(Pt::new(0, 0), 2 * NM_PER_MM, NM_PER_MM),
+            body: RectNm::from_center_size(Pt::new(0, 0), 1_600_000, 800_000),
+            pads: vec![Pad {
+                id: "1".into(),
+                pos: Pt::new(0, 0),
+                size: (800_000, 900_000),
+                rot_mdeg: 0,
+                shape: PadShape::Rect,
+                hole_type: HoleType::None,
+                drill_nm: 0,
+                slot_nm: None,
+                mask_expansion_nm: None,
+                paste_apertures: Vec::new(),
+                pin_type: PinType::Passive,
+                thermal_relief: true,
+                fine_pitch: false,
+            }],
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: vec![SilkPrimitive::Line {
+                a: Pt::new(-500_000, 500_000),
+                b: Pt::new(500_000, 500_000),
+                width_nm: 150_000,
+            }],
+            courtyard_extra: Vec::new(),
+            thermal_vias: Vec::new(),
+        };
+        Arc::make_mut(&mut st.components).insert("R_TOP".into(), mk_r("R_TOP", Layer::Top, Pt::new(8 * NM_PER_MM, 12 * NM_PER_MM)));
+        Arc::make_mut(&mut st.components).insert("R_BOT".into(), mk_r("R_BOT", Layer::Bottom, Pt::new(8 * NM_PER_MM, 12 * NM_PER_MM)));
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(5 * NM_PER_MM, 5 * NM_PER_MM),
+            b: Pt::new(15 * NM_PER_MM, 5 * NM_PER_MM),
+            width_nm: 250_000,
+            net: "N1".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::In1,
+            a: Pt::new(5 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(20 * NM_PER_MM, 10 * NM_PER_MM),
+            width_nm: 250_000,
+            net: "N2".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(5 * NM_PER_MM, 15 * NM_PER_MM),
+            b: Pt::new(20 * NM_PER_MM, 15 * NM_PER_MM),
+            width_nm: 250_000,
+            net: "N3".into(),
+            origin: CopperOrigin::Auto,
+            locked: false,
+        });
+
+        let svg_top = render_svg_view(&st, None, RenderView::Top).unwrap();
+        let svg_bot = render_svg_view(&st, None, RenderView::Bottom).unwrap();
+        let svg_both = render_svg_view(&st, None, RenderView::Both).unwrap();
+        let svg_layers = render_svg_view(&st, None, RenderView::Layers).unwrap();
+        let svg_in1 = render_svg_view(&st, None, RenderView::In1).unwrap();
+
+        // Views must be genuinely distinct!
+        assert_ne!(svg_top, svg_bot);
+        assert_ne!(svg_top, svg_layers);
+        assert_ne!(svg_both, svg_layers);
+        assert_ne!(svg_in1, svg_top);
+
+        // Top shows top track (#e44c48) and omits bottom track (#3b82f6) & In1 (#2dd4bf)
+        assert!(svg_top.contains("stroke=\"#e44c48\""));
+        assert!(!svg_top.contains("stroke=\"#3b82f6\""));
+        assert!(!svg_top.contains("stroke=\"#2dd4bf\""));
+        // Bottom shows bottom track (#3b82f6) & BOTTOM (MIRRORED), omits top track (#e44c48)
+        assert!(svg_bot.contains("BOTTOM (MIRRORED)"));
+        assert!(svg_bot.contains("stroke=\"#3b82f6\""));
+        assert!(!svg_bot.contains("stroke=\"#e44c48\""));
+        // Both renders side-by-side TOP and BOTTOM (MIRRORED) panels
+        assert!(svg_both.contains(">TOP</text>") && svg_both.contains(">BOTTOM (MIRRORED)</text>"));
+        // In1 renders In1.Cu track (#2dd4bf) and omits top/bottom tracks
+        assert!(svg_in1.contains("In1.Cu") && svg_in1.contains("stroke=\"#2dd4bf\""));
+        assert!(!svg_in1.contains("stroke=\"#e44c48\"") && !svg_in1.contains("stroke=\"#3b82f6\""));
+        // Combined Layers view distinguishes bottom pads (#60a5fa) & bottom silk (#93c5fd) from top pads (#e2c066) & top silk (#f8fafc)
+        assert!(svg_layers.contains("fill=\"#e2c066\"") && svg_layers.contains("fill=\"#60a5fa\""));
+        assert!(svg_layers.contains("stroke=\"#f8fafc\"") && svg_layers.contains("stroke=\"#93c5fd\""));
     }
 }

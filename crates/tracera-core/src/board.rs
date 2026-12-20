@@ -937,8 +937,10 @@ pub struct Keepout {
     pub shape: KeepoutShape,
     pub layers: KeepoutLayers,
     pub block_copper: bool,
+    pub block_pour: bool,
     pub block_vias: bool,
     pub block_components: bool,
+    pub owner_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

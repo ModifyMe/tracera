@@ -70,8 +70,9 @@ fn pad_net<'a>(pad_to_net: &PadNetMap<'a>, refdes: &str, pad_id: &str) -> Option
 pub fn run_circuit_lint(state: &BoardState, rep: &mut VerifyReport) {
     // Build fast deterministic pad -> net lookup once (sorted Vec, zero extra BTreeMap monomorphizations).
     let pad_to_net = build_pad_to_net(state);
+    let zero_ohm = ZeroOhmGroups::build(state, &pad_to_net);
 
-    check_power_domain_shorts(state, rep);
+    check_power_domain_shorts(state, &zero_ohm, rep);
     check_usb_c_rules(state, &pad_to_net, rep);
     check_led_rules(state, &pad_to_net, rep);
     check_i2c_pullups(state, &pad_to_net, rep);
@@ -81,7 +82,7 @@ pub fn run_circuit_lint(state: &BoardState, rep: &mut VerifyReport) {
     check_ic_decoupling_presence(state, &pad_to_net, rep);
     check_switch_rail_short(state, &pad_to_net, rep);
     check_diode_and_mosfet_rail_shorts(state, &pad_to_net, rep);
-    check_regulator_bypass(state, &pad_to_net, rep);
+    check_regulator_bypass(state, &pad_to_net, &zero_ohm, rep);
 }
 
 // ---------------------------------------------------------------------------
@@ -164,10 +165,22 @@ fn is_led(c: &Component) -> bool {
 
 fn is_diode(c: &Component) -> bool {
     let fp = c.footprint_name.as_str();
+    let low = fp.to_ascii_lowercase();
     fp.starts_with("DIODE_")
         || fp.starts_with("D_")
         || matches!(fp, "SMA" | "SMB" | "SMC")
         || fp.starts_with("SOD-")
+        || low.contains("sod123")
+        || low.contains("sod-123")
+        || low.contains("sod323")
+        || low.contains("sod-323")
+        || low.contains("do-214")
+        || low.contains("do214")
+        || ((low.contains("sot-23") || low.contains("sot23"))
+            && !low.contains("sot-23-5")
+            && !low.contains("sot-23-6")
+            && (find_alias_ci(c, "A").is_some() || find_alias_ci(c, "ANODE").is_some())
+            && (find_alias_ci(c, "K").is_some() || find_alias_ci(c, "CATHODE").is_some()))
 }
 
 fn is_usb_c(c: &Component) -> bool {
@@ -366,11 +379,12 @@ pub(crate) fn parse_capacitance_pf(raw: &str) -> Option<f64> {
     None
 }
 
-/// Parse `<N>V` / `<N>.<D>V` / `<N>V<D>` voltage rating suffix on passive values (e.g. `10uF_50V`, `100nF/6.3V`).
+/// Parse `<N>V` / `<N>.<D>V` / `<N>V<D>` voltage rating token on passive values
+/// (e.g. `10uF_50V`, `16V_10uF`, `10uF-16V`, `100nF/6.3V`).
 /// Must ONLY be called on passives (`CAP_*`/`RES_*`/`IND_*`).
 #[inline(never)]
 pub(crate) fn parse_passive_voltage_rating_mv(value: &str) -> Option<i64> {
-    for tok in value.split(['_', '/', ' ', ',']).skip(1) {
+    for tok in value.split(['_', '/', ' ', ',', '-']) {
         if let Some(mv) = parse_voltage_token_mv(tok) {
             return Some(mv);
         }
@@ -412,39 +426,85 @@ fn parse_voltage_token_mv(tok: &str) -> Option<i64> {
     None
 }
 
-/// Canonical nominal voltage in mV for a rail/pin name (returns `None` if unknown or USB-PD VBUS > 6V).
+/// Canonical nominal voltage in mV for a rail/pin name (signed for negative rails like `-5V`,
+/// multi-underscore tokens, and returns `net_class_voltage_mv` for USB-PD VBUS > 6V).
 #[inline(never)]
 fn canonical_rail_voltage_mv(name: &str, net_class_voltage_mv: Option<i64>) -> Option<i64> {
-    let up = name.trim_start_matches('+').to_ascii_uppercase();
+    let trimmed = name.trim();
+    let (mut is_neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    let up = body.to_ascii_uppercase();
     if is_ground_alias_name(&up) {
         return Some(0);
     }
+    const CTRL_TOKENS: &[&str] = &[
+        "EN", "PG", "RST", "GOOD", "FAULT", "DET", "OK", "SENSE", "SHDN", "CTRL", "INT", "IRQ",
+        "FLAG", "STAT", "SEL", "CS", "PWM", "ALERT", "FB", "N", "B",
+    ];
     let pd_vbus = net_class_voltage_mv.is_some_and(|v| v > 6_000);
-    if up == "VBUS" || up == "VBUS_IN" || up == "VBUS_5V" {
-        return if pd_vbus { None } else { Some(5_000) };
+    if !is_neg && (up == "VBUS" || up == "VBUS_IN" || up == "VBUS_5V") {
+        return if pd_vbus {
+            net_class_voltage_mv
+        } else {
+            Some(5_000)
+        };
     }
     if let Some(mv) = exact_rail_mv(&up) {
-        return Some(mv);
+        return Some(if is_neg { -mv } else { mv });
     }
-    // Allow structured rail qualifiers like `VIN_24V`, `VDD_3V3`, `5V_IN`, `3V3_A`, `12V_RAIL`
-    // without falsely matching control signals like `3V3_EN`, `5V_PG`, `5V_GOOD`.
-    const RAIL_PREFIXES: &[&str] = &["VIN", "VOUT", "VDD", "VCC", "PWR", "V", "RAIL", "BUS"];
-    const RAIL_SUFFIXES: &[&str] = &["IN", "OUT", "A", "D", "IO", "PWR", "RAIL", "SW", "USB", "AUX", "ANA", "DIG"];
-    if let Some((a, b)) = up.split_once('_') {
-        if RAIL_PREFIXES.contains(&a) {
-            if b == "VBUS" {
-                return if pd_vbus { None } else { Some(5_000) };
+    // Split across ALL `_` tokens to support multi-underscore rails like `VDD_3V3_ANA`,
+    // `PWR_MAIN_12V`, `NEG_5V_ANA`, `-12V_RAIL` while rejecting control signals (`3V3_EN`, `5V_PG_N`).
+    const RAIL_QUALS: &[&str] = &[
+        "VIN", "VOUT", "VDD", "VCC", "PWR", "V", "RAIL", "BUS", "IN", "OUT", "A", "D", "IO", "SW",
+        "USB", "AUX", "ANA", "DIG", "ANALOG", "DIGITAL", "NEG", "VNEG", "POS", "MAIN", "SYS",
+        "REG", "ISO", "EXT", "BAT", "MOT", "MOTOR", "LED", "MCU", "CPU", "CORE", "LOGIC", "PROT",
+        "FILT", "CLEAN", "RAW", "SRC", "LOAD", "BUCK", "LDO", "BOOST",
+    ];
+    if up.contains('_') {
+        let mut found_mv: Option<i64> = None;
+        let mut has_qual = false;
+        for tok in up.split('_') {
+            if tok.is_empty() {
+                continue;
             }
-            if let Some(mv) = exact_rail_mv(b) {
-                return Some(mv);
+            if CTRL_TOKENS.contains(&tok) {
+                return None;
             }
+            if tok == "NEG" || tok == "VNEG" {
+                is_neg = true;
+                has_qual = true;
+                continue;
+            }
+            if tok == "VBUS" {
+                if found_mv.is_none() {
+                    found_mv = if pd_vbus {
+                        net_class_voltage_mv
+                    } else {
+                        Some(5_000)
+                    };
+                }
+                has_qual = true;
+                continue;
+            }
+            if let Some(mv) = exact_rail_mv(tok) {
+                found_mv = Some(mv);
+                continue;
+            }
+            if RAIL_QUALS.contains(&tok) || tok.bytes().all(|b| b.is_ascii_digit()) {
+                has_qual = true;
+                continue;
+            }
+            // Unknown non-rail token -> do not guess voltage
+            return None;
         }
-        if RAIL_SUFFIXES.contains(&b) {
-            if a == "VBUS" {
-                return if pd_vbus { None } else { Some(5_000) };
-            }
-            if let Some(mv) = exact_rail_mv(a) {
-                return Some(mv);
+        if let Some(mv) = found_mv {
+            if has_qual || is_neg {
+                return Some(if is_neg { -mv } else { mv });
             }
         }
     }
@@ -453,8 +513,10 @@ fn canonical_rail_voltage_mv(name: &str, net_class_voltage_mv: Option<i64>) -> O
 
 fn exact_rail_mv(up: &str) -> Option<i64> {
     match up {
+        "1V2" | "1.2V" | "V1V2" => Some(1_200),
         "1V8" | "1.8V" | "V1V8" => Some(1_800),
         "2V5" | "2.5V" | "V2V5" => Some(2_500),
+        "3V0" | "3.0V" | "V3V0" => Some(3_000),
         "3V3" | "3.3V" | "V3V3" => Some(3_300),
         "5V" | "5V0" | "5.0V" | "V5" | "V5V0" => Some(5_000),
         "9V" | "9V0" | "9.0V" => Some(9_000),
@@ -462,6 +524,7 @@ fn exact_rail_mv(up: &str) -> Option<i64> {
         "15V" | "15V0" | "15.0V" => Some(15_000),
         "20V" | "20V0" | "20.0V" => Some(20_000),
         "24V" | "24V0" | "24.0V" | "V24" => Some(24_000),
+        "36V" | "36V0" | "36.0V" => Some(36_000),
         "48V" | "48V0" | "48.0V" => Some(48_000),
         _ => None,
     }
@@ -528,72 +591,242 @@ fn is_negative_rail_name(name: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Zero-ohm resistor bridge collapsing (for power_domain_shorts & regulator_bypass)
+// ---------------------------------------------------------------------------
+
+struct ZeroOhmGroups<'a> {
+    names: Vec<&'a str>,
+    parent: Vec<usize>,
+    has_merges: bool,
+}
+
+impl<'a> ZeroOhmGroups<'a> {
+    fn build(state: &'a BoardState, pad_to_net: &PadNetMap<'a>) -> Self {
+        let names: Vec<&'a str> = state.nets.keys().map(String::as_str).collect();
+        let n = names.len();
+        let mut g = Self {
+            names,
+            parent: (0..n).collect(),
+            has_merges: false,
+        };
+        for comp in state.components.values() {
+            let is_r = is_resistor(comp)
+                || (comp.refdes.starts_with('R')
+                    && comp.pads.iter().filter(|p| p.has_copper()).count() == 2);
+            if !is_r {
+                continue;
+            }
+            if parse_resistance_ohms(&comp.value) != Some(0.0) {
+                continue;
+            }
+            let mut nets: [&str; 2] = [""; 2];
+            let mut count = 0usize;
+            for pad in &comp.pads {
+                if pad.has_copper() {
+                    if let Some(nn) = pad_net(pad_to_net, &comp.refdes, &pad.id) {
+                        if count < 2 {
+                            nets[count] = nn;
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            if count == 2 && nets[0] != nets[1] {
+                if let (Ok(a), Ok(b)) = (
+                    g.names.binary_search(&nets[0]),
+                    g.names.binary_search(&nets[1]),
+                ) {
+                    let ra = g.find(a);
+                    let rb = g.find(b);
+                    if ra != rb {
+                        if ra < rb {
+                            g.parent[rb] = ra;
+                        } else {
+                            g.parent[ra] = rb;
+                        }
+                        g.has_merges = true;
+                    }
+                }
+            }
+        }
+        g
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let p = self.parent[x];
+            self.parent[x] = self.parent[p];
+            x = p;
+        }
+        x
+    }
+
+    fn root_of(&self, name: &str) -> Option<usize> {
+        let mut x = self.names.binary_search(&name).ok()?;
+        while self.parent[x] != x {
+            x = self.parent[x];
+        }
+        Some(x)
+    }
+
+    fn same(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        if !self.has_merges {
+            return false;
+        }
+        matches!((self.root_of(a), self.root_of(b)), (Some(ra), Some(rb)) if ra == rb)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rule 1: CircuitPowerDomainShort (Error)
 // ---------------------------------------------------------------------------
 
 #[inline(never)]
-fn check_power_domain_shorts(state: &BoardState, rep: &mut VerifyReport) {
-    for net in state.nets.values() {
-        let net_class_mv = net.class.voltage_mv;
-        let net_mv = canonical_rail_voltage_mv(&net.name, net_class_mv);
+fn check_power_domain_shorts(
+    state: &BoardState,
+    zero_ohm: &ZeroOhmGroups<'_>,
+    rep: &mut VerifyReport,
+) {
+    // Group nets connected through 0-ohm resistor bridges (singleton groups when no 0R bridges exist).
+    let n_nets = zero_ohm.names.len();
+    let mut group_members: Vec<Vec<&Net>> = vec![Vec::new(); n_nets];
+    for (idx, &net_name) in zero_ohm.names.iter().enumerate() {
+        let mut root = idx;
+        while zero_ohm.parent[root] != root {
+            root = zero_ohm.parent[root];
+        }
+        if let Some(net) = state.nets.get(net_name) {
+            group_members[root].push(net);
+        }
+    }
 
-        // Track ground pins, positive voltage domains (mv -> first (refdes, pad, alias)),
-        // and generic positive power pins.
+    for members in group_members {
+        if members.is_empty() {
+            continue;
+        }
+        let primary_net = members[0];
+        let mut gnd_net: Option<&str> = None;
+        let mut rail_nets: Vec<(i64, &str)> = Vec::new();
         let mut gnd_pin: Option<(&str, &str, &str)> = None;
         let mut pwr_pin: Option<(&str, &str, &str)> = None;
         let mut voltage_pins: Vec<(i64, (&str, &str, &str))> = Vec::new();
 
-        for pr in &net.pads {
-            let Some(comp) = state.components.get(&pr.refdes) else {
-                continue;
-            };
-            // Reverse-resolve all pin_aliases pointing to this physical pad_id
-            for (alias, pad_ids) in &comp.pin_aliases {
-                if !pad_ids.iter().any(|id| id == &pr.pad_id) {
-                    continue;
+        for net in &members {
+            let net_class_mv = net.class.voltage_mv;
+            let net_mv = canonical_rail_voltage_mv(&net.name, net_class_mv);
+            if net_mv == Some(0) {
+                gnd_net.get_or_insert(net.name.as_str());
+            } else if let Some(mv) = net_mv {
+                if !rail_nets.iter().any(|&(k, _)| k == mv) {
+                    rail_nets.push((mv, net.name.as_str()));
                 }
-                let up = alias.to_ascii_uppercase();
-                if is_ground_alias_name(&up) {
-                    gnd_pin.get_or_insert((pr.refdes.as_str(), pr.pad_id.as_str(), alias.as_str()));
-                } else if let Some(mv) = canonical_rail_voltage_mv(alias, net_class_mv) {
-                    if mv > 0 {
-                        let mut found = false;
-                        let mut ins = voltage_pins.len();
-                        for (i, &(k, _)) in voltage_pins.iter().enumerate() {
-                            if k == mv {
-                                found = true;
-                                break;
+            } else if is_power_rail_net(net) {
+                // Generic power rail net (e.g. VCC/VDD bridged via 0R to GND)
+                if let Some(first) = net.pads.first() {
+                    pwr_pin.get_or_insert((
+                        first.refdes.as_str(),
+                        first.pad_id.as_str(),
+                        net.name.as_str(),
+                    ));
+                }
+            }
+
+            for pr in &net.pads {
+                let Some(comp) = state.components.get(&pr.refdes) else {
+                    continue;
+                };
+                for (alias, pad_ids) in &comp.pin_aliases {
+                    if !pad_ids.iter().any(|id| id == &pr.pad_id) {
+                        continue;
+                    }
+                    let up = alias.to_ascii_uppercase();
+                    if is_ground_alias_name(&up) {
+                        gnd_pin.get_or_insert((
+                            pr.refdes.as_str(),
+                            pr.pad_id.as_str(),
+                            alias.as_str(),
+                        ));
+                    } else if let Some(mv) = canonical_rail_voltage_mv(alias, net_class_mv) {
+                        if mv != 0 {
+                            let mut found = false;
+                            let mut ins = voltage_pins.len();
+                            for (i, &(k, _)) in voltage_pins.iter().enumerate() {
+                                if k == mv {
+                                    found = true;
+                                    break;
+                                }
+                                if k > mv {
+                                    ins = i;
+                                    break;
+                                }
                             }
-                            if k > mv {
-                                ins = i;
-                                break;
+                            if !found {
+                                voltage_pins.insert(
+                                    ins,
+                                    (mv, (pr.refdes.as_str(), pr.pad_id.as_str(), alias.as_str())),
+                                );
                             }
+                            pwr_pin.get_or_insert((
+                                pr.refdes.as_str(),
+                                pr.pad_id.as_str(),
+                                alias.as_str(),
+                            ));
                         }
-                        if !found {
-                            voltage_pins.insert(
-                                ins,
-                                (mv, (pr.refdes.as_str(), pr.pad_id.as_str(), alias.as_str())),
-                            );
-                        }
+                    } else if is_generic_power_alias(&up) {
                         pwr_pin.get_or_insert((
                             pr.refdes.as_str(),
                             pr.pad_id.as_str(),
                             alias.as_str(),
                         ));
                     }
-                } else if is_generic_power_alias(&up) {
-                    pwr_pin.get_or_insert((
-                        pr.refdes.as_str(),
-                        pr.pad_id.as_str(),
-                        alias.as_str(),
-                    ));
                 }
             }
         }
 
+        // (a0) Bridged conflicting rail nets (e.g. 3V3 <-> 5V or 5V <-> GND through 0R resistor)
+        if let (Some(gn), Some(&(rmv, rn))) = (gnd_net, rail_nets.first()) {
+            push_circuit_viol(
+                state,
+                rep,
+                true,
+                ViolationKind::CircuitPowerDomainShort,
+                format!(
+                    "power net '{}' ({}mV) is shorted to ground net '{}' via 0-ohm bridge",
+                    rn, rmv, gn
+                ),
+                "remove the 0-ohm resistor shorting the power rail to GND",
+                None,
+                None,
+                Some(rn),
+            );
+            continue;
+        }
+        if rail_nets.len() >= 2 {
+            let (mv1, n1) = rail_nets[0];
+            let (mv2, n2) = rail_nets[1];
+            push_circuit_viol(
+                state,
+                rep,
+                true,
+                ViolationKind::CircuitPowerDomainShort,
+                format!(
+                    "conflicting power rails '{}' ({}mV) and '{}' ({}mV) are shorted via 0-ohm bridge",
+                    n1, mv1, n2, mv2
+                ),
+                "separate incompatible voltage domains (do not bridge with a 0-ohm resistor)",
+                None,
+                None,
+                Some(n1),
+            );
+            continue;
+        }
+
         // (a) Ground <-> Power pin alias short (or power pin on ground-named net / ground pin on power-named net)
-        let net_is_gnd = net_mv == Some(0);
-        let net_pos_mv = net_mv.filter(|&v| v > 0);
+        let net_is_gnd = gnd_net.is_some();
+        let net_rail_mv = rail_nets.first().map(|&(mv, _)| mv);
         if let (Some((gr, gp, ga)), Some((pr, pp, pa))) = (gnd_pin, pwr_pin) {
             let (off_r, off_p) = if net_is_gnd { (pr, pp) } else { (gr, gp) };
             push_circuit_viol(
@@ -603,17 +836,18 @@ fn check_power_domain_shorts(state: &BoardState, rep: &mut VerifyReport) {
                 ViolationKind::CircuitPowerDomainShort,
                 format!(
                     "net '{}' shorts ground pin {}.{} ({}) with power pin {}.{} ({})",
-                    net.name, gr, gp, ga, pr, pp, pa
+                    primary_net.name, gr, gp, ga, pr, pp, pa
                 ),
                 "separate ground and positive power rail connections onto distinct nets",
                 Some(off_r),
                 Some(off_p),
-                Some(net.name.as_str()),
+                Some(primary_net.name.as_str()),
             );
             continue;
         }
         if net_is_gnd {
             if let Some((pr, pp, pa)) = pwr_pin {
+                let gn = gnd_net.unwrap_or(primary_net.name.as_str());
                 push_circuit_viol(
                     state,
                     rep,
@@ -621,18 +855,19 @@ fn check_power_domain_shorts(state: &BoardState, rep: &mut VerifyReport) {
                     ViolationKind::CircuitPowerDomainShort,
                     format!(
                         "ground net '{}' is shorted to power pin {}.{} ({})",
-                        net.name, pr, pp, pa
+                        gn, pr, pp, pa
                     ),
-                    "move the power pin to its positive supply rail",
+                    "move the power pin to its supply rail",
                     Some(pr),
                     Some(pp),
-                    Some(net.name.as_str()),
+                    Some(gn),
                 );
                 continue;
             }
         }
-        if let Some(nmv) = net_pos_mv {
+        if let Some(nmv) = net_rail_mv {
             if let Some((gr, gp, ga)) = gnd_pin {
+                let rn = rail_nets[0].1;
                 push_circuit_viol(
                     state,
                     rep,
@@ -640,18 +875,18 @@ fn check_power_domain_shorts(state: &BoardState, rep: &mut VerifyReport) {
                     ViolationKind::CircuitPowerDomainShort,
                     format!(
                         "power net '{}' ({}mV) is shorted to ground pin {}.{} ({})",
-                        net.name, nmv, gr, gp, ga
+                        rn, nmv, gr, gp, ga
                     ),
-                    "connect the ground pin to GND instead of a positive power rail",
+                    "connect the ground pin to GND instead of a power rail",
                     Some(gr),
                     Some(gp),
-                    Some(net.name.as_str()),
+                    Some(rn),
                 );
                 continue;
             }
         }
 
-        // (b) Conflicting positive voltage domains on same net (e.g. 3V3 <-> 5V)
+        // (b) Conflicting voltage domains on same net/0R-group (e.g. 3V3 <-> 5V, -5V <-> +5V)
         if voltage_pins.len() >= 2 {
             let (mv1, (r1, p1, a1)) = voltage_pins[0];
             let (mv2, (r2, p2, a2)) = voltage_pins[1];
@@ -662,17 +897,18 @@ fn check_power_domain_shorts(state: &BoardState, rep: &mut VerifyReport) {
                 ViolationKind::CircuitPowerDomainShort,
                 format!(
                     "net '{}' shorts conflicting power domains: {}.{} ({} = {}mV) and {}.{} ({} = {}mV)",
-                    net.name, r1, p1, a1, mv1, r2, p2, a2, mv2
+                    primary_net.name, r1, p1, a1, mv1, r2, p2, a2, mv2
                 ),
                 "separate incompatible voltage domains onto distinct rails",
                 Some(r2),
                 Some(p2),
-                Some(net.name.as_str()),
+                Some(primary_net.name.as_str()),
             );
             continue;
         }
-        if let (Some(nmv), Some(&(pmv, (r1, p1, a1)))) = (net_pos_mv, voltage_pins.first()) {
+        if let (Some(nmv), Some(&(pmv, (r1, p1, a1)))) = (net_rail_mv, voltage_pins.first()) {
             if nmv != pmv {
+                let rn = rail_nets[0].1;
                 push_circuit_viol(
                     state,
                     rep,
@@ -680,12 +916,12 @@ fn check_power_domain_shorts(state: &BoardState, rep: &mut VerifyReport) {
                     ViolationKind::CircuitPowerDomainShort,
                     format!(
                         "net '{}' ({}mV) conflicts with pin {}.{} ({} = {}mV)",
-                        net.name, nmv, r1, p1, a1, pmv
+                        rn, nmv, r1, p1, a1, pmv
                     ),
                     "verify rail voltage assignment and move pin to matching supply net",
                     Some(r1),
                     Some(p1),
-                    Some(net.name.as_str()),
+                    Some(rn),
                 );
             }
         }
@@ -808,13 +1044,17 @@ fn check_usb_c_rules(
             let Some(cc_net) = state.nets.get(cc_net_name) else {
                 continue;
             };
-            // Exempt if wired to an active >= 4-pin PD controller IC (excluding pure USBLC6 ESD array)
+            // Exempt ONLY if wired to a real USB-PD controller IC (not an arbitrary MCU or ESD diode)
+            const PD_ICS: &[&str] = &[
+                "FUSB302", "STUSB4500", "TPS6598", "HUSB238", "CH224", "IP2721", "CYPD", "TCPC",
+                "TUSB320", "HD3SS3220",
+            ];
             let has_pd_ic = cc_net.pads.iter().any(|pr| {
                 pr.refdes != comp.refdes
                     && state.components.get(&pr.refdes).is_some_and(|c| {
-                        is_active_ic(c)
-                            && c.pads.len() >= 4
-                            && !c.value.to_ascii_uppercase().starts_with("USBLC6")
+                        let vup = c.value.to_ascii_uppercase();
+                        let mup = c.mpn.as_deref().unwrap_or("").to_ascii_uppercase();
+                        PD_ICS.iter().any(|k| vup.contains(k) || mup.contains(k))
                     })
             });
             if has_pd_ic {
@@ -838,6 +1078,16 @@ fn check_usb_c_rules(
                             break;
                         } else {
                             wrong_rd = Some((rc, rc.value.as_str()));
+                        }
+                    } else if state.nets.get(other_net).is_some_and(is_power_rail_net) {
+                        // Valid USB-C DFP Rp pull-up to positive rail (56k, 22k, or 10k ±5%)
+                        if parse_resistance_ohms(&rc.value).is_some_and(|ohms| {
+                            (53_200.0..=58_800.0).contains(&ohms)
+                                || (20_900.0..=23_100.0).contains(&ohms)
+                                || (9_500.0..=10_500.0).contains(&ohms)
+                        }) {
+                            has_valid_rd = true;
+                            break;
                         }
                     }
                 }
@@ -891,16 +1141,34 @@ fn find_resistor_between<'a>(
 // Rule 4: CircuitLedCurrentLimit & CircuitLedPolarity (Warning)
 // ---------------------------------------------------------------------------
 
-fn net_has_series_resistor(
+fn net_directly_driven(state: &BoardState, net: &Net) -> bool {
+    net.pads.iter().any(|pr| {
+        state.resolve_pad(pr).is_some_and(|(c, pad, _)| {
+            is_active_ic(c)
+                || is_connector(c)
+                || matches!(
+                    pad.pin_type,
+                    tracera_core::PinType::Out
+                        | tracera_core::PinType::Bidir
+                        | tracera_core::PinType::PwrOut
+                )
+        })
+    })
+}
+
+fn net_has_direct_series_resistor(
     state: &BoardState,
     pad_to_net: &PadNetMap<'_>,
-    led_net_name: &str,
-    other_led_net_name: &str,
+    net_name: &str,
+    forbidden_other_net: &str,
 ) -> bool {
-    let Some(net) = state.nets.get(led_net_name) else {
+    let Some(net) = state.nets.get(net_name) else {
         return false;
     };
-    if BoardState::is_ground_net_name(led_net_name) || is_power_rail_net(net) {
+    if BoardState::is_ground_net_name(net_name)
+        || is_power_rail_net(net)
+        || net_directly_driven(state, net)
+    {
         return false;
     }
     for pr in &net.pads {
@@ -910,13 +1178,96 @@ fn net_has_series_resistor(
         if !is_resistor(rc) {
             continue;
         }
-        // Must have a non-zero resistance (if parseable) and not be in parallel with the LED
-        if parse_resistance_ohms(&rc.value).is_some_and(|v| v <= 0.0) {
+        // Require resistance >= 10 ohm (catches 0R, 1m = 1 mOhm, 1R shunt tricks)
+        if parse_resistance_ohms(&rc.value).is_some_and(|v| v < 10.0) {
             continue;
         }
-        if let Some(other_r_net) = other_two_pin_net(rc, led_net_name, pad_to_net) {
-            if other_r_net != other_led_net_name {
+        if let Some(other_r_net) = other_two_pin_net(rc, net_name, pad_to_net) {
+            if other_r_net != forbidden_other_net {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+fn net_has_series_resistor(
+    state: &BoardState,
+    pad_to_net: &PadNetMap<'_>,
+    start_led_ref: &str,
+    led_net_name: &str,
+    other_led_net_name: &str,
+) -> bool {
+    // BFS through series LED strings (up to 8 hops) and single-hop low-side MOSFET sink resistors.
+    let mut visited: Vec<&str> = Vec::new();
+    let mut queue: Vec<(&str, u8)> = vec![(led_net_name, 0)];
+    visited.push(led_net_name);
+    let mut qi = 0usize;
+    while qi < queue.len() {
+        let (cur_net_name, depth) = queue[qi];
+        qi += 1;
+        let Some(net) = state.nets.get(cur_net_name) else {
+            continue;
+        };
+        if BoardState::is_ground_net_name(cur_net_name)
+            || is_power_rail_net(net)
+            || net_directly_driven(state, net)
+        {
+            continue;
+        }
+        if net_has_direct_series_resistor(state, pad_to_net, cur_net_name, other_led_net_name) {
+            return true;
+        }
+        if depth >= 8 {
+            continue;
+        }
+        for pr in &net.pads {
+            if pr.refdes == start_led_ref {
+                continue;
+            }
+            let Some(c) = state.components.get(&pr.refdes) else {
+                continue;
+            };
+            // Traverse series LED strings (e.g. 12V -> LED1 -> LED2 -> R -> GND)
+            if is_led(c) {
+                if let Some(next_net) = other_two_pin_net(c, cur_net_name, pad_to_net) {
+                    if next_net != other_led_net_name && !visited.contains(&next_net) {
+                        visited.push(next_net);
+                        queue.push((next_net, depth + 1));
+                    }
+                }
+                continue;
+            }
+            // Single-hop low-side MOSFET sink resistor (D -> S or S -> D -> R_sink -> GND)
+            if find_alias_ci(c, "VIN").is_none() && find_alias_ci(c, "VOUT").is_none() {
+                let d_pads = find_alias_ci(c, "D");
+                let s_pads = find_alias_ci(c, "S");
+                if let (Some(dp), Some(sp)) = (d_pads, s_pads) {
+                    let other_pads = if dp.iter().any(|id| id == &pr.pad_id) {
+                        Some(sp)
+                    } else if sp.iter().any(|id| id == &pr.pad_id) {
+                        Some(dp)
+                    } else {
+                        None
+                    };
+                    if let Some(opads) = other_pads {
+                        for opid in opads {
+                            if let Some(fet_other_net) = pad_net(pad_to_net, &c.refdes, opid) {
+                                if fet_other_net != cur_net_name
+                                    && fet_other_net != other_led_net_name
+                                    && net_has_direct_series_resistor(
+                                        state,
+                                        pad_to_net,
+                                        fet_other_net,
+                                        cur_net_name,
+                                    )
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -977,8 +1328,8 @@ fn check_led_rules(
         };
 
         // 4a. CircuitLedCurrentLimit
-        let has_r_a = net_has_series_resistor(state, pad_to_net, na, nk);
-        let has_r_k = net_has_series_resistor(state, pad_to_net, nk, na);
+        let has_r_a = net_has_series_resistor(state, pad_to_net, &comp.refdes, na, nk);
+        let has_r_k = net_has_series_resistor(state, pad_to_net, &comp.refdes, nk, na);
         if !has_r_a && !has_r_k {
             push_circuit_viol(
                 state,
@@ -1007,7 +1358,7 @@ fn check_led_rules(
             let vk = state.nets.get(nk).and_then(infer_net_voltage_mv);
 
             let reversed = (a_is_gnd && !k_is_gnd && !is_negative_rail_name(nk))
-                || (k_is_pwr && a_to_gnd)
+                || (k_is_pwr && !is_negative_rail_name(nk) && a_to_gnd)
                 || matches!((va, vk), (Some(a_mv), Some(k_mv)) if a_mv < k_mv);
 
             if reversed {
@@ -1312,6 +1663,34 @@ fn infer_net_voltage_mv(net: &Net) -> Option<i64> {
     canonical_rail_voltage_mv(&net.name, net.class.voltage_mv)
 }
 
+fn infer_component_abs_max_mv(val_up: &str, mpn_up: &str) -> Option<(i64, bool)> {
+    let has = |k: &str| val_up.contains(k) || mpn_up.contains(k);
+    // Low-voltage & linear LDO regulators -> (abs_max_mv, is_regulator)
+    if has("AMS1117") || has("LM1117") {
+        return Some((15_000, true));
+    }
+    if has("AP2112") || has("RT9013") {
+        return Some((6_000, true));
+    }
+    if has("ME6211") || has("XC6206") || has("MCP1700") {
+        return Some((6_500, true));
+    }
+    // Common 3.3V MCUs -> (abs_max_mv, is_regulator=false)
+    if has("ESP32") || has("RP2040") {
+        return Some((3_600, false));
+    }
+    if has("ATSAM") {
+        return Some((3_800, false));
+    }
+    if has("NRF52") {
+        return Some((3_900, false));
+    }
+    if has("STM32") {
+        return Some((4_000, false));
+    }
+    None
+}
+
 #[inline(never)]
 fn check_voltage_derating(
     state: &BoardState,
@@ -1319,21 +1698,24 @@ fn check_voltage_derating(
     rep: &mut VerifyReport,
 ) {
     for comp in state.components.values() {
-        // Honor explicit comp.voltage_rating_mv on ANY component; infer 15V abs-max on AMS1117
-        // regulators; parse `_<N>V` suffix ONLY on passives!
+        // Honor explicit comp.voltage_rating_mv on ANY component; apply conservative abs-max
+        // inference on known 3.3V MCUs & LDOs; parse voltage tokens ONLY on passives!
         let val_up = comp.value.to_ascii_uppercase();
         let mpn_up = comp
             .mpn
             .as_deref()
             .unwrap_or("")
             .to_ascii_uppercase();
-        let is_ams1117 = val_up.contains("AMS1117") || mpn_up.contains("AMS1117");
-        let is_regulator = is_ams1117
-            || (find_alias_ci(comp, "VIN").is_some() && find_alias_ci(comp, "VOUT").is_some());
+        let inferred = infer_component_abs_max_mv(&val_up, &mpn_up);
+        let is_inferred_reg = inferred.is_some_and(|(_, is_reg)| is_reg);
+        let is_inferred_mcu = inferred.is_some_and(|(_, is_reg)| !is_reg);
+        let is_regulator = is_inferred_reg
+            || ((find_alias_ci(comp, "VIN").is_some() || find_alias_ci(comp, "IN").is_some())
+                && (find_alias_ci(comp, "VOUT").is_some() || find_alias_ci(comp, "OUT").is_some()));
 
         let rating_mv = comp
             .voltage_rating_mv
-            .or(if is_ams1117 { Some(15_000) } else { None })
+            .or_else(|| inferred.map(|(mv, _)| mv))
             .or_else(|| {
                 if is_passive(comp) {
                     parse_passive_voltage_rating_mv(&comp.value)
@@ -1354,6 +1736,14 @@ fn check_voltage_derating(
             if let Some(net_name) = pad_net(pad_to_net, &comp.refdes, &pad.id) {
                 if let Some(net) = state.nets.get(net_name) {
                     if let Some(mv) = infer_net_voltage_mv(net) {
+                        // Exempt dedicated 5V USB VBUS sense pins on 3.3V MCUs
+                        if is_inferred_mcu
+                            && mv == 5_000
+                            && find_alias_ci(comp, "VBUS")
+                                .is_some_and(|ids| ids.iter().any(|id| id == &pad.id))
+                        {
+                            continue;
+                        }
                         known_pads.push((mv, pad.id.as_str(), net_name));
                     }
                 }
@@ -1368,7 +1758,7 @@ fn check_voltage_derating(
             && known_pads.len() == 2
         {
             let diff = (known_pads[0].0 - known_pads[1].0).abs();
-            let hi = if known_pads[0].0 >= known_pads[1].0 {
+            let hi = if known_pads[0].0.abs() >= known_pads[1].0.abs() {
                 known_pads[0]
             } else {
                 known_pads[1]
@@ -1378,9 +1768,9 @@ fn check_voltage_derating(
             let hi = known_pads
                 .iter()
                 .copied()
-                .max_by_key(|&(mv, _, _)| mv)
+                .max_by_key(|&(mv, _, _)| mv.abs())
                 .unwrap();
-            (hi.0, hi.1, hi.2)
+            (hi.0.abs(), hi.1, hi.2)
         };
         if applied_mv <= 0 {
             continue;
@@ -1417,7 +1807,7 @@ fn check_voltage_derating(
                     applied_mv as f64 / 1000.0,
                 )
             };
-            let hard_err = is_regulator || is_active_ic(comp);
+            let hard_err = is_regulator || is_inferred_mcu || is_active_ic(comp);
             let hint = if is_regulator {
                 "regulator abs-max VIN exceeded — step high-voltage rails (e.g. 24V) down to 5V with a buck converter first"
             } else if hard_err {
@@ -1634,18 +2024,28 @@ fn check_diode_and_mosfet_rail_shorts(
     pad_to_net: &PadNetMap<'_>,
     rep: &mut VerifyReport,
 ) {
+    const TVS_PREFIXES: &[&str] = &[
+        "SMAJ", "SMBJ", "SMCJ", "SMDJ", "SMF", "P4SMA", "P6SMB", "PESD", "ESD",
+    ];
     for comp in state.components.values() {
-        // 1. Unidirectional diode forward-biased directly across positive power rail -> GND (dead short)
+        // 1. Unidirectional diode forward-biased across power rail -> GND OR V(A) > V(K) + 1V across two positive rails
         if is_diode(comp) && !is_led(comp) {
             let val_up = comp.value.to_ascii_uppercase();
             let mpn_up = comp.mpn.as_deref().unwrap_or("").to_ascii_uppercase();
-            let is_bidir = val_up.contains("BIDIR")
-                || val_up.ends_with("CA")
-                || mpn_up.ends_with("CA")
-                || val_up.contains("CA ");
+            let is_tvs_ca = |s: &str| {
+                TVS_PREFIXES.iter().any(|p| s.contains(p))
+                    && (s.ends_with("CA") || s.contains("CA "))
+            };
+            let is_bidir = val_up.contains("BIDIR") || is_tvs_ca(&val_up) || is_tvs_ca(&mpn_up);
             if !is_bidir {
-                let pa = comp.pin_aliases.get("A").and_then(|v| v.first()).map(String::as_str);
-                let pk = comp.pin_aliases.get("K").and_then(|v| v.first()).map(String::as_str);
+                let pa = find_alias_ci(comp, "A")
+                    .or_else(|| find_alias_ci(comp, "ANODE"))
+                    .and_then(|v| v.first())
+                    .map(String::as_str);
+                let pk = find_alias_ci(comp, "K")
+                    .or_else(|| find_alias_ci(comp, "CATHODE"))
+                    .and_then(|v| v.first())
+                    .map(String::as_str);
                 if let (Some(pa), Some(pk)) = (pa, pk) {
                     if let (Some(na), Some(nk)) = (
                         pad_net(pad_to_net, &comp.refdes, pa),
@@ -1655,7 +2055,13 @@ fn check_diode_and_mosfet_rail_shorts(
                             && !is_negative_rail_name(na)
                             && state.nets.get(na).is_some_and(is_power_rail_net);
                         let k_is_gnd = BoardState::is_ground_net_name(nk);
-                        if a_is_pos_pwr && k_is_gnd {
+                        let va = state.nets.get(na).and_then(infer_net_voltage_mv);
+                        let vk = state.nets.get(nk).and_then(infer_net_voltage_mv);
+                        let pos_to_pos_short = matches!(
+                            (va, vk),
+                            (Some(a_mv), Some(k_mv)) if a_mv > 0 && k_mv > 0 && a_mv > k_mv + 1_000
+                        );
+                        if (a_is_pos_pwr && k_is_gnd) || pos_to_pos_short {
                             push_circuit_viol(
                                 state,
                                 rep,
@@ -1665,7 +2071,7 @@ fn check_diode_and_mosfet_rail_shorts(
                                     "diode {} is forward-biased directly across power rail '{}' (A) to '{}' (K) — dead short",
                                     comp.refdes, na, nk
                                 ),
-                                "flip protection/TVS diode polarity so cathode (K) connects to the positive rail and anode (A) to GND",
+                                "flip diode polarity or separate incompatible power rails",
                                 Some(comp.refdes.as_str()),
                                 Some(pa),
                                 Some(na),
@@ -1677,45 +2083,58 @@ fn check_diode_and_mosfet_rail_shorts(
             continue;
         }
 
-        // 2. Discrete 3-pin MOSFET bridging positive power rail directly to GND across D <-> S
-        //    (exclude 3-pin DPAK/SOT-23 voltage regulators that carry VIN/VOUT aliases!)
-        if comp.pads.len() == 3
-            && find_alias_ci(comp, "VIN").is_none()
-            && find_alias_ci(comp, "VOUT").is_none()
-        {
-            let pd = find_alias_ci(comp, "D").and_then(|v| v.first()).map(String::as_str);
-            let ps = find_alias_ci(comp, "S").and_then(|v| v.first()).map(String::as_str);
-            if let (Some(pd), Some(ps)) = (pd, ps) {
-                if let (Some(nd), Some(ns)) = (
-                    pad_net(pad_to_net, &comp.refdes, pd),
-                    pad_net(pad_to_net, &comp.refdes, ps),
-                ) {
-                    let d_pwr = !BoardState::is_ground_net_name(nd)
-                        && state.nets.get(nd).is_some_and(is_power_rail_net);
-                    let s_pwr = !BoardState::is_ground_net_name(ns)
-                        && state.nets.get(ns).is_some_and(is_power_rail_net);
-                    let d_gnd = BoardState::is_ground_net_name(nd);
-                    let s_gnd = BoardState::is_ground_net_name(ns);
-                    if (d_pwr && s_gnd) || (s_pwr && d_gnd) {
-                        let (pwr_pad, pwr_net, gnd_net) = if d_pwr {
-                            (pd, nd, ns)
-                        } else {
-                            (ps, ns, nd)
+        // 2. Any single-FET part with D+S aliases (SOT-23, SOT-223, DPAK, SOIC-8, DFN5x6, etc.)
+        //    bridging distinct power rails (|V_D - V_S| > 0) or power rail <-> GND across D <-> S
+        //    (exclude voltage regulators carrying VIN/VOUT aliases!)
+        if find_alias_ci(comp, "VIN").is_none() && find_alias_ci(comp, "VOUT").is_none() {
+            if let (Some(d_pads), Some(s_pads)) =
+                (find_alias_ci(comp, "D"), find_alias_ci(comp, "S"))
+            {
+                'fet_pair: for pd in d_pads {
+                    let Some(nd) = pad_net(pad_to_net, &comp.refdes, pd) else {
+                        continue;
+                    };
+                    for ps in s_pads {
+                        let Some(ns) = pad_net(pad_to_net, &comp.refdes, ps) else {
+                            continue;
                         };
-                        push_circuit_viol(
-                            state,
-                            rep,
-                            true,
-                            ViolationKind::CircuitPowerDomainShort,
-                            format!(
-                                "MOSFET {} directly shorts power rail '{}' to '{}' across D-S",
-                                comp.refdes, pwr_net, gnd_net
-                            ),
-                            "wire reverse-polarity P-FET in series (fuse -> D, S -> protected rail) or connect a load between the supply rail and D",
-                            Some(comp.refdes.as_str()),
-                            Some(pwr_pad),
-                            Some(pwr_net),
+                        if nd == ns {
+                            continue;
+                        }
+                        let d_pwr = !BoardState::is_ground_net_name(nd)
+                            && state.nets.get(nd).is_some_and(is_power_rail_net);
+                        let s_pwr = !BoardState::is_ground_net_name(ns)
+                            && state.nets.get(ns).is_some_and(is_power_rail_net);
+                        let d_gnd = BoardState::is_ground_net_name(nd);
+                        let s_gnd = BoardState::is_ground_net_name(ns);
+                        let vd = state.nets.get(nd).and_then(infer_net_voltage_mv);
+                        let vs = state.nets.get(ns).and_then(infer_net_voltage_mv);
+                        let rail_diff = matches!(
+                            (vd, vs),
+                            (Some(a), Some(b)) if (a - b).abs() > 0
                         );
+                        if (d_pwr && s_gnd) || (s_pwr && d_gnd) || rail_diff {
+                            let (pwr_pad, pwr_net, other_net) = if d_pwr || vd.unwrap_or(0).abs() >= vs.unwrap_or(0).abs() {
+                                (pd.as_str(), nd, ns)
+                            } else {
+                                (ps.as_str(), ns, nd)
+                            };
+                            push_circuit_viol(
+                                state,
+                                rep,
+                                true,
+                                ViolationKind::CircuitPowerDomainShort,
+                                format!(
+                                    "MOSFET {} directly shorts power rail '{}' to '{}' across D-S",
+                                    comp.refdes, pwr_net, other_net
+                                ),
+                                "wire reverse-polarity P-FET in series (fuse -> D, S -> protected rail) or connect a load between the supply rail and D",
+                                Some(comp.refdes.as_str()),
+                                Some(pwr_pad),
+                                Some(pwr_net),
+                            );
+                            break 'fet_pair;
+                        }
                     }
                 }
             }
@@ -1738,22 +2157,16 @@ fn find_alias_ci<'a>(comp: &'a Component, target_upper: &str) -> Option<&'a [Str
 fn check_regulator_bypass(
     state: &BoardState,
     pad_to_net: &PadNetMap<'_>,
+    zero_ohm: &ZeroOhmGroups<'_>,
     rep: &mut VerifyReport,
 ) {
     for comp in state.components.values() {
-        let fp_low = comp.footprint_name.to_ascii_lowercase();
-        let is_reg_pkg = fp_low.contains("sot-223")
-            || fp_low.contains("sot223")
-            || fp_low.contains("dpak")
-            || fp_low.contains("to-252")
-            || fp_low.contains("ams1117")
-            || is_active_ic(comp);
-        if !is_reg_pkg {
+        if comp.mount_type == MountType::Mech || is_passive(comp) || is_connector(comp) {
             continue;
         }
-        let (Some(vin_pads), Some(vout_pads)) =
-            (find_alias_ci(comp, "VIN"), find_alias_ci(comp, "VOUT"))
-        else {
+        let vin_pads = find_alias_ci(comp, "VIN").or_else(|| find_alias_ci(comp, "IN"));
+        let vout_pads = find_alias_ci(comp, "VOUT").or_else(|| find_alias_ci(comp, "OUT"));
+        let (Some(vin_pads), Some(vout_pads)) = (vin_pads, vout_pads) else {
             continue;
         };
         'pair: for vp in vin_pads {
@@ -1764,15 +2177,15 @@ fn check_regulator_bypass(
                 let Some(n_out) = pad_net(pad_to_net, &comp.refdes, op) else {
                     continue;
                 };
-                if n_in == n_out {
+                if zero_ohm.same(n_in, n_out) {
                     push_circuit_viol(
                         state,
                         rep,
                         true,
                         ViolationKind::CircuitRegulatorBypass,
                         format!(
-                            "regulator {} shorts VIN (pad {}) and VOUT (pad {}) onto the same net '{}'",
-                            comp.refdes, vp, op, n_in
+                            "regulator {} shorts VIN (pad {}, '{}') and VOUT (pad {}, '{}')",
+                            comp.refdes, vp, n_in, op, n_out
                         ),
                         "connect regulator VIN and VOUT to separate input and output supply nets",
                         Some(comp.refdes.as_str()),
@@ -2527,8 +2940,8 @@ mod tests {
             };
             assert!(is_power_rail_net(&net), "expected power rail for {name}");
         }
-        // Negative rail must NOT be stripped or misclassified as +5V
-        assert_eq!(canonical_rail_voltage_mv("-5V", None), None);
+        // Negative rail must return signed -5000 mV (NOT +5000 mV!) and NOT be classified as a positive rail
+        assert_eq!(canonical_rail_voltage_mv("-5V", None), Some(-5_000));
         let neg = Net {
             name: "-5V".into(),
             pads: Vec::new(),
@@ -2642,5 +3055,170 @@ mod tests {
         assert!(refs.contains("Q4"), "expected D-S shorted Q4 error: {:?}", rep.erc_errors);
         assert!(!refs.contains("D2"), "reverse-biased D2 must not fire: {:?}", rep.erc_errors);
         assert!(!refs.contains("Q1"), "low-side Q1 must not fire: {:?}", rep.erc_errors);
+    }
+
+    #[test]
+    fn test_r3_a4_circuit_lint_hardening() {
+        // 1. parse_passive_voltage_rating_mv scans ALL tokens including '-' delimiter
+        assert_eq!(parse_passive_voltage_rating_mv("16V_10uF"), Some(16_000));
+        assert_eq!(parse_passive_voltage_rating_mv("10uF-16V"), Some(16_000));
+
+        // 2. Multi-underscore & signed negative rails + USB-PD VBUS returns net_class_voltage_mv
+        assert_eq!(canonical_rail_voltage_mv("VDD_3V3_ANA", None), Some(3_300));
+        assert_eq!(canonical_rail_voltage_mv("PWR_MAIN_12V", None), Some(12_000));
+        assert_eq!(canonical_rail_voltage_mv("-5V", None), Some(-5_000));
+        assert_eq!(canonical_rail_voltage_mv("NEG_12V_ANA", None), Some(-12_000));
+        assert_eq!(canonical_rail_voltage_mv("3V3_EN", None), None);
+        assert_eq!(canonical_rail_voltage_mv("5V_PG", None), None);
+        assert_eq!(canonical_rail_voltage_mv("VBUS", Some(20_000)), Some(20_000));
+
+        // 3. 0R resistor bridge collapses power_domain_shorts (3V3 <-> 5V) and SOT-23 regulator_bypass (IN/OUT)
+        let mut st_0r = BoardState::new();
+        let r0 = comp("R0", "RES_0603", "0R", &["1", "2"]);
+        let mut u_ldo = comp("U_LDO", "SOT-23", "AP2112K-3.3", &["1", "2", "3"]);
+        u_ldo.pin_aliases.insert("IN".into(), vec!["1".into()]);
+        u_ldo.pin_aliases.insert("GND".into(), vec!["2".into()]);
+        u_ldo.pin_aliases.insert("OUT".into(), vec!["3".into()]);
+        add_comp(&mut st_0r, r0);
+        add_comp(&mut st_0r, u_ldo);
+        add_net(&mut st_0r, "5V", &[("U_LDO", "1"), ("R0", "1")], true, None);
+        add_net(&mut st_0r, "3V3", &[("U_LDO", "3"), ("R0", "2")], false, None);
+        add_net(&mut st_0r, "GND", &[("U_LDO", "2")], false, None);
+        let rep_0r = crate::verify_board(&st_0r);
+        assert!(
+            rep_0r.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "0R bridge between 5V and 3V3 must fail CircuitPowerDomainShort: {:?}",
+            rep_0r.erc_errors
+        );
+        assert!(
+            rep_0r.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitRegulatorBypass && e.refdes.as_deref() == Some("U_LDO")),
+            "0R bridge across SOT-23 LDO IN/OUT must fail CircuitRegulatorBypass: {:?}",
+            rep_0r.erc_errors
+        );
+
+        // 4. Diode forward-short: SOD123 lowercase anode/cathode, non-TVS CA NOT exempt,
+        //    TVS SMBJ24CA exempt, and positive-to-positive V(A)=12V > V(K)=3V3 + 1V flagged!
+        let mut st_dm = BoardState::new();
+        let mut d_ca = comp("D_NONTVS", "SOD123", "BAV99CA", &["1", "2"]);
+        d_ca.pin_aliases.insert("anode".into(), vec!["1".into()]);
+        d_ca.pin_aliases.insert("cathode".into(), vec!["2".into()]);
+        let mut d_tvs_bi = comp("D_TVSBI", "DO-214AA", "SMBJ24CA", &["1", "2"]);
+        d_tvs_bi.pin_aliases.insert("A".into(), vec!["1".into()]);
+        d_tvs_bi.pin_aliases.insert("K".into(), vec!["2".into()]);
+        let mut d_pos = comp("D_POS", "SOT-23", "BAT54", &["1", "2", "3"]);
+        d_pos.pin_aliases.insert("A".into(), vec!["1".into()]);
+        d_pos.pin_aliases.insert("K".into(), vec!["2".into()]);
+        // 8-pin SOIC-8 MOSFET shorting 12V <-> 3V3 across D-S
+        let mut q_soic = comp("Q_BIG", "SOIC-8", "AO4407", &["1", "2", "3", "4", "5", "6", "7", "8"]);
+        q_soic.pin_aliases.insert("S".into(), vec!["1".into(), "2".into(), "3".into()]);
+        q_soic.pin_aliases.insert("G".into(), vec!["4".into()]);
+        q_soic.pin_aliases.insert("D".into(), vec!["5".into(), "6".into(), "7".into(), "8".into()]);
+        add_comp(&mut st_dm, d_ca);
+        add_comp(&mut st_dm, d_tvs_bi);
+        add_comp(&mut st_dm, d_pos);
+        add_comp(&mut st_dm, q_soic);
+        add_net(&mut st_dm, "12V", &[("D_NONTVS", "1"), ("D_TVSBI", "1"), ("D_POS", "1"), ("Q_BIG", "5")], true, None);
+        add_net(&mut st_dm, "3V3", &[("D_POS", "2"), ("Q_BIG", "1")], true, None);
+        add_net(&mut st_dm, "GND", &[("D_NONTVS", "2"), ("D_TVSBI", "2")], false, None);
+        let rep_dm = crate::verify_board(&st_dm);
+        let dm_refs: BTreeSet<_> = rep_dm
+            .erc_errors
+            .iter()
+            .filter(|e| e.kind == ViolationKind::CircuitPowerDomainShort)
+            .filter_map(|e| e.refdes.as_deref())
+            .collect();
+        assert!(dm_refs.contains("D_NONTVS"), "non-TVS BAV99CA must NOT be exempted: {:?}", rep_dm.erc_errors);
+        assert!(!dm_refs.contains("D_TVSBI"), "bidirectional TVS SMBJ24CA must be exempted: {:?}", rep_dm.erc_errors);
+        assert!(dm_refs.contains("D_POS"), "SOT-23 diode 12V(A) -> 3V3(K) must fire: {:?}", rep_dm.erc_errors);
+        assert!(dm_refs.contains("Q_BIG"), "SOIC-8 MOSFET D(12V) <-> S(3V3) must fire: {:?}", rep_dm.erc_errors);
+
+        // 5. Conservative abs-max inference: STM32 on 5V & AP2112 on 12V -> hard ERC errors!
+        let mut st_abs = BoardState::new();
+        let u_mcu = comp("U_STM", "LQFP-32", "STM32G030", &["1", "2"]);
+        let u_reg = comp("U_AP", "SOT-23-5", "AP2112K-3.3", &["1", "2", "3", "4", "5"]);
+        add_comp(&mut st_abs, u_mcu);
+        add_comp(&mut st_abs, u_reg);
+        add_net(&mut st_abs, "5V", &[("U_STM", "1")], true, None);
+        add_net(&mut st_abs, "12V", &[("U_AP", "1")], true, None);
+        add_net(&mut st_abs, "GND", &[("U_STM", "2"), ("U_AP", "2")], false, None);
+        let rep_abs = crate::verify_board(&st_abs);
+        let abs_refs: BTreeSet<_> = rep_abs
+            .erc_errors
+            .iter()
+            .filter(|e| e.kind == ViolationKind::CircuitVoltageDerating)
+            .filter_map(|e| e.refdes.as_deref())
+            .collect();
+        assert!(abs_refs.contains("U_STM"), "STM32 on 5V must fail abs-max as Error: {:?}", rep_abs.erc_errors);
+        assert!(abs_refs.contains("U_AP"), "AP2112 on 12V must fail abs-max as Error: {:?}", rep_abs.erc_errors);
+
+        // 6. CircuitUsbCcPulldown: random MCU on CC1 does NOT exempt; valid DFP 56k Rp pull-up to 5V DOES exempt!
+        let mut st_cc = BoardState::new();
+        let j_usb = comp("J_USB", "USB_C_Receptacle_HRO_TYPE-C-31-M-12", "USB-C", &["A4B9", "A1B12", "A5", "B5"]);
+        let u_not_pd = comp("U_MCU", "QFN-24", "STM32F103", &["1", "2", "3", "4"]);
+        let r_rp = comp("R_RP", "RES_0603", "56k", &["1", "2"]);
+        add_comp(&mut st_cc, j_usb);
+        add_comp(&mut st_cc, u_not_pd);
+        add_comp(&mut st_cc, r_rp);
+        add_net(&mut st_cc, "5V", &[("J_USB", "A4B9"), ("R_RP", "1")], true, None);
+        add_net(&mut st_cc, "CC1", &[("J_USB", "A5"), ("U_MCU", "1")], false, None);
+        add_net(&mut st_cc, "CC2", &[("J_USB", "B5"), ("R_RP", "2")], false, None);
+        add_net(&mut st_cc, "GND", &[("J_USB", "A1B12"), ("U_MCU", "2")], false, None);
+        let rep_cc = crate::verify_board(&st_cc);
+        let cc_warns: Vec<_> = rep_cc
+            .lint_warnings
+            .iter()
+            .filter(|w| w.kind == ViolationKind::CircuitUsbCcPulldown)
+            .collect();
+        assert_eq!(cc_warns.len(), 1, "STM32 on CC1 must warn while 56k DFP Rp on CC2 passes: {:?}", cc_warns);
+        assert_eq!(cc_warns[0].pad_id.as_deref(), Some("A5"));
+
+        // 7. CircuitLedCurrentLimit: 1m resistor fails, unrelated pullup on GPIO-driven LED fails,
+        //    series LED string passes, low-side MOSFET sink resistor passes!
+        let mut st_led = BoardState::new();
+        let d_1m = comp("D_1M", "LED_0603", "red", &["1", "2"]);
+        let r_1m = comp("R_1M", "RES_0603", "1m", &["1", "2"]);
+        let u_g = comp("U_G", "QFN-16", "MCU", &["1", "2", "3"]);
+        let d_gpu = comp("D_GPU", "LED_0603", "red", &["1", "2"]);
+        let r_gpu = comp("R_GPU", "RES_0603", "10k", &["1", "2"]);
+        let d_s1 = comp("D_S1", "LED_0603", "green", &["1", "2"]);
+        let d_s2 = comp("D_S2", "LED_0603", "green", &["1", "2"]);
+        let r_ser = comp("R_SER", "RES_0603", "330R", &["1", "2"]);
+        let d_fet = comp("D_FET", "LED_0603", "blue", &["1", "2"]);
+        let mut q_low = comp("Q_LOW", "SOT-23", "2N7002", &["1", "2", "3"]);
+        q_low.pin_aliases.insert("G".into(), vec!["1".into()]);
+        q_low.pin_aliases.insert("S".into(), vec!["2".into()]);
+        q_low.pin_aliases.insert("D".into(), vec!["3".into()]);
+        let r_sink = comp("R_SINK", "RES_0603", "330R", &["1", "2"]);
+        add_comp(&mut st_led, d_1m);
+        add_comp(&mut st_led, r_1m);
+        add_comp(&mut st_led, u_g);
+        add_comp(&mut st_led, d_gpu);
+        add_comp(&mut st_led, r_gpu);
+        add_comp(&mut st_led, d_s1);
+        add_comp(&mut st_led, d_s2);
+        add_comp(&mut st_led, r_ser);
+        add_comp(&mut st_led, d_fet);
+        add_comp(&mut st_led, q_low);
+        add_comp(&mut st_led, r_sink);
+        add_net(&mut st_led, "5V", &[("R_1M", "1"), ("R_GPU", "1"), ("D_S1", "1"), ("D_FET", "1")], true, None);
+        add_net(&mut st_led, "N_1M", &[("R_1M", "2"), ("D_1M", "1")], false, None);
+        add_net(&mut st_led, "N_GPU", &[("U_G", "3"), ("D_GPU", "1"), ("R_GPU", "2")], false, None);
+        add_net(&mut st_led, "N_MID", &[("D_S1", "2"), ("D_S2", "1")], false, None);
+        add_net(&mut st_led, "N_SR", &[("D_S2", "2"), ("R_SER", "1")], false, None);
+        add_net(&mut st_led, "N_FD", &[("D_FET", "2"), ("Q_LOW", "3")], false, None);
+        add_net(&mut st_led, "N_FS", &[("Q_LOW", "2"), ("R_SINK", "1")], false, None);
+        add_net(&mut st_led, "GND", &[("D_1M", "2"), ("U_G", "2"), ("D_GPU", "2"), ("R_SER", "2"), ("R_SINK", "2")], false, None);
+        let rep_led = crate::verify_board(&st_led);
+        let led_refs: BTreeSet<_> = rep_led
+            .lint_warnings
+            .iter()
+            .filter(|w| w.kind == ViolationKind::CircuitLedCurrentLimit)
+            .filter_map(|w| w.refdes.as_deref())
+            .collect();
+        assert!(led_refs.contains("D_1M"), "1mOhm resistor must fail CircuitLedCurrentLimit: {:?}", led_refs);
+        assert!(led_refs.contains("D_GPU"), "unrelated pullup on GPIO-driven LED must fail: {:?}", led_refs);
+        assert!(!led_refs.contains("D_S1"), "series LED string D_S1 must pass: {:?}", led_refs);
+        assert!(!led_refs.contains("D_S2"), "series LED string D_S2 must pass: {:?}", led_refs);
+        assert!(!led_refs.contains("D_FET"), "low-side MOSFET sink resistor LED must pass: {:?}", led_refs);
     }
 }

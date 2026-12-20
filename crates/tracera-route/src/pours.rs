@@ -19,7 +19,7 @@ use tracera_core::{
     dist_sq128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
     point_to_segment_dist_sq, polygon_area_2x, polygon_bbox, segment_to_oriented_roundrect_dist,
     segment_to_segment_dist_sq, BoardOutline, BoardState, CopperOrigin, CopperPour, CoreError,
-    HoleType, KeepoutShape, Layer, OrientedRoundRect, PlaneIntent, PourShape, Pt,
+    HoleType, KeepoutShape, Layer, OrientedRoundRect, PlaneIntent, PourShape, Pt, RectNm,
     StitchConfig, ThermalSpoke, TrackSegment, Via, MAX_STITCH_VIAS, POUR_GUARD_BAND_NM,
 };
 
@@ -386,6 +386,140 @@ pub fn materialize_pours(state: &mut BoardState) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Subtract panel-added NPTH drills (`PANEL_*`, e.g., MouseBite perforations & rail tooling holes)
+/// from already-tiled `CopperPour` polygons on an expanded panel without altering single-board
+/// outline insets, corner radii, or V-score tile boundaries.
+#[inline(never)]
+pub fn subtract_panel_drills_from_pours(state: &mut BoardState) {
+    if state.pours.is_empty() {
+        return;
+    }
+    let mut panel_drills: Vec<(Pt, Pt, i64, RectNm)> = Vec::new();
+    for comp in state.components.values() {
+        if !comp.refdes.starts_with("PANEL_") {
+            continue;
+        }
+        for pad in &comp.pads {
+            if pad.hole_type != HoleType::Npth {
+                continue;
+            }
+            if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
+                let r = dia / 2;
+                let bb = RectNm::new(
+                    p0.x.min(p1.x) - r,
+                    p0.y.min(p1.y) - r,
+                    p0.x.max(p1.x) + r,
+                    p0.y.max(p1.y) + r,
+                );
+                panel_drills.push((p0, p1, dia, bb));
+            }
+        }
+    }
+    if panel_drills.is_empty() {
+        return;
+    }
+
+    let rules = state.rules.clone();
+    let erode_u = nm_to_u(rules.min_pour_width_nm / 2 + POUR_GUARD_BAND_NM);
+    let dilate_u = nm_to_u(rules.min_pour_width_nm / 2);
+
+    for pour in Arc::make_mut(&mut state.pours).iter_mut() {
+        if pour.shapes.is_empty() {
+            continue;
+        }
+        let clr = rules.min_npth_to_copper_nm.max(pour.clearance_nm) + POUR_GUARD_BAND_NM;
+        let mut pour_bb: Option<RectNm> = None;
+        for sh in &pour.shapes {
+            let bb = polygon_bbox(&sh.outer);
+            pour_bb = Some(pour_bb.map_or(bb, |acc| acc.union(&bb)));
+        }
+        let Some(pbb) = pour_bb else {
+            continue;
+        };
+
+        let mut clip_contours: Vec<IntContour<i32>> = Vec::new();
+        let mut hit_drills: Vec<(Pt, Pt, i64)> = Vec::new();
+        for &(p0, p1, dia, dbb) in &panel_drills {
+            let rad = dia / 2 + clr;
+            if dbb.expand(clr).intersects(&pbb) {
+                clip_contours.push(circumscribed_capsule(p0, p1, rad));
+                hit_drills.push((p0, p1, rad));
+            }
+        }
+        if clip_contours.is_empty() {
+            continue;
+        }
+
+        let mut subject: IntShapes<i32> = Vec::with_capacity(pour.shapes.len());
+        for sh in &pour.shapes {
+            if sh.outer.len() < 3 {
+                continue;
+            }
+            let mut outer: IntContour<i32> = sh.outer.iter().copied().map(to_ip).collect();
+            if polygon_area_2x(&sh.outer) < 0 {
+                outer.reverse();
+            }
+            let mut rings = Vec::with_capacity(1 + sh.holes.len());
+            rings.push(outer);
+            for h in &sh.holes {
+                if h.len() < 3 {
+                    continue;
+                }
+                let mut hr: IntContour<i32> = h.iter().copied().map(to_ip).collect();
+                if polygon_area_2x(h) > 0 {
+                    hr.reverse();
+                }
+                rings.push(hr);
+            }
+            subject.push(rings);
+        }
+
+        let p_raw = overlay_diff(&subject, &clip_contours);
+        let eroded = offset_shapes(&p_raw, -erode_u);
+        let dilated = offset_shapes(&eroded, dilate_u);
+        let p_clean = overlay_intersect(&dilated, &p_raw);
+
+        let mut new_shapes: Vec<PourShape> = Vec::with_capacity(p_clean.len());
+        for shape in p_clean {
+            if shape.is_empty() || shape[0].len() < 3 {
+                continue;
+            }
+            let outer: Vec<Pt> = shape[0].iter().copied().map(from_ip).collect();
+            if polygon_area_2x(&outer).abs() < 10_000_000 {
+                continue;
+            }
+            let holes: Vec<Vec<Pt>> = shape[1..]
+                .iter()
+                .filter(|h| h.len() >= 3)
+                .map(|h| h.iter().copied().map(from_ip).collect())
+                .collect();
+            new_shapes.push(PourShape { outer, holes });
+        }
+
+        tracera_core::compact_sort_by(&mut new_shapes, |a, b| {
+            let aa = polygon_area_2x(&a.outer).abs();
+            let ab = polygon_area_2x(&b.outer).abs();
+            let ba = polygon_bbox(&a.outer);
+            let bb = polygon_bbox(&b.outer);
+            ab.cmp(&aa)
+                .then(ba.min_x.cmp(&bb.min_x))
+                .then(ba.min_y.cmp(&bb.min_y))
+                .then(a.outer.len().cmp(&b.outer.len()))
+        });
+
+        pour.spokes.retain(|sp| {
+            let hw = sp.width_nm / 2;
+            let clear_drills = hit_drills.iter().all(|&(p0, p1, rad)| {
+                let req = rad + hw;
+                tracera_core::segment_to_segment_dist_sq(sp.a, sp.b, p0, p1)
+                    >= (req as i128) * (req as i128)
+            });
+            clear_drills && new_shapes.iter().any(|s| point_in_pour_shape(sp.b, s))
+        });
+        pour.shapes = new_shapes;
+    }
+}
+
 fn build_single_pour(
     state: &BoardState,
     outline: &BoardOutline,
@@ -397,7 +531,18 @@ fn build_single_pour(
         .clearance_nm
         .max(rules.min_clearance_nm)
         .max(state.net_clearance(&intent.net));
-    let edge_clear = rules.min_copper_to_edge_nm;
+    let is_hv = state
+        .nets
+        .get(&intent.net)
+        .and_then(|n| n.class.voltage_mv)
+        .is_some_and(|mv| mv >= 60_000);
+    let edge_clear = if is_hv {
+        rules
+            .min_copper_to_edge_nm
+            .max(state.net_clearance(&intent.net))
+    } else {
+        rules.min_copper_to_edge_nm
+    };
 
     // 1a. Eroded board outline (exact rounded-corner capsule subtraction on outer edges + cutouts
     //     so concave/reflex vertices of L/X board_poly outlines strictly satisfy DrcEdgeClearance).
@@ -565,9 +710,9 @@ fn build_single_pour(
         }
     }
 
-    // Copper keepouts (e.g., NPTH mounting screw heads)
+    // Pour keepouts (e.g., NPTH mounting screw heads, antenna / HV pour-only keepouts)
     for k in state.keepouts.iter() {
-        if !k.block_copper || !k.layers.applies_to(layer) {
+        if !k.block_pour || !k.layers.applies_to(layer) {
             continue;
         }
         match k.shape {
@@ -780,7 +925,17 @@ fn via_site_clear(
     let (drill, od) = state.net_via_spec(net);
     let net_clr = state.net_clearance(net).max(rules.min_clearance_nm);
     let base_clr = net_clr.max(rules.min_pth_to_copper_nm) + 100_000;
-    let edge_req = rules.min_copper_to_edge_nm + od / 2 + 50_000;
+    let is_hv = state
+        .nets
+        .get(net)
+        .and_then(|n| n.class.voltage_mv)
+        .is_some_and(|mv| mv >= 60_000);
+    let base_edge = if is_hv {
+        rules.min_copper_to_edge_nm.max(state.net_clearance(net))
+    } else {
+        rules.min_copper_to_edge_nm
+    };
+    let edge_req = base_edge + od / 2 + 50_000;
     let edge_req2 = (edge_req as i128) * (edge_req as i128);
     let n_edge = outline.outer.len();
     let self_via_req = (od + net_clr).max(drill + rules.min_drill_to_drill_same_nm) + 50_000;
@@ -2295,5 +2450,186 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_r3_c2_hv_pour_edge_and_cutout_clearance_and_block_pour_keepout() {
+        use tracera_core::{Keepout, KeepoutLayers, NM_PER_MM};
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_2l());
+        let mut outline = BoardOutline::rect(30 * NM_PER_MM, 20 * NM_PER_MM, 1_600_000, 1);
+        // Interior 4 mm x 4 mm cutout centered at (15, 10)
+        outline.cutouts.push(vec![
+            Pt::new(13 * NM_PER_MM, 8 * NM_PER_MM),
+            Pt::new(17 * NM_PER_MM, 8 * NM_PER_MM),
+            Pt::new(17 * NM_PER_MM, 12 * NM_PER_MM),
+            Pt::new(13 * NM_PER_MM, 12 * NM_PER_MM),
+        ]);
+        st.outline = Some(Arc::new(outline));
+
+        // Anchor pad on HV net at (6, 10)
+        Arc::make_mut(&mut st.components).insert(
+            "J1".into(),
+            Component {
+                refdes: "J1".into(),
+                footprint_name: "pad1".into(),
+                value: String::new(),
+                lcsc: None,
+                mpn: None,
+                voltage_rating_mv: None,
+                power_rating_mw: None,
+                sch_group: None,
+                mount_type: MountType::Tht,
+                dnp: false,
+                side: Layer::Top,
+                pos: Pt::new(6 * NM_PER_MM, 10 * NM_PER_MM),
+                rot_mdeg: 0,
+                locked: false,
+                allow_edge_overhang: false,
+                edge_datum_local: Pt::new(0, 0),
+                cpl_rot_offset_mdeg: 0,
+                cpl_xy_offset_nm: Pt::new(0, 0),
+                height_nm: None,
+                model3d: None,
+                pads: vec![Pad {
+                    id: "1".into(),
+                    pos: Pt::new(0, 0),
+                    size: (1_600_000, 1_600_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Circle,
+                    hole_type: HoleType::Pth,
+                    drill_nm: 800_000,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: Vec::new(),
+                    pin_type: PinType::Passive,
+                    thermal_relief: false,
+                    fine_pitch: false,
+                }],
+                pin_aliases: std::collections::BTreeMap::new(),
+                nc_pads: std::collections::BTreeSet::new(),
+                courtyard: RectNm::new(-900_000, -900_000, 900_000, 900_000),
+                courtyard_extra: Vec::new(),
+                body: RectNm::new(-800_000, -800_000, 800_000, 800_000),
+                thermal_vias: Vec::new(),
+                silk: Vec::new(),
+            },
+        );
+        // HV net: 120 V (120_000 mV >= 60_000 mV) with 1.5 mm clearance
+        Arc::make_mut(&mut st.nets).insert(
+            "HV_BUS".into(),
+            Net {
+                name: "HV_BUS".into(),
+                pads: vec![tracera_core::PadRef::new("J1", "1")],
+                class: NetClass {
+                    clearance_nm: Some(1_500_000),
+                    voltage_mv: Some(120_000),
+                    ..NetClass::default()
+                },
+                power_source: true,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "HV_BUS".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            thermal: false,
+            spoke_width_nm: 300_000,
+            bounds: None,
+            polygon: Vec::new(),
+        });
+
+        // Pour-only keepout (block_pour=true, block_copper=false) at (22, 6) -> MUST subtract pour
+        Arc::make_mut(&mut st.keepouts).push(Keepout {
+            label: "POUR_ONLY_KO".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                20 * NM_PER_MM,
+                4 * NM_PER_MM,
+                24 * NM_PER_MM,
+                8 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Bottom,
+            block_copper: false,
+            block_pour: true,
+            block_vias: false,
+            block_components: false,
+            owner_ref: None,
+        });
+        // Track-only keepout (block_pour=false, block_copper=true) at (22, 14) -> must NOT subtract pour
+        Arc::make_mut(&mut st.keepouts).push(Keepout {
+            label: "TRACK_ONLY_KO".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                20 * NM_PER_MM,
+                12 * NM_PER_MM,
+                24 * NM_PER_MM,
+                16 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Bottom,
+            block_copper: true,
+            block_pour: false,
+            block_vias: false,
+            block_components: false,
+            owner_ref: None,
+        });
+
+        st.pours_dirty = true;
+        materialize_pours(&mut st).unwrap();
+        assert_eq!(st.pours.len(), 1);
+        assert!(!st.pours[0].shapes.is_empty());
+
+        let hv_req = 1_500_000_i64;
+        let hv_req2 = (hv_req as i128) * (hv_req as i128);
+        let out = st.outline.as_ref().unwrap();
+        for sh in &st.pours[0].shapes {
+            // 1. Every outer vertex must stay >= 1.5 mm inside board outer boundary
+            for &p in &sh.outer {
+                assert!(
+                    p.x >= hv_req
+                        && p.x <= 30 * NM_PER_MM - hv_req
+                        && p.y >= hv_req
+                        && p.y <= 20 * NM_PER_MM - hv_req,
+                    "HV pour outer vertex {:?} violates 1.5mm board-edge clearance",
+                    p
+                );
+            }
+            // 2. Every pour boundary segment (outer & holes) must stay >= 1.5 mm from cutout edges
+            for ring in std::iter::once(&sh.outer).chain(sh.holes.iter()) {
+                let rn = ring.len();
+                for i in 0..rn {
+                    let a = ring[i];
+                    let b = ring[(i + 1) % rn];
+                    for cut in &out.cutouts {
+                        let cn = cut.len();
+                        for ci in 0..cn {
+                            let d2 = tracera_core::segment_to_segment_dist_sq(
+                                a,
+                                b,
+                                cut[ci],
+                                cut[(ci + 1) % cn],
+                            );
+                            assert!(
+                                d2 >= hv_req2,
+                                "HV pour edge {:?}->{:?} violates 1.5mm cutout clearance (got {} nm)",
+                                a,
+                                b,
+                                isqrt128(d2)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Pour-only keepout center (22, 6) must NOT be inside pour; track-only keepout center (22, 14) MUST be inside pour
+        let pt_pour_ko = Pt::new(22 * NM_PER_MM, 6 * NM_PER_MM);
+        let pt_track_ko = Pt::new(22 * NM_PER_MM, 14 * NM_PER_MM);
+        assert!(
+            !st.pours[0].shapes.iter().any(|s| point_in_pour_shape(pt_pour_ko, s)),
+            "pour-only keepout (block_pour=true, block_copper=false) must subtract from pour"
+        );
+        assert!(
+            st.pours[0].shapes.iter().any(|s| point_in_pour_shape(pt_track_ko, s)),
+            "track-only keepout (block_pour=false, block_copper=true) must NOT subtract from pour"
+        );
     }
 }

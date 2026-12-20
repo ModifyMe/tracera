@@ -1422,6 +1422,8 @@ mod tests {
             block_copper: true,
             block_vias: true,
             block_components: false,
+            block_pour: true,
+            owner_ref: None,
         });
         Arc::make_mut(&mut st.vias).push(Via {
             pos: Pt::new(12 * NM_PER_MM, 15 * NM_PER_MM),

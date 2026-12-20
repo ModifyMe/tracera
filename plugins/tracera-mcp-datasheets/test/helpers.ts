@@ -7,6 +7,7 @@ import { setNetworkHooks } from "../src/net.ts";
 export const ENV_KEYS = [
   "TRACERA_OFFLINE",
   "TRACERA_CACHE_DIR",
+  "TRACERA_ALLOWED_CACHE_ROOT",
   "TRACERA_DATASHEET_CACHE",
   "XDG_CACHE_HOME",
   "KICAD_SYMBOL_DIR",

@@ -694,6 +694,22 @@ mod tests {
         ]);
 
         st.teardrops_cfg = Some(TeardropConfig::default());
+        let mk_td = |c: Pt| Teardrop {
+            layer: Layer::Top,
+            net: "GND".into(),
+            poly: [
+                c,
+                Pt::new(c.x, c.y - 250_000),
+                Pt::new(c.x + 600_000, c.y - 100_000),
+                Pt::new(c.x + 600_000, c.y + 100_000),
+                Pt::new(c.x, c.y + 250_000),
+            ],
+        };
+        st.teardrops = Arc::new(vec![
+            mk_td(Pt::new(23 * NM_PER_MM, 15 * NM_PER_MM)), // U1.SH1
+            mk_td(Pt::new(12 * NM_PER_MM, 15 * NM_PER_MM)), // via 0
+            mk_td(Pt::new(14 * NM_PER_MM, 15 * NM_PER_MM)), // via 1
+        ]);
 
         // Zones: one thermal, one solid
         st.plane_intents = Arc::new(vec![
@@ -725,6 +741,8 @@ mod tests {
             block_copper: true,
             block_vias: true,
             block_components: false,
+            block_pour: true,
+            owner_ref: None,
         }]);
 
         // User label + hoisted auto_refdes labels
@@ -1789,6 +1807,63 @@ mod tests {
         assert!(
             zip_bytes.windows(b"panel.GVS".len()).any(|w| w == b"panel.GVS"),
             "export_gerber_zip must include panel.GVS"
+        );
+    }
+
+    #[test]
+    fn test_r3_b3_kicad_teardrops_clamping_and_accepted_only() {
+        let mut st = base_board(30, 20);
+        // Two vias on GND: only via 0 has an accepted teardrop in state.teardrops
+        st.vias = Arc::new(vec![
+            Via::through(Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM), 300_000, 600_000, "GND".into(), CopperOrigin::Auto),
+            Via::through(Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM), 300_000, 600_000, "GND".into(), CopperOrigin::Auto),
+        ]);
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: Vec::new(),
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        // Out-of-range ratios: width=150 (>100 -> 100 -> 1), length=10 (<20 -> 20 -> 0.2)
+        st.teardrops_cfg = Some(TeardropConfig {
+            length_ratio_pct: 10,
+            width_ratio_pct: 150,
+            max_len_nm: NM_PER_MM,
+        });
+        st.teardrops = Arc::new(vec![Teardrop {
+            layer: Layer::Top,
+            net: "GND".into(),
+            poly: [
+                Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+                Pt::new(10 * NM_PER_MM, 9_750_000),
+                Pt::new(10_600_000, 9_900_000),
+                Pt::new(10_600_000, 10_100_000),
+                Pt::new(10 * NM_PER_MM, 10_250_000),
+            ],
+        }]);
+        let pcb = export_kicad_pcb(&st).unwrap();
+        assert_eq!(
+            pcb.matches("(teardrops ").count(),
+            1,
+            "only via 0 (with accepted teardrop in state.teardrops) may emit (teardrops ...):\n{pcb}"
+        );
+        assert!(
+            pcb.contains("(best_length_ratio 0.2)") && pcb.contains("(best_width_ratio 1)"),
+            "ratios must be clamped to length 20..=200 (0.2) and width 55..=100 (1):\n{pcb}"
+        );
+        // Also test upper length clamp (500 -> 200 -> 2) and lower width clamp (10 -> 55 -> 0.55)
+        st.teardrops_cfg = Some(TeardropConfig {
+            length_ratio_pct: 500,
+            width_ratio_pct: 10,
+            max_len_nm: NM_PER_MM,
+        });
+        let pcb2 = export_kicad_pcb(&st).unwrap();
+        assert!(
+            pcb2.contains("(best_length_ratio 2)") && pcb2.contains("(best_width_ratio 0.55)"),
+            "ratios must clamp to length 2 and width 0.55:\n{pcb2}"
         );
     }
 }

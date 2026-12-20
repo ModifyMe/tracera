@@ -1183,6 +1183,8 @@ mod tests {
             refdes: "J_AIN".into(),
             kicad_ref: "J_AIN1".into(),
             value: "JST-PH-4".into(),
+            lcsc: None,
+            mpn: None,
             rating_text: None,
             pkg_lcsc_text: "JST_PH_4P".into(),
             footprint_name: "JST_PH_4P".into(),

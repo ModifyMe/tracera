@@ -73,13 +73,41 @@ fn fmt_nm_mm_trimmed(nm: i64, decimals: u32) -> String {
 
 /// Verified KiCad 8.0 (20240108) native `(teardrops ...)` S-expression block.
 /// Uses `(curve_points 0)` — NEVER `(curved_edges ...)`!
+/// Clamps `width_ratio_pct` to `55..=100` and `length_ratio_pct` to `20..=200`
+/// to match `materialize_teardrops`.
 fn fmt_teardrops_kicad8(cfg: TeardropConfig) -> String {
+    let len_pct = cfg.length_ratio_pct.clamp(20, 200);
+    let wid_pct = cfg.width_ratio_pct.clamp(55, 100);
     format!(
         " (teardrops (best_length_ratio {}) (max_length {}) (best_width_ratio {}) (max_width 2) (curve_points 0) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes))",
-        fmt_ratio_pct(cfg.length_ratio_pct),
+        fmt_ratio_pct(len_pct),
         fmt_nm_mm_trimmed(cfg.max_len_nm, 3),
-        fmt_ratio_pct(cfg.width_ratio_pct),
+        fmt_ratio_pct(wid_pct),
     )
+}
+
+/// True iff `state.teardrops` contains at least one accepted teardrop anchored at `pos` on `net`
+/// (and spanning one of the via's active layers when `via_span` is provided).
+fn has_accepted_teardrop(
+    teardrops: &[tracera_core::Teardrop],
+    pos: Pt,
+    net: &str,
+    via_span: Option<(&tracera_core::Via, u8)>,
+) -> bool {
+    const TOL_SQ: i128 = 10_000_i128 * 10_000_i128;
+    teardrops.iter().any(|td| {
+        if td.net != net {
+            return false;
+        }
+        if let Some((via, lc)) = via_span {
+            if !via.spans_layer(td.layer, lc) {
+                return false;
+            }
+        }
+        let dx = (td.poly[0].x - pos.x) as i128;
+        let dy = (td.poly[0].y - pos.y) as i128;
+        dx * dx + dy * dy <= TOL_SQ
+    })
 }
 
 /// Append a scaled signed integer (`val / scale`, where `scale` is a power of 10 like 1_000 or 10_000)
@@ -1024,8 +1052,17 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 }
             }
             if pad.hole_type == HoleType::Pth && !pad.thermal_relief && pad.has_copper() {
-                if let Some(ref td) = td_clause {
-                    extra.push_str(td);
+                if let (Some(ref td), Some(net_name)) =
+                    (&td_clause, state.pad_net(&comp.refdes, &pad.id))
+                {
+                    if has_accepted_teardrop(
+                        &state.teardrops,
+                        comp.pad_world_pos(pad),
+                        net_name,
+                        None,
+                    ) {
+                        extra.push_str(td);
+                    }
                 }
             }
             let (size_x, size_y) =
@@ -1101,12 +1138,18 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         );
     }
 
-    // Vias (+ KiCad 8.0 native teardrops when enabled + valid 20240108 mask circles for untented vias)
+    // Vias (+ KiCad 8.0 native teardrops ONLY for vias with an accepted teardrop in state.teardrops
+    //       + valid 20240108 mask circles for untented vias)
     let lc = outline.layer_count;
-    let td_str = td_clause.as_deref().unwrap_or("");
     for (vi, v) in state.all_vias().into_iter().enumerate() {
         let (vx, vy) = to_k(v.pos);
         let nid = net_id_of(&v.net).unwrap_or(0);
+        let td_str = match td_clause.as_deref() {
+            Some(td) if has_accepted_teardrop(&state.teardrops, v.pos, &v.net, Some((&v, lc))) => {
+                td
+            }
+            _ => "",
+        };
         let (kind_tok, l_upper, l_lower) = match v.kind {
             ViaKind::Through => ("", Layer::Top, Layer::Bottom),
             ViaKind::Blind | ViaKind::Buried => {

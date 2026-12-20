@@ -94,6 +94,102 @@ fn merge_plugin_drc(
     Ok(())
 }
 
+fn strip_panel_tile_prefixes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'P' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i + 1;
+            let c_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > c_start && j < bytes.len() && bytes[j] == b'x' {
+                j += 1;
+                let r_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > r_start && j < bytes.len() && bytes[j] == b'_' {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Expand a panelized `BoardState` into its fab-ready panel representation, subtracting any
+/// panel-added MouseBite/tooling NPTH drills from tiled pours so exported Gerbers and panel DRC
+/// agree exactly.
+fn expand_panel_for_fab(state: &BoardState) -> Result<BoardState, CoreError> {
+    let mut expanded = tracera_core::expand_panel(state)?;
+    if !expanded.pours.is_empty()
+        && state
+            .panel
+            .is_some_and(|p| p.style == tracera_core::PanelStyle::MouseBite)
+    {
+        tracera_route::subtract_panel_drills_from_pours(&mut expanded);
+    }
+    Ok(expanded)
+}
+
+/// Run single-board DRC/ERC/connectivity verification AND, whenever `state.panel.is_some()`,
+/// expand the panel and verify panel-level DRC (mousebite drill-to-pour/pad/edge/cutout clearance,
+/// cross-tile courtyard overlaps, overhanging connector V-score collisions), merging any new
+/// panel errors into `rep.drc_errors` prefixed with `"panel: "`.
+fn verify_board_with_panel(state: &BoardState) -> VerifyReport {
+    let mut rep = tracera_drc::verify_board(state);
+    if state.panel.is_none() || state.outline.is_none() {
+        return rep;
+    }
+    let expanded = match expand_panel_for_fab(state) {
+        Ok(exp) => exp,
+        Err(err) => {
+            rep.drc_errors.push(tracera_core::DrcViolation {
+                severity: tracera_core::Severity::Error,
+                kind: tracera_core::ViolationKind::DrcCourtyardOverlap,
+                layer: None,
+                pos: None,
+                message: format!("panel: {}", err),
+                hint: Some(
+                    "fix panelization geometry, gap, or overhanging connectors before export"
+                        .into(),
+                ),
+                refdes: None,
+                pad_id: None,
+                net: None,
+                plugin_code: Some("PANEL_EXPAND".into()),
+            });
+            return rep;
+        }
+    };
+    let panel_rep = tracera_drc::verify_board(&expanded);
+    if panel_rep.drc_errors.is_empty() {
+        return rep;
+    }
+    let existing_msgs: Vec<String> = rep.drc_errors.iter().map(|e| e.message.clone()).collect();
+    let mut seen_panel: Vec<String> = Vec::new();
+    for mut err in panel_rep.drc_errors {
+        let stripped = strip_panel_tile_prefixes(&err.message);
+        if existing_msgs.iter().any(|m| m == &stripped) {
+            continue;
+        }
+        if seen_panel.iter().any(|m| m == &err.message) {
+            continue;
+        }
+        seen_panel.push(err.message.clone());
+        err.message = format!("panel: {}", err.message);
+        rep.drc_errors.push(err);
+    }
+    rep
+}
+
 impl EvalHooks for EngineHooks<'_> {
     fn autoroute(&mut self, state: &mut BoardState, cfg: RouteConfig) -> Result<String, CoreError> {
         tracera_route::autoroute_board(state, cfg)
@@ -112,9 +208,9 @@ impl EvalHooks for EngineHooks<'_> {
             self.materialize_pours(state)?;
         }
         #[cfg(feature = "native")]
-        let mut rep = tracera_drc::verify_board(state);
+        let mut rep = verify_board_with_panel(state);
         #[cfg(not(feature = "native"))]
-        let rep = tracera_drc::verify_board(state);
+        let rep = verify_board_with_panel(state);
         #[cfg(feature = "native")]
         merge_plugin_drc(state, self.host, &mut rep)?;
         Ok(rep)
@@ -736,9 +832,9 @@ impl Session {
     pub fn verify(&mut self) -> Result<VerifyReport, CoreError> {
         self.ensure_materialized()?;
         #[cfg(feature = "native")]
-        let mut rep = tracera_drc::verify_board(&self.state);
+        let mut rep = verify_board_with_panel(&self.state);
         #[cfg(not(feature = "native"))]
-        let rep = tracera_drc::verify_board(&self.state);
+        let rep = verify_board_with_panel(&self.state);
         #[cfg(feature = "native")]
         {
             let host = self.ensure_plugin_host()?;
@@ -968,6 +1064,7 @@ impl Session {
 
         let mut res = ExportBatchResult::default();
         let mut norm_keys = Vec::new();
+        let mut expanded_panel_cache: Option<BoardState> = None;
         for (target, safe, ext, fname_lower, action) in resolved {
             let raw = &target.path;
             // Schematic exports (.sch.png, .sch.svg, .kicad_sch, .cir, view="schematic")
@@ -999,6 +1096,24 @@ impl Session {
                 .and_then(|s| s.to_str())
                 .unwrap_or("board");
 
+            let uses_panel = state.panel.is_some()
+                && !matches!(
+                    action,
+                    ResolvedExport::SchematicSvg
+                        | ResolvedExport::SchematicPng
+                        | ResolvedExport::KicadSch
+                        | ResolvedExport::Spice
+                )
+                && !(matches!(action, ResolvedExport::BomCsv) && state.outline.is_none());
+            let export_state: &BoardState = if uses_panel {
+                if expanded_panel_cache.is_none() {
+                    expanded_panel_cache = Some(expand_panel_for_fab(state)?);
+                }
+                expanded_panel_cache.as_ref().unwrap()
+            } else {
+                state
+            };
+
             match action {
                 ResolvedExport::SchematicSvg => {
                     let svg = render_schematic_svg(state, Some(report))?;
@@ -1017,29 +1132,29 @@ impl Session {
                     write_atomic(&safe, cir.as_bytes())?;
                 }
                 ResolvedExport::BoardPng => {
-                    let bytes = render_png(state, Some(report), view)?;
+                    let bytes = render_png(export_state, Some(report), view)?;
                     write_atomic(&safe, &bytes)?;
                 }
                 ResolvedExport::BoardSvg => {
-                    let svg = render_svg_view(state, Some(report), view)?;
+                    let svg = render_svg_view(export_state, Some(report), view)?;
                     write_atomic(&safe, svg.as_bytes())?;
                 }
                 ResolvedExport::Gltf => {
-                    let gltf = export_gltf(state)?;
+                    let gltf = export_gltf(export_state)?;
                     write_atomic(&safe, gltf.as_bytes())?;
                 }
                 ResolvedExport::Step => {
-                    let step = export_step(state)?;
+                    let step = export_step(export_state)?;
                     write_atomic(&safe, step.as_bytes())?;
                 }
                 ResolvedExport::KicadPcb => {
-                    let pcb = export_kicad_pcb(state)?;
+                    let pcb = export_kicad_pcb(export_state)?;
                     write_atomic(&safe, pcb.as_bytes())?;
                     // Sandbox-checked matching .kicad_pro beside it
                     let pro_raw = Path::new(raw).with_extension("kicad_pro");
                     if let Some(pro_str) = pro_raw.to_str() {
                         if let Ok(pro_safe) = resolve_safe_output_path(pro_str, root_ref) {
-                            let pro = export_kicad_pro(state);
+                            let pro = export_kicad_pro(export_state);
                             if write_atomic(&pro_safe, pro.as_bytes()).is_ok() {
                                 norm_keys.push(normalize_export_key(pro_str, &pro_safe, root_ref));
                             }
@@ -1047,26 +1162,26 @@ impl Session {
                     }
                 }
                 ResolvedExport::KicadPro => {
-                    let pro = export_kicad_pro(state);
+                    let pro = export_kicad_pro(export_state);
                     write_atomic(&safe, pro.as_bytes())?;
                 }
                 ResolvedExport::GerberZip => {
-                    let zip_bytes = export_gerber_zip(state, stem)?;
+                    let zip_bytes = export_gerber_zip(export_state, stem)?;
                     write_atomic(&safe, &zip_bytes)?;
                 }
                 ResolvedExport::BomCsv => {
-                    let csv = export_bom_csv(state)?;
+                    let csv = export_bom_csv(export_state)?;
                     write_atomic(&safe, csv.as_bytes())?;
                 }
                 ResolvedExport::CplCsv => {
-                    let csv = export_cpl_csv(state)?;
+                    let csv = export_cpl_csv(export_state)?;
                     write_atomic(&safe, csv.as_bytes())?;
                 }
                 ResolvedExport::Drill => {
                     let drl = if fname_lower.contains("npth") {
-                        export_excellon_npth(state)?
+                        export_excellon_npth(export_state)?
                     } else if let Some(span_suffix) = extract_span_drl_suffix(&fname_lower) {
-                        let spans = export_excellon_span_files(state, stem)?;
+                        let spans = export_excellon_span_files(export_state, stem)?;
                         spans
                             .into_iter()
                             .find(|(n, _)| n.to_ascii_lowercase().ends_with(&span_suffix))
@@ -1075,16 +1190,16 @@ impl Session {
                                 CoreError::fmt(format_args!(
                                     "Drill span '{}' is not present on this {}L board",
                                     raw,
-                                    state.layer_count()
+                                    export_state.layer_count()
                                 ))
                             })?
                     } else {
-                        export_excellon_pth(state)?
+                        export_excellon_pth(export_state)?
                     };
                     write_atomic(&safe, drl.as_bytes())?;
                 }
                 ResolvedExport::GerberLayer => {
-                    let set = export_gerber_set(state, stem)?;
+                    let set = export_gerber_set(export_state, stem)?;
                     let want_suffix = format!(".{}", ext.to_ascii_uppercase());
                     let (_, content) = set
                         .into_iter()
@@ -1093,7 +1208,7 @@ impl Session {
                             CoreError::fmt(format_args!(
                                 "Gerber layer '.{}' is not available on this {}L board",
                                 ext,
-                                state.layer_count()
+                                export_state.layer_count()
                             ))
                         })?;
                     write_atomic(&safe, content.as_bytes())?;
@@ -2916,5 +3031,182 @@ route("GND", layer="top", width=0.15, pts=[R1.2, R2.2])
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r3_c3_panel_drc_verification_gate_clean_mousebite_and_colliding_usb_c() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_r3_c3_panel_gate_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // (a) Clean poured board with panelize(style="mousebite") MUST pass ERC=0 DRC=0 and write .zip
+        let clean_src = r#"
+board(15, 16, rules="jlcpcb_2l")
+R1 = res("0603", "1k") | at(5, 8)
+R2 = res("0603", "1k") | at(10, 8)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2]) | power_source()
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+autoroute()
+panelize(cols=2, rows=2, style="mousebite", rail=5.0, gap=2.0)
+"#;
+        let mut s_ok = Session::new(Some(dir.clone()));
+        let res_ok = s_ok
+            .eval(clean_src, true, &["clean_panel.zip".into()], RenderView::Both)
+            .unwrap();
+        assert_eq!(
+            res_ok.status,
+            EvalStatus::Ok,
+            "clean poured mousebite panel must pass strict verify: erc={:?} drc={:?}",
+            res_ok.report.erc_errors,
+            res_ok.report.drc_errors
+        );
+        assert_eq!(res_ok.report.erc_count(), 0);
+        assert_eq!(res_ok.report.drc_count(), 0);
+        assert_eq!(res_ok.report.unrouted_count(), 0);
+        assert!(
+            res_ok.exports.wrote.iter().any(|p| p == "clean_panel.zip"),
+            "clean panel must write clean_panel.zip: {:?}",
+            res_ok.exports
+        );
+        assert!(dir.join("clean_panel.zip").exists());
+
+        // (b1) Broken MouseBite panel: USB-C centered on south edge directly collides with the
+        //      south breakaway tab / mousebite perforations — single-board is clean, expanded panel FAILS!
+        let bad_mb_src = r#"
+board(20, 20, rules="jlcpcb_2l")
+J1 = usb_c("16p_m12") | edge("south") | unused_nc()
+R1 = res("0603", "5.1k") | at(6, 14)
+R2 = res("0603", "5.1k") | at(14, 14)
+net("VBUS", [J1.VBUS]) | power_source()
+net("GND", [J1.GND, J1.SHIELD, R1.2, R2.2])
+net("CC1", [J1.CC1, R1.1])
+net("CC2", [J1.CC2, R2.1])
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+autoroute()
+panelize(cols=2, rows=2, style="mousebite", rail=5.0, gap=2.0)
+"#;
+        let mut s_mb = Session::new(Some(dir.clone()));
+        let res_mb = s_mb
+            .eval(bad_mb_src, true, &["bad_mb.zip".into()], RenderView::Both)
+            .unwrap();
+        assert_eq!(
+            res_mb.status,
+            EvalStatus::FailVerify,
+            "mousebite panel with south-edge USB-C colliding with tab/mousebites must fail strict verify"
+        );
+        assert!(
+            res_mb.report.drc_count() > 0,
+            "broken mousebite panel must report DRC > 0"
+        );
+        assert!(
+            res_mb
+                .report
+                .drc_errors
+                .iter()
+                .any(|e| e.message.starts_with("panel: ")),
+            "panel DRC error must be surfaced with 'panel: ' prefix: {:?}",
+            res_mb.report.drc_errors
+        );
+        assert!(
+            res_mb.exports.refused.iter().any(|p| p == "bad_mb.zip"),
+            "broken mousebite panel must refuse bad_mb.zip under strict mode: {:?}",
+            res_mb.exports
+        );
+        assert!(
+            !dir.join("bad_mb.zip").exists(),
+            "bad_mb.zip must NOT be written to disk when panel DRC fails"
+        );
+
+        // (b2) Broken V-score panel: overhanging USB-C on west edge collides with adjacent V-score tile!
+        let bad_vs_src = r#"
+board(20, 20, rules="jlcpcb_2l")
+J1 = usb_c("16p_m12") | edge("west") | unused_nc()
+R1 = res("0603", "5.1k") | at(13, 12)
+R2 = res("0603", "5.1k") | at(13, 8)
+net("VBUS", [J1.VBUS]) | power_source()
+net("GND", [J1.GND, J1.SHIELD, R1.2, R2.2])
+net("CC1", [J1.CC1, R1.1])
+net("CC2", [J1.CC2, R2.1])
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+autoroute()
+panelize(cols=2, rows=1, style="vscore", rail=0.0)
+"#;
+        let mut s_vs = Session::new(Some(dir.clone()));
+        match s_vs.eval(bad_vs_src, true, &["bad_vscore.zip".into()], RenderView::Both) {
+            Ok(res_vs) => {
+                assert_eq!(
+                    res_vs.status,
+                    EvalStatus::FailVerify,
+                    "V-score panel with overhanging west-edge USB-C colliding with adjacent tile must fail strict verify"
+                );
+                assert!(
+                    res_vs
+                        .report
+                        .drc_errors
+                        .iter()
+                        .any(|e| e.message.starts_with("panel: ")),
+                    "V-score panel collision must emit 'panel: ' DRC error: {:?}",
+                    res_vs.report.drc_errors
+                );
+                assert!(
+                    res_vs.exports.refused.iter().any(|p| p == "bad_vscore.zip"),
+                    "broken V-score panel must refuse bad_vscore.zip under strict mode: {:?}",
+                    res_vs.exports
+                );
+            }
+            Err(_) => {
+                // Upfront eval rejection of overhanging V-score collision is also safe
+            }
+        }
+        assert!(!dir.join("bad_vscore.zip").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r3_c1_e2e_dsl_usbc_16p_m12_usblc6_mcu_diff_pair_strict() {
+        let src = r#"
+board(36, 24, layers=4, rules="jlcpcb_4l")
+J1 = usb_c("16p_m12") | edge("west") | unused_nc()
+U_ESD = usblc6() | at(16, 12) | rot(90)
+U1 = header(2, 1, pitch=1.27) | at(28, 12) | rot(180)
+R1 = res("0603", "5.1k") | at(12, 5)
+R2 = res("0603", "5.1k") | at(12, 19)
+net("VBUS", [J1.VBUS, U_ESD.VBUS]) | power_source()
+net("GND", [J1.GND, J1.SHIELD, U_ESD.GND, R1.2, R2.2])
+net("CC1", [J1.CC1, R1.1])
+net("CC2", [J1.CC2, R2.1])
+net("USB_DP", [J1.DP, U_ESD.IO1, U_ESD.IO4, U1.1])
+net("USB_DN", [J1.DN, U_ESD.IO2, U_ESD.IO3, U1.2])
+diff_pair("USB_DP", "USB_DN", impedance=90, gap=0.15, max_skew=1.0)
+pour("GND", layer="in1", clearance=0.2, thermal=true)
+pour("GND", layer="bottom", clearance=0.2, thermal=true)
+autoroute()
+"#;
+        let mut s = Session::new(None);
+        let res = s.eval(src, true, &[], RenderView::Both).unwrap();
+        assert_eq!(
+            res.status,
+            EvalStatus::Ok,
+            "E2E USB-C 16p_m12 -> USBLC6 -> MCU diff_pair must pass strict verify: erc={:?} drc={:?} airwires={:?}",
+            res.report.erc_errors,
+            res.report.drc_errors,
+            res.report.airwires
+        );
+        assert_eq!(res.report.erc_count(), 0);
+        assert_eq!(res.report.drc_count(), 0);
+        assert_eq!(res.report.unrouted_count(), 0);
+        assert!(
+            !res.report
+                .drc_errors
+                .iter()
+                .chain(res.report.lint_warnings.iter())
+                .any(|v| v.plugin_code.as_deref() == Some("DIFF_PAIR_GAP")),
+            "must have zero DIFF_PAIR_GAP violations"
+        );
     }
 }

@@ -15,8 +15,9 @@ use tracera_core::{
 // Compact #[inline(never)] push helpers (binary-size guarded)
 // ---------------------------------------------------------------------------
 
-/// Escape a string for KiCad 8.0.9 S-expression quoted literals and neutralize `${`
-/// variable expansion sequences (`$ {`) to prevent `ERCE_UNRESOLVED_VARIABLE`.
+/// Escape a string for KiCad 8.0.9 S-expression quoted literals, neutralize `${`
+/// variable expansion sequences (`$ {`) to prevent `ERCE_UNRESOLVED_VARIABLE`, and
+/// sanitize ASCII control bytes (`< 0x20` except `\t`, `\n`, `\r`; `\n`/`\r` also map to space).
 #[inline(never)]
 fn push_escaped(out: &mut String, s: &str) {
     let mut chars = s.chars().peekable();
@@ -25,6 +26,7 @@ fn push_escaped(out: &mut String, s: &str) {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' | '\r' => out.push(' '),
+            c if c < '\x20' && !matches!(c, '\t' | '\n' | '\r') => out.push(' '),
             '$' => {
                 out.push('$');
                 if chars.peek() == Some(&'{') {
@@ -34,6 +36,74 @@ fn push_escaped(out: &mut String, s: &str) {
             _ => out.push(c),
         }
     }
+}
+
+/// Logical KiCad text after `push_escaped` lossy normalizations (`${` -> `$ {`, control/newline -> `' '`).
+fn kicad_logical_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' | '\r' => out.push(' '),
+            c if c < '\x20' && !matches!(c, '\t' | '\n' | '\r') => out.push(' '),
+            '$' => {
+                out.push('$');
+                if chars.peek() == Some(&'{') {
+                    out.push(' ');
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build a deterministic collision-free emitted-name map across all global/power net names
+/// so distinct nets like `"A${B}"` and `"A$ {B}"` never collide after escaping and short together.
+fn build_collision_free_net_map(sheet: &SchematicSheet) -> BTreeMap<String, String> {
+    let mut raw_nets: BTreeSet<String> = BTreeSet::new();
+    for lbl in &sheet.labels {
+        raw_nets.insert(lbl.text.clone());
+    }
+    for pp in &sheet.power_ports {
+        raw_nets.insert(pp.net.clone());
+    }
+
+    let mut used_logical: BTreeSet<String> = BTreeSet::new();
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+
+    // Pass 1: reserve unchanged net names verbatim so normal nets are never renamed.
+    for raw in &raw_nets {
+        let logical = kicad_logical_text(raw);
+        if logical == *raw {
+            used_logical.insert(logical.clone());
+            map.insert(raw.clone(), logical);
+        }
+    }
+
+    // Pass 2: assign normalized names to modified nets, disambiguating any collision deterministically.
+    for raw in &raw_nets {
+        if map.contains_key(raw) {
+            continue;
+        }
+        let base = kicad_logical_text(raw);
+        let chosen = if !used_logical.contains(&base) {
+            base
+        } else {
+            let mut suffix = 2usize;
+            loop {
+                let cand = format!("{}_{}", base, suffix);
+                if !used_logical.contains(&cand) {
+                    break cand;
+                }
+                suffix += 1;
+            }
+        };
+        used_logical.insert(chosen.clone());
+        map.insert(raw.clone(), chosen);
+    }
+
+    map
 }
 
 #[inline(never)]
@@ -236,7 +306,8 @@ fn push_instances(out: &mut String, root_uuid: &str, reference: &str) {
 
 fn kicad_pin_etype(pt: PinType) -> &'static str {
     match pt {
-        PinType::Passive | PinType::Nc => "passive",
+        PinType::Passive => "passive",
+        PinType::Nc => "no_connect",
         PinType::In => "input",
         PinType::Out => "output",
         PinType::Bidir => "bidirectional",
@@ -711,7 +782,9 @@ pub fn export_kicad_sch_sheet(sheet: &SchematicSheet) -> Result<String, CoreErro
         sym_lib_names.push(lib_name);
     }
 
-    // 2. Collect unique power port nets and allocate deterministic `"TraceraPower:<LibNet>"` names.
+    // 2. Build deterministic collision-free net emission map (prevents `${` -> `$ {` shorting)
+    //    and collect unique power port nets for `"TraceraPower:<LibNet>"` symbols.
+    let net_emit_map = build_collision_free_net_map(sheet);
     let mut power_nets: Vec<(String, bool)> = Vec::new();
     for pp in &sheet.power_ports {
         if !power_nets.iter().any(|(n, _)| n == &pp.net) {
@@ -723,7 +796,8 @@ pub fn export_kicad_sch_sheet(sheet: &SchematicSheet) -> Result<String, CoreErro
     used_pwr_lib_names.insert("PWR_FLAG".to_string());
     let mut pwr_net_to_lib: BTreeMap<String, String> = BTreeMap::new();
     for (net, _) in &power_nets {
-        let lname = alloc_unique_lib_name(net, &mut used_pwr_lib_names);
+        let emit_net = net_emit_map.get(net).map(String::as_str).unwrap_or(net.as_str());
+        let lname = alloc_unique_lib_name(emit_net, &mut used_pwr_lib_names);
         pwr_net_to_lib.insert(net.clone(), lname);
     }
 
@@ -764,7 +838,8 @@ pub fn export_kicad_sch_sheet(sheet: &SchematicSheet) -> Result<String, CoreErro
     }
     for (net, is_gnd) in &power_nets {
         let lib_net = &pwr_net_to_lib[net];
-        push_power_lib_symbol(&mut out, lib_net, net, *is_gnd);
+        let emit_net = net_emit_map.get(net).map(String::as_str).unwrap_or(net.as_str());
+        push_power_lib_symbol(&mut out, lib_net, emit_net, *is_gnd);
     }
     if !sheet.pwr_flags.is_empty() {
         push_pwr_flag_lib_symbol(&mut out);
@@ -824,8 +899,12 @@ pub fn export_kicad_sch_sheet(sheet: &SchematicSheet) -> Result<String, CoreErro
             LabelDir::Right => (0, "left"),
             LabelDir::Left => (180, "right"),
         };
+        let emit_text = net_emit_map
+            .get(&lbl.text)
+            .map(String::as_str)
+            .unwrap_or(lbl.text.as_str());
         out.push_str("  (global_label ");
-        push_quoted(&mut out, &lbl.text);
+        push_quoted(&mut out, emit_text);
         out.push_str(" (shape bidirectional) ");
         push_at(&mut out, lbl.pos.0, lbl.pos.1, angle);
         out.push_str(" (effects (font (size 1.27 1.27)) (justify ");
@@ -865,6 +944,16 @@ pub fn export_kicad_sch_sheet(sheet: &SchematicSheet) -> Result<String, CoreErro
         let fp_full = format!("tracera:{}", sym.footprint_name);
         push_prop(&mut out, "    ", "Footprint", &fp_full, sx, sy, true, None);
         push_prop(&mut out, "    ", "Datasheet", "", sx, sy, true, None);
+        if let Some(ref lcsc) = sym.lcsc {
+            if !lcsc.is_empty() {
+                push_prop(&mut out, "    ", "LCSC", lcsc, sx, sy, true, None);
+            }
+        }
+        if let Some(ref mpn) = sym.mpn {
+            if !mpn.is_empty() {
+                push_prop(&mut out, "    ", "MPN", mpn, sx, sy, true, None);
+            }
+        }
         if sym.kicad_ref != sym.refdes {
             push_prop(&mut out, "    ", "Tracera_Ref", &sym.refdes, sx, sy, true, None);
         }
@@ -898,8 +987,12 @@ pub fn export_kicad_sch_sheet(sheet: &SchematicSheet) -> Result<String, CoreErro
         push_uuid(&mut out, &pu);
         out.push('\n');
 
+        let emit_net = net_emit_map
+            .get(&pp.net)
+            .map(String::as_str)
+            .unwrap_or(pp.net.as_str());
         push_prop(&mut out, "    ", "Reference", &pp.refdes, px, ref_y, true, None);
-        push_prop(&mut out, "    ", "Value", &pp.net, px, val_y, false, None);
+        push_prop(&mut out, "    ", "Value", emit_net, px, val_y, false, None);
         push_prop(&mut out, "    ", "Footprint", "", px, py, true, None);
         push_prop(&mut out, "    ", "Datasheet", "", px, py, true, None);
         out.push_str("    (pin \"1\" ");
@@ -1597,6 +1690,95 @@ mod tests {
         assert!(sch.contains("(lib_id \"TraceraPower:5V\")"), "missing 5V power port in .kicad_sch:\n{}", sch);
         assert!(sch.contains("(global_label \"SIG_1PIN\""), "missing SIG_1PIN label in .kicad_sch:\n{}", sch);
         assert_eq!(sch.matches("  (no_connect ").count(), 1, "only explicit NC R2.2 should emit no_connect:\n{}", sch);
+    }
+
+    #[test]
+    fn test_r3_b2_dollar_brace_collision_control_bytes_lcsc_mpn_and_erc_preservation() {
+        let mut st = BoardState::new();
+        let comps = Arc::make_mut(&mut st.components);
+        let mut r1 = mk_comp(
+            "R1",
+            "RES_0603",
+            "10k\x01\x07",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::Passive, HoleType::None),
+                mk_pad("2", PinType::Passive, HoleType::None),
+            ],
+            &[],
+        );
+        r1.lcsc = Some("C25804".into());
+        r1.mpn = Some("RC0603FR-0710KL".into());
+        comps.insert("R1".into(), r1);
+
+        let r2 = mk_comp(
+            "R2",
+            "RES_0603",
+            "10k",
+            MountType::Smd,
+            vec![
+                mk_pad("1", PinType::Passive, HoleType::None),
+                mk_pad("2", PinType::Passive, HoleType::None),
+            ],
+            &[],
+        );
+        comps.insert("R2".into(), r2);
+
+        // Two distinct nets whose naive `${` escaping would both become "A$ {B}" and short together!
+        let mut nets = BTreeMap::new();
+        nets.insert(
+            "A${B}".into(),
+            Net {
+                name: "A${B}".into(),
+                pads: vec![PadRef::new("R1", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        nets.insert(
+            "A$ {B}".into(),
+            Net {
+                name: "A$ {B}".into(),
+                pads: vec![PadRef::new("R2", "1")],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+        st.nets = Arc::new(nets);
+
+        let sch = export_kicad_sch(&st).unwrap();
+        assert_balanced_sexpr(&sch);
+        // 1. No raw `${` or ASCII control bytes (< 0x20 except \t, \n, \r)
+        assert!(!sch.contains("${"), "raw ${{ must never appear in .kicad_sch");
+        assert!(
+            !sch.chars().any(|c| c < '\x20' && !matches!(c, '\t' | '\n' | '\r')),
+            "ASCII control bytes must be sanitized in .kicad_sch"
+        );
+        // 2. Collision-free net labels: "A$ {B}" preserved verbatim, "A${B}" disambiguated to "A$ {B}_2"
+        assert!(
+            sch.contains("(global_label \"A$ {B}\""),
+            "existing net 'A$ {{B}}' must remain verbatim:\n{}",
+            sch
+        );
+        assert!(
+            sch.contains("(global_label \"A$ {B}_2\""),
+            "escaped net 'A${{B}}' must disambiguate to avoid shorting:\n{}",
+            sch
+        );
+        // 3. Hidden LCSC & MPN properties exported
+        assert!(sch.contains("(property \"LCSC\" \"C25804\""), "missing LCSC property:\n{}", sch);
+        assert!(
+            sch.contains("(property \"MPN\" \"RC0603FR-0710KL\""),
+            "missing MPN property:\n{}",
+            sch
+        );
+        // 4. Unconnected pins R1.2 & R2.2 (NOT in nc_pads) must NOT emit (no_connect ...)
+        assert_eq!(
+            sch.matches("  (no_connect ").count(),
+            0,
+            "genuinely unconnected pins must not emit no_connect:\n{}",
+            sch
+        );
     }
 }
 

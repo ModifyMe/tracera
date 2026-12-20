@@ -8,7 +8,7 @@ J_USB = usb_c("16p_m12")
   | edge("west", inset=0.0)
 R_CC1 = res("0603", "5.1k") | lcsc("C23186") | near(J_USB.CC1, gap=1.2, side="east")
 R_CC2 = res("0603", "5.1k") | lcsc("C23186") | near(J_USB.CC2, gap=1.2, side="east")
-U_ESD = usblc6() | lcsc("C7519") | unused_nc() | near(J_USB.DP, gap=3.0, side="east")
+U_ESD = usblc6() | lcsc("C7519") | unused_nc() | near(J_USB.DP, gap=4.5, side="east")
 
 net_add("VBUS", [J_USB.VBUS, U_ESD.VBUS]) | class(width=0.45) | power_source()
 net_add("GND", [J_USB.GND, J_USB.SHIELD, R_CC1.2, R_CC2.2, U_ESD.GND])

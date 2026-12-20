@@ -154,6 +154,8 @@ struct PlacedSymbol {
     lcsc: Option<String>,
     mpn: Option<String>,
     dnp: bool,
+    tracera_ref: Option<String>,
+    non_ortho_rot: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -504,7 +506,7 @@ fn resolve_connectivity_and_populate(
     let resolved_lib_syms = &resolved_libs.syms;
     let ParsedSheet {
         raw_lib_idx,
-        placed_symbols,
+        mut placed_symbols,
         wires,
         junctions,
         no_connects,
@@ -582,12 +584,54 @@ fn resolve_connectivity_and_populate(
         dsu.union(np, nn);
     }
 
+    // Restore `(property "Tracera_Ref" ...)` when present, non-empty, and unique across distinct components.
+    {
+        let mut target_owner: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for ps in &placed_symbols {
+            let is_pwr = ps.refdes.starts_with("#PWR") || ps.refdes.starts_with("#FLG");
+            if is_pwr || ps.refdes.is_empty() {
+                continue;
+            }
+            let eff = ps.tracera_ref.as_deref().unwrap_or(ps.refdes.as_str());
+            match target_owner.get_mut(eff) {
+                None => {
+                    target_owner.insert(eff.to_string(), Some(ps.refdes.clone()));
+                }
+                Some(slot) => {
+                    if slot.as_deref() != Some(ps.refdes.as_str()) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        for ps in &mut placed_symbols {
+            let is_pwr = ps.refdes.starts_with("#PWR") || ps.refdes.starts_with("#FLG");
+            if is_pwr || ps.refdes.is_empty() {
+                continue;
+            }
+            if let Some(ref tr) = ps.tracera_ref {
+                if target_owner
+                    .get(tr.as_str())
+                    .is_some_and(|o| o.as_deref() == Some(ps.refdes.as_str()))
+                {
+                    ps.refdes = tr.clone();
+                }
+            }
+        }
+    }
+
     // 4. Process placed symbols: merge multi-unit instances & connect pins
     let mut acc_comps: Vec<AccComponent> = Vec::new();
     let mut acc_comp_idx: BTreeMap<String, usize> = BTreeMap::new();
     let mut expanded_pin_instances: usize = 0;
 
     for ps in &placed_symbols {
+        if let Some(deg) = ps.non_ortho_rot {
+            summary.notes.push(format!(
+                "symbol '{}' ({}) has non-90° rotation {:.1}° (snapped to {}°)",
+                ps.refdes, ps.lib_id, deg, ps.rot_deg
+            ));
+        }
         let lib_sym = lookup_resolved_lib_sym(
             ps,
             &raw_lib_idx,
@@ -726,12 +770,13 @@ fn resolve_connectivity_and_populate(
             );
             let np = get_or_insert_pt(&mut dsu, &mut pt_nodes, tip);
 
-            // Legacy hidden global power pin on a non-power component
+            // Legacy hidden global power pin on a non-power component (skip if marked no-connect)
             if !ls.is_power
                 && pin.elec == KicadPinElec::PowerIn
                 && pin.is_hidden
                 && !pin.name.is_empty()
                 && pin.name != "~"
+                && no_connects.binary_search(&tip).is_err()
             {
                 let gn = *global_label_nodes
                     .entry(pin.name.clone())
@@ -958,10 +1003,15 @@ fn materialize_nets(
     }
     for (name, node_id) in global_label_nodes {
         let root_id = dsu.find(node_id);
-        let gidx = root_to_group[root_id];
-        if gidx != usize::MAX {
-            groups[gidx].global_names.insert(name);
-        }
+        let gidx = if root_to_group[root_id] == usize::MAX {
+            let idx = groups.len();
+            groups.push(NetAcc::default());
+            root_to_group[root_id] = idx;
+            idx
+        } else {
+            root_to_group[root_id]
+        };
+        groups[gidx].global_names.insert(name);
     }
     for (name, node_id) in local_label_nodes {
         let root_id = dsu.find(node_id);
@@ -981,7 +1031,80 @@ fn materialize_nets(
     // Order candidates: global-named first (so Global wins canonical name on collision with disconnected Local),
     // then local-named, then auto-named unnamed nets.
     let mut net_candidates: Vec<(u8, String, Vec<PadRef>, bool)> = Vec::new();
+    let mut conflict_seq = 1usize;
     for mut g in groups {
+        if g.global_names.len() > 1 {
+            let names: Vec<String> = g.global_names.iter().cloned().collect();
+            let joined = names.join(" <-> ");
+            summary.notes.push(format!(
+                "conflicting global/power labels shorted on same net: {}",
+                joined
+            ));
+            // Attach a synthetic DNP mechanical conflict marker with zero-size PwrOut pads and
+            // rail aliases so verify_board() ALWAYS raises a hard ERC error (never clean=true, erc=0).
+            let comps_map = Arc::make_mut(&mut state.components);
+            let mut mref = format!("PWR_CONFLICT_{}", conflict_seq);
+            while comps_map.contains_key(&mref) {
+                conflict_seq += 1;
+                mref = format!("PWR_CONFLICT_{}", conflict_seq);
+            }
+            conflict_seq += 1;
+            let mut marker_pads: Vec<Pad> = Vec::with_capacity(names.len());
+            let mut marker_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (idx, gname) in names.iter().enumerate() {
+                let pid = (idx + 1).to_string();
+                marker_pads.push(Pad {
+                    id: pid.clone(),
+                    pos: Pt::new(0, 0),
+                    size: (0, 0),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: Vec::new(),
+                    pin_type: PinType::PwrOut,
+                    thermal_relief: false,
+                    fine_pitch: false,
+                });
+                marker_aliases.insert(gname.clone(), vec![pid.clone()]);
+                g.pads.push(PadRef::new(mref.clone(), pid));
+            }
+            comps_map.insert(
+                mref.clone(),
+                Component {
+                    refdes: mref,
+                    footprint_name: "PWR_CONFLICT".to_string(),
+                    value: joined,
+                    lcsc: None,
+                    mpn: None,
+                    voltage_rating_mv: None,
+                    power_rating_mw: None,
+                    sch_group: None,
+                    mount_type: MountType::Mech,
+                    dnp: true,
+                    side: Layer::Top,
+                    pos: Pt::new(0, 0),
+                    rot_mdeg: 0,
+                    locked: false,
+                    allow_edge_overhang: false,
+                    edge_datum_local: Pt::new(0, 0),
+                    cpl_rot_offset_mdeg: 0,
+                    cpl_xy_offset_nm: Pt::new(0, 0),
+                    height_nm: None,
+                    model3d: None,
+                    courtyard: RectNm::new(0, 0, 0, 0),
+                    body: RectNm::new(0, 0, 0, 0),
+                    pads: marker_pads,
+                    pin_aliases: marker_aliases,
+                    nc_pads: BTreeSet::new(),
+                    silk: Vec::new(),
+                    courtyard_extra: Vec::new(),
+                    thermal_vias: Vec::new(),
+                },
+            );
+        }
         if g.pads.is_empty() {
             continue;
         }
@@ -1610,9 +1733,14 @@ fn parse_placed_symbol(
     }
     let x_nm = parse_sch_mm_nm(&at[1], "symbol.at.x")?;
     let y_nm = parse_sch_mm_nm(&at[2], "symbol.at.y")?;
+    let mut non_ortho_rot: Option<f64> = None;
     let rot_deg = if let Some(rot_expr) = at.get(3) {
         let deg = parse_f64(rot_expr, "symbol.at.rot")
             .map_err(|e| CoreError::new(e.msg.replacen("kicad_mod:", "kicad_sch:", 1)))?;
+        let snapped = (deg / 90.0).round() * 90.0;
+        if (deg - snapped).abs() > 1e-3 {
+            non_ortho_rot = Some(deg);
+        }
         ((deg / 90.0).round() as i64).rem_euclid(4) * 90
     } else {
         0
@@ -1622,6 +1750,7 @@ fn parse_placed_symbol(
     let mut unit: u32 = 1;
     let mut convert: u32 = 1;
     let mut refdes = String::new();
+    let mut tracera_ref: Option<String> = None;
     let mut value = String::new();
     let mut footprint = String::new();
     let mut lcsc: Option<String> = None;
@@ -1689,6 +1818,12 @@ fn parse_placed_symbol(
                 }
                 match pname {
                     "Reference" => refdes = pval.to_string(),
+                    "Tracera_Ref" => {
+                        let t = pval.trim();
+                        if !t.is_empty() {
+                            tracera_ref = Some(t.to_string());
+                        }
+                    }
                     "Value" => value = pval.to_string(),
                     "Footprint" => footprint = pval.to_string(),
                     _ => assign_symbol_property(pname, pval, &mut lcsc, &mut mpn, &mut dnp),
@@ -1748,6 +1883,8 @@ fn parse_placed_symbol(
         lcsc,
         mpn,
         dnp,
+        tracera_ref,
+        non_ortho_rot,
     }))
 }
 
@@ -2578,5 +2715,87 @@ mod tests {
             "got: {}",
             err.msg
         );
+    }
+
+    #[test]
+    fn test_r3_a4_power_conflict_hidden_nc_rot_note_and_tracera_ref() {
+        let sch = r##"(kicad_sch (version 20231120)
+          (lib_symbols
+            (symbol "power:+3V3" (power)
+              (symbol "+3V3_0_1"
+                (pin power_in line (at 0 0 90) (length 0) (name "+3V3") (number "1"))))
+            (symbol "power:+5V" (power)
+              (symbol "+5V_0_1"
+                (pin power_in line (at 0 0 90) (length 0) (name "+5V") (number "1"))))
+            (symbol "Device:R"
+              (symbol "R_1_1"
+                (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))
+                (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))))
+            (symbol "Lib:HiddenPwr"
+              (symbol "HiddenPwr_1_1"
+                (pin passive line (at 0 0 0) (length 2.54) (name "SIG") (number "1"))
+                (pin power_in line (at 0 -5.08 90) (length 0) hide (name "VDD_AUX") (number "2")))))
+          (symbol (lib_id "power:+3V3") (at 10 10 0) (unit 1)
+            (property "Reference" "#PWR01" (at 0 0 0))
+            (property "Value" "+3V3" (at 0 0 0)))
+          (symbol (lib_id "power:+5V") (at 20 10 0) (unit 1)
+            (property "Reference" "#PWR02" (at 0 0 0))
+            (property "Value" "+5V" (at 0 0 0)))
+          (wire (pts (xy 10 10) (xy 20 10)))
+          (symbol (lib_id "Device:R") (at 40 20 45) (unit 1)
+            (property "Reference" "R1" (at 0 0 0))
+            (property "Tracera_Ref" "R_LOAD" (at 0 0 0))
+            (property "Value" "10k" (at 0 0 0)))
+          (symbol (lib_id "Device:R") (at 60 20 0) (unit 1)
+            (property "Reference" "R2" (at 0 0 0))
+            (property "Tracera_Ref" "DUP_REF" (at 0 0 0))
+            (property "Value" "1k" (at 0 0 0)))
+          (symbol (lib_id "Device:R") (at 70 20 0) (unit 1)
+            (property "Reference" "R3" (at 0 0 0))
+            (property "Tracera_Ref" "DUP_REF" (at 0 0 0))
+            (property "Value" "1k" (at 0 0 0)))
+          (symbol (lib_id "Lib:HiddenPwr") (at 90 20 0) (unit 1)
+            (property "Reference" "U1" (at 0 0 0))
+            (property "Value" "IC" (at 0 0 0)))
+          (no_connect (at 90 25.08)))"##;
+
+        let mut st = BoardState::new();
+        let sum = import_kicad_sch(sch, &mut st).unwrap();
+
+        // 1. Shorted power symbols (+3V3 <-> +5V) emit conflict note + PWR_CONFLICT marker
+        assert!(
+            sum.notes.iter().any(|n| n.contains("conflicting global/power") && n.contains("+3V3") && n.contains("+5V")),
+            "expected power conflict note, got {:?}",
+            sum.notes
+        );
+        let marker = st
+            .components
+            .values()
+            .find(|c| c.footprint_name == "PWR_CONFLICT")
+            .expect("expected PWR_CONFLICT synthetic marker component");
+        assert!(marker.pin_aliases.contains_key("+3V3"));
+        assert!(marker.pin_aliases.contains_key("+5V"));
+
+        // 2. Non-90° rotation (45°) emits diagnostic note
+        assert!(
+            sum.notes.iter().any(|n| n.contains("non-90") && n.contains("45.0")),
+            "expected non-90 deg rotation note, got {:?}",
+            sum.notes
+        );
+
+        // 3. Unique Tracera_Ref ("R_LOAD") restored; colliding ("DUP_REF") kept as R2/R3
+        assert!(st.components.contains_key("R_LOAD"));
+        assert!(!st.components.contains_key("R1"));
+        assert!(st.components.contains_key("R2"));
+        assert!(st.components.contains_key("R3"));
+        assert!(!st.components.contains_key("DUP_REF"));
+
+        // 4. Hidden power_in pin with no_connect marker at tip must NOT auto-connect to VDD_AUX
+        assert!(
+            !st.nets.contains_key("VDD_AUX"),
+            "hidden power_in pin with no_connect must not auto-connect: {:?}",
+            st.nets.keys().collect::<Vec<_>>()
+        );
+        assert!(st.components["U1"].nc_pads.contains("2"));
     }
 }

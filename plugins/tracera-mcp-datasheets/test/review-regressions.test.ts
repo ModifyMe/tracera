@@ -66,6 +66,7 @@ describe("#1 cache_for_tracera aliases never merge distinct pins or shadow pad i
 
   test("exact names as keys; name equal to a pad id is not aliased", async () => {
     const dir = join(sb.root, "pc");
+    process.env.TRACERA_CACHE_DIR = dir;
     const r = await cacheForTracera({ lcsc_id: "C999001", cache_dir: dir });
     const t = textOf(r);
     expect(r.isError).toBeUndefined();
@@ -74,17 +75,10 @@ describe("#1 cache_for_tracera aliases never merge distinct pins or shadow pad i
     expect(env.pin_aliases["CK#"]).toEqual(["4"]);
     expect(env.pin_aliases["3"]).toBeUndefined();
     expect(t).toContain("⚠ not aliased: 7=3 (collides with pad id '3')");
-    const prev = process.env.TRACERA_CACHE_DIR;
-    process.env.TRACERA_CACHE_DIR = dir;
-    try {
-      const spec = resolveLcscUri("lcsc:C999001");
-      expect(spec.pin_aliases.CK).toEqual(["1"]);
-      expect(spec.pin_aliases["CK#"]).toEqual(["4"]);
-      expect(spec.pin_aliases["3"]).toBeUndefined();
-    } finally {
-      if (prev === undefined) delete process.env.TRACERA_CACHE_DIR;
-      else process.env.TRACERA_CACHE_DIR = prev;
-    }
+    const spec = resolveLcscUri("lcsc:C999001");
+    expect(spec.pin_aliases.CK).toEqual(["1"]);
+    expect(spec.pin_aliases["CK#"]).toEqual(["4"]);
+    expect(spec.pin_aliases["3"]).toBeUndefined();
   });
 
   test("card snippet leaves the shadowing name out of pins()", async () => {
@@ -312,6 +306,7 @@ describe("#8 symlinks anywhere under the cache dir are refused", () => {
     mkdirSync(dir, { recursive: true });
     mkdirSync(victim);
     symlinkSync(victim, join(dir, "lcsc"));
+    process.env.TRACERA_CACHE_DIR = dir;
     const r = await cacheForTracera({ lcsc_id: "C6186", cache_dir: dir });
     expect(r.isError).toBe(true);
     expect(textOf(r)).toContain("refusing to write through symlink");
@@ -322,6 +317,7 @@ describe("#8 symlinks anywhere under the cache dir are refused", () => {
     const real = join(sb.root, "real");
     mkdirSync(real);
     symlinkSync(real, join(sb.root, "link"));
+    process.env.TRACERA_ALLOWED_CACHE_ROOT = sb.root;
     expect((await cacheForTracera({ lcsc_id: "C6186", cache_dir: join(sb.root, "link") })).isError).toBe(true);
     expect((await cacheForTracera({ lcsc_id: "C6186", cache_dir: "relative/dir" })).isError).toBe(true);
     expect(readdirSync(real)).toEqual([]);

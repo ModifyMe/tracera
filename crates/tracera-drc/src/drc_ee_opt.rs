@@ -10,8 +10,8 @@ use tracera_core::{
     cross128, dist_sq128, ipc2152_width_nm, isqrt128, oriented_roundrect_dist, point_in_polygon,
     point_to_oriented_roundrect_dist, point_to_segment_dist_sq, polygon_area_2x, polygon_bbox,
     segment_to_oriented_roundrect_dist, segment_to_segment_dist_sq, via_rating_ma, BoardState,
-    Component, Layer, MountType, OrientedRoundRect, Pad, PinType, PourShape, Pt, Severity,
-    VerifyReport, ViolationKind,
+    Component, Layer, MountType, OrientedRoundRect, Pad, PinType, PourShape, Pt, RectNm, Severity,
+    SpatialHash, VerifyReport, ViolationKind,
 };
 
 use crate::drc::{is_power_rail_net, push_viol_target, NmMm};
@@ -207,8 +207,191 @@ struct Node<'a> {
     hc: usize,
     /// True if this node is a fine-pitch pad (`pad.fine_pitch`).
     fine_pad: bool,
-    /// Track width / via drill / estimated pour width (0 for pads).
+    /// True if this node is a non-terminal shunt pad (cap/resistor/TP/clamp diode).
+    shunt_pad: bool,
+    /// Track width / via drill / non-terminal PTH drill / estimated pour width (0 for SMD/terminal pads).
     w: i64,
+}
+
+fn node_bbox(g: &G<'_>) -> RectNm {
+    match *g {
+        G::Pad(r) => r.bbox(),
+        G::Seg(a, b, hw) => RectNm::new(
+            a.x.min(b.x) - hw,
+            a.y.min(b.y) - hw,
+            a.x.max(b.x) + hw,
+            a.y.max(b.y) + hw,
+        ),
+        G::Circ(c, r) => RectNm::new(c.x - r, c.y - r, c.x + r, c.y + r),
+        G::Pour(sh) => polygon_bbox(&sh.outer),
+    }
+}
+
+/// Exact interior intervals of simple polygon ring `pts` intersected with scanline
+/// `X = coord` (if `vertical`) or `Y = coord` (if `!vertical`), using half-open edge crossings.
+fn ring_scan_intervals(pts: &[Pt], coord: i64, vertical: bool, out: &mut Vec<(i64, i64)>) {
+    out.clear();
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    let mut xs: Vec<i64> = Vec::new();
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let (ac, bc, av, bv) = if vertical {
+            (a.x, b.x, a.y, b.y)
+        } else {
+            (a.y, b.y, a.x, b.x)
+        };
+        if (ac <= coord && bc > coord) || (bc <= coord && ac > coord) {
+            let v = av + ((bv - av) as i128 * (coord - ac) as i128 / (bc - ac) as i128) as i64;
+            xs.push(v);
+        }
+    }
+    if xs.len() < 2 {
+        return;
+    }
+    tracera_core::compact_sort(&mut xs);
+    let mut idx = 0usize;
+    while idx + 1 < xs.len() {
+        if xs[idx + 1] > xs[idx] {
+            out.push((xs[idx], xs[idx + 1]));
+        }
+        idx += 2;
+    }
+}
+
+/// Total interior chord length of `PourShape` (`outer` minus `holes`) along scanline `coord`.
+fn pour_scanline_len_nm(
+    sh: &PourShape,
+    coord: i64,
+    vertical: bool,
+    outer_iv: &mut Vec<(i64, i64)>,
+    hole_iv: &mut Vec<(i64, i64)>,
+    scratch: &mut Vec<(i64, i64)>,
+) -> i64 {
+    ring_scan_intervals(&sh.outer, coord, vertical, outer_iv);
+    if outer_iv.is_empty() {
+        return 0;
+    }
+    for hole in &sh.holes {
+        ring_scan_intervals(hole, coord, vertical, hole_iv);
+        if hole_iv.is_empty() {
+            continue;
+        }
+        for &(h0, h1) in hole_iv.iter() {
+            scratch.clear();
+            for &(a0, a1) in outer_iv.iter() {
+                if h1 <= a0 || h0 >= a1 {
+                    scratch.push((a0, a1));
+                } else {
+                    if h0 > a0 {
+                        scratch.push((a0, h0));
+                    }
+                    if h1 < a1 {
+                        scratch.push((h1, a1));
+                    }
+                }
+            }
+            std::mem::swap(outer_iv, scratch);
+            if outer_iv.is_empty() {
+                return 0;
+            }
+        }
+    }
+    outer_iv.iter().map(|&(a, b)| b - a).sum()
+}
+
+/// Estimate the narrowest cross-section of a `PourShape` between the nodes touching it,
+/// sampling both evenly spaced scanlines and vertex-interval midpoints along the primary span axis.
+#[inline(never)]
+fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option<i64> {
+    if nbr_pts.len() < 2 || sh.outer.len() < 3 {
+        return None;
+    }
+    let mut x_lo = i64::MAX;
+    let mut x_hi = i64::MIN;
+    let mut y_lo = i64::MAX;
+    let mut y_hi = i64::MIN;
+    for &p in nbr_pts {
+        x_lo = x_lo.min(p.x);
+        x_hi = x_hi.max(p.x);
+        y_lo = y_lo.min(p.y);
+        y_hi = y_hi.max(p.y);
+    }
+    let x0 = x_lo.clamp(bb.min_x + 1, (bb.max_x - 1).max(bb.min_x + 1));
+    let x1 = x_hi.clamp(bb.min_x + 1, (bb.max_x - 1).max(bb.min_x + 1));
+    let y0 = y_lo.clamp(bb.min_y + 1, (bb.max_y - 1).max(bb.min_y + 1));
+    let y1 = y_hi.clamp(bb.min_y + 1, (bb.max_y - 1).max(bb.min_y + 1));
+    let dx = (x1 - x0).max(0);
+    let dy = (y1 - y0).max(0);
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    let vertical = dx >= dy;
+    let (lo, hi) = if vertical { (x0, x1) } else { (y0, y1) };
+    let span = hi - lo;
+    if span <= 1 {
+        return None;
+    }
+
+    let mut coords: Vec<i64> = Vec::with_capacity(96);
+    const N_UNIFORM: i64 = 23;
+    for k in 1..=N_UNIFORM {
+        let c = lo + ((span as i128 * k as i128) / (N_UNIFORM as i128 + 1)) as i64;
+        if c > lo && c < hi {
+            coords.push(c);
+        }
+    }
+
+    // Also sample midpoints between consecutive polygon/hole vertex coordinates in (lo, hi)
+    // so short narrow necks cannot slip between uniform scanlines.
+    let mut vcoords: Vec<i64> = Vec::new();
+    vcoords.push(lo);
+    vcoords.push(hi);
+    for &p in &sh.outer {
+        let c = if vertical { p.x } else { p.y };
+        if c > lo && c < hi {
+            vcoords.push(c);
+        }
+    }
+    for h in &sh.holes {
+        for &p in h {
+            let c = if vertical { p.x } else { p.y };
+            if c > lo && c < hi {
+                vcoords.push(c);
+            }
+        }
+    }
+    tracera_core::compact_sort(&mut vcoords);
+    vcoords.dedup();
+    if vcoords.len() >= 2 {
+        let n_iv = vcoords.len() - 1;
+        let step = (n_iv / 64).max(1);
+        let mut idx = 0usize;
+        while idx < n_iv {
+            let mid = vcoords[idx] + (vcoords[idx + 1] - vcoords[idx]) / 2;
+            if mid > lo && mid < hi {
+                coords.push(mid);
+            }
+            idx += step;
+        }
+    }
+    tracera_core::compact_sort(&mut coords);
+    coords.dedup();
+
+    let mut outer_iv = Vec::new();
+    let mut hole_iv = Vec::new();
+    let mut scratch = Vec::new();
+    let mut min_w = i64::MAX;
+    for c in coords {
+        let len = pour_scanline_len_nm(sh, c, vertical, &mut outer_iv, &mut hole_iv, &mut scratch);
+        if len > 0 && len < min_w {
+            min_w = len;
+        }
+    }
+    (min_w < i64::MAX).then_some(min_w)
 }
 
 fn in_pour(p: Pt, s: &PourShape) -> bool {
@@ -323,8 +506,9 @@ fn emit_power(
 const INF_CAP: i64 = 1_000_000_000;
 
 /// Vertex-capacitated max-flow (= exact min vertex cut) between `srcs` and `snks`,
-/// capped at `limit`. When return value < `limit`, `reach[2*u] && !reach[2*u + 1]`
-/// identifies every bottleneck vertex `u` on the minimum cut.
+/// capped at `limit`, using iterative Dinic's algorithm (level graph, current-arc pointers,
+/// and work cap). When return value < `limit`, `reach[2*u] && !reach[2*u + 1]` identifies
+/// every bottleneck vertex `u` on the minimum cut.
 #[inline(never)]
 fn min_cut_cap(
     n: usize,
@@ -363,49 +547,109 @@ fn min_cut_cap(
     for &v in snks {
         add_e(&mut adj, 2 * v + 1, snk, INF_CAP);
     }
+
+    const MAX_WORK: usize = 2_000_000;
     let mut flow = 0_i64;
-    let mut parent: Vec<(usize, usize)> = vec![(usize::MAX, 0); nv];
+    let mut work = 0usize;
+    let mut level: Vec<i32> = vec![-1; nv];
+    let mut it: Vec<usize> = vec![0; nv];
     let mut q: Vec<usize> = Vec::with_capacity(nv);
-    loop {
-        parent.fill((usize::MAX, 0));
-        parent[src] = (src, 0);
+    let mut path: Vec<(usize, usize)> = Vec::with_capacity(nv);
+
+    'dinic: while flow < limit && work < MAX_WORK {
+        level.fill(-1);
+        level[src] = 0;
         q.clear();
         q.push(src);
         let mut qi = 0;
-        while qi < q.len() && parent[snk].0 == usize::MAX {
+        while qi < q.len() {
             let u = q[qi];
             qi += 1;
-            for (ei, &(v, _, c)) in adj[u].iter().enumerate() {
-                if c > 0 && parent[v].0 == usize::MAX {
-                    parent[v] = (u, ei);
+            work += 1;
+            let next_lvl = level[u] + 1;
+            for &(v, _, c) in &adj[u] {
+                if c > 0 && level[v] < 0 {
+                    level[v] = next_lvl;
                     q.push(v);
                 }
             }
         }
-        if parent[snk].0 == usize::MAX {
+        if level[snk] < 0 {
             break;
         }
-        let mut push = limit - flow;
-        let mut v = snk;
-        while v != src {
-            let (u, ei) = parent[v];
-            push = push.min(adj[u][ei].2);
-            v = u;
+        it.fill(0);
+        path.clear();
+        path.push((src, 0));
+        while let Some(&(u, _)) = path.last() {
+            if flow >= limit || work >= MAX_WORK {
+                break 'dinic;
+            }
+            if u == snk {
+                let mut push = limit - flow;
+                for k in 1..path.len() {
+                    let pu = path[k - 1].0;
+                    let ei = path[k].1;
+                    push = push.min(adj[pu][ei].2);
+                }
+                if push > 0 {
+                    let mut first_sat = path.len() - 1;
+                    for k in 1..path.len() {
+                        let pu = path[k - 1].0;
+                        let ei = path[k].1;
+                        let v = path[k].0;
+                        let rev = adj[pu][ei].1;
+                        adj[pu][ei].2 -= push;
+                        adj[v][rev].2 += push;
+                        if adj[pu][ei].2 == 0 && first_sat == path.len() - 1 {
+                            first_sat = k - 1;
+                        }
+                    }
+                    flow += push;
+                    path.truncate(first_sat + 1);
+                } else {
+                    path.pop();
+                }
+                continue;
+            }
+            let deg = adj[u].len();
+            let target_lvl = level[u] + 1;
+            let mut advanced = false;
+            while it[u] < deg {
+                work += 1;
+                let ei = it[u];
+                let (v, _, c) = adj[u][ei];
+                if c > 0 && level[v] == target_lvl {
+                    path.push((v, ei));
+                    advanced = true;
+                    break;
+                }
+                it[u] += 1;
+            }
+            if !advanced {
+                level[u] = -1;
+                path.pop();
+                if let Some(&(pu, _)) = path.last() {
+                    it[pu] += 1;
+                }
+            }
         }
-        if push <= 0 {
-            break;
-        }
-        let mut v = snk;
-        while v != src {
-            let (u, ei) = parent[v];
-            let rev = adj[u][ei].1;
-            adj[u][ei].2 -= push;
-            adj[v][rev].2 += push;
-            v = u;
-        }
-        flow += push;
-        if flow >= limit {
-            break;
+    }
+
+    if flow < limit && level[snk] >= 0 {
+        level.fill(-1);
+        level[src] = 0;
+        q.clear();
+        q.push(src);
+        let mut qi = 0;
+        while qi < q.len() {
+            let u = q[qi];
+            qi += 1;
+            for &(v, _, c) in &adj[u] {
+                if c > 0 && level[v] < 0 {
+                    level[v] = 1;
+                    q.push(v);
+                }
+            }
         }
     }
     reach.clear();
@@ -451,14 +695,7 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                 xy.push(e.c);
             }
         }
-        if xy.len() < 2
-            || t.iter().any(|e| {
-                e.net == net_name
-                    && !xy.iter().any(|c| ptr::eq(*c, e.c))
-                    && !is_shunt(e.c)
-                    && e.p.pin_type != PinType::In
-            })
-        {
+        if xy.len() < 2 {
             continue;
         }
         // Pick source terminal: prefer PwrOut pad, then J* connector, then F* fuse, else xy[0]
@@ -482,12 +719,19 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                 } else {
                     0
                 };
+                // Non-terminal PTH pads carry layer-transition current through their drill barrel
+                let pth_drill = if e.p.is_tht() && hc == 0 && e.p.drill_nm > 0 {
+                    e.p.drill_nm
+                } else {
+                    0
+                };
                 nodes.push(Node {
                     mask: e.m,
                     g: G::Pad(e.r),
                     hc,
                     fine_pad: e.p.fine_pitch,
-                    w: 0,
+                    shunt_pad: hc == 0 && is_shunt(e.c),
+                    w: pth_drill,
                 });
             }
         }
@@ -499,6 +743,7 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                     g: G::Seg(s.a, s.b, s.width_nm / 2),
                     hc: 0,
                     fine_pad: false,
+                    shunt_pad: false,
                     w: s.width_nm,
                 });
             }
@@ -511,13 +756,15 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                     g: G::Circ(v.pos, v.outer_dia_nm / 2),
                     hc: 0,
                     fine_pad: false,
+                    shunt_pad: false,
                     w: v.drill_nm,
                 });
             }
         }
         let n_via_end = nodes.len();
         // Model same-net pours & thermal spokes with realistic effective conductor widths
-        // (never i64::MAX so a thin 0.4 mm pour strip cannot masquerade as infinite ampacity!).
+        // (never i64::MAX so a thin 0.4 mm pour strip or pinched dumbbell cannot masquerade
+        // as infinite ampacity!).
         for pour in state.pours.iter() {
             if pour.net == *net_name {
                 let pm = bit(pour.layer);
@@ -534,6 +781,7 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                         g: G::Pour(sh),
                         hc: 0,
                         fine_pad: false,
+                        shunt_pad: false,
                         w: eff_w,
                     });
                 }
@@ -543,18 +791,84 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                         g: G::Seg(sp.a, sp.b, sp.width_nm / 2),
                         hc: 0,
                         fine_pad: false,
+                        shunt_pad: false,
                         w: sp.width_nm,
                     });
                 }
             }
         }
         let n = nodes.len();
+        if n == 0 {
+            continue;
+        }
+        // Build touching-copper adjacency via SpatialHash (avoids O(N^2) pairwise touch).
+        let bboxes: Vec<RectNm> = nodes.iter().map(|nd| node_bbox(&nd.g)).collect();
+        let mut bounds = bboxes[0];
+        for bb in &bboxes[1..] {
+            bounds = bounds.union(bb);
+        }
+        let mut sh = SpatialHash::new(bounds, 2 * MM);
+        for (i, &bb) in bboxes.iter().enumerate() {
+            sh.insert(i as u32, bb);
+        }
         let mut edges: Vec<(usize, usize)> = Vec::new();
+        let mut adj_nodes: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut cand: Vec<u32> = Vec::new();
+        let mut epochs: Vec<u32> = Vec::new();
+        let mut cur_epoch: u32 = 0;
+        const TOUCH_TOL: i64 = 2_000;
         for i in 0..n {
-            for j in (i + 1)..n {
-                if nodes[i].mask & nodes[j].mask != 0 && touch(&nodes[i].g, &nodes[j].g) {
-                    edges.push((i, j));
+            let qbb = bboxes[i].expand(TOUCH_TOL);
+            sh.query(qbb, &mut cand, &mut epochs, &mut cur_epoch);
+            for &ju in &cand {
+                let j = ju as usize;
+                if j <= i
+                    || (nodes[i].mask & nodes[j].mask) == 0
+                    || !qbb.intersects(&bboxes[j])
+                {
+                    continue;
                 }
+                if touch(&nodes[i].g, &nodes[j].g) {
+                    edges.push((i, j));
+                    adj_nodes[i].push(j);
+                    adj_nodes[j].push(i);
+                }
+            }
+        }
+
+        // Refine each pour polygon's effective width via scanline chord slicing between
+        // touching nodes so single-polygon dumbbells/pinches cannot hide behind large bboxes.
+        for u in n_via_end..n {
+            let G::Pour(pour_sh) = nodes[u].g else {
+                continue;
+            };
+            let mut non_shunt_pts: Vec<Pt> = Vec::new();
+            let mut all_pts: Vec<Pt> = Vec::new();
+            for &nb in &adj_nodes[u] {
+                let pt = match nodes[nb].g {
+                    G::Seg(a, b, _) => {
+                        if in_pour(a, pour_sh) {
+                            a
+                        } else if in_pour(b, pour_sh) {
+                            b
+                        } else {
+                            Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2)
+                        }
+                    }
+                    _ => node_len_pos(&nodes[nb].g).1,
+                };
+                all_pts.push(pt);
+                if !nodes[nb].shunt_pad {
+                    non_shunt_pts.push(pt);
+                }
+            }
+            let sample_pts = if non_shunt_pts.len() >= 2 {
+                &non_shunt_pts
+            } else {
+                &all_pts
+            };
+            if let Some(min_slice) = pour_min_slice_width_nm(pour_sh, bboxes[u], sample_pts) {
+                nodes[u].w = nodes[u].w.min(min_slice);
             }
         }
 
@@ -572,14 +886,7 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
             let mut touched_fine_hc: Option<usize> = None;
             let mut touched_other_pad = false;
             let mut non_pad_deg = 0usize;
-            for &(u, v) in &edges {
-                let nb = if u == i {
-                    v
-                } else if v == i {
-                    u
-                } else {
-                    continue;
-                };
+            for &nb in &adj_nodes[i] {
                 if nb < n_trk0 {
                     if nodes[nb].fine_pad && nodes[nb].hc != 0 {
                         if touched_fine_hc.is_some_and(|h| h != nodes[nb].hc) {
@@ -598,51 +905,88 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
             }
         }
 
-        // Build (src_nodes, snk_nodes, effective_ma) checks:
+        // Build (src_nodes, snk_nodes, effective_ma, branch_div) checks:
         // - For 2 heavy terminals: single check (xy[src_idx] <-> xy[other]) at full cur_ma.
         // - For 3+ heavy terminals: (1) full-trunk check xy[src_idx] <-> all others at full cur_ma,
-        //   plus (2) each branch xy[src_idx] <-> xy[k] at cur_ma / (xy.len() - 1).
+        //   plus (2) each connected branch xy[src_idx] <-> xy[k] at cur_ma / connected_sinks.clamp(1, 2)
+        //   so adding extra dummy connectors cannot dilute branch current below 50% of cur_ma.
         let src_tag = src_idx + 1;
         let s_nodes: Vec<usize> = (0..n_trk0).filter(|&i| nodes[i].hc == src_tag).collect();
-        let mut checks: Vec<(Vec<usize>, i64)> = Vec::new();
+        // Precompute nodes reachable from s_nodes via simple BFS so unreachable dummy sinks
+        // never dilute branch current or waste max-flow work.
+        let mut vis = vec![false; n];
+        let mut bfs_q: Vec<usize> = Vec::with_capacity(n);
+        for &su in &s_nodes {
+            if !vis[su] {
+                vis[su] = true;
+                bfs_q.push(su);
+            }
+        }
+        let mut bi = 0;
+        while bi < bfs_q.len() {
+            let u = bfs_q[bi];
+            bi += 1;
+            for &v in &adj_nodes[u] {
+                if !vis[v] {
+                    vis[v] = true;
+                    bfs_q.push(v);
+                }
+            }
+        }
+
+        let mut checks: Vec<(Vec<usize>, i64, i64)> = Vec::new();
         if xy.len() == 2 {
             let t_nodes: Vec<usize> = (0..n_trk0)
-                .filter(|&i| nodes[i].hc != 0 && nodes[i].hc != src_tag)
+                .filter(|&i| nodes[i].hc != 0 && nodes[i].hc != src_tag && vis[i])
                 .collect();
-            checks.push((t_nodes, cur_ma));
+            if !t_nodes.is_empty() {
+                checks.push((t_nodes, cur_ma, 1));
+            }
         } else {
             let all_other: Vec<usize> = (0..n_trk0)
-                .filter(|&i| nodes[i].hc != 0 && nodes[i].hc != src_tag)
+                .filter(|&i| nodes[i].hc != 0 && nodes[i].hc != src_tag && vis[i])
                 .collect();
-            checks.push((all_other, cur_ma));
-            let branch_ma = if cur_ma > 0 {
-                (cur_ma / (xy.len() as i64 - 1)).max(1)
-            } else {
-                0
-            };
+            if !all_other.is_empty() {
+                checks.push((all_other, cur_ma, 1));
+            }
+            let mut connected_branches: Vec<Vec<usize>> = Vec::new();
             for k in 0..xy.len() {
                 if k == src_idx {
                     continue;
                 }
                 let tag = k + 1;
-                let t_nodes: Vec<usize> = (0..n_trk0).filter(|&i| nodes[i].hc == tag).collect();
-                checks.push((t_nodes, branch_ma));
+                let t_nodes: Vec<usize> = (0..n_trk0)
+                    .filter(|&i| nodes[i].hc == tag && vis[i])
+                    .collect();
+                if !t_nodes.is_empty() {
+                    connected_branches.push(t_nodes);
+                }
+            }
+            let div = (connected_branches.len() as i64).clamp(1, 2);
+            let branch_ma = if cur_ma > 0 {
+                (cur_ma / div).max(1)
+            } else {
+                0
+            };
+            for t_nodes in connected_branches {
+                checks.push((t_nodes, branch_ma, div));
             }
         }
 
         let mut reach: Vec<bool> = Vec::new();
-        let all_inf = vec![INF_CAP; n];
+        let has_barrel = n_via_end > n_via0 || (0..n_trk0).any(|u| nodes[u].w > 0);
         let mut fired_via = false;
         let mut fired_neck = false;
 
-        for (t_nodes, eff_ma) in checks {
-            if min_cut_cap(n, &edges, &all_inf, &s_nodes, &t_nodes, 1, &mut reach) == 0 {
-                continue;
-            }
-
-            // (1a) LintViaAmpacity: exact min-cut over all vias separating S from T
-            if eff_ma > 0 && !fired_via && n_via_end > n_via0 {
+        for (t_nodes, eff_ma, branch_div) in checks {
+            // (1a) LintViaAmpacity: exact min-cut over all vias & non-terminal PTH pads separating S from T
+            if eff_ma > 0 && !fired_via && has_barrel {
                 let mut vcap = vec![INF_CAP; n];
+                for u in 0..n_trk0 {
+                    if nodes[u].w > 0 {
+                        vcap[u] = via_rating_ma(nodes[u].w);
+                    }
+                }
                 for u in n_via0..n_via_end {
                     vcap[u] = via_rating_ma(nodes[u].w);
                 }
@@ -650,19 +994,18 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                 if cap_ma < eff_ma {
                     let mut n_cut = 0usize;
                     let mut pos = Pt::new(0, 0);
-                    for u in n_via0..n_via_end {
+                    for u in (0..n_trk0).filter(|&u| nodes[u].w > 0).chain(n_via0..n_via_end) {
                         if reach[2 * u] && !reach[2 * u + 1] {
                             if n_cut == 0 {
-                                if let G::Circ(p, _) = nodes[u].g {
-                                    pos = p;
-                                }
+                                pos = node_len_pos(&nodes[u].g).1;
                             }
                             n_cut += 1;
                         }
                     }
+                    let via_is_err = cur_ma >= 1_500 || cap_ma * 3 < eff_ma;
                     emit_power(
                         rep,
-                        true,
+                        via_is_err,
                         ViolationKind::LintViaAmpacity,
                         pos,
                         format_args!(
@@ -681,18 +1024,21 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
             }
 
             // (1b) LintPowerNeckdown: iterated vertex min-cut over tracks, pour strips & spokes
-            //      (catches parallel thin tracks, chained short segments, and thin pour strips).
+            //      (catches parallel thin tracks, chained short segments, and thin/pinched pours).
             if !fired_neck {
                 let ipc = if eff_ma > 0 {
                     ipc2152_width_nm(eff_ma as f64 / 1000.0, oz, 10.0).unwrap_or(0)
                 } else {
                     0
                 };
-                // Lower class(width=...) must NEVER weaken IPC-2152 ampacity floor!
+                // Lower class(width=...) must NEVER weaken IPC-2152 ampacity floor,
+                // and branch checks scale explicit class(width=...) consistently with eff_ma.
                 let req = if eff_ma > 0 {
-                    net.class.width_nm.map_or(ipc, |w| w.max(ipc))
+                    net.class
+                        .width_nm
+                        .map_or(ipc, |w| (w / branch_div.max(1)).max(ipc))
                 } else {
-                    class_w
+                    class_w / branch_div.max(1)
                 };
                 if req <= 0 {
                     continue;
@@ -746,8 +1092,8 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                 }
                 if total_len > MM && minw < req {
                     if eff_ma > 0 {
-                        let is_err =
-                            minw * 2 < req || (eff_ma >= 1_500 && minw * 5 < req * 3);
+                        let is_err = minw * 2 < req
+                            || ((eff_ma >= 1_500 || cur_ma >= 1_500) && minw * 5 < req * 3);
                         emit_power(
                             rep,
                             is_err,
@@ -1553,13 +1899,14 @@ mod tests {
             &[("1", "VPWR"), ("2", "GND")],
         );
         assert_eq!(fires(&st), (1, 1));
-        // a_branch: an IC load (or LED) also on the net takes part of the current -> silent
+        // R3-A1: auxiliary non-heavy passive pads (IC pin, LED, SOT-23) on the bus must NOT
+        // silently bail out the min-cut between heavy terminals J1 <-> L1!
         let mut st = thin();
         add(&mut st, ic4("U2", 50.0, 30.0), &[("1", "VPWR")]);
-        assert_eq!(fires(&st), (0, 0));
+        assert_eq!(fires(&st), (1, 1));
         let mut st = thin();
         add(&mut st, two("D6", "LED_0603", 40.0, 50.0), &[("1", "VPWR")]);
-        assert_eq!(fires(&st), (0, 0));
+        assert_eq!(fires(&st), (1, 1));
         // J <-> J power pass-through IS checked (must NOT be skipped!)
         let mut st = thin();
         let l = Arc::make_mut(&mut st.components).remove("L1").unwrap();
@@ -2245,6 +2592,167 @@ mod tests {
             drc_errs(&st_wonly, ViolationKind::LintPowerNeckdown).len(),
             1,
             "class(width=1.0) routed at 0.2mm (< width/2) must fail as Error"
+        );
+    }
+
+    #[test]
+    fn test_r3_a1_dumbbell_passive_pth_dinic_and_dummy_sink() {
+        // 1. Dumbbell single-polygon pour pinch: two 20x20 mm blobs connected by a 0.996 mm neck
+        //    on a 10 A (IPC-2152: 4.95 mm) net MUST fail LintPowerNeckdown as Error!
+        let mut st_db = board(vec![
+            two("J1", "CONN", 10.0, 20.0),
+            two("L1", "IND_1210", 50.0, 20.0),
+        ]);
+        net(&mut st_db, "PWR10A", &[("J1", "2"), ("L1", "1")], Some(10_000));
+        let dumbbell = vec![
+            p(5.0, 10.0),
+            p(25.0, 10.0),
+            p(25.0, 19.502),
+            p(35.0, 19.502),
+            p(35.0, 10.0),
+            p(55.0, 10.0),
+            p(55.0, 30.0),
+            p(35.0, 30.0),
+            p(35.0, 20.498),
+            p(25.0, 20.498),
+            p(25.0, 30.0),
+            p(5.0, 30.0),
+        ];
+        Arc::make_mut(&mut st_db.pours).push(CopperPour {
+            net: "PWR10A".into(),
+            layer: Layer::Top,
+            clearance_nm: 250_000,
+            shapes: vec![PourShape {
+                outer: dumbbell,
+                holes: vec![],
+            }],
+            spokes: vec![],
+        });
+        assert_eq!(
+            drc_errs(&st_db, ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "0.996mm dumbbell pour pinch on 10A net must fail LintPowerNeckdown as Error"
+        );
+
+        // Unpinched 20 mm wide solid pour on 10 A net must pass cleanly
+        Arc::make_mut(&mut st_db.pours)[0].shapes[0].outer =
+            vec![p(5.0, 10.0), p(55.0, 10.0), p(55.0, 30.0), p(5.0, 30.0)];
+        assert!(
+            lint(&st_db, ViolationKind::LintPowerNeckdown).is_empty(),
+            "wide 20mm solid pour on 10A net must pass"
+        );
+
+        // 2. Auxiliary non-heavy passive SOT-23 pad on bus must NOT suppress min-cut
+        let mut st_aux = series_board(0.3, 2_000, 0.2);
+        let sot23 = comp(
+            "U_AUX",
+            "SOT-23",
+            50.0,
+            30.0,
+            vec![
+                pad("1", -0.95, -1.0, 0.6, 0.7),
+                pad("2", 0.95, -1.0, 0.6, 0.7),
+                pad("3", 0.0, 1.0, 0.6, 0.7),
+            ],
+        );
+        add(&mut st_aux, sot23, &[("1", "VPWR")]);
+        assert_eq!(
+            drc_errs(&st_aux, ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "auxiliary passive SOT-23 pad must not suppress neckdown error"
+        );
+        assert_eq!(
+            drc_errs(&st_aux, ViolationKind::LintViaAmpacity).len(),
+            1,
+            "auxiliary passive SOT-23 pad must not suppress via ampacity error"
+        );
+
+        // 3. Non-terminal PTH pad with 0.2 mm drill acting as layer-change via on 4 A net MUST fail!
+        let mut st_pth = board(vec![
+            two("J1", "CONN", 10.0, 10.0),
+            two("L1", "IND_1210", 30.0, 10.0),
+        ]);
+        let mut pth_pad = pad("1", 0.0, 0.0, 0.8, 0.8);
+        pth_pad.hole_type = HoleType::Pth;
+        pth_pad.drill_nm = 200_000; // 0.2 mm drill (~500 mA)
+        let tp_pth = comp("TP_PTH", "TESTPOINT_PTH", 20.0, 10.0, vec![pth_pad]);
+        add(&mut st_pth, tp_pth, &[]);
+        let mut pth_l1 = pad("1", -1.0, 0.0, 2.0, 2.0);
+        pth_l1.hole_type = HoleType::Pth;
+        pth_l1.drill_nm = 1_500_000; // heavy terminal PTH
+        Arc::make_mut(&mut st_pth.components)
+            .get_mut("L1")
+            .unwrap()
+            .pads[0] = pth_l1;
+        net(
+            &mut st_pth,
+            "VPWR4A",
+            &[("J1", "2"), ("TP_PTH", "1"), ("L1", "1")],
+            Some(4_000),
+        );
+        trk(&mut st_pth, "VPWR4A", Layer::Top, p(11.0, 10.0), p(20.0, 10.0), 2.0);
+        trk(&mut st_pth, "VPWR4A", Layer::Bottom, p(20.0, 10.0), p(29.0, 10.0), 2.0);
+        assert_eq!(
+            drc_errs(&st_pth, ViolationKind::LintViaAmpacity).len(),
+            1,
+            "0.2mm drill non-terminal PTH pad carrying 4A layer change must fail LintViaAmpacity"
+        );
+
+        // 4. Dummy-sink dilution: 10 extra dummy connectors must NOT dilute branch current / error escalation
+        let mut st_dil = board(vec![
+            two("J1", "CONN", 10.0, 10.0),
+            two("L1", "IND_1210", 50.0, 10.0),
+        ]);
+        let mut pad_list: Vec<(&str, &str)> = vec![("J1", "2"), ("L1", "1")];
+        let mut dummy_refs: Vec<String> = Vec::new();
+        for k in 0..10 {
+            let r = format!("J_DUM{}", k);
+            dummy_refs.push(r);
+        }
+        for (k, r) in dummy_refs.iter().enumerate() {
+            let x = 12.0 + k as f64 * 1.5;
+            Arc::make_mut(&mut st_dil.components)
+                .insert(r.clone(), two(r, "CONN", x, 20.0));
+            trk(&mut st_dil, "VBAT", Layer::Top, p(11.0, 10.0), p(x - 1.0, 20.0), 3.0);
+        }
+        for r in &dummy_refs {
+            pad_list.push((r.as_str(), "1"));
+        }
+        net(&mut st_dil, "VBAT", &pad_list, Some(4_000));
+        // Thin 0.20 mm branch to real load L1
+        trk(&mut st_dil, "VBAT", Layer::Top, p(11.0, 10.0), p(49.0, 10.0), 0.20);
+        assert_eq!(
+            drc_errs(&st_dil, ViolationKind::LintPowerNeckdown).len(),
+            1,
+            "10 dummy connectors must not dilute 4A branch neckdown below Error"
+        );
+
+        // 5. Performance: 780 tracks on a 100 A net must finish well under 200 ms with SpatialHash + Dinic
+        let mut st_perf = board(vec![
+            two("J1", "CONN", 5.0, 10.0),
+            two("L1", "IND_1210", 75.0, 10.0),
+        ]);
+        net(&mut st_perf, "MEGA100A", &[("J1", "2"), ("L1", "1")], Some(100_000));
+        // Build 3 parallel chains of 260 segments each (780 tracks total)
+        for lane in 0..3 {
+            let y = 10.0 + (lane as f64 - 1.0) * 1.5;
+            trk(&mut st_perf, "MEGA100A", Layer::Top, p(6.0, 10.0), p(7.0, y), 0.25);
+            for s in 0..258 {
+                let x0 = 7.0 + s as f64 * 0.25;
+                let x1 = x0 + 0.25;
+                trk(&mut st_perf, "MEGA100A", Layer::Top, p(x0, y), p(x1, y), 0.25);
+            }
+            trk(&mut st_perf, "MEGA100A", Layer::Top, p(71.5, y), p(74.0, 10.0), 0.25);
+        }
+        assert_eq!(st_perf.tracks.len(), 780);
+        let t0 = std::time::Instant::now();
+        let errs = drc_errs(&st_perf, ViolationKind::LintPowerNeckdown);
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(errs.len(), 1, "780-track 100A thin net must fail LintPowerNeckdown");
+        assert!(
+            elapsed_ms < 200,
+            "780 tracks on 100A net took {} ms (must be < 200 ms)",
+            elapsed_ms
         );
     }
 }

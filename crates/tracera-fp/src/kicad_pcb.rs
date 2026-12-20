@@ -534,6 +534,13 @@ pub fn parse_kicad_pcb_with_options(
                 } else {
                     (Layer::Top, Layer::Bottom)
                 };
+                if start_layer == end_layer {
+                    return Err(CoreError::fmt(format_args!(
+                        "kicad_pcb: zero-length via span {}->{}",
+                        start_layer.kicad_name(),
+                        end_layer.kicad_name()
+                    )));
+                }
                 let is_full_thru = matches!(
                     (start_layer, end_layer),
                     (Layer::Top, Layer::Bottom) | (Layer::Bottom, Layer::Top)
@@ -1095,6 +1102,9 @@ fn parse_pcb_footprint(
     let mut ref_label_info: Option<(f64, f64, i32, i64, i64, bool)> = None;
     let mut explicit_dnp = false;
     let mut attr_mount: Option<MountType> = None;
+    let mut fp_mask_margin: Option<i64> = None;
+    let mut fp_paste_margin: Option<i64> = None;
+    let mut fp_paste_ratio: Option<f64> = None;
 
     for item in fp_body {
         let Some(node) = item.as_list() else {
@@ -1104,6 +1114,23 @@ fn parse_pcb_footprint(
             continue;
         };
         match tag {
+            "solder_mask_margin" if node.len() >= 2 => {
+                if let Ok(m) = parse_mm(&node[1], "footprint solder_mask_margin") {
+                    fp_mask_margin = Some(m);
+                }
+            }
+            "solder_paste_margin" if node.len() >= 2 => {
+                if let Ok(m) = parse_mm(&node[1], "footprint solder_paste_margin") {
+                    fp_paste_margin = Some(m);
+                }
+            }
+            "solder_paste_margin_ratio" if node.len() >= 2 => {
+                if let Ok(r) = parse_f64(&node[1], "footprint solder_paste_margin_ratio") {
+                    if r.is_finite() {
+                        fp_paste_ratio = Some(r);
+                    }
+                }
+            }
             "property" if node.len() >= 3 => {
                 let key = node[1].as_atom().unwrap_or("");
                 let val = node[2].as_atom().unwrap_or("");
@@ -1376,7 +1403,8 @@ fn parse_pcb_footprint(
 
                 let mask_expansion_nm = find_child(node, "solder_mask_margin")
                     .and_then(|v| v.get(1))
-                    .and_then(|e| parse_mm(e, "solder_mask_margin").ok());
+                    .and_then(|e| parse_mm(e, "solder_mask_margin").ok())
+                    .or(fp_mask_margin);
 
                 let thermal_relief = find_child(node, "zone_connect")
                     .and_then(|v| v.get(1))
@@ -1387,11 +1415,13 @@ fn parse_pcb_footprint(
                 let paste_margin = find_child(node, "solder_paste_margin")
                     .and_then(|v| v.get(1))
                     .and_then(|e| parse_mm(e, "solder_paste_margin").ok())
+                    .or(fp_paste_margin)
                     .unwrap_or(0);
                 let paste_ratio = find_child(node, "solder_paste_margin_ratio")
                     .and_then(|v| v.get(1))
                     .and_then(|e| parse_f64(e, "solder_paste_margin_ratio").ok())
                     .filter(|v| v.is_finite())
+                    .or(fp_paste_ratio)
                     .unwrap_or(0.0);
                 let pw = sw + 2 * (paste_margin + (sw as f64 * paste_ratio).round() as i64);
                 let ph = sh + 2 * (paste_margin + (sh as f64 * paste_ratio).round() as i64);
@@ -1831,7 +1861,8 @@ fn parse_pcb_keepout_zone(
             .and_then(|e| e.as_atom())
             == Some("not_allowed")
     };
-    let block_copper = not_allowed("tracks") || not_allowed("copperpour") || not_allowed("pads");
+    let block_copper = not_allowed("tracks") || not_allowed("pads");
+    let block_pour = not_allowed("copperpour");
     let block_vias = not_allowed("vias");
     let block_components = not_allowed("footprints");
 
@@ -1886,8 +1917,10 @@ fn parse_pcb_keepout_zone(
                 shape,
                 layers: klayers,
                 block_copper,
+                block_pour,
                 block_vias,
                 block_components,
+                owner_ref: owner_ref.map(str::to_string),
             });
         }
     }
@@ -3732,5 +3765,63 @@ mod tests {
         let d1_p1 = d1.pads.iter().find(|p| p.id == "1").unwrap();
         assert_eq!(d1_p1.paste_apertures.len(), 1);
         assert_eq!(d1_p1.paste_apertures[0].width(), 0);
+    }
+
+    #[test]
+    fn test_r3_a2_a3_fp_margins_keepout_fields_and_zero_via_span() {
+        let rules = DesignRules::jlcpcb_2l();
+        // 1. Footprint-level solder_mask_margin, solder_paste_margin, solder_paste_margin_ratio inherited by pads
+        let pcb = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
+          (footprint "R_0603" (layer "F.Cu") (at 10 10 0)
+            (property "Reference" "R1" (at 0 0))
+            (solder_mask_margin -0.5)
+            (solder_paste_margin -0.1)
+            (solder_paste_margin_ratio -0.5)
+            (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste"))
+            (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask" "F.Paste")
+              (solder_mask_margin 0.05) (solder_paste_margin 0.0) (solder_paste_margin_ratio 0.0))
+            (zone (net 0) (net_name "") (layers "F.Cu")
+              (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints not_allowed))
+              (polygon (pts (xy 8 8) (xy 12 8) (xy 12 12) (xy 8 12)))))
+          (zone (net 0) (net_name "") (name "fp:R1:spoof") (layers "F.Cu")
+            (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints not_allowed))
+            (polygon (pts (xy 20 20) (xy 25 20) (xy 25 25) (xy 20 25)))))"#;
+        let st = parse_kicad_pcb(pcb, &rules).unwrap();
+        let r1 = &st.components["R1"];
+        let p1 = r1.pads.iter().find(|p| p.id == "1").unwrap();
+        let p2 = r1.pads.iter().find(|p| p.id == "2").unwrap();
+        // Pad 1 inherits footprint-level mask (-0.5 mm) and sealed paste (-0.1 mm - 50% -> pw <= 0)
+        assert_eq!(p1.mask_expansion_nm, Some(-500_000));
+        assert_eq!(p1.paste_apertures.len(), 1);
+        assert_eq!(p1.paste_apertures[0].width(), 0);
+        // Pad 2 overrides footprint-level mask and paste cleanly
+        assert_eq!(p2.mask_expansion_nm, Some(50_000));
+        assert_eq!(p2.paste_apertures.len(), 1);
+        assert_eq!(p2.paste_apertures[0].width(), 800_000);
+
+        // 2. Keepout::owner_ref & block_copper vs block_pour separation
+        assert_eq!(st.keepouts.len(), 2);
+        let fp_ko = st.keepouts.iter().find(|k| k.owner_ref.as_deref() == Some("R1")).expect("fp keepout");
+        assert!(!fp_ko.block_copper);
+        assert!(fp_ko.block_pour);
+        assert!(fp_ko.block_components);
+        let board_ko = st.keepouts.iter().find(|k| k.label == "fp:R1:spoof").expect("board keepout");
+        assert_eq!(board_ko.owner_ref, None, "board-level zone must NEVER populate owner_ref");
+        assert!(board_ko.block_copper);
+        assert!(!board_ko.block_pour);
+
+        // 3. Zero-length via spans (In1->In1 and single-layer In1) must be rejected
+        let bad_via_same = r#"(kicad_pcb (version 20240108)
+          (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (via blind (at 10 10) (size 0.5) (drill 0.2) (layers "In1.Cu" "In1.Cu")))"#;
+        assert!(parse_kicad_pcb(bad_via_same, &rules).is_err());
+
+        let bad_via_one = r#"(kicad_pcb (version 20240108)
+          (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (via blind (at 10 10) (size 0.5) (drill 0.2) (layers "In1.Cu")))"#;
+        assert!(parse_kicad_pcb(bad_via_one, &rules).is_err());
     }
 }
