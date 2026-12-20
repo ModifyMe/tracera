@@ -13,7 +13,47 @@ use tracera_render::RenderView;
 
 use crate::json::{parse_json, Json};
 use crate::plugins::PluginHostConfig;
+use crate::sandbox::validate_plugin_export_dir;
 use crate::session::Session;
+
+const PLUGIN_EXPORT_FORMATS: &[&str] = &[
+    "3d-html",
+    "ibom",
+    "spice-report",
+    "ipc356",
+    "fab-drawing",
+    "assembly-drawing",
+    "gltf-detailed",
+    "step-detailed",
+    "specctra-dsn",
+];
+
+type SplitExports = (Vec<String>, Vec<(String, PathBuf)>);
+
+fn split_export_entries(
+    raw: &[String],
+    sandbox_root: Option<&Path>,
+) -> Result<SplitExports, String> {
+    let mut files = Vec::new();
+    let mut plugins = Vec::new();
+    for entry in raw {
+        if let Some((fmt, dir)) = entry.split_once(':') {
+            let fmt_trim = fmt.trim();
+            if PLUGIN_EXPORT_FORMATS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(fmt_trim))
+            {
+                let dir_trim = dir.trim();
+                let dir_path = PathBuf::from(dir_trim);
+                validate_plugin_export_dir(&dir_path, sandbox_root).map_err(|e| e.msg)?;
+                plugins.push((fmt_trim.to_ascii_lowercase(), dir_path));
+                continue;
+            }
+        }
+        files.push(entry.clone());
+    }
+    Ok((files, plugins))
+}
 
 pub fn run_mcp_stdio(root: Option<PathBuf>) -> io::Result<()> {
     run_mcp_stdio_with_config(root, None, PluginHostConfig::default())
@@ -308,7 +348,7 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                 Ok(None) => return ("ERR_EVAL | missing required 'code' string".into(), true),
                 Err(e) => return (format!("ERR_EVAL | {}", e), true),
             };
-            let _strict = match opt_bool(args_map, "strict", true) {
+            let strict = match opt_bool(args_map, "strict", true) {
                 Ok(b) => b,
                 Err(e) => return (format!("ERR_EVAL | {}", e), true),
             };
@@ -329,10 +369,35 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                 Ok(v) => v,
                 Err(e) => return (format!("ERR_EVAL | {}", e), true),
             };
-            // Gate unclean fabrication outputs unless force_export=true (debug .png/.svg/.kicad_pcb/.gltf/.step remain writable).
-            let gate_fab = !force_export;
-            match session.eval(code, gate_fab, &out_paths, view) {
-                Ok(res) => (session.format_eval_summary(&res, true), false),
+            let (file_outs, plugin_outs) =
+                match split_export_entries(&out_paths, session.sandbox_root.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => return (format!("ERR_EVAL (rolled back) | {}", e), true),
+                };
+            let gate_fab = strict && !force_export;
+            let backup = if plugin_outs.is_empty() {
+                None
+            } else {
+                Some(session.clone())
+            };
+            match session.eval(code, gate_fab, &file_outs, view) {
+                Ok(mut res) => {
+                    for (fmt, out_dir) in plugin_outs {
+                        match session.export_plugin_format(&fmt, &out_dir, gate_fab) {
+                            Ok(pe) => {
+                                res.exports.wrote.extend(pe.wrote);
+                                res.exports.refused.extend(pe.refused);
+                            }
+                            Err(e) => {
+                                if let Some(b) = backup {
+                                    *session = b;
+                                }
+                                return (format!("ERR_EVAL (rolled back) | {}", e.msg), true);
+                            }
+                        }
+                    }
+                    (session.format_eval_summary(&res, true), false)
+                }
                 Err(e) => (format!("ERR_EVAL (rolled back) | {}", e.msg), true),
             }
         }
@@ -396,7 +461,7 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                 Ok(v) => v,
                 Err(e) => return (format!("ERR | {}", e.msg), true),
             };
-            let _strict = match opt_bool(args_map, "strict", true) {
+            let strict = match opt_bool(args_map, "strict", true) {
                 Ok(b) => b,
                 Err(e) => return (format!("ERR | {}", e), true),
             };
@@ -404,22 +469,41 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                 Ok(b) => b,
                 Err(e) => return (format!("ERR | {}", e), true),
             };
-            // Gate unclean fabrication outputs unless force_export=true (debug .png/.svg/.kicad_pcb/.gltf/.step remain writable).
-            let gate_fab = !force_export;
-            match session.export_paths(&paths, view, gate_fab, None) {
-                Ok(r) => {
-                    let mut parts = Vec::new();
-                    if !r.wrote.is_empty() {
-                        parts.push(format!("wrote: {}", r.wrote.join(", ")));
+            let (file_paths, plugin_exports) =
+                match split_export_entries(&paths, session.sandbox_root.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => return (format!("ERR | {}", e), true),
+                };
+            let gate_fab = strict && !force_export;
+            let mut wrote = Vec::new();
+            let mut refused = Vec::new();
+            if !file_paths.is_empty() {
+                match session.export_paths(&file_paths, view, gate_fab, None) {
+                    Ok(r) => {
+                        wrote.extend(r.wrote);
+                        refused.extend(r.refused);
                     }
-                    if !r.refused.is_empty() {
-                        parts.push(format!("refused(strict): {}", r.refused.join(", ")));
-                    }
-                    let all_refused = r.wrote.is_empty() && !r.refused.is_empty();
-                    (parts.join(" | "), all_refused)
+                    Err(e) => return (format!("ERR | {}", e.msg), true),
                 }
-                Err(e) => (format!("ERR | {}", e.msg), true),
             }
+            for (fmt, out_dir) in plugin_exports {
+                match session.export_plugin_format(&fmt, &out_dir, gate_fab) {
+                    Ok(pe) => {
+                        wrote.extend(pe.wrote);
+                        refused.extend(pe.refused);
+                    }
+                    Err(e) => return (format!("ERR | {}", e.msg), true),
+                }
+            }
+            let mut parts = Vec::new();
+            if !wrote.is_empty() {
+                parts.push(format!("wrote: {}", wrote.join(", ")));
+            }
+            if !refused.is_empty() {
+                parts.push(format!("refused(strict): {}", refused.join(", ")));
+            }
+            let all_refused = wrote.is_empty() && !refused.is_empty();
+            (parts.join(" | "), all_refused)
         }
         other => (format!("ERR | unknown tool '{}'", other), true),
     }
@@ -755,14 +839,15 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         // Unrouted dirty board:
-        // 1. eval with strict=false, out=[preview.png, board.kicad_pcb, board.zip] -> debug files written, zip refused
-        // 2. export with strict=false, paths=[board.zip, board.drl, board.gtl, cpl.csv] -> all refused (isError=true)
-        // 3. export with force_export=true, paths=[board.zip] -> written (isError=false)
+        // 1. eval with strict=true (default), out=[preview.png, board.kicad_pcb, board.zip] -> debug files written, zip refused
+        // 2. export with strict=true, paths=[board.zip, board.drl, board.gtl, cpl.csv] -> all refused (isError=true)
+        // 3. export with strict=false, paths=[board_nonstrict.zip] -> written (isError=false)
+        // 4. export with strict=true, force_export=true, paths=[board_forced.zip] -> written (isError=false)
         let dirty_code = "board(20,15)\\nR1 = res(\\\"0603\\\", \\\"10k\\\") | at(5,7.5)\\nR2 = res(\\\"0603\\\", \\\"10k\\\") | at(15,7.5)\\nnet(\\\"SIG\\\", [R1.1, R2.1])\\nnet(\\\"GND\\\", [R1.2, R2.2])";
         let wire12 = format!(
             concat!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"eval\",\"arguments\":{{\"code\":\"{}\",\"strict\":false,\"out\":[\"preview.png\",\"board.kicad_pcb\",\"board.zip\"]}}}}}}\n",
-                "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"export\",\"arguments\":{{\"paths\":[\"board.zip\",\"board.drl\",\"board.gtl\",\"cpl.csv\"],\"strict\":false}}}}}}\n",
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"eval\",\"arguments\":{{\"code\":\"{}\",\"strict\":true,\"out\":[\"preview.png\",\"board.kicad_pcb\",\"board.zip\"]}}}}}}\n",
+                "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"export\",\"arguments\":{{\"paths\":[\"board.zip\",\"board.drl\",\"board.gtl\",\"cpl.csv\"],\"strict\":true}}}}}}\n",
             ),
             dirty_code
         );
@@ -779,26 +864,123 @@ mod tests {
             .collect();
         assert_eq!(resps12.len(), 2);
 
-        // 1. Debug outputs written, fab zip refused even with strict=false
+        // 1. Debug outputs written, fab zip refused when strict=true
         assert!(dir.join("preview.png").exists());
         assert!(dir.join("board.kicad_pcb").exists());
         assert!(!dir.join("board.zip").exists());
 
-        // 2. export(strict=false) without force_export refuses all fab formats
+        // 2. export(strict=true) without force_export refuses all fab formats
         assert_eq!(resps12[1].get("result").unwrap().get("isError"), Some(&Json::Bool(true)));
         assert!(!dir.join("board.zip").exists());
         assert!(!dir.join("board.drl").exists());
         assert!(!dir.join("board.gtl").exists());
         assert!(!dir.join("cpl.csv").exists());
 
-        // 3. export(force_export=true) succeeds
-        let wire3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"board.zip\"],\"force_export\":true}}}\n";
+        // 3. export(strict=false) honors strict=false and writes fab output
+        let wire3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"board_nonstrict.zip\"],\"strict\":false}}}\n";
         let mut out3 = Vec::new();
         run_mcp_loop(&mut io::Cursor::new(wire3.as_bytes()), &mut out3, &mut session, None)
             .unwrap();
         let resp3 = parse_json(String::from_utf8(out3).unwrap().trim()).unwrap();
         assert_eq!(resp3.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
-        assert!(dir.join("board.zip").exists());
+        assert!(dir.join("board_nonstrict.zip").exists());
+
+        // 4. export(strict=true, force_export=true) overrides strict gate
+        let wire4 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"board_forced.zip\"],\"strict\":true,\"force_export\":true}}}\n";
+        let mut out4 = Vec::new();
+        run_mcp_loop(&mut io::Cursor::new(wire4.as_bytes()), &mut out4, &mut session, None)
+            .unwrap();
+        let resp4 = parse_json(String::from_utf8(out4).unwrap().trim()).unwrap();
+        assert_eq!(resp4.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
+        assert!(dir.join("board_forced.zip").exists());
+
+        // 5. eval(strict=false) on a fresh session also allows fab output on unclean board
+        let mut session2 = Session::new(Some(dir.clone()));
+        let wire5 = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"eval\",\"arguments\":{{\"code\":\"{}\",\"strict\":false,\"out\":[\"eval_nonstrict.zip\"]}}}}}}\n",
+            dirty_code
+        );
+        let mut out5 = Vec::new();
+        run_mcp_loop(&mut io::Cursor::new(wire5.as_bytes()), &mut out5, &mut session2, None)
+            .unwrap();
+        let resp5 = parse_json(String::from_utf8(out5).unwrap().trim()).unwrap();
+        assert_eq!(resp5.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
+        assert!(dir.join("eval_nonstrict.zip").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r4_mcp_plugin_export_dispatch_and_sandbox() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_r4_mcp_plug_exp_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("plugs/mockexp")).unwrap();
+        fs::write(
+            dir.join("plugs/mockexp/run.py"),
+            r#"import sys, json, base64
+req = json.loads(sys.stdin.readline())
+m = req["method"]
+if m == "export/generate":
+    res = {"files": [{"rel_path": "board_ibom.html", "content_b64": base64.b64encode(b"<html>ibom</html>").decode()}]}
+else:
+    res = {"ok": True}
+print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("plugs/mockexp/tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"mockexp","command":["python3","run.py"],"capabilities":["export"],"export_formats":["ibom","ipc356"]}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["mockexp".into()],
+            plugin_dirs: vec![dir.join("plugs")],
+            ..Default::default()
+        };
+        let mut session = Session::with_plugins(Some(dir.clone()), Some(dir.clone()), cfg);
+
+        // Traversal plugin export in eval must fail and roll back
+        let wire_bad = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20,15)\",\"out\":[\"ibom:../escape\"]}}}\n";
+        let mut out_bad = Vec::new();
+        run_mcp_loop(&mut io::Cursor::new(wire_bad.as_bytes()), &mut out_bad, &mut session, None)
+            .unwrap();
+        let r_bad = parse_json(String::from_utf8(out_bad).unwrap().trim()).unwrap();
+        assert_eq!(r_bad.get("result").unwrap().get("isError"), Some(&Json::Bool(true)));
+        assert!(session.state.outline.is_none());
+
+        // Valid ibom:<dir> in eval and export writes cleanly inside sandbox
+        let wire_ok = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20,15)\",\"out\":[\"ibom:out_eval\"]}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"ibom:out_exp\"]}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"ibom:../escape\"]}}}\n",
+        );
+        let mut out_ok = Vec::new();
+        run_mcp_loop(&mut io::Cursor::new(wire_ok.as_bytes()), &mut out_ok, &mut session, None)
+            .unwrap();
+        let resps: Vec<Json> = String::from_utf8(out_ok)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| parse_json(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+        assert_eq!(resps[0].get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
+        assert_eq!(resps[1].get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
+        assert_eq!(resps[2].get("result").unwrap().get("isError"), Some(&Json::Bool(true)));
+        assert_eq!(
+            fs::read_to_string(dir.join("out_eval/board_ibom.html")).unwrap(),
+            "<html>ibom</html>"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("out_exp/board_ibom.html")).unwrap(),
+            "<html>ibom</html>"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

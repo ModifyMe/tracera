@@ -96,6 +96,23 @@ export function easyedaCwDegToCcwMdeg(degCw: number): number {
   return normMdeg(toInt(-degCw * 1000));
 }
 
+/**
+ * Convert an EasyEDA hole or slot dimension (in 10-mil units) to exact integer nm.
+ * Rounds to the nearest 1 µm and snaps values within 2 µm of 0.05 mm metric increments
+ * so 4-decimal EasyEDA metric encodings (e.g. `1.1811 * 2 * 254_000 = 599_998.8 nm`)
+ * resolve to exact nominal metric drills/slots (`600_000 nm`) instead of failing strict
+ * fab DRC minimums while preserving exact imperial hole sizes (e.g. 20 mil = 508_000 nm).
+ */
+export function easyedaHoleDimToNm(units: number): number {
+  const rawNm = units * EASYEDA_UNIT_NM;
+  const umRounded = Math.round(rawNm / 1_000) * 1_000;
+  const nearest50um = Math.round(umRounded / 50_000) * 50_000;
+  if (nearest50um > 0 && Math.abs(umRounded - nearest50um) <= 2_000) {
+    return nearest50um;
+  }
+  return Math.max(1, umRounded);
+}
+
 function unwrapDataStr(raw: EasyEdaEnvelope | string): {
   data: EasyEdaDataStr;
   envelope: EasyEdaEnvelope;
@@ -383,7 +400,7 @@ export function parseEasyEdaFootprint(
 
       const rotMdeg = easyedaCwDegToCcwMdeg(rotCwDeg);
       const id = allocPadId(rawNumber);
-      const drillNm = holeRadiusUnits > 0 ? Math.max(1, toInt(holeRadiusUnits * 2 * EASYEDA_UNIT_NM)) : 0;
+      const drillNm = holeRadiusUnits > 0 ? easyedaHoleDimToNm(holeRadiusUnits * 2) : 0;
       const isThrough = layerId === "11" || drillNm > 0 || holeLenUnits > 0;
       const isPlated = platedFlag !== "N";
 
@@ -398,11 +415,15 @@ export function parseEasyEdaFootprint(
         const hPts = parsePointPairs(holePointsStr);
         if (hPts.length >= 2) {
           // Convert EasyEDA Y-down vector to Tracera Y-up vector
-          const dxNm = (hPts[1][0] - hPts[0][0]) * EASYEDA_UNIT_NM;
-          const dyNm = -(hPts[1][1] - hPts[0][1]) * EASYEDA_UNIT_NM;
+          const dxUnits = hPts[1][0] - hPts[0][0];
+          const dyUnits = -(hPts[1][1] - hPts[0][1]);
+          const dxNm = dxUnits * EASYEDA_UNIT_NM;
+          const dyNm = dyUnits * EASYEDA_UNIT_NM;
           const absDx = Math.abs(dxNm);
           const absDy = Math.abs(dyNm);
-          const totalLen = Math.max(baseDrill, toInt(Math.hypot(dxNm, dyNm) + baseDrill));
+          const spanUnits = Math.hypot(dxUnits, dyUnits);
+          const spanNm = spanUnits > 0 ? easyedaHoleDimToNm(spanUnits) : 0;
+          const totalLen = Math.max(baseDrill, spanNm + baseDrill);
           if (absDy < 1e-6) {
             sx = totalLen;
             sy = baseDrill;
@@ -418,7 +439,7 @@ export function parseEasyEdaFootprint(
             padH = Math.max(Math.min(wNm, hNm), sy);
           }
         } else {
-          const lenNm = toInt(holeLenUnits * EASYEDA_UNIT_NM);
+          const lenNm = holeLenUnits > 0 ? easyedaHoleDimToNm(holeLenUnits) : 0;
           const totalLen = lenNm >= baseDrill ? lenNm : lenNm + baseDrill;
           if (wNm >= hNm) {
             sx = Math.max(baseDrill, totalLen);
@@ -482,7 +503,7 @@ export function parseEasyEdaFootprint(
       const cx = easyedaXToNm(num(fields[1], originX), originX);
       const cy = easyedaYToNm(num(fields[2], originY), originY);
       const radiusUnits = Math.max(0.1, num(fields[3], 1));
-      const diaNm = Math.max(1, toInt(radiusUnits * 2 * EASYEDA_UNIT_NM));
+      const diaNm = easyedaHoleDimToNm(radiusUnits * 2);
       const id = allocPadId(`H${holeCounter}`);
       pads.push(npthHole(id, cx, cy, diaNm));
       ncPads.push(id);

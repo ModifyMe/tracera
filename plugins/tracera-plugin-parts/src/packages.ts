@@ -315,11 +315,11 @@ export function buildGullwingSpec(
   const silk: SilkPrimitive[] = [
     { kind: "line", a: [-hw, hh], b: [hw, hh], width_nm: SILK_W_NM },
     { kind: "line", a: [-hw, -hh], b: [hw, -hh], width_nm: SILK_W_NM },
-    { kind: "circle", center: [-padX - Math.floor(padW / 2) - 350_000, yTop], radius_nm: 175_000, width_nm: SILK_W_NM, filled: true },
+    { kind: "circle", center: [-padX - Math.floor(padW / 2) - 450_000, yTop], radius_nm: 175_000, width_nm: SILK_W_NM, filled: true },
   ];
 
   const courtyard = computeCourtyard(pads, body);
-  courtyard[0] = Math.min(courtyard[0], -padX - Math.floor(padW / 2) - 550_000);
+  courtyard[0] = Math.min(courtyard[0], -padX - Math.floor(padW / 2) - 650_000);
 
   return makeComponentSpec({
     footprint_name: meta?.footprint_name ?? `${family}-${pins}`,
@@ -411,8 +411,13 @@ export function buildSot89Spec(value = "SOT-89"): ComponentSpec {
     smdPad("4", 0, 1_650_000, 1_900_000, 1_800_000),
   ];
   const silk: SilkPrimitive[] = [
-    ...rectOutlineSilk(rectFromCenterSize(0, 0, 4_700_000, 2_700_000)),
-    { kind: "circle", center: [-pitch - 700_000, -1_950_000], radius_nm: 175_000, width_nm: SILK_W_NM, filled: true },
+    // Side body rails clear of pads 1..3 (-Y) and tab pad 4 (+Y) by >= 0.25 mm from mask edge
+    { kind: "line", a: [-2_350_000, -1_050_000], b: [-2_350_000, 1_350_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [2_350_000, -1_050_000], b: [2_350_000, 1_350_000], width_nm: SILK_W_NM },
+    // Top shoulders split clear of tab pad 4 (mask x in [-1.00, +1.00] mm)
+    { kind: "line", a: [-2_350_000, 1_350_000], b: [-1_350_000, 1_350_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [1_350_000, 1_350_000], b: [2_350_000, 1_350_000], width_nm: SILK_W_NM },
+    { kind: "circle", center: [-pitch - 750_000, -1_950_000], radius_nm: 175_000, width_nm: SILK_W_NM, filled: true },
   ];
   return makeComponentSpec({
     footprint_name: "SOT-89-3",
@@ -513,20 +518,27 @@ export function buildTo220Spec(value = "TO-220"): ComponentSpec {
 export function buildTo92Spec(variant?: string, value = "TO-92"): ComponentSpec {
   const wide = variant?.toLowerCase() === "wide";
   const pitch = wide ? 2_540_000 : 1_270_000;
-  const body: RectNm = [-2_400_000, -1_500_000, 2_400_000, 2_300_000];
+  // 1.00 mm OD / 0.60 mm drill gives 0.20 mm annular ring (>= 0.15 mm),
+  // 0.27 mm pad-to-pad clearance (>= 0.15 mm), and 0.17 mm solder mask dam (>= 0.10 mm) at 1.27 mm pitch.
+  const padOd = wide ? 1_200_000 : 1_000_000;
+  const padDrill = wide ? 650_000 : 600_000;
+  const bx = wide ? 3_600_000 : 2_400_000;
+  const byMid = wide ? 1_250_000 : 600_000;
+  const byTop = wide ? 2_600_000 : 2_300_000;
+  const body: RectNm = [-bx, -1_500_000, bx, byTop];
   const pads: PadSpec[] = [
-    thtPad("1", -pitch, 0, 1_200_000, 650_000, { square: true }),
-    thtPad("2", 0, wide ? 1_270_000 : 0, 1_200_000, 650_000),
-    thtPad("3", pitch, 0, 1_200_000, 650_000),
+    thtPad("1", -pitch, 0, padOd, padDrill, { square: true }),
+    thtPad("2", 0, wide ? 1_270_000 : 0, padOd, padDrill),
+    thtPad("3", pitch, 0, padOd, padDrill),
   ];
   const silk: SilkPrimitive[] = [
     // Flat face on -Y, rounded back approximated by 5 segments on +Y
-    { kind: "line", a: [-2_400_000, -1_500_000], b: [2_400_000, -1_500_000], width_nm: SILK_W_NM },
-    { kind: "line", a: [-2_400_000, -1_500_000], b: [-2_400_000, 600_000], width_nm: SILK_W_NM },
-    { kind: "line", a: [-2_400_000, 600_000], b: [-1_200_000, 2_300_000], width_nm: SILK_W_NM },
-    { kind: "line", a: [-1_200_000, 2_300_000], b: [1_200_000, 2_300_000], width_nm: SILK_W_NM },
-    { kind: "line", a: [1_200_000, 2_300_000], b: [2_400_000, 600_000], width_nm: SILK_W_NM },
-    { kind: "line", a: [2_400_000, 600_000], b: [2_400_000, -1_500_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-bx, -1_500_000], b: [bx, -1_500_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-bx, -1_500_000], b: [-bx, byMid], width_nm: SILK_W_NM },
+    { kind: "line", a: [-bx, byMid], b: [-1_400_000, byTop], width_nm: SILK_W_NM },
+    { kind: "line", a: [-1_400_000, byTop], b: [1_400_000, byTop], width_nm: SILK_W_NM },
+    { kind: "line", a: [1_400_000, byTop], b: [bx, byMid], width_nm: SILK_W_NM },
+    { kind: "line", a: [bx, byMid], b: [bx, -1_500_000], width_nm: SILK_W_NM },
   ];
   return makeComponentSpec({
     footprint_name: wide ? "TO-92_Inline_Wide" : "TO-92_Inline",
@@ -577,17 +589,19 @@ export function buildDipSpec(
   const bodyW = rowSpan - 1_200_000;
   const bodyH = half * pitch;
   const body = rectFromCenterSize(0, 0, bodyW, bodyH);
-  const hw = Math.floor(bodyW / 2);
+  // Inset silkscreen outline inside pad inner mask edge (rowHalf - 850_000) by >= 0.225 mm
+  const silkHw = rowHalf - 1_150_000;
   const hh = Math.floor(bodyH / 2);
+  const silkRect: RectNm = [-silkHw, -hh, silkHw, hh];
   const silk: SilkPrimitive[] = [
-    ...rectOutlineSilk(body),
+    ...rectOutlineSilk(silkRect),
     // Pin 1 notch on top edge (+Y)
     { kind: "line", a: [-800_000, hh], b: [0, hh - 700_000], width_nm: SILK_W_NM },
     { kind: "line", a: [0, hh - 700_000], b: [800_000, hh], width_nm: SILK_W_NM },
-    { kind: "circle", center: [-rowHalf - 1_250_000, yTop], radius_nm: 200_000, width_nm: SILK_W_NM, filled: true },
+    { kind: "circle", center: [-rowHalf - 1_300_000, yTop], radius_nm: 200_000, width_nm: SILK_W_NM, filled: true },
   ];
   const courtyard = computeCourtyard(pads, body);
-  courtyard[0] = Math.min(courtyard[0], -rowHalf - 1_600_000);
+  courtyard[0] = Math.min(courtyard[0], -rowHalf - 1_650_000);
 
   return makeComponentSpec({
     footprint_name:
@@ -821,7 +835,15 @@ export function buildRj45Spec(value = "RJ45"): ComponentSpec {
   pads.push(npthHole("PEG2", 5_715_000, 6_350_000, 3_250_000));
 
   const body: RectNm = [-8_000_000, 0, 8_000_000, 15_800_000];
-  const silk = rectOutlineSilk(body);
+  // Split left/right silkscreen edges around SH1/SH2 shield pads (y = 11.43 +/- 1.25 mm mask)
+  const silk: SilkPrimitive[] = [
+    { kind: "line", a: [-8_000_000, 0], b: [8_000_000, 0], width_nm: SILK_W_NM },
+    { kind: "line", a: [-8_000_000, 15_800_000], b: [8_000_000, 15_800_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-8_000_000, 0], b: [-8_000_000, 9_800_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-8_000_000, 13_050_000], b: [-8_000_000, 15_800_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [8_000_000, 0], b: [8_000_000, 9_800_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [8_000_000, 13_050_000], b: [8_000_000, 15_800_000], width_nm: SILK_W_NM },
+  ];
 
   return makeComponentSpec({
     footprint_name: "RJ45_8P8C_Shielded_THT",
@@ -850,7 +872,15 @@ export function buildBarrelJackSpec(value = "DC-005_5.5x2.1mm"): ComponentSpec {
     slotPad("3", -4_700_000, 10_700_000, 4_200_000, 2_200_000, 3_000_000, 1_000_000, { pin_type: "passive" }),
   ];
   const body: RectNm = [-4_500_000, 0, 4_500_000, 14_400_000];
-  const silk = rectOutlineSilk(body);
+  // Split top edge around Pad 1 (mask x in [-1.15, +1.15] mm) and left edge around Pad 3 (mask y in [9.55, 11.85] mm)
+  const silk: SilkPrimitive[] = [
+    { kind: "line", a: [-4_500_000, 0], b: [4_500_000, 0], width_nm: SILK_W_NM },
+    { kind: "line", a: [4_500_000, 0], b: [4_500_000, 14_400_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-4_500_000, 14_400_000], b: [-1_500_000, 14_400_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [1_500_000, 14_400_000], b: [4_500_000, 14_400_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-4_500_000, 0], b: [-4_500_000, 9_200_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-4_500_000, 12_200_000], b: [-4_500_000, 14_400_000], width_nm: SILK_W_NM },
+  ];
 
   return makeComponentSpec({
     footprint_name: "BarrelJack_DC005_5.5x2.1mm",

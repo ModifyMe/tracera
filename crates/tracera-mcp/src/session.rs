@@ -190,6 +190,12 @@ fn verify_board_with_panel(state: &BoardState) -> VerifyReport {
     rep
 }
 
+fn needs_pour_materialize(state: &BoardState) -> bool {
+    state.outline.is_some()
+        && (state.pours_dirty
+            || (!state.plane_intents.is_empty() && state.pours.len() != state.plane_intents.len()))
+}
+
 impl EvalHooks for EngineHooks<'_> {
     fn autoroute(&mut self, state: &mut BoardState, cfg: RouteConfig) -> Result<String, CoreError> {
         tracera_route::autoroute_board(state, cfg)
@@ -204,7 +210,7 @@ impl EvalHooks for EngineHooks<'_> {
     }
 
     fn verify(&mut self, state: &mut BoardState) -> Result<VerifyReport, CoreError> {
-        if state.outline.is_some() && state.pours_dirty {
+        if needs_pour_materialize(state) {
             self.materialize_pours(state)?;
         }
         #[cfg(feature = "native")]
@@ -823,7 +829,7 @@ impl Session {
 
     /// Ensure cached pours are materialized in place (without pushing an undo snapshot).
     pub fn ensure_materialized(&mut self) -> Result<(), CoreError> {
-        if self.state.outline.is_some() && self.state.pours_dirty {
+        if needs_pour_materialize(&self.state) {
             tracera_route::materialize_pours(&mut self.state)?;
         }
         Ok(())
@@ -1949,7 +1955,7 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
             4. Placement & pin gotchas: `edge(..., offset=0)` is measured from the EDGE CENTER (not x=0!). Place `100nF` decoupling <=5mm from every IC power pin, `Y1`+load caps <=10mm from MCU XTAL pins, `>=3` asymmetric fiducials >=3.85mm from edges, and `>=0805` MLCCs >=2mm from board edges. ALWAYS wire all power/GND pins explicitly (`unused_nc()` marks ONLY non-power signal pins as NC, never power/GND!).\n\
             5. Grounding & pours: declare `pour(\"GND\", layer=\"bottom\")` BEFORE `autoroute()` on 2L (solid bottom GND plane; 2L single-pour split pockets are auto-bridged on top). Add `| thermal_vias(grid=(3,3), drill=0.3, net=\"GND\")` on grounded EPADs.\n\
             6. Routing defaults & budget: defaults are `autoroute(ripup=25, via_cost=8, grid=0.125, timeout_ms=15000)`. Increasing `timeout_ms` or `ripup` proportionally scales A* search pop budgets. Use `grid=0.25` when large boards need speed; use `autoroute(incremental=true)` to finish partially routed boards while preserving already-connected pairs.\n\
-            7. Verify physics & DFM: run `tracera lint --plugin-dir ./plugins --allow-plugins parts,spice` (unknown plugin names fail loudly). ALWAYS pass `--strict` to `tracera eval` for manufacturing gating (`eval` without `--strict` exits 0 on failing boards!). Use `--rules <preset>` to enforce fab rules on `.kicad_pcb` or `.trc`.\n\
+            7. Verify physics & DFM: run `tracera lint --plugin-dir ./plugins --allow-plugins parts,spice` (unknown plugin names fail loudly). Fab outputs (.zip/.drl/Gerbers/.cpl/ipc356) are gated by default unless `--force-export` is passed; pass `--strict` to also exit non-zero on ERC/DRC/UNROUTED. Use `--rules <preset>` to enforce fab rules on `.kicad_pcb` or `.trc`.\n\
             8. Human-reviewable outputs: export `--schematic sch.png`, `--render preview.png`, `--export 3d-html:<dir>`, `--export ibom:<dir>`, `--export spice-report:<dir>`, and `--kicad board.kicad_pcb` (zones are emitted pre-filled for direct `kicad-cli pcb drc`).",
         ),
         "footprints" => Ok(
@@ -1973,7 +1979,7 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
             - Defaults & Budget Scaling: Defaults are `autoroute(ripup=25, via_cost=8, grid=0.125, incremental=false, timeout_ms=15000)`. Passing larger `timeout_ms` or `ripup` proportionally scales per-pair and global A* pop budgets. Fine-pitch neckdown is strictly scoped to each net's OWN fine-pitch pads on the pad's layer (high-current power nets never silently neck down across the board!). Use `grid=0.25` when large boards need faster convergence.\n\
             - Incremental Rip-Up & Reroute: `autoroute(incremental=true)` seeds connectivity from existing copper (tracks/vias/pours) so already-connected pairs are preserved without redundant rerouting, selectively rips up blocking foreign nets only if needed, and rolls back unless strictly better with no DRC regression.\n\
             - Router Polish (automatic): single-ended `90° -> 45°` corner chamfering + acute-foldback elimination, multi-via parallel ampacity clusters on `current >= 1.5A` layer hops, via-pair ping-pong pruning, high-speed return-via stitching, BGA 45° dogbone + 6L/8L POFV escape, 2/3-pad coupled diff_pair + meandering, teardrops, and `stitch_vias(\"GND\", pitch=5.0)` across >=2 poured layers.\n\
-            - Placement & Keepouts: `autoplace()` or `cluster([...])` + `legalize(optimize=true)` runs weighted-HPWL force/SA clustering + 90° rotation optimization while honoring `edge()`/`lock()`/`keepout()`. Use `keepout(w, h, at=(x,y), components=false)` for copper-only RF antenna keepouts so `legalize()` never pushes the wireless module off its own antenna. Manual HDI via: `via(x, y, net=\"GND\", span=(\"top\",\"in1\"), kind=\"micro\"|\"blind\")`.",
+            - Placement & Keepouts: `autoplace()` or `cluster([...])` + `legalize(optimize=true)` runs weighted-HPWL force/SA clustering + 90° rotation optimization while honoring `edge()`/`lock()`/`keepout()`. Use `keepout(w, h, at=(x,y), components=false)` for copper-only RF antenna keepouts so `legalize()` never pushes the wireless module off its own antenna. Manual HDI via (requires `stackup=\"3313\"` on 4L/6L/8L for 0.10 mm microvia aspect ratio): `board(..., stackup=\"3313\"); via(x, y, net=\"GND\", span=(\"top\",\"in1\"), kind=\"micro\"|\"blind\")`.",
         ),
         "assembly" => Ok(
             "JLCPCB PCBA: Use lcsc(\"C14663\") for LCSC codes (distinct from mpn()). Mark THT headers/debug parts dnp() to omit from bom.csv/cpl.csv. Override pick-and-place orientation/centroid with cpl_rot(deg) and cpl_offset(x, y). Place >=3 asymmetric fiducials >=3.85mm from board edges on fine-pitch PCBA. Keep >=0805 MLCCs >=2.0mm from board edges (flex-crack lint) and outward-mating connectors flush with board edges (`LintConnectorAccess`).",
@@ -1986,7 +1992,7 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
             - Phase-1 Circuit-Only: Omit board(...) and placement ops (at/edge/near/beside) to design & verify a circuit before PCB layout. eval runs ERC + pre-layout circuit lints (returns CIRCUIT_OK | parts=N nets=M | ERC=0 LINT=K or FAIL_VERIFY). Add board(...) + placement + pour + autoroute() later when ready for PCB.\n\
             - DSL Ops: | rating(v=50, mw=250) (voltage/power derating), | group(\"power\") (schematic functional zone), | class(voltage=24, current=2.0) (persists rail voltage/current for derating & IPC-2152/2221).\n\
             - On-Demand Exports (never blocked by strict=true; work in Phase-1 & Phase-2 even when ERC>0): .sch.png (zero-GPU crisp PNG), .sch.svg (vector SVG), .kicad_sch (self-contained KiCad 8.0 schematic with PCB UUID parity), .cir (runnable SPICE3/ngspice netlist), bom.csv (works in Phase-1), or .png/.svg with view=\"schematic\"|\"sch\".\n\
-            - Import: Pass raw (kicad_sch ...) directly to eval, call import_kicad_sch(src) in DSL, or import_kicad_sch_file(\"path.kicad_sch\") in MCP eval (sandboxed, 4 MiB cap).\n\
+            - Import: Pass raw (kicad_sch ...) directly to eval, call import_kicad_sch(src) in DSL, or import_kicad_sch_file(\"path.kicad_sch\") in MCP eval (sandboxed, 32 MiB cap).\n\
             - Pre-Layout Circuit Lints: power domain shorts, regulator VIN/VOUT bypass & abs-max overvoltage, forward-biased shunt diodes, MOSFET D-S rail shorts, JST overcurrent, USB-C CC short/5.1k pulldown, LED current-limit/polarity, I2C pull-ups, crystal load caps & shield GND, passive/explicit voltage derating, IC decoupling presence, and switch rail shorts.",
         ),
         "plugins" | "plugin" | "modules" => Ok(
@@ -1997,7 +2003,7 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
             4. `3d` (`--allow-plugins 3d`, `--export 3d-html|gltf-detailed|step-detailed:<dir>`): interactive WebGL2 3D viewer with Solo/Peel/Stack/Ghost Layer Inspector, exact Earcut pours, and real `.wrl`/`.stl`/`.obj`/`.step` vendor model import (`| model3d(...)` + `TRACERA_3D_MODEL_DIRS` / `KICAD8_3DMODEL_DIR`).\n\
             5. `manufacturing` (`--allow-plugins manufacturing`, `--export ibom|ipc356|fab-drawing|assembly-drawing:<dir>`): interactive HTML BOM (`board_ibom.html`), IPC-D-356A netlist, Fab/Assembly SVG drawings, industrial DFM checks.\n\
             6. `advanced` (`--allow-plugins advanced`, `--export specctra-dsn:<dir>`): `plugin(\"bga_fanout\", ref=\"U1\")`, `plugin(\"bus_match\", nets=[...], tol_mm=2.0)` (call AFTER `autoroute()`), `plugin(\"rf_via_fence\", net=\"RF\", gnd=\"GND\")`.\n\
-            Tier 1 (.trc Modules): `use(\"std/usbc_5v\"|\"std/ldo_3v3\"|\"std/xtal_3225\"|\"std/i2c_pullups\"|\"std/can_bus\"|\"std/mosfet_lowside\")`, `import(\"rel.trc\")`.\n\
+            Tier 1 (.trc Modules, pass `--module-dir ./modules`): `use(\"std/usbc_5v\"|\"std/ldo_3v3\"|\"std/xtal_3225\"|\"std/i2c_pullups\"|\"std/can_bus\"|\"std/mosfet_lowside\")`, `import(\"rel.trc\")`.\n\
             CLI: `tracera plugin list|info|init|run|check`.",
         ),
         other => Err(CoreError::fmt(format_args!(
@@ -3208,5 +3214,53 @@ autoroute()
                 .any(|v| v.plugin_code.as_deref() == Some("DIFF_PAIR_GAP")),
             "must have zero DIFF_PAIR_GAP violations"
         );
+    }
+
+    #[test]
+    fn test_r4_manual_route_pour_materializes_for_drc_and_hv_z_axis() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_r4_manual_pour_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Manual route + pour("GND", layer="in1") with via connecting GND to In1 on 4L 3313 (no autoroute())
+        let src = r#"
+board(30, 20, rules="jlcpcb_4l_3313", layers=4, stackup="3313")
+R1 = res("2512", "100k") | at(8, 10) | lock()
+R2 = res("2512", "100k") | at(22, 10) | lock()
+net("HV", [R1.1, R2.1]) | class(voltage=250)
+net("GND", [R1.2, R2.2])
+pour("GND", layer="in1", clearance=0.25)
+route("HV", layer="top", width=0.3, pts=[R1.1, (5.0, 15.0), (19.0, 15.0), R2.1])
+route("GND", layer="top", width=0.3, pts=[R1.2, (11.0, 5.0), via(11.0, 5.0, to="in1"), (25.0, 5.0), via(25.0, 5.0, to="top"), R2.2])
+"#;
+        let mut s = Session::new(Some(dir.clone()));
+        let res = s.eval(src, true, &["hv_prepreg.zip".into()], RenderView::Both).unwrap();
+        assert_eq!(res.status, EvalStatus::FailVerify);
+        assert!(
+            !s.state.pours.is_empty(),
+            "manual route + pour() must materialize pours before DRC"
+        );
+        assert!(
+            res.report
+                .drc_errors
+                .iter()
+                .any(|e| e.message.contains("HV Z-axis")),
+            "expected HV Z-axis prepreg DRC error, got: {:?}",
+            res.report.drc_errors
+        );
+        assert!(res.exports.refused.iter().any(|p| p == "hv_prepreg.zip"));
+        assert!(!dir.join("hv_prepreg.zip").exists());
+
+        // Even if pours are cleared with pours_dirty=false, verify() and ensure_materialized() must rebuild them!
+        Arc::make_mut(&mut s.state.pours).clear();
+        s.state.pours_dirty = false;
+        let rep2 = s.verify().unwrap();
+        assert_eq!(s.state.pours.len(), s.state.plane_intents.len());
+        assert!(rep2.drc_errors.iter().any(|e| e.message.contains("HV Z-axis")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,11 +1,11 @@
 ---
 name: tracera
-description: Design, place, route, verify (ERC/DRC/SI/PI/SPICE), render schematics & PCBs, panelize, and export fab-ready 2L/4L/6L/8L PCBs, KiCad 8 schematics, SPICE physics reports, interactive 3D Layer Inspector HTML & iBOM, and glTF/STEP models in milliseconds using Tracera v2.5+ (~2.45 MiB pure-Rust headless engine — CLI, 4-tool MCP server, 6 official plugins/MCPs, Bun/TS SDK, and WASM). Use whenever a task involves PCB layout, incremental routing of partially routed KiCad boards, on-demand schematics, Gerber X2, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6-10 import/export/decompile, behavioral SPICE verification, datasheet lookup, or zero-GPU rendering.
+description: Design, place, route, verify (ERC/DRC/SI/PI/SPICE), render schematics & PCBs, panelize, and export fab-ready 2L/4L/6L/8L PCBs, KiCad 8 schematics, SPICE physics reports, interactive 3D Layer Inspector HTML & iBOM, and glTF/STEP models in milliseconds using Tracera v2.6.0 (~2.63 MiB pure-Rust headless engine — CLI, 4-tool MCP server, 6 official plugins/MCPs, Bun/TS SDK, and WASM). Use whenever a task involves PCB layout, incremental routing of partially routed KiCad boards, on-demand schematics, Gerber X2, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6-10 import/export/decompile, behavioral SPICE verification, datasheet lookup, or zero-GPU rendering.
 ---
 
-# Tracera v2.5 — Headless 2L–8L PCB, Schematic, SPICE & 3D Skill
+# Tracera v2.6.0 — Headless 2L–8L PCB, Schematic, SPICE & 3D Skill
 
-Tracera is a single-binary pure-Rust **2L / 4L / 6L / 8L PCB + on-demand schematic engine** (`~2.45 MiB`, zero GPU, zero external runtime dependencies) paired with **6 official zero-core-bloat plugins & MCPs** (`plugins/`).
+Tracera is a single-binary pure-Rust **2L / 4L / 6L / 8L PCB + on-demand schematic engine** (`~2.63 MiB`, `< 3.0 MiB` budget, zero GPU, zero external runtime dependencies) paired with **6 official zero-core-bloat plugins & MCPs** (`plugins/`).
 
 Direct 1-shot PCB design stays the default. Whenever requested, Tracera also generates crisp `8.0 px/mm` zero-GPU Schematic PNGs, vector SVGs, UUID-linked KiCad 8.0 `.kicad_sch` schematics, behavioral **SPICE physics reports**, interactive **WebGL2 3D Layer Inspector HTML** (`board_3d.html`), interactive **iBOM HTML** (`board_ibom.html`), pre-filled KiCad `.kicad_pcb` + `.kicad_pro`, Gerber X2 ZIP, Excellon (`G85` slots), JLCPCB BOM/CPL, V-score/mouse-bite panels, and glTF/STEP 3D models.
 
@@ -39,9 +39,9 @@ Follow this exact workflow on every board so you avoid every common AI PCB mista
    - **Finishing an already partially-routed board or `.kicad_pcb`:** use **`autoroute(incremental=true)`** — it seeds connectivity from existing copper (preserving already-connected pairs without re-routing them), selectively rips up blocking foreign nets only when needed, and auto-heals isolated 2L `GND` pour pockets.
 6. **Use semantic placement & auto-clustering:**
    - Use `autoplace()`, `cluster([U1, C1, L1, D3])`, `near()`, `beside()`, `align()`, and `legalize()` (or `legalize(optimize=true)`) to tighten wirelength and eliminate overlaps cleanly.
-7. **Verify both DRC/DFM AND SPICE physics (`--strict` required for fab gating!):**
+7. **Verify both DRC/DFM AND SPICE physics (default fab gating + `--strict` exit code!):**
    - Run `tracera lint --plugin-dir ./plugins --allow-plugins parts,spice board.trc` (unknown/misspelt `--allow-plugins` names fail with a hard error). Pass `--rules <preset>` to enforce fab rules on `.kicad_pcb` OR `.trc`.
-   - **ALWAYS pass `--strict` to `tracera eval`** when gating manufacturing exports (`eval` without `--strict` exits 0 and writes Gerbers even on a failing board!).
+   - Fab outputs (`.zip`/`.drl`/Gerbers/`.cpl`/`ipc356`) are refused by default on failing boards unless **`--force-export`** is passed; pass **`--strict`** to also exit non-zero (`2`) on `ERC`/`DRC`/`UNROUTED`!
    - Fix **all** `ERC`, `DRC`, `UNROUTED`, hard EE ERC (regulator/IC overvoltage, JST overcurrent, forward-biased shunt diodes, MOSFET D–S shorts), senior-EE layout lints (`LintPlacementSpan`, `LintViaAmpacity`, `LintHotLoopArea`, `LintNoiseCoupling`, `LintThermalAdequacy`, `LintReturnVia`, `LintConnectorAccess`, `LintMlccEdgeStress`), and SPICE physics checks (resistor wattage, LED current, buck FB-divider voltage, reverse-polarity `Vgs`).
 8. **Export complete human-reviewable bundles:**
    - Export `--schematic sch.png`, `--render preview.png --view both`, `--export 3d-html:<dir>`, `--export ibom:<dir>`, `--export spice-report:<dir>`, `--kicad board.kicad_pcb` (zones are pre-filled with `(filled_polygon ...)` for direct `kicad-cli pcb drc`), `--kicad-sch circuit.kicad_sch`, `--bom bom.csv`, `--cpl cpl.csv`, and `--out board_gerbers.zip`.
@@ -107,4 +107,4 @@ Enable with `--plugin-dir ./plugins --allow-plugins parts,3d,spice,manufacturing
 - **`manufacturing`:** `--export ibom:<dir>` (`board_ibom.html`), `ipc356`, `fab-drawing`, `assembly-drawing`, industrial DFM checks.
 - **`advanced`:** `plugin("bga_fanout", ...)`, `plugin("bus_match", ...)`, `plugin("rf_via_fence", ...)`, `--export specctra-dsn:<dir>`.
 - **`tracera-mcp-datasheets`:** Standalone Context7-style Datasheet MCP server.
-- **Tier-1 `.trc` reusable sub-circuits (`modules/std/`):** `use("std/usbc_5v")`, `std/ldo_3v3`, `std/xtal_3225`, `std/i2c_pullups`, `std/can_bus`, `std/mosfet_lowside`.
+- **Tier-1 `.trc` reusable sub-circuits (`modules/std/`, pass `--module-dir ./modules`):** `use("std/usbc_5v")`, `std/ldo_3v3`, `std/xtal_3225`, `std/i2c_pullups`, `std/can_bus`, `std/mosfet_lowside`.

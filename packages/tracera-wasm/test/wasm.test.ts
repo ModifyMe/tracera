@@ -364,6 +364,7 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
     expect(api.renderPng("board(10,10)", "in1")[4]).toBe(4);
     expect(api.renderPng("board(10,10)", "in2")[4]).toBe(5);
     expect(api.renderPng("board(10,10)", "schematic")[4]).toBe(6);
+    expect(api.renderPng("board(10,10)", "sch")[4]).toBe(6);
     expect(live.size).toBe(0);
 
     expect(() => api.renderPng("board(10,10)", "top")).toThrow("boom on top");

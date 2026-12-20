@@ -31,6 +31,8 @@ export const VT_27C = 0.025865; // thermal voltage at 300.15 K
 export const GMIN = 1e-12;
 /** Node-to-ground leakage (1 GΩ) applied identically by both backends so floating nets are defined. */
 export const GLEAK = 1e-9;
+/** Numerical reference conductance (1 MΩ) on intentional isolated return domains (`HV_GND`, `ISO_GND`, ...) so their local 0 V reference stays pinned near 0 V without bonding to primary GND. */
+export const G_ISO_REF = 1e-6;
 
 // ---------------------------------------------------------------------------------------------
 // Device models
@@ -416,6 +418,7 @@ export interface SourceInfo {
   name: string;
   net: string;
   node: string;
+  gndNode: string;
   volts: number;
   keyed: boolean;
   connector: string | null;
@@ -452,6 +455,7 @@ export interface Circuit {
   nodeToNet: Map<string, string>;
   groundNets: string[];
   isolatedGrounds: { net: string; primary: string }[];
+  intentionalIsolatedGrounds: string[];
   floatingGrounds: { net: string; reason: string }[];
   railShorts: { netA: string; voltsA: number; netB: string; voltsB: number }[];
   sources: SourceInfo[];
@@ -465,8 +469,10 @@ export interface Circuit {
 }
 
 const GROUND_RE = /^(GND|AGND|DGND|PGND|SGND|GNDA|GNDD|GNDPWR|VSS|GROUND|0|EARTH|CHASSIS|GND_?\d+)$/i;
+const ISOLATED_GROUND_RE =
+  /^(?:(?:HV|ISO|ISOL|ISOLATED|PRI|PRIMARY|SEC|SECONDARY|MAINS|AC|LINE|FIELD|CAN|RS485|BUS|MODBUS|ETH|POE)_?(?:[ADP]?GND|VSS|RTN|RETURN|COM)|(?:[ADP]?GND|VSS)_?(?:HV|ISO|ISOL|ISOLATED|PRI|PRIMARY|SEC|SECONDARY|MAINS|AC|LINE|FIELD|CAN|RS485|BUS|MODBUS|ETH|POE))(?:\d+)?$/i;
 const GROUND_PIN_ALIAS_RE = /^(GND|AGND|DGND|PGND|SGND|GNDA|GNDD|GNDPWR|VSS|AVSS|DVSS|EPAD|GND_EP|GROUND)$/i;
-const CONNECTOR_REF = /^(J|P|CN|CON|X|BT|BAT|USB|PWR)\d/i;
+const CONNECTOR_REF = /^(J|P|CN|CON|X|BT|BAT|USB|PWR)\d|^J_[A-Z0-9]/i;
 const CONNECTOR_FP = /TERMINAL|BARREL|JACK|CONN|USB|HEADER|PINHEADER|JST|SCREW|BATTERY|BATT|LIPO|XT30|XT60|MOLEX|PHOENIX|DC_?JACK/i;
 const UNKEYED_FP = /TERMINAL|BLOCK|SCREW|PINHEADER|PIN_HEADER|HEADER|BARREL|DC_?JACK|TESTPOINT|PAD|WIRE|SOLDER|JST|(?:^|[^A-Z0-9])2P(?:IN)?(?:[^A-Z0-9]|$)|1X0?2\b/i;
 const KEYED_FP = /USB[23]?[-_]?(?:C|A|B|MICRO|MINI|OTG|RECEPTACLE|PLUG)|(?:MICRO|MINI|TYPE)[-_]?USB|TYPE[-_]?C|XT30|XT60|XT90|HDMI|RJ45|RJ11/i;
@@ -475,9 +481,14 @@ export function isGroundNet(name: string): boolean {
   return GROUND_RE.test(name.trim());
 }
 
+/** Explicitly named galvanically isolated return domains (e.g. `HV_GND`, `ISO_GND`, `GND_ISO`, `SEC_GND`, `PRI_GND`). */
+export function isIsolatedGroundNet(name: string): boolean {
+  return ISOLATED_GROUND_RE.test(name.trim());
+}
+
 /** Non-GROUND_RE net names that look like ground typos (e.g. `GMD`) or unbonded compound/numbered grounds (`AGND1`, `GNDA1`, `MOTOR_GND`, `AVSS`). */
 export function looksLikeGroundTypo(name: string): boolean {
-  if (isGroundNet(name)) return false;
+  if (isGroundNet(name) || isIsolatedGroundNet(name)) return false;
   const u = name.trim().toUpperCase();
   if (/^[ADPS]?GND[ADPS]?(?:_?\d+)?$/.test(u)) return true;
   if (/^[ADPS]?(?:GMD|GNB|GNF|GNS|GNC|GNV|GRND|GNND|GDN|NGD)(?:_?\d+)?$/.test(u)) return true;
@@ -804,9 +815,9 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     if (/^(U|IC|MOD|M)\d/i.test(c.refdes) || /MODULE|WROOM|MINI-1/.test(fp)) {
       const load = opts.loads?.[c.refdes] !== undefined ? { amps: opts.loads[c.refdes], label: "user-specified load" } : LOAD_TABLE.find((l) => l.re.test(`${text} ${fp}`));
       if (load) {
-        const supplyPin = c.pads.find((p) => p.pin_type === "pwr_in" && p.net && !isGroundNet(p.net));
+        const supplyPin = c.pads.find((p) => p.pin_type === "pwr_in" && p.net && !isGroundNet(p.net) && !isIsolatedGroundNet(p.net));
         const sn = supplyPin?.net ?? aliasNet(c, "3V3", "VDD", "VCC", "IOVDD", "VBAT", "VIN");
-        const gn = c.pads.find((p) => p.net && isGroundNet(p.net))?.net ?? null;
+        const gn = c.pads.find((p) => p.net && (isGroundNet(p.net) || isIsolatedGroundNet(p.net)))?.net ?? null;
         const [p, n] = [nodeOf(sn), nodeOf(gn)];
         if (p && n && sn) {
           const vnom = netNameVoltage(sn) ?? 3.3;
@@ -828,7 +839,7 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     [...parts.values()].filter((p) => p.role === "resistor" && (p.nets.a === net || p.nets.b === net));
   for (const { comp: c, spec } of regComps) {
     const vinNet = aliasNet(c, "VIN", "IN", "VI", "VCC");
-    const gndNet = aliasNet(c, "GND", "VSS", "PGND") ?? c.pads.find((p) => p.net && isGroundNet(p.net))?.net ?? null;
+    const gndNet = aliasNet(c, "GND", "VSS", "PGND") ?? c.pads.find((p) => p.net && (isGroundNet(p.net) || isIsolatedGroundNet(p.net)))?.net ?? null;
     const outNet = spec.kind === "buck" ? aliasNet(c, "PH", "SW", "LX", "VSW") : aliasNet(c, "VOUT", "OUT", "VO");
     const fbNet = aliasNet(c, "FB", "VSENSE", "ADJ", "VFB");
     const [vin, gnd, out] = [nodeOf(vinNet), nodeOf(gndNet), nodeOf(outNet)];
@@ -1006,8 +1017,9 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     seenShortPairs.add(key);
     railShorts.push(netA < netB ? { netA, voltsA, netB, voltsB } : { netA: netB, voltsA: voltsB, netB: netA, voltsB: voltsA });
   };
+  const OUTPUT_CONN_RE = /(?:^|_)(?:OUT|OUTPUT|LED|RGB|STRIP|MOTOR|LOAD|FAN|RELAY|COIL|SOLENOID|SERVO|SPK|SPEAKER|SENSOR|SENS|DISP|LCD|OLED)(?:_|$|\d)/i;
   for (const [name, net] of [...netByName.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-    if (isGroundNet(name)) continue;
+    if (isGroundNet(name) || isIsolatedGroundNet(name)) continue;
     const conns = connectorsOn.get(name) ?? [];
     if (conns.length === 0 && !net.power_source && opts.sourceVolts?.[name] === undefined) continue;
     const isBatRail = isBatteryNetName(name);
@@ -1036,11 +1048,12 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
       if (!shortWithReg) continue;
     }
     let score = 0;
-    if (/^(VIN|V_IN|IN|INPUT|VEXT|DCIN|DC_IN|VBAT|V_BAT|VBATT|BATT|BAT|LIPO|VSUP|VSUPPLY|PWR_IN|VPWR|VCC_IN)/i.test(name)) score += 4;
-    const conn = conns.find((c) => !/OUT/i.test(c.value ?? "")) ?? conns[0] ?? null;
+    if (/^(VIN|V_IN|IN|INPUT|VEXT|DCIN|DC_IN|VBAT|V_BAT|VBATT|BATT|BAT|LIPO|VSUP|VSUPPLY|PWR_IN|VPWR|VCC_IN)|_(IN|INPUT|RAW|UNPROT)$/i.test(name)) score += 4;
+    const isOutConn = (c: ComponentIr) => OUTPUT_CONN_RE.test(c.refdes) || /OUT/i.test(c.value ?? "") || OUTPUT_CONN_RE.test(c.value ?? "");
+    const conn = conns.find((c) => !isOutConn(c)) ?? conns[0] ?? null;
     if (conns.length) score += 2;
-    if (conn && /\bIN\b|INPUT|PWR|POWER|DC|BAT|BATT|LIPO|SUPPLY/i.test(conn.value ?? "")) score += 1;
-    if (conns.length && conns.every((c) => /OUT/i.test(c.value ?? ""))) score -= 3;
+    if (conn && /\bIN\b|INPUT|PWR|POWER|DC|BAT|BATT|LIPO|SUPPLY/i.test(`${conn.refdes} ${conn.value ?? ""}`)) score += 1;
+    if (conns.length && conns.every(isOutConn)) score -= 3;
     if (net.power_source) score += 1;
     const basis =
       opts.sourceVolts?.[name] !== undefined
@@ -1052,28 +1065,57 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
             : `battery rail '${name}' (default 1S LiPo ${DEFAULT_BATTERY_VOLTS} V)`;
     cands.push({ net: name, volts, score, basis, conn, isPowerSource: Boolean(net.power_source) });
   }
-  cands.sort((a, b) => b.score - a.score || b.volts - a.volts || (a.net < b.net ? -1 : 1));
+  // Strict upstream topological rank: a candidate strictly upstream of another (e.g. `24V_IN --D_REV--> 24V`)
+  // always sorts ahead of downstream rails so an output connector (e.g. `J_RGB`) on a protected rail is never
+  // promoted to an independent reverse-polarity input source.
+  const candReach = new Map<string, Set<string>>();
+  for (const c of cands) candReach.set(c.net, reach([c.net]));
+  const inDegree = new Map<string, number>();
+  for (const c of cands) {
+    let deg = 0;
+    for (const other of cands) {
+      if (other.net === c.net) continue;
+      if (candReach.get(other.net)!.has(c.net) && !candReach.get(c.net)!.has(other.net)) deg++;
+    }
+    inDegree.set(c.net, deg);
+  }
+  cands.sort(
+    (a, b) =>
+      (inDegree.get(a.net)! - inDegree.get(b.net)!) ||
+      (b.score - a.score) ||
+      (b.volts - a.volts) ||
+      (a.net < b.net ? -1 : 1),
+  );
   const coveredBy = new Map<string, Cand>();
   const sources: SourceInfo[] = [];
   for (const best of cands) {
     const prev = coveredBy.get(best.net);
     if (prev) {
       const diffVolts = Math.abs(best.volts - prev.volts) > 0.25;
-      const bothPowerSources = best.isPowerSource && prev.isPowerSource;
       const sharesLowZ = lowZReach(best.net).has(prev.net);
       if (diffVolts && sharesLowZ) {
         recordRailShort(prev.net, prev.volts, best.net, best.volts);
       }
-      if (!bothPowerSources && !diffVolts) continue;
+      if (!diffVolts) continue;
     }
-    for (const n of reach([best.net])) {
+    for (const n of candReach.get(best.net)!) {
       if (!coveredBy.has(n)) coveredBy.set(n, best);
     }
     const node = netToNode.get(best.net)!;
+    // If this input connector returns exclusively to a galvanically isolated ground net (e.g. `HV_GND`),
+    // reference the voltage source to that isolated return node rather than primary node 0.
+    let gndNode = "0";
+    if (best.conn) {
+      const connHasPrimaryGnd = best.conn.pads.some((p) => p.net && netToNode.get(p.net) === "0");
+      if (!connHasPrimaryGnd) {
+        const isoPad = best.conn.pads.find((p) => p.net && isIsolatedGroundNet(p.net));
+        if (isoPad?.net) gndNode = netToNode.get(isoPad.net) ?? "0";
+      }
+    }
     const name = `VIN_${best.net.replace(/[^A-Za-z0-9_]/g, "_")}`.toUpperCase();
-    elements.push({ kind: "V", name, p: node, n: "0", v: best.volts });
-    sources.push({ name, net: best.net, node, volts: best.volts, keyed: best.conn ? connectorKeyed(best.conn) : false, connector: best.conn?.refdes ?? null, basis: best.basis });
-    assumptions.push(`${best.volts} V DC source on ${best.net} (${best.basis}${best.conn ? `, connector ${best.conn.refdes}` : ", power_source()"})`);
+    elements.push({ kind: "V", name, p: node, n: gndNode, v: best.volts });
+    sources.push({ name, net: best.net, node, gndNode, volts: best.volts, keyed: best.conn ? connectorKeyed(best.conn) : false, connector: best.conn?.refdes ?? null, basis: best.basis });
+    assumptions.push(`${best.volts} V DC source on ${best.net} (${best.basis}${best.conn ? `, connector ${best.conn.refdes}` : ", power_source()"}${gndNode !== "0" ? `, ref ${nodeToNet.get(gndNode)}` : ""})`);
   }
   // Also check any instantiated sources of different voltages that share a low-Z path (in case one wasn't covered via reach)
   for (let i = 0; i < sources.length; i++) {
@@ -1111,8 +1153,11 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
   sources.sort((a, b) => (a.name < b.name ? -1 : 1));
   if (bondedGrounds.length > 1) assumptions.push(`ground nets ${bondedGrounds.join(", ")} bonded to primary ${primaryGround} and mapped to node 0`);
 
-  // Detect floating non-GROUND_RE ground nets (e.g. typo `GMD` or unbonded `GND`-alias pins tied only via GLEAK)
+  // Detect floating non-GROUND_RE ground nets (e.g. typo `GMD` or unbonded `GND`-alias pins tied only via GLEAK).
+  // Explicitly named galvanically isolated return domains (`HV_GND`, `ISO_GND`, `SEC_GND`, `PRI_GND`, ...)
+  // are intentional isolated returns and recorded as informational only — never hard `floating_ground` errors.
   const floatingGrounds: Circuit["floatingGrounds"] = [];
+  const intentionalIsolatedGrounds: string[] = [];
   const isolatedSet = new Set(isolatedGrounds.map((g) => g.net));
   const groundPinNets = new Map<string, string[]>();
   for (const c of comps) {
@@ -1129,6 +1174,11 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
   for (const name of [...netByName.keys()].sort()) {
     if (netToNode.get(name) === "0" || isolatedSet.has(name) || bondedToPrimary.has(name) || dcBondedToPrimary.has(name)) continue;
     if ((directBondAdj.get(name) ?? []).some((nb) => dcBondedToPrimary.has(nb))) continue;
+    if (isIsolatedGroundNet(name)) {
+      intentionalIsolatedGrounds.push(name);
+      assumptions.push(`isolated return domain '${name}' kept galvanically separated from ${primaryGround ?? "GND"}`);
+      continue;
+    }
     const pinRefs = groundPinNets.get(name);
     const typo = looksLikeGroundTypo(name);
     if (typo || (pinRefs && pinRefs.length > 0)) {
@@ -1140,7 +1190,7 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
       floatingGrounds.push({ net: name, reason: why });
     }
   }
-  if (groundNets.length === 0 && sources.length > 0 && floatingGrounds.length === 0) {
+  if (groundNets.length === 0 && intentionalIsolatedGrounds.length === 0 && sources.length > 0 && floatingGrounds.length === 0) {
     floatingGrounds.push({
       net: "GND",
       reason: "no reference ground net (GND/VSS) found on the board; return paths are floating (tied only via 1 GΩ GLEAK)",
@@ -1155,6 +1205,7 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     nodeToNet,
     groundNets,
     isolatedGrounds,
+    intentionalIsolatedGrounds,
     floatingGrounds,
     railShorts,
     sources,
@@ -1263,7 +1314,8 @@ export function emitDeck(circ: Circuit, opts: DeckOptions = {}): string {
       }
     }
   }
-  for (const n of circ.nodes) out.push(`Rleak_${n} ${n} 0 ${num(1 / GLEAK)}`);
+  const isoNodes = new Set((circ.intentionalIsolatedGrounds ?? []).map((g) => circ.netToNode.get(g)));
+  for (const n of circ.nodes) out.push(`Rleak_${n} ${n} 0 ${num(1 / (isoNodes.has(n) ? G_ISO_REF : GLEAK))}`);
   out.push(...[...models.values()].sort());
   out.push(opts.analysis ?? ".control\nop\nprint all\n.endc");
   out.push(".end");

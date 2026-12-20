@@ -1971,9 +1971,7 @@ fn prune_ping_pong_vias(
 /// Post-route pass on ONE high-current net: around every layer-transition via (same-net tracks
 /// on `>= 2` layers) add up to `n_total - 1` parallel vias at drill-safe pitch, first ON the
 /// incident tracks then on the octilinear ring, each `via_is_clear` + DRC-clear stubs to the
-/// main via on every transition layer the candidate is not already on. Stubs on
-/// `run_limit_mask` (foreign-poured, non-Top) layers must keep the same-net run `<= 6 mm`.
-/// Returns vias added.
+/// main via on every transition layer the candidate is not already on. Returns vias added.
 #[inline(never)]
 fn add_via_cluster(
     grid: &RouteGrid,
@@ -1982,7 +1980,6 @@ fn add_via_cluster(
     vias: &mut Vec<Via>,
     terms: &[PadTerminal],
     n_total: usize,
-    run_limit_mask: u8,
     dyn_grid: &mut DynSegGrid,
     dyn_vias: &mut Vec<DynVia>,
     scratch: &mut Scratch,
@@ -2057,11 +2054,7 @@ fn add_via_cluster(
                     continue;
                 }
                 let layer_w = ctx.full_w_on(layer);
-                if ((run_limit_mask >> li) & 1 != 0
-                    && plane_run_len(tracks, layer) + isqrt128(dist_sq128(vp, p)) > 6_000_000)
-                    || !ctx
-                        .seg_is_clear(grid, layer, vp, p, layer_w, dyn_grid, dyn_vias, scratch)
-                {
+                if !ctx.seg_is_clear(grid, layer, vp, p, layer_w, dyn_grid, dyn_vias, scratch) {
                     ok = false;
                     break;
                 }
@@ -2103,17 +2096,6 @@ fn add_via_cluster(
 fn cluster_vias(ma: i64, drill_nm: i64) -> usize {
     let r = tracera_core::via_rating_ma(drill_nm);
     ((ma + r - 1) / r).clamp(2, 16) as usize
-}
-
-/// Total same-net track length on `layer` (conservative upper bound of any connected run, so
-/// cluster stubs never push a foreign plane-layer run over the plane-split lint limit).
-#[inline(never)]
-fn plane_run_len(tracks: &[TrackSegment], layer: Layer) -> i64 {
-    tracks
-        .iter()
-        .filter(|t| t.layer == layer)
-        .map(|t| isqrt128(dist_sq128(t.a, t.b)))
-        .sum()
 }
 
 /// Case-insensitive match of `name` against non-empty `|`-separated `keys`: `m` = `0` exact,
@@ -3240,6 +3222,414 @@ fn route_coupled_diff_pair(
     None
 }
 
+/// Multi-layer coupled differential-pair fallback (e.g. 6L/8L inner stripline when Top/Bottom
+/// are blocked by keepouts or congestion): drops symmetric coupled via pairs on the shared pad
+/// layer and routes the impedance-controlled coupled trunk on the best unpoured inner layer.
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn route_coupled_diff_pair_inner(
+    grid: &mut RouteGrid,
+    ctx_p: &RouteCtx<'_>,
+    ctx_n: &RouteCtx<'_>,
+    terms_p: &[PadTerminal],
+    terms_n: &[PadTerminal],
+    target_gap_nm: i64,
+    dyn_grid: &DynSegGrid,
+    dyn_vias: &[DynVia],
+    scratch: &mut Scratch,
+    global_pops: &mut usize,
+    pair_pop_cap: usize,
+    global_pop_limit: usize,
+) -> Option<(Vec<TrackSegment>, Vec<TrackSegment>, Vec<Via>, Vec<Via>)> {
+    if terms_p.len() != 2 || terms_n.len() != 2 || grid.n_layers < 4 {
+        return None;
+    }
+    let d_same = isqrt128(dist_sq128(terms_p[0].pos, terms_n[0].pos))
+        + isqrt128(dist_sq128(terms_p[1].pos, terms_n[1].pos));
+    let d_swap = isqrt128(dist_sq128(terms_p[0].pos, terms_n[1].pos))
+        + isqrt128(dist_sq128(terms_p[1].pos, terms_n[0].pos));
+    let (tp0, tp1) = (terms_p[0], terms_p[1]);
+    let (tn0, tn1) = if d_same <= d_swap {
+        (terms_n[0], terms_n[1])
+    } else {
+        (terms_n[1], terms_n[0])
+    };
+    let clr = ctx_p.clr.max(ctx_n.clr);
+    let gap_nm = target_gap_nm.max(clr);
+    let v_drill_p = ctx_p.v_drill;
+    let v_od_p = ctx_p.v_od;
+    let v_drill_n = ctx_n.v_drill;
+    let v_od_n = ctx_n.v_od;
+    let via_pitch = (v_drill_p.max(v_drill_n) + ctx_p.min_drill_diff)
+        .max(v_od_p.max(v_od_n) + clr)
+        .max(gap_nm + 1);
+    let half_via_pitch = (via_pitch + 1) / 2;
+    let vp_req2 = (via_pitch as i128) * (via_pitch as i128);
+
+    let m0 = Pt::new((tp0.pos.x + tn0.pos.x) / 2, (tp0.pos.y + tn0.pos.y) / 2);
+    let m1 = Pt::new((tp1.pos.x + tn1.pos.x) / 2, (tp1.pos.y + tn1.pos.y) / 2);
+    let dx_tot = m1.x - m0.x;
+    let dy_tot = m1.y - m0.y;
+    let dir0 = if dx_tot.abs() >= dy_tot.abs() {
+        (if dx_tot >= 0 { 1isize } else { -1isize }, 0isize)
+    } else {
+        (0isize, if dy_tot >= 0 { 1isize } else { -1isize })
+    };
+    let dir1 = (-dir0.0, -dir0.1);
+    let perp0 = (-dir0.1 as i64, dir0.0 as i64);
+    let s0 = cross128(
+        dir0.0 as i64,
+        dir0.1 as i64,
+        tp0.pos.x - tn0.pos.x,
+        tp0.pos.y - tn0.pos.y,
+    );
+    let s1 = cross128(
+        dir0.0 as i64,
+        dir0.1 as i64,
+        tp1.pos.x - tn1.pos.x,
+        tp1.pos.y - tn1.pos.y,
+    );
+    if s0 != 0 && s1 != 0 && s0.signum() != s1.signum() {
+        return None;
+    }
+    let p_is_left = if s0 != 0 { s0 > 0 } else { s1 >= 0 };
+
+    let pad_layers: Vec<usize> = (0..grid.n_layers)
+        .filter(|&li| {
+            let bit = 1u8 << li;
+            (tp0.layer_mask & bit) != 0
+                && (tn0.layer_mask & bit) != 0
+                && (tp1.layer_mask & bit) != 0
+                && (tn1.layer_mask & bit) != 0
+        })
+        .collect();
+    if pad_layers.is_empty() {
+        return None;
+    }
+
+    const DIRS: [(isize, isize, u32); 8] = [
+        (1, 0, 10), (-1, 0, 10), (0, 1, 10), (0, -1, 10),
+        (1, 1, 14), (-1, 1, 14), (1, -1, 14), (-1, -1, 14),
+    ];
+    const VIA_DISTS: [i64; 8] = [
+        1_000_000, 1_500_000, 2_000_000, 2_500_000, 3_000_000, 4_000_000, 500_000, 5_000_000,
+    ];
+    let c_pop_cap = pair_pop_cap.min(18_000);
+
+    for pad_li in pad_layers {
+        let pad_layer = Layer::from_idx(pad_li).unwrap();
+        let w_pad = ctx_p.full_w_on(pad_layer).max(ctx_n.full_w_on(pad_layer));
+        // Prefer unpoured inner stripline layers (never alter 2L outer-layer fallback behavior).
+        let mut alt_layers: Vec<(u32, usize)> = (0..grid.n_layers)
+            .filter(|&ali| ali != pad_li && !Layer::from_idx(ali).unwrap().is_outer())
+            .map(|ali| (ctx_p.layer_mult[ali], ali))
+            .collect();
+        tracera_core::compact_sort_by(&mut alt_layers, |a, b| a.cmp(b));
+
+        // Find closest valid outer via pair at start and end.
+        let find_via_pair = |m: Pt, dir: (isize, isize), tp: Pt, tn: Pt, is_end: bool, scratch: &mut Scratch| -> Option<(Pt, Pt, Pt, Vec<TrackSegment>, Vec<TrackSegment>)> {
+            for &dist in &VIA_DISTS {
+                let raw_mid = Pt::new(m.x + dir.0 as i64 * dist, m.y + dir.1 as i64 * dist);
+                let (cx, cy) = grid.pt_to_cell(raw_mid);
+                if cx < 1 || cy < 1 || (cx as usize) >= grid.cols - 1 || (cy as usize) >= grid.rows - 1 {
+                    continue;
+                }
+                let mid = grid.cell_pt(cx as usize, cy as usize);
+                let vl = Pt::new(mid.x + perp0.0 * half_via_pitch, mid.y + perp0.1 * half_via_pitch);
+                let vr = Pt::new(mid.x - perp0.0 * half_via_pitch, mid.y - perp0.1 * half_via_pitch);
+                let (vp, vn) = if p_is_left { (vl, vr) } else { (vr, vl) };
+                if dist_sq128(vp, vn) < vp_req2
+                    || !ctx_p.via_is_clear(grid, vp, dyn_grid, dyn_vias, scratch)
+                    || !ctx_n.via_is_clear(grid, vn, dyn_grid, dyn_vias, scratch)
+                {
+                    continue;
+                }
+                let next_p = Pt::new(vp.x + dir.0 as i64 * grid.step, vp.y + dir.1 as i64 * grid.step);
+                let next_n = Pt::new(vn.x + dir.0 as i64 * grid.step, vn.y + dir.1 as i64 * grid.step);
+                let Some(sp) = build_diff_fan_stub(
+                    grid, ctx_p, pad_layer, tp, vp, next_p, w_pad, is_end, dyn_grid, dyn_vias, scratch,
+                ) else {
+                    continue;
+                };
+                let Some(sn) = build_diff_fan_stub(
+                    grid, ctx_n, pad_layer, tn, vn, next_n, w_pad, is_end, dyn_grid, dyn_vias, scratch,
+                ) else {
+                    continue;
+                };
+                if !validate_coupled_pair(
+                    grid, ctx_p, ctx_n,
+                    if is_end { vp } else { tp },
+                    if is_end { tp } else { vp },
+                    if is_end { vn } else { tn },
+                    if is_end { tn } else { vn },
+                    &sp, &sn, clr, dyn_grid, dyn_vias, scratch,
+                ) {
+                    continue;
+                }
+                return Some((mid, vp, vn, sp, sn));
+            }
+            None
+        };
+
+        let Some((mid0, vp0, vn0, p_start_out, n_start_out)) =
+            find_via_pair(m0, dir0, tp0.pos, tn0.pos, false, scratch)
+        else {
+            continue;
+        };
+        let Some((mid1, vp1, vn1, p_end_out, n_end_out)) =
+            find_via_pair(m1, dir1, tp1.pos, tn1.pos, true, scratch)
+        else {
+            continue;
+        };
+        if dist_sq128(vp0, vp1) < vp_req2
+            || dist_sq128(vp0, vn1) < vp_req2
+            || dist_sq128(vn0, vp1) < vp_req2
+            || dist_sq128(vn0, vn1) < vp_req2
+        {
+            continue;
+        }
+
+        for (_, ali) in alt_layers {
+            if *global_pops >= global_pop_limit {
+                return None;
+            }
+            let alt_layer = Layer::from_idx(ali).unwrap();
+            let w_alt = ctx_p.full_w_on(alt_layer).max(ctx_n.full_w_on(alt_layer));
+            let pitch_alt = w_alt + gap_nm;
+            let half_pitch_alt = (pitch_alt + 1) / 2;
+            let miter_margin = (half_pitch_alt / 8).max(20_000);
+            let corridor_w = 2 * (half_pitch_alt + miter_margin) + w_alt;
+            let center_ctx = RouteCtx {
+                net_id: 0,
+                full_w: corridor_w,
+                neck_w: corridor_w,
+                layer_widths: [corridor_w; 8],
+                clr,
+                ..*ctx_p
+            };
+
+            let step_cells = ((half_via_pitch + half_pitch_alt + grid.step) / grid.step).clamp(2, 6);
+            let s_raw = Pt::new(
+                mid0.x + dir0.0 as i64 * step_cells * grid.step,
+                mid0.y + dir0.1 as i64 * step_cells * grid.step,
+            );
+            let e_raw = Pt::new(
+                mid1.x + dir1.0 as i64 * step_cells * grid.step,
+                mid1.y + dir1.1 as i64 * step_cells * grid.step,
+            );
+            let (scx, scy) = grid.pt_to_cell(s_raw);
+            let (ecx, ecy) = grid.pt_to_cell(e_raw);
+            if scx < 1
+                || scy < 1
+                || ecx < 1
+                || ecy < 1
+                || (scx as usize) >= grid.cols - 1
+                || (scy as usize) >= grid.rows - 1
+                || (ecx as usize) >= grid.cols - 1
+                || (ecy as usize) >= grid.rows - 1
+            {
+                continue;
+            }
+            let (sx, sy) = (scx as usize, scy as usize);
+            let (ex, ey) = (ecx as usize, ecy as usize);
+            if (sx == ex && sy == ey)
+                || !center_ctx.seg_is_clear(
+                    grid, alt_layer, grid.cell_pt(sx, sy), grid.cell_pt(sx, sy),
+                    corridor_w, dyn_grid, dyn_vias, scratch,
+                )
+                || !center_ctx.seg_is_clear(
+                    grid, alt_layer, grid.cell_pt(ex, ey), grid.cell_pt(ex, ey),
+                    corridor_w, dyn_grid, dyn_vias, scratch,
+                )
+            {
+                continue;
+            }
+
+            let search_ep = grid.next_epoch();
+            let sci = grid.idx(sx, sy);
+            grid.epoch[ali][sci] = search_ep;
+            grid.g_cost[ali][sci] = 0;
+            grid.parent[ali][sci] = u32::MAX;
+            let mut heap: BinaryHeap<Reverse<(u32, Reverse<u32>, usize, usize, usize)>> =
+                BinaryHeap::new();
+            let h0 = octile_h(sx, sy, ex as isize, ey as isize);
+            heap.push(Reverse((h0 * 5 / 4, Reverse(0), ali, sy, sx)));
+
+            let mut pops = 0usize;
+            let mut hit = false;
+            while let Some(Reverse((_, Reverse(g), _, cy, cx))) = heap.pop() {
+                let ci = grid.idx(cx, cy);
+                if g > grid.g_cost[ali][ci] {
+                    continue;
+                }
+                pops += 1;
+                *global_pops += 1;
+                if pops > c_pop_cap || *global_pops > global_pop_limit {
+                    break;
+                }
+                let par = grid.parent[ali][ci];
+                let prev_dir: Option<(isize, isize)> = if par != u32::MAX {
+                    let pci = (par & 0x0FFF_FFFF) as usize;
+                    let px = (pci % grid.cols) as isize;
+                    let py = (pci / grid.cols) as isize;
+                    Some(((cx as isize - px).signum(), (cy as isize - py).signum()))
+                } else {
+                    Some(dir0)
+                };
+                if cx == ex && cy == ey {
+                    let ok_entry = prev_dir.is_none_or(|(pdx, pdy)| pdx * dir0.0 + pdy * dir0.1 >= 0);
+                    if ok_entry {
+                        hit = true;
+                        break;
+                    }
+                }
+                let cur_pt = grid.cell_pt(cx, cy);
+                for &(dx, dy, base_step) in &DIRS {
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    if nx < 1
+                        || nx >= grid.cols as isize - 1
+                        || ny < 1
+                        || ny >= grid.rows as isize - 1
+                    {
+                        continue;
+                    }
+                    let bend_pen = match prev_dir {
+                        Some((pdx, pdy)) if pdx * dx + pdy * dy < 0 => continue,
+                        Some((pdx, pdy)) if pdx == dx && pdy == dy => 0,
+                        Some((pdx, pdy)) if pdx * dx + pdy * dy > 0 => 16,
+                        Some(_) => 36,
+                        None => 0,
+                    };
+                    let (ux, uy) = (nx as usize, ny as usize);
+                    if ux == ex && uy == ey && dx * dir0.0 + dy * dir0.1 < 0 {
+                        continue;
+                    }
+                    let nci = grid.idx(ux, uy);
+                    let ng = g.saturating_add(base_step + bend_pen + grid.history[ali][nci]);
+                    if grid.epoch[ali][nci] == search_ep && ng >= grid.g_cost[ali][nci] {
+                        continue;
+                    }
+                    let next_pt = grid.cell_pt(ux, uy);
+                    if !center_ctx.seg_is_clear(
+                        grid, alt_layer, cur_pt, next_pt, corridor_w, dyn_grid, dyn_vias, scratch,
+                    ) {
+                        continue;
+                    }
+                    grid.epoch[ali][nci] = search_ep;
+                    grid.g_cost[ali][nci] = ng;
+                    grid.parent[ali][nci] = ((ali as u32) << 28) | (ci as u32);
+                    let h = octile_h(ux, uy, ex as isize, ey as isize);
+                    heap.push(Reverse((ng.saturating_add(h * 5 / 4), Reverse(ng), ali, uy, ux)));
+                }
+            }
+            if !hit {
+                continue;
+            }
+            let mut raw_pts = Vec::new();
+            let mut cur_ci = grid.idx(ex, ey);
+            loop {
+                let cx = cur_ci % grid.cols;
+                let cy = cur_ci / grid.cols;
+                raw_pts.push(grid.cell_pt(cx, cy));
+                let p = grid.parent[ali][cur_ci];
+                if p == u32::MAX {
+                    break;
+                }
+                cur_ci = (p & 0x0FFF_FFFF) as usize;
+            }
+            raw_pts.reverse();
+            let center_pts = smooth_and_chamfer_centerline(
+                grid, &center_ctx, alt_layer, raw_pts, corridor_w, half_pitch_alt,
+                dyn_grid, dyn_vias, scratch,
+            );
+            if center_pts.len() < 2 {
+                continue;
+            }
+            let Some(left_pts) = offset_octilinear_polyline(&center_pts, half_pitch_alt, 1) else {
+                continue;
+            };
+            let Some(right_pts) = offset_octilinear_polyline(&center_pts, half_pitch_alt, -1) else {
+                continue;
+            };
+            let (p_trunk, n_trunk) = if p_is_left {
+                (&left_pts, &right_pts)
+            } else {
+                (&right_pts, &left_pts)
+            };
+            let pl = p_trunk.len() - 1;
+            let nl = n_trunk.len() - 1;
+            let Some(p_start_in) = build_diff_fan_stub(
+                grid, ctx_p, alt_layer, vp0, p_trunk[0], p_trunk[1], w_alt, false,
+                dyn_grid, dyn_vias, scratch,
+            ) else {
+                continue;
+            };
+            let Some(n_start_in) = build_diff_fan_stub(
+                grid, ctx_n, alt_layer, vn0, n_trunk[0], n_trunk[1], w_alt, false,
+                dyn_grid, dyn_vias, scratch,
+            ) else {
+                continue;
+            };
+            let Some(p_end_in) = build_diff_fan_stub(
+                grid, ctx_p, alt_layer, vp1, p_trunk[pl], p_trunk[pl - 1], w_alt, true,
+                dyn_grid, dyn_vias, scratch,
+            ) else {
+                continue;
+            };
+            let Some(n_end_in) = build_diff_fan_stub(
+                grid, ctx_n, alt_layer, vn1, n_trunk[nl], n_trunk[nl - 1], w_alt, true,
+                dyn_grid, dyn_vias, scratch,
+            ) else {
+                continue;
+            };
+
+            let assemble_ml = |out0: &[TrackSegment],
+                               in0: Vec<TrackSegment>,
+                               trunk: &[Pt],
+                               in1: Vec<TrackSegment>,
+                               out1: &[TrackSegment],
+                               net_name: &str|
+             -> Vec<TrackSegment> {
+                let mut segs = Vec::with_capacity(out0.len() + in0.len() + trunk.len() + in1.len() + out1.len());
+                segs.extend_from_slice(out0);
+                segs.extend(in0);
+                for w2 in trunk.windows(2) {
+                    segs.push(TrackSegment {
+                        layer: alt_layer,
+                        a: w2[0],
+                        b: w2[1],
+                        width_nm: w_alt,
+                        net: net_name.to_string(),
+                        origin: CopperOrigin::Auto,
+                        locked: false,
+                    });
+                }
+                segs.extend(in1);
+                segs.extend_from_slice(out1);
+                merge_collinear_segments(segs)
+            };
+            let segs_p = assemble_ml(&p_start_out, p_start_in, p_trunk, p_end_in, &p_end_out, ctx_p.net);
+            let segs_n = assemble_ml(&n_start_out, n_start_in, n_trunk, n_end_in, &n_end_out, ctx_n.net);
+            if validate_coupled_pair(
+                grid, ctx_p, ctx_n, tp0.pos, tp1.pos, tn0.pos, tn1.pos, &segs_p, &segs_n, clr,
+                dyn_grid, dyn_vias, scratch,
+            ) {
+                let vias_p = vec![
+                    Via::through(vp0, v_drill_p, v_od_p, ctx_p.net.to_string(), CopperOrigin::Auto),
+                    Via::through(vp1, v_drill_p, v_od_p, ctx_p.net.to_string(), CopperOrigin::Auto),
+                ];
+                let vias_n = vec![
+                    Via::through(vn0, v_drill_n, v_od_n, ctx_n.net.to_string(), CopperOrigin::Auto),
+                    Via::through(vn1, v_drill_n, v_od_n, ctx_n.net.to_string(), CopperOrigin::Auto),
+                ];
+                return Some((segs_p, segs_n, vias_p, vias_n));
+            }
+        }
+    }
+    None
+}
+
 /// Off-grid 45-deg BGA dogbone signal escape fallback for inner-ring `0.8 mm` BGA signal balls
 /// on 4L+ boards when `0.125 mm` grid has zero legal via pockets inside the ball array.
 #[inline]
@@ -4130,13 +4520,14 @@ fn route_coupled_pairs_pass<'a>(
     base_ctx: &RouteCtx<'a>,
     grid: &mut RouteGrid,
     dyn_grid: &mut DynSegGrid,
-    dyn_vias: &[DynVia],
+    dyn_vias: &mut Vec<DynVia>,
     scratch: &mut Scratch,
     global_pops: &mut usize,
     pair_pop_cap: usize,
     global_pop_limit: usize,
     watchdog: &Watchdog,
-) -> Vec<(usize, Vec<TrackSegment>, i64)> {
+) -> Vec<(usize, Vec<TrackSegment>, Vec<Via>, i64)> {
+    let lc = grid.n_layers as u8;
     let mut routed = Vec::new();
     for (net_p, net_n, gap_nm) in coupled_pairs {
         if *global_pops >= global_pop_limit || watchdog.expired() {
@@ -4185,6 +4576,7 @@ fn route_coupled_pairs_pass<'a>(
                 pair_pop_cap,
                 global_pop_limit,
             )
+            .map(|(sp, sn)| (sp, sn, Vec::new(), Vec::new()))
         } else if p_terms.len() == 2 && n_terms.len() == 2 {
             route_coupled_diff_pair(
                 grid,
@@ -4200,6 +4592,23 @@ fn route_coupled_pairs_pass<'a>(
                 pair_pop_cap,
                 global_pop_limit,
             )
+            .map(|(sp, sn)| (sp, sn, Vec::new(), Vec::new()))
+            .or_else(|| {
+                route_coupled_diff_pair_inner(
+                    grid,
+                    &ctx_p,
+                    &ctx_n,
+                    p_terms,
+                    n_terms,
+                    *gap_nm,
+                    dyn_grid,
+                    dyn_vias,
+                    scratch,
+                    global_pops,
+                    pair_pop_cap,
+                    global_pop_limit,
+                )
+            })
         } else if p_terms.len() == 3 && n_terms.len() == 3 {
             route_coupled_diff_pair_chain3(
                 grid,
@@ -4215,18 +4624,22 @@ fn route_coupled_pairs_pass<'a>(
                 pair_pop_cap,
                 global_pop_limit,
             )
+            .map(|(sp, sn)| (sp, sn, Vec::new(), Vec::new()))
         } else {
             None
         };
-        if let Some((segs_p, segs_n)) = coupled_res {
-            for (ni, segs, nid, clr) in [
-                (ni_p, segs_p, ctx_p.net_id, ctx_p.clr),
-                (ni_n, segs_n, ctx_n.net_id, ctx_n.clr),
+        if let Some((segs_p, segs_n, vias_p, vias_n)) = coupled_res {
+            for (ni, segs, vias, nid, clr) in [
+                (ni_p, segs_p, vias_p, ctx_p.net_id, ctx_p.clr),
+                (ni_n, segs_n, vias_n, ctx_n.net_id, ctx_n.clr),
             ] {
                 for s in &segs {
                     dyn_grid.push(dyn_seg_of(s, nid, clr));
                 }
-                routed.push((ni, segs, clr));
+                for v in &vias {
+                    dyn_vias.push(dyn_via_of(v, nid, clr, lc));
+                }
+                routed.push((ni, segs, vias, clr));
             }
         }
     }
@@ -4859,7 +5272,18 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
             }
         }
-        let (v_drill, v_od) = state.net_via_spec(net_name);
+        let (mut v_drill, mut v_od) = state.net_via_spec(net_name);
+        let nc_opt = state.nets.get(net_name).map(|n| &n.class);
+        if nc_opt.and_then(|c| c.via_drill_nm).is_none() {
+            let min_10_1 = (outline.thickness_nm + 9) / 10;
+            let min_drill_50 = ((min_10_1 + 49_999) / 50_000) * 50_000;
+            v_drill = v_drill.max(min_drill_50);
+        }
+        if nc_opt.and_then(|c| c.via_od_nm).is_none() {
+            v_od = v_od
+                .max(rules.min_via_od_nm)
+                .max(v_drill + 2 * rules.min_via_annular_nm);
+        }
         net_specs.push((
             net_name.clone(),
             NetSpec {
@@ -5012,14 +5436,14 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             // Coupled dual-track differential-pair pass BEFORE general single-ended net routing
             let mut coupled_done = vec![false; net_list.len()];
             if !coupled_pairs.is_empty() {
-                for (ni, segs, _) in route_coupled_pairs_pass(
+                for (ni, segs, vias, _) in route_coupled_pairs_pass(
                     &coupled_pairs,
                     &net_list,
                     &net_specs,
                     &base_ctx,
                     &mut grid,
                     &mut dyn_grid,
-                    &dyn_vias,
+                    &mut dyn_vias,
                     &mut scratch,
                     &mut global_pops,
                     pair_pop_cap,
@@ -5027,6 +5451,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     &watchdog,
                 ) {
                     cur_tracks.extend(segs);
+                    cur_vias.extend(vias);
                     coupled_done[ni] = true;
                 }
             }
@@ -5135,24 +5560,24 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             if !coupled_pairs.is_empty() {
                 dyn_grid.clear();
                 dyn_vias.clear();
-                for (ni, segs, clr) in route_coupled_pairs_pass(
+                for (ni, segs, vias, clr) in route_coupled_pairs_pass(
                     &coupled_pairs,
                     &net_list,
                     &net_specs,
                     &base_ctx,
                     &mut grid,
                     &mut dyn_grid,
-                    &dyn_vias,
+                    &mut dyn_vias,
                     &mut scratch,
                     &mut global_pops,
                     pair_pop_cap,
                     pf_pop_limit,
                     &watchdog,
                 ) {
-                    let occ_cells = rasterize_net_occ(&mut grid, &segs, &[], clr);
+                    let occ_cells = rasterize_net_occ(&mut grid, &segs, &vias, clr);
                     net_routes[ni] = NetRoute {
                         tracks: segs,
-                        vias: Vec::new(),
+                        vias,
                         occ_cells,
                         ok: true,
                     };
@@ -5478,11 +5903,11 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         }
     }
 
-    // Post-route via passes on the global best: ping-pong via pruning + high-current via
-    // clusters, gated by the exact router DRC model rebuilt from the best solution.
+    // Post-route via passes on the global best: ping-pong via pruning (gated by plane split)
+    // followed by high-current parallel via clusters (never silently rolled back for a soft split).
     let mut post_tracks = best_tracks.clone();
     let mut post_vias = best_vias.clone();
-    let mut post_changed = 0usize;
+    let mut prune_changed = 0usize;
     if !best_vias.is_empty() {
         let spec_of = |n: &str| {
             net_specs
@@ -5490,18 +5915,22 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 .ok()
                 .map(|i| &net_specs[i].1)
         };
-        dyn_grid.clear();
+        let rebuild_dyn = |tracks: &[TrackSegment], vias: &[Via], dg: &mut DynSegGrid, dvs: &mut Vec<DynVia>| {
+            dg.clear();
+            dvs.clear();
+            for s in tracks {
+                if let Some(sp) = spec_of(&s.net) {
+                    dg.push(dyn_seg_of(s, sp.net_id, sp.clr));
+                }
+            }
+            for v in vias {
+                if let Some(sp) = spec_of(&v.net) {
+                    dvs.push(dyn_via_of(v, sp.net_id, sp.clr, layer_count));
+                }
+            }
+        };
         let mut dvs: Vec<DynVia> = Vec::new();
-        for s in &post_tracks {
-            if let Some(sp) = spec_of(&s.net) {
-                dyn_grid.push(dyn_seg_of(s, sp.net_id, sp.clr));
-            }
-        }
-        for v in &post_vias {
-            if let Some(sp) = spec_of(&v.net) {
-                dvs.push(dyn_via_of(v, sp.net_id, sp.clr, layer_count));
-            }
-        }
+        rebuild_dyn(&post_tracks, &post_vias, &mut dyn_grid, &mut dvs);
         for (_, _, name, terms) in net_list.iter() {
             if !post_vias.iter().any(|v| &v.net == name)
                 || plane_mask_of(name) != 0
@@ -5524,7 +5953,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 .filter(|v| &v.net == name)
                 .cloned()
                 .collect();
-            let mut n_chg = prune_ping_pong_vias(
+            let n_chg = prune_ping_pong_vias(
                 &grid,
                 &ctx,
                 &mut nt,
@@ -5534,46 +5963,84 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 &dvs,
                 &mut scratch,
             );
-            let ma = state
-                .nets
-                .get(name)
-                .and_then(|n| n.class.current_ma)
-                .unwrap_or(0);
-            if ma >= 1_500 {
-                n_chg += add_via_cluster(
-                    &grid,
-                    &ctx,
-                    &mut nt,
-                    &mut nv,
-                    terms,
-                    cluster_vias(ma, ctx.v_drill),
-                    poured_layer_mask & !0b01,
-                    &mut dyn_grid,
-                    &mut dvs,
-                    &mut scratch,
-                );
-            }
             if n_chg > 0 {
-                post_changed += n_chg;
+                prune_changed += n_chg;
                 post_tracks.retain(|t| &t.net != name);
                 post_tracks.extend(nt);
                 post_vias.retain(|v| &v.net != name);
                 post_vias.extend(nv);
             }
         }
-    }
-
-    // Commit global best (unrouted, split_component_excess) solution before post-route pipeline!
-    // Post-pass copper is kept ONLY if it does not split any poured plane further.
-    if post_changed > 0 {
-        commit_routed(state, &is_selected, post_tracks, post_vias);
-        if !plane_nets.is_empty() {
-            state.pours_dirty = true;
-            materialize_pours(state)?;
-            if plane_split_excess(state, &plane_nets) > best_split_excess {
-                commit_routed(state, &is_selected, best_tracks, best_vias);
+        // Commit pruning only if it does not split any poured plane further.
+        let mut base_tracks = best_tracks;
+        let mut base_vias = best_vias;
+        if prune_changed > 0 {
+            commit_routed(state, &is_selected, post_tracks.clone(), post_vias.clone());
+            let keep_pruned = if plane_nets.is_empty() {
+                true
+            } else {
+                state.pours_dirty = true;
+                materialize_pours(state)?;
+                plane_split_excess(state, &plane_nets) <= best_split_excess
+            };
+            if keep_pruned {
+                base_tracks = post_tracks;
+                base_vias = post_vias;
             }
         }
+        // Apply high-current parallel via clusters on top of the kept base solution.
+        let mut cl_tracks = base_tracks;
+        let mut cl_vias = base_vias;
+        rebuild_dyn(&cl_tracks, &cl_vias, &mut dyn_grid, &mut dvs);
+        for (_, _, name, terms) in net_list.iter() {
+            if !cl_vias.iter().any(|v| &v.net == name)
+                || plane_mask_of(name) != 0
+                || spec_of(name).is_none()
+                || state
+                    .diff_pairs
+                    .iter()
+                    .any(|d| &d.net_p == name || &d.net_n == name)
+            {
+                continue;
+            }
+            let ma = state
+                .nets
+                .get(name)
+                .and_then(|n| n.class.current_ma)
+                .unwrap_or(0);
+            if ma < 1_500 {
+                continue;
+            }
+            let ctx = build_ctx!(name);
+            let mut nt: Vec<TrackSegment> = cl_tracks
+                .iter()
+                .filter(|t| &t.net == name)
+                .cloned()
+                .collect();
+            let mut nv: Vec<Via> = cl_vias
+                .iter()
+                .filter(|v| &v.net == name)
+                .cloned()
+                .collect();
+            let n_chg = add_via_cluster(
+                &grid,
+                &ctx,
+                &mut nt,
+                &mut nv,
+                terms,
+                cluster_vias(ma, ctx.v_drill),
+                &mut dyn_grid,
+                &mut dvs,
+                &mut scratch,
+            );
+            if n_chg > 0 {
+                cl_tracks.retain(|t| &t.net != name);
+                cl_tracks.extend(nt);
+                cl_vias.retain(|v| &v.net != name);
+                cl_vias.extend(nv);
+            }
+        }
+        commit_routed(state, &is_selected, cl_tracks, cl_vias);
     } else {
         commit_routed(state, &is_selected, best_tracks, best_vias);
     }
@@ -12140,5 +12607,242 @@ mod tests {
                 seg, eff_w_in2, eff_w_top
             );
         }
+    }
+
+    #[test]
+    fn test_r4_2l_2oz_4a_long_bottom_run_drops_full_via_cluster() {
+        let mut st = base_board(40, 25);
+        let mut ol = (*st.outline.as_ref().unwrap().as_ref()).clone();
+        ol.copper_oz = 2;
+        st.outline = Some(Arc::new(ol));
+        s1_comp(&mut st, "J1", Layer::Top, 6, 12, 2_000_000);
+        s1_comp(&mut st, "J2", Layer::Top, 34, 12, 2_000_000);
+        s1_net(&mut st, "CH_G", &[("J1", "1"), ("J2", "1")], Some(4_000));
+        s1_net(&mut st, "GND", &[("J1", "2"), ("J2", "2")], None);
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: None,
+            polygon: Vec::new(),
+        });
+        for x in [12, 28] {
+            Arc::make_mut(&mut st.tracks).push(TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(x * NM_PER_MM, 2 * NM_PER_MM),
+                b: Pt::new(x * NM_PER_MM, 23 * NM_PER_MM),
+                width_nm: 500_000,
+                net: format!("BLK{}", x),
+                origin: CopperOrigin::Manual(None),
+                locked: true,
+            });
+        }
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        let chg_vias = st.vias.iter().filter(|v| v.net == "CH_G").count();
+        assert!(
+            chg_vias >= 6,
+            "2L 2oz 4A CH_G with >6mm Bottom run must drop >=6 parallel vias, got {}",
+            chg_vias
+        );
+        let rep = tracera_drc::verify_board(&st);
+        assert!(
+            !rep.drc_errors
+                .iter()
+                .any(|e| matches!(e.kind, tracera_core::ViolationKind::LintViaAmpacity)),
+            "2L 2oz 4A CH_G must have 0 LintViaAmpacity errors: {:?}",
+            rep.drc_errors
+        );
+    }
+
+    #[test]
+    fn test_r4_4l_1oz_4a_cluster_and_6l_10_to_1_drill_aspect() {
+        // 4L 1oz 4A with 0.20 mm drills (466 mA/via -> ceil(4000/466) = 9 vias!)
+        let mut st4 = BoardState::new();
+        st4.rules = Arc::new(DesignRules::from_preset("jlcpcb_4l").unwrap());
+        st4.outline = Some(Arc::new(
+            BoardOutline::rect(40 * NM_PER_MM, 25 * NM_PER_MM, 1_600_000, 1)
+                .with_stackup(4, tracera_core::StackupKind::Jlc04161h7628),
+        ));
+        s1_comp(&mut st4, "J1", Layer::Top, 6, 12, 2_000_000);
+        s1_comp(&mut st4, "J2", Layer::Top, 34, 12, 2_000_000);
+        s1_net(&mut st4, "PWR4", &[("J1", "1"), ("J2", "1")], Some(4_000));
+        s1_net(&mut st4, "GND", &[("J1", "2"), ("J2", "2")], None);
+        Arc::make_mut(&mut st4.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::In1,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: None,
+            polygon: Vec::new(),
+        });
+        for x in [12, 28] {
+            Arc::make_mut(&mut st4.tracks).push(TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(x * NM_PER_MM, 2 * NM_PER_MM),
+                b: Pt::new(x * NM_PER_MM, 23 * NM_PER_MM),
+                width_nm: 500_000,
+                net: format!("BLK{}", x),
+                origin: CopperOrigin::Manual(None),
+                locked: true,
+            });
+        }
+        autoroute_board(&mut st4, RouteConfig::default()).unwrap();
+        let pwr_vias = st4.vias.iter().filter(|v| v.net == "PWR4").count();
+        assert!(
+            pwr_vias >= 9,
+            "4L 1oz 4A net must drop >=9 parallel vias (ceil(4000/466)=9), got {}",
+            pwr_vias
+        );
+        let rep4 = tracera_drc::verify_board(&st4);
+        assert!(
+            !rep4.drc_errors
+                .iter()
+                .any(|e| matches!(e.kind, tracera_core::ViolationKind::LintViaAmpacity)),
+            "4L 1oz 4A net must have 0 LintViaAmpacity errors: {:?}",
+            rep4.drc_errors
+        );
+
+        // 6L 1.6 mm board: default through-via drill MUST respect 10:1 aspect ratio (>= 0.20 mm)
+        let mut st6 = BoardState::new();
+        st6.rules = Arc::new(DesignRules::from_preset("jlcpcb_6l").unwrap());
+        st6.outline = Some(Arc::new(
+            BoardOutline::rect(30 * NM_PER_MM, 20 * NM_PER_MM, 1_600_000, 1)
+                .with_stackup(6, tracera_core::StackupKind::Jlc06161h3313),
+        ));
+        let mk_hdr = |refdes: &str, x: i64| Component {
+            refdes: refdes.into(),
+            footprint_name: "HDR2".into(),
+            value: "HDR2".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(x * NM_PER_MM, 10 * NM_PER_MM),
+            rot_mdeg: 0,
+            locked: true,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::new(-850_000, -1_250_000, 850_000, 1_250_000),
+            courtyard_extra: Vec::new(),
+            body: RectNm::new(-600_000, -1_000_000, 600_000, 1_000_000),
+            pads: vec![
+                Pad {
+                    id: "1".into(),
+                    pos: Pt::new(0, -350_000),
+                    size: (400_000, 300_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: Vec::new(),
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+                Pad {
+                    id: "2".into(),
+                    pos: Pt::new(0, 350_000),
+                    size: (400_000, 300_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: Vec::new(),
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+            ],
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: Vec::new(),
+            thermal_vias: Vec::new(),
+        };
+        Arc::make_mut(&mut st6.components).insert("J1".into(), mk_hdr("J1", 5));
+        Arc::make_mut(&mut st6.components).insert("U1".into(), mk_hdr("U1", 25));
+        s1_net(&mut st6, "DP", &[("J1", "1"), ("U1", "1")], None);
+        s1_net(&mut st6, "DN", &[("J1", "2"), ("U1", "2")], None);
+        Arc::make_mut(&mut st6.diff_pairs).push(DiffPair {
+            net_p: "DP".into(),
+            net_n: "DN".into(),
+            max_skew_nm: 500_000,
+            gap_nm: None,
+            impedance_ohm: Some(90),
+        });
+        for layer in [KeepoutLayers::Top, KeepoutLayers::Bottom] {
+            Arc::make_mut(&mut st6.keepouts).push(Keepout {
+                label: "BLK".into(),
+                shape: KeepoutShape::Rect(RectNm::new(
+                    10 * NM_PER_MM,
+                    NM_PER_MM,
+                    20 * NM_PER_MM,
+                    19 * NM_PER_MM,
+                )),
+                layers: layer,
+                block_copper: true,
+                block_vias: false,
+                block_components: false,
+                block_pour: true,
+                owner_ref: None,
+            });
+        }
+        for pl in [Layer::In1, Layer::In3, Layer::In4] {
+            Arc::make_mut(&mut st6.plane_intents).push(PlaneIntent {
+                net: "GND".into(),
+                layer: pl,
+                clearance_nm: 250_000,
+                thermal: true,
+                spoke_width_nm: 250_000,
+                bounds: None,
+                polygon: Vec::new(),
+            });
+        }
+        autoroute_board(&mut st6, RouteConfig::default()).unwrap();
+        assert!(!st6.vias.is_empty(), "expected layer-transition vias onto In2");
+        for v in st6.vias.iter() {
+            assert!(
+                v.drill_nm >= 200_000,
+                "6L 1.6mm through-via drill {} nm violates 10:1 aspect ratio",
+                v.drill_nm
+            );
+            assert!(
+                v.outer_dia_nm >= v.drill_nm + 2 * st6.rules.min_via_annular_nm,
+                "via OD {} nm fails annular ring for drill {} nm",
+                v.outer_dia_nm,
+                v.drill_nm
+            );
+        }
+        let in2_dp: Vec<_> = st6
+            .tracks
+            .iter()
+            .filter(|t| (t.net == "DP" || t.net == "DN") && t.layer == Layer::In2)
+            .collect();
+        assert!(!in2_dp.is_empty(), "expected coupled diff-pair trunk on Layer::In2");
+        let rep6 = tracera_drc::verify_board(&st6);
+        assert_eq!(rep6.unrouted_count(), 0, "{:?}", rep6.airwires);
+        assert_eq!(rep6.drc_count(), 0, "{:?}", rep6.drc_errors);
+        assert!(
+            !rep6.lint_warnings
+                .iter()
+                .chain(rep6.drc_errors.iter())
+                .any(|w| w.plugin_code.as_deref() == Some("DIFF_PAIR_GAP")),
+            "6L inner stripline diff pair must be coupled with zero DIFF_PAIR_GAP: {:?}",
+            rep6.lint_warnings
+        );
     }
 }

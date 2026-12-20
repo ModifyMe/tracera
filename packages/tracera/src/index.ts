@@ -6,6 +6,34 @@ import { resolveTraceraBinary } from "../bin/tracera.mjs";
 
 export { resolveTraceraBinary };
 
+export type {
+  BoardIrV1,
+  ComponentIr,
+  ComponentSpec,
+  ComponentSpecPad,
+  CopperLayerName,
+  DesignRulesIr,
+  DielectricLayerIr,
+  LocalThermalViaIr,
+  Model3dRefIr,
+  NetIr,
+  OutlineIr,
+  PadIr,
+  PanelIr,
+  PluginCapability,
+  PluginExportFile,
+  PluginTransformResult,
+  PluginViolation,
+  PourIr,
+  PtNm,
+  RectNm,
+  SilkPrimitiveIr,
+  TrackIr,
+  TraceraPluginManifest,
+  TraceraPluginPermissions,
+  ViaIr,
+} from "./plugin.d.ts";
+
 export type RenderView =
   | "both"
   | "layers"
@@ -20,6 +48,7 @@ export type RenderView =
   | "schematic";
 export type SpecTopic =
   | "core"
+  | "workflow"
   | "footprints"
   | "routing"
   | "assembly"
@@ -28,8 +57,18 @@ export type SpecTopic =
   | "plugins";
 export type TxAction = "checkpoint" | "rollback" | "undo" | "reset";
 
-export interface EvalOptions {
+export interface PluginCliOptions {
+  pluginDir?: string | string[];
+  allowPlugins?: string[];
+  moduleDir?: string | string[];
+  trustWorkspacePlugins?: boolean;
+  allowPluginNet?: boolean;
+  offline?: boolean;
+}
+
+export interface EvalOptions extends PluginCliOptions {
   strict?: boolean;
+  forceExport?: boolean;
   critique?: boolean;
   rules?: string;
   out?: string;
@@ -43,6 +82,7 @@ export interface EvalOptions {
   draw?: string;
   gltf?: string;
   step?: string;
+  export?: string | string[];
   view?: RenderView;
 }
 
@@ -56,6 +96,7 @@ export interface LintViolation {
   refdes?: string;
   pad_id?: string;
   net?: string;
+  plugin_code?: string;
 }
 
 export interface LintReport {
@@ -116,11 +157,30 @@ export function getSpec(topic?: SpecTopic | "gbnf"): string {
   return r.stdout;
 }
 
+function pushPluginFlags(args: string[], opts: PluginCliOptions = {}): void {
+  if (opts.allowPlugins?.length) args.push("--allow-plugins", opts.allowPlugins.join(","));
+  if (opts.pluginDir) {
+    for (const d of Array.isArray(opts.pluginDir) ? opts.pluginDir : [opts.pluginDir]) {
+      args.push("--plugin-dir", d);
+    }
+  }
+  if (opts.moduleDir) {
+    for (const d of Array.isArray(opts.moduleDir) ? opts.moduleDir : [opts.moduleDir]) {
+      args.push("--module-dir", d);
+    }
+  }
+  if (opts.trustWorkspacePlugins) args.push("--trust-workspace-plugins");
+  if (opts.allowPluginNet) args.push("--allow-plugin-net");
+  if (opts.offline) args.push("--offline");
+}
+
 export function evalBoard(code: string, opts: EvalOptions = {}): CliResult {
   const args = ["eval"];
   if (opts.strict) args.push("--strict");
+  if (opts.forceExport) args.push("--force-export");
   if (opts.critique) args.push("--critique");
   if (opts.rules) args.push("--rules", opts.rules);
+  pushPluginFlags(args, opts);
   if (opts.out) args.push("--out", opts.out);
   if (opts.kicad) args.push("--kicad", opts.kicad);
   if (opts.schematic) args.push("--schematic", opts.schematic);
@@ -132,6 +192,11 @@ export function evalBoard(code: string, opts: EvalOptions = {}): CliResult {
   if (opts.draw) args.push("--draw", opts.draw);
   if (opts.gltf) args.push("--gltf", opts.gltf);
   if (opts.step) args.push("--step", opts.step);
+  if (opts.export) {
+    for (const e of Array.isArray(opts.export) ? opts.export : [opts.export]) {
+      args.push("--export", e);
+    }
+  }
   if (opts.view) args.push("--view", opts.view);
   return runCli(args, code);
 }
@@ -147,7 +212,7 @@ export function lintBoard(code: string): LintReport {
 export function lintKicadFile(kicadPcbPath: string, rules?: string): LintReport {
   const args = ["lint", "--json"];
   if (rules) args.push("--rules", rules);
-  args.push(kicadPcbPath);
+  args.push("--", kicadPcbPath);
   const r = runCli(args);
   if (!r.stdout.trim()) {
     throw new Error(r.stderr || `tracera lint failed with exit ${r.exitCode}`);
@@ -163,12 +228,13 @@ export function renderKicadFile(
 ): CliResult {
   const args = ["render", "--view", view];
   if (rules) args.push("--rules", rules);
-  args.push(kicadPcbPath, outPngPath);
+  args.push("--", kicadPcbPath, outPngPath);
   return runCli(args);
 }
 
 export interface SessionEvalOptions {
   strict?: boolean;
+  force_export?: boolean;
   out?: string[];
   view?: RenderView;
 }
@@ -202,11 +268,12 @@ export class TraceraSession {
   private closedPromise: Promise<void>;
   private resolveClosed!: () => void;
 
-  private constructor(root?: string, logPath?: string) {
+  private constructor(opts?: { root?: string; logPath?: string } & PluginCliOptions) {
     const bin = resolveTraceraBinary();
     const args = ["mcp"];
-    if (root) args.push("--root", root);
-    if (logPath) args.push("--log", logPath);
+    if (opts?.root) args.push("--root", opts.root);
+    if (opts?.logPath) args.push("--log", opts.logPath);
+    pushPluginFlags(args, opts);
     this.closedPromise = new Promise<void>((resolve) => {
       this.resolveClosed = resolve;
     });
@@ -235,8 +302,10 @@ export class TraceraSession {
     this.pending.clear();
   }
 
-  static async open(opts?: { root?: string; logPath?: string }): Promise<TraceraSession> {
-    const s = new TraceraSession(opts?.root, opts?.logPath);
+  static async open(
+    opts?: { root?: string; logPath?: string } & PluginCliOptions
+  ): Promise<TraceraSession> {
+    const s = new TraceraSession(opts);
     try {
       await s.rpc("initialize", {
         protocolVersion: "2024-11-05",
@@ -306,6 +375,7 @@ export class TraceraSession {
   async eval(code: string, opts: SessionEvalOptions = {}): Promise<ToolCallResult> {
     const args: Record<string, unknown> = { code };
     if (opts.strict !== undefined) args.strict = opts.strict;
+    if (opts.force_export !== undefined) args.force_export = opts.force_export;
     if (opts.out) args.out = opts.out;
     if (opts.view) args.view = opts.view;
     return this.callTool("eval", args);
@@ -329,11 +399,12 @@ export class TraceraSession {
 
   async export(
     paths: string[],
-    opts: { view?: RenderView; strict?: boolean } = {}
+    opts: { view?: RenderView; strict?: boolean; force_export?: boolean } = {}
   ): Promise<ToolCallResult> {
     const args: Record<string, unknown> = { paths };
     if (opts.view) args.view = opts.view;
     if (opts.strict !== undefined) args.strict = opts.strict;
+    if (opts.force_export !== undefined) args.force_export = opts.force_export;
     return this.callTool("export", args);
   }
 

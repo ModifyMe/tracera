@@ -1011,3 +1011,144 @@ describe("Round 2 adversarial hardening fixes (R2-D3 - parts)", () => {
     assertCleanError(() => parseEasyEdaFootprint({ dataStr: "null" }));
   });
 });
+
+describe("Round 4 adversarial hardening fixes (R4-D - parts)", () => {
+  test("R4-B P0 #5: pkg:to92 passes jlcpcb_2l pad clearance (>=0.15mm), mask bridge (>=0.10mm), and annular ring (>=0.15mm)", () => {
+    for (const uri of ["pkg:to92", "pkg:to92:wide"]) {
+      const spec = resolvePackageUri(uri);
+      validateComponentSpec(spec);
+      expect(spec.pads.length).toBe(3);
+      for (const p of spec.pads) {
+        const od = Math.min(p.size[0], p.size[1]);
+        const annular = (od - p.drill_nm) / 2;
+        expect(annular).toBeGreaterThanOrEqual(150_000);
+      }
+      for (let i = 0; i < spec.pads.length; i++) {
+        for (let j = i + 1; j < spec.pads.length; j++) {
+          const a = spec.pads[i]!;
+          const b = spec.pads[j]!;
+          const d = Math.hypot(b.pos[0] - a.pos[0], b.pos[1] - a.pos[1]);
+          const ra = Math.max(a.size[0], a.size[1]) / 2;
+          const rb = Math.max(b.size[0], b.size[1]) / 2;
+          const cuGap = d - ra - rb;
+          const maskBridge = cuGap - 2 * 50_000;
+          expect(cuGap).toBeGreaterThanOrEqual(150_000);
+          expect(maskBridge).toBeGreaterThanOrEqual(100_000);
+        }
+      }
+    }
+  });
+
+  test("R4-B P0 #5: lcsc:C165948 EasyEDA 10-mil slot width resolves to exact 600_000 nm (>= 0.600 mm fab min)", () => {
+    const prevOffline = process.env.TRACERA_OFFLINE;
+    process.env.TRACERA_OFFLINE = "1";
+    try {
+      const usbc = resolvePartUri("lcsc:C165948");
+      const slots = usbc.pads.filter((p) => p.slot_nm !== null);
+      expect(slots.length).toBe(4);
+      for (const s of slots) {
+        const minW = Math.min(s.slot_nm![0], s.slot_nm![1]);
+        expect(minW).toBe(600_000);
+        expect(s.drill_nm).toBe(600_000);
+      }
+    } finally {
+      if (prevOffline === undefined) delete process.env.TRACERA_OFFLINE;
+      else process.env.TRACERA_OFFLINE = prevOffline;
+    }
+  });
+
+  test("R4-B P1 #6: all 38 pkg: footprints + variants keep silkscreen >= 0.15mm (>= 0.20mm on fixed 8) from pad solder mask", () => {
+    const MASK_EXP = 50_000;
+    const distPtToPadMask = (px: number, py: number, p: ReturnType<typeof resolvePackageUri>["pads"][number]): number => {
+      const hw = p.size[0] / 2 + MASK_EXP;
+      const hh = p.size[1] / 2 + MASK_EXP;
+      const cr =
+        p.shape === "circle" || p.shape === "obround"
+          ? Math.min(hw, hh)
+          : p.shape === "rounded_rect"
+            ? Math.min(p.radius_nm + MASK_EXP, Math.min(hw, hh))
+            : 0;
+      const ihw = Math.max(0, hw - cr);
+      const ihh = Math.max(0, hh - cr);
+      const dx = Math.max(Math.abs(px - p.pos[0]) - ihw, 0);
+      const dy = Math.max(Math.abs(py - p.pos[1]) - ihh, 0);
+      return Math.max(0, Math.hypot(dx, dy) - cr);
+    };
+    const distSegToPadMask = (
+      ax: number, ay: number, bx: number, by: number,
+      p: ReturnType<typeof resolvePackageUri>["pads"][number],
+    ): number => {
+      let best = Infinity;
+      const steps = 64;
+      for (let k = 0; k <= steps; k++) {
+        const t = k / steps;
+        const d = distPtToPadMask(ax + (bx - ax) * t, ay + (by - ay) * t, p);
+        if (d < best) best = d;
+      }
+      return best;
+    };
+
+    const fixed8 = new Set([
+      "pkg:ch340n",
+      "pkg:sn65hvd230",
+      "pkg:ina219",
+      "pkg:sot89",
+      "pkg:dip",
+      "pkg:dip:8",
+      "pkg:dip:16",
+      "pkg:dip:28",
+      "pkg:dip:40",
+      "pkg:electrolytic_radial",
+      "pkg:electrolytic_radial:5x11",
+      "pkg:rj45",
+      "pkg:barrel_jack",
+      "pkg:to92",
+      "pkg:to92:wide",
+    ]);
+
+    const allUris = [
+      ...EXTENDED_PACKAGE_NAMES.map((n) => `pkg:${n}`),
+      "pkg:to92:wide",
+      "pkg:dip:8",
+      "pkg:dip:16",
+      "pkg:dip:28",
+      "pkg:dip:40",
+      "pkg:electrolytic_radial:5x11",
+      "pkg:electrolytic_radial:6.3x11",
+      "pkg:electrolytic_radial:8x11.5",
+      "pkg:electrolytic_radial:10x16",
+    ];
+
+    for (const uri of allUris) {
+      const spec = resolvePackageUri(uri);
+      const minReq = fixed8.has(uri) ? 200_000 : 150_000;
+      for (const s of spec.silk) {
+        for (const p of spec.pads) {
+          if (p.hole_type === "npth") continue;
+          const hw = p.size[0] / 2 + MASK_EXP;
+          const hh = p.size[1] / 2 + MASK_EXP;
+          const rx0 = p.pos[0] - hw;
+          const ry0 = p.pos[1] - hh;
+          const rx1 = p.pos[0] + hw;
+          const ry1 = p.pos[1] + hh;
+          let gap: number;
+          if (s.kind === "line") {
+            gap = distSegToPadMask(s.a[0], s.a[1], s.b[0], s.b[1], p) - s.width_nm / 2;
+          } else if (s.filled) {
+            gap = distPtToPadMask(s.center[0], s.center[1], p) - s.radius_nm;
+          } else {
+            // Hollow ring: pad can lie strictly inside or strictly outside the ring
+            const rInner = Math.max(0, s.radius_nm - s.width_nm / 2);
+            const rOuter = s.radius_nm + s.width_nm / 2;
+            const farX = Math.max(Math.abs(rx0 - s.center[0]), Math.abs(rx1 - s.center[0]));
+            const farY = Math.max(Math.abs(ry0 - s.center[1]), Math.abs(ry1 - s.center[1]));
+            const dFar = Math.hypot(farX, farY);
+            const dNear = distPtToPadMask(s.center[0], s.center[1], p);
+            gap = dFar < rInner ? rInner - dFar : dNear > rOuter ? dNear - rOuter : 0;
+          }
+          expect(gap).toBeGreaterThanOrEqual(minReq - 1_000);
+        }
+      }
+    }
+  });
+});

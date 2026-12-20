@@ -1,12 +1,12 @@
-# Tracera v2.5 — LLM Entry Point (llms.txt)
+# Tracera v2.6.0 — LLM Entry Point (llms.txt)
 
-> Tracera is a ~2.45 MiB pure-Rust, zero-GPU, modular AI-native headless 2L/4L/6L/8L PCB + on-demand schematic engine (+ compact `@tracera/wasm`) with 6 official zero-core-bloat plugins & MCPs.
+> Tracera is a ~2.63 MiB (`< 3.0 MiB` budget) pure-Rust, zero-GPU, modular AI-native headless 2L/4L/6L/8L PCB + on-demand schematic engine (+ compact `@tracera/wasm`) with 6 official zero-core-bloat plugins & MCPs.
 > Direct 1-shot PCB design is default; request schematics anytime (`.sch.png` at `8.0 px/mm`, `.sch.svg`, KiCad 8.0 `.kicad_sch`, SPICE3 `.cir`) or omit `board(...)` for Phase-1 circuit-only mode with hard EE ERC.
 > Evaluates Tracera-Pipe DSL into exact nanometer geometry, runs weighted-HPWL `autoplace()`/`cluster()`, 2L–8L plane-preserving A* + 3-phase PathFinder + incremental rip-up (`incremental=true`) + automatic 90°→45° corner chamfering + fine-pitch (`<=0.65mm`) off-grid LGA/FPC escape + monotonic FPC bus ordering + 2L split-GND pocket heal + multi-via ampacity clusters + via ping-pong pruning + diff-pair meandering + teardrops + exact ERC/DRC/senior-EE lints, and exports fab-ready Gerber X2 ZIP, Excellon 2 (`G85` slots), JLCPCB BOM/CPL, UUID-linked KiCad 8.0 (`.kicad_sch` + pre-filled `(filled_polygon ...)` `.kicad_pcb` + `.kicad_pro`), SPICE reports, WebGL2 3D Layer Inspector HTML, Interactive HTML BOM, and glTF/STEP 3D models.
 > Bidirectional KiCad 6/7/8/9/10 oracle (`.kicad_sch`/`.kicad_pcb`/`.kicad_pro`/`.kicad_dru`/`.kicad_mod`/`.net` reader + `tracera decompile` -> `.trc`).
 
 ## Key Files
-- [README.md](README.md): Overview, v2.5 highlights, benchmarks, quick start
+- [README.md](README.md): Overview, v2.6.0 highlights, benchmarks, quick start
 - [SKILL.md](SKILL.md): Complete AI agent skill & **8-Step Senior-EE PCB Playbook** (read before designing!)
 - [AGENTS.md](AGENTS.md): Contributor/coding-agent Rust architecture rules & golden invariants
 - [docs/VS_KICAD.md](docs/VS_KICAD.md): Measured Tracera vs KiCad comparison & hybrid workflow
@@ -31,7 +31,7 @@
 ## CLI Quick Reference
 - `tracera spec [--topic core|workflow|footprints|routing|assembly|rules|schematic|plugins] [--gbnf]`
 - `tracera plugin list --plugin-dir ./plugins`
-- `tracera eval --strict --critique --plugin-dir ./plugins --allow-plugins parts,3d,spice,manufacturing --out board.zip --kicad board.kicad_pcb --kicad-sch circuit.kicad_sch --bom bom.csv --cpl cpl.csv --render preview.png --schematic sch.png --export 3d-html:./out --export ibom:./out --export spice-report:./out board.trc` # ALWAYS pass `--strict` to gate manufacturing exports!
+- `tracera eval --strict --critique --plugin-dir ./plugins --module-dir ./modules --allow-plugins parts,3d,spice,manufacturing --out board.zip --kicad board.kicad_pcb --kicad-sch circuit.kicad_sch --bom bom.csv --cpl cpl.csv --render preview.png --schematic sch.png --export 3d-html:./out --export ibom:./out --export spice-report:./out board.trc` # Fab outputs are gated by default unless `--force-export` is passed; `--strict` also exits 2 on ERC/DRC/UNROUTED!
 - `tracera lint [--json] [--rules <preset>] --plugin-dir ./plugins --allow-plugins parts,spice [board.trc|board.kicad_pcb]`
 - `tracera inspect [--json] [--view parts|nets] [--part U1] [--net 3V3] [board.trc|board.kicad_pcb]`
 - `tracera decompile board.kicad_pcb -o board.trc`
@@ -81,5 +81,5 @@ stitch_vias("GND", pitch=5.0)                       # only across >=2 poured GND
 4. **Always pass `components=false` on PCB antenna `keepout(...)`:** otherwise `legalize()` pushes the wireless module off its own antenna.
 5. **Remember `edge(..., offset=0)` is relative to edge CENTER**, not `0 mm`.
 6. **Partition into 2 zones (Power/thick-traces together vs. Logic/USB/RF together):** `LintPlacementSpan`, `LintHotLoopArea`, and `LintNoiseCoupling` audit this automatically, and high-current nets never silently neck down to `0.15 mm` across the board.
-7. **Always pass `--strict` to `tracera eval` and `--allow-plugins parts,spice`** (unknown plugin names return a hard error; `--rules <preset>` enforces fab rules on `.trc` and `.kicad_pcb`).
+7. **Always pass `--strict` to `tracera eval` for CI exit codes** (fab outputs are already refused on failing boards unless `--force-export` is passed); pass `--module-dir ./modules` for `use("std/...")` and `--allow-plugins parts,spice` (unknown plugin names return a hard error; `--rules <preset>` enforces fab rules on `.trc` and `.kicad_pcb`).
 8. **Verify `ERC=0 DRC=0 UNROUTED=0`** + visually inspect `preview.png`, `sch.png`, `board_3d.html`, and `board_ibom.html`.

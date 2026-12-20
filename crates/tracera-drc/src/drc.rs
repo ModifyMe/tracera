@@ -2392,9 +2392,14 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 );
             }
         }
-        // Component keepouts
+        // Component keepouts (exact oriented courtyard shape, matching component-vs-component check)
         let ca = comps[i];
-        let boxes: Vec<RectNm> = ca.world_courtyard_pieces().iter().map(|r| r.bbox()).collect();
+        let pieces = ca.world_courtyard_pieces();
+        let inset = |mut r: OrientedRoundRect| {
+            r.half_w = (r.half_w - 1_000).max(0);
+            r.half_h = (r.half_h - 1_000).max(0);
+            r
+        };
         for k in state.keepouts.iter() {
             if !k.block_components || ca.mount_type == MountType::Mech {
                 continue;
@@ -2410,13 +2415,16 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             if !applies {
                 continue;
             }
-            let hit = boxes.iter().any(|ba| match k.shape {
-                KeepoutShape::Rect(r) => ba.strictly_overlaps(&r),
+            let hit = pieces.iter().any(|ra| match k.shape {
+                KeepoutShape::Rect(r) => {
+                    if !ra.bbox().strictly_overlaps(&r) {
+                        return false;
+                    }
+                    let kr = OrientedRoundRect::new(r.center(), r.width(), r.height(), 0, 0);
+                    oriented_roundrect_dist(&inset(*ra), &inset(kr)) == 0
+                }
                 KeepoutShape::Circle { center, radius_nm } => {
-                    let cx = center.x.clamp(ba.min_x, ba.max_x);
-                    let cy = center.y.clamp(ba.min_y, ba.max_y);
-                    dist_sq128(center, Pt::new(cx, cy))
-                        < ((radius_nm - 50_000).max(0) as i128).pow(2)
+                    point_to_oriented_roundrect_dist(center, ra) < (radius_nm - 50_000).max(0)
                 }
             });
             if hit {
@@ -2982,14 +2990,85 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
                             None,
                         );
                     }
-                    let r = if *filled {
+                    let r_outer = if *filled {
                         *radius_nm
                     } else {
                         radius_nm + width_nm / 2
                     };
-                    let gbb = RectNm::new(wc.x - r, wc.y - r, wc.x + r, wc.y + r);
-                    let geom = CopperGeom::Circle { center: wc, r };
-                    check_silk_geom(comp.side, &geom, gbb, &slbl, rep);
+                    let gbb = RectNm::new(
+                        wc.x - r_outer,
+                        wc.y - r_outer,
+                        wc.x + r_outer,
+                        wc.y + r_outer,
+                    );
+                    if *filled {
+                        let geom = CopperGeom::Circle { center: wc, r: r_outer };
+                        check_silk_geom(comp.side, &geom, gbb, &slbl, rep);
+                    } else {
+                        // Exact hollow-ring clearance against oriented roundrect mask openings
+                        // (so concentric rings around pads/testpoints do not false-fire as solid disks).
+                        let r_inner = (*radius_nm - *width_nm / 2).max(0);
+                        let li = if comp.side == Layer::Top { 0 } else { 1 };
+                        let req = rules.min_silk_to_mask_nm;
+                        let expanded = gbb.expand(req);
+                        let mut warned_pad = false;
+                        for (mrect, mbb, plbl, is_fid) in &pad_masks[li] {
+                            if !expanded.intersects(mbb) {
+                                continue;
+                            }
+                            let d_near = point_to_oriented_roundrect_dist(wc, mrect);
+                            let lp = mrect.world_to_local(wc);
+                            let ix = (mrect.half_w - mrect.corner_r).max(0);
+                            let iy = (mrect.half_h - mrect.corner_r).max(0);
+                            let dx = lp.x.abs() + ix;
+                            let dy = lp.y.abs() + iy;
+                            let d_far = isqrt128((dx as i128) * (dx as i128) + (dy as i128) * (dy as i128))
+                                + mrect.corner_r;
+                            let d = if d_far < r_inner {
+                                r_inner - d_far
+                            } else if d_near > r_outer {
+                                d_near - r_outer
+                            } else {
+                                0
+                            };
+                            if d < req {
+                                if *is_fid {
+                                    push_viol(
+                                        &mut rep.drc_errors,
+                                        Severity::Error,
+                                        ViolationKind::DrcSilkscreen,
+                                        Some(comp.side),
+                                        Some(wc),
+                                        format_args!(
+                                            "silkscreen {} intrudes into fiducial mask opening {} ({}mm < {}mm)",
+                                            slbl,
+                                            plbl,
+                                            NmMm(d, 3),
+                                            NmMm(req, 3)
+                                        ),
+                                        Some("keep silkscreen clear of optical fiducial mask rings"),
+                                    );
+                                } else if !warned_pad {
+                                    warned_pad = true;
+                                    push_viol(
+                                        &mut rep.lint_warnings,
+                                        Severity::Warning,
+                                        ViolationKind::DrcSilkscreen,
+                                        Some(comp.side),
+                                        Some(wc),
+                                        format_args!(
+                                            "silkscreen {} overlaps/crowds solder mask on {} ({}mm < {}mm)",
+                                            slbl,
+                                            plbl,
+                                            NmMm(d, 3),
+                                            NmMm(req, 3)
+                                        ),
+                                        Some("move silkscreen >= 0.15mm clear of pad mask openings"),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4174,22 +4253,19 @@ fn check_diff_pair_gap(
                 format!("{}mm", NmMm(g, 3))
             }
         };
-        let wpt = worst_pt.unwrap_or(Pt::new(0, 0));
         rep.drc_errors.push(DrcViolation {
             severity: Severity::Error,
             kind: ViolationKind::LintDiffPairSkew,
             layer: worst_layer,
             pos: worst_pt,
             message: format!(
-                "DIFF_PAIR_GAP: diff_pair({}/{}) {}% coupled (< 70%): median gap {}, max gap {} vs target {}mm @ ({}mm, {}mm)",
+                "DIFF_PAIR_GAP: diff_pair({}/{}) {}% coupled (< 70%): median gap {}, max gap {} vs target {}mm",
                 dp.net_p,
                 dp.net_n,
                 coupled_pct,
                 fmt_gap(median_gap),
                 fmt_gap(max_gap),
-                NmMm(target_gap_nm, 3),
-                NmMm(wpt.x, 2),
-                NmMm(wpt.y, 2)
+                NmMm(target_gap_nm, 3)
             ),
             hint: Some(
                 "route differential pair tracks side-by-side at target gap on the same layer".into(),
@@ -7679,6 +7755,132 @@ mod tests {
                 .any(|w| w.message.contains("FLOAT_IN") && w.message.contains("no driver")),
             "undriven PinType::In net must emit lint warning: {:?}",
             rep.lint_warnings
+        );
+    }
+
+    #[test]
+    fn r4_rotated_courtyard_keepout_and_diff_pair_gap_message() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            40 * NM_PER_MM,
+            40 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        // Long thin component rotated 45 deg at (20, 20): half_w=5, half_h=1 mm.
+        // Its world AABB spans [15.76, 24.24] x [15.76, 24.24], overlapping corner rect [22,26]x[15,19],
+        // while the true rotated courtyard is far from [22,26]x[15,19].
+        let mut u1 = make_comp(
+            "U1",
+            Pt::new(20 * NM_PER_MM, 20 * NM_PER_MM),
+            vec![make_smd_pad("1", Pt::new(0, 0), 500_000, 500_000)],
+        );
+        u1.rot_mdeg = 45_000;
+        u1.courtyard = RectNm::new(-5 * NM_PER_MM, -NM_PER_MM, 5 * NM_PER_MM, NM_PER_MM);
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        Arc::make_mut(&mut st.keepouts).push(Keepout {
+            label: "corner_ko".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                22 * NM_PER_MM,
+                15 * NM_PER_MM,
+                26 * NM_PER_MM,
+                19 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Top,
+            block_copper: false,
+            block_pour: false,
+            block_vias: false,
+            block_components: true,
+            owner_ref: None,
+        });
+        let rep_clear = verify_board(&st);
+        assert!(
+            !rep_clear.drc_errors.iter().any(|e| e.kind == ViolationKind::DrcCourtyardOverlap),
+            "45-deg rotated component clear of corner keepout must not false-fire: {:?}",
+            rep_clear.drc_errors
+        );
+
+        // Now move keepout onto the rotated diagonal body -> MUST fire DrcCourtyardOverlap
+        Arc::make_mut(&mut st.keepouts)[0].shape = KeepoutShape::Rect(RectNm::new(
+            22 * NM_PER_MM,
+            22 * NM_PER_MM,
+            24 * NM_PER_MM,
+            24 * NM_PER_MM,
+        ));
+        let rep_hit = verify_board(&st);
+        assert!(
+            rep_hit.drc_errors.iter().any(|e| e.kind == ViolationKind::DrcCourtyardOverlap),
+            "overlapping rotated courtyard must fire DrcCourtyardOverlap"
+        );
+
+        // DIFF_PAIR_GAP message must not embed a duplicate `@ (x,y)` suffix (pos is carried separately)
+        let mut st_dp = BoardState::new();
+        st_dp.outline = Some(Arc::new(BoardOutline::rect(
+            40 * NM_PER_MM,
+            20 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        Arc::make_mut(&mut st_dp.diff_pairs).push(DiffPair {
+            net_p: "DP".into(),
+            net_n: "DN".into(),
+            max_skew_nm: 500_000,
+            gap_nm: Some(200_000),
+            impedance_ohm: None,
+        });
+        Arc::make_mut(&mut st_dp.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(5 * NM_PER_MM, 10 * NM_PER_MM),
+            b: Pt::new(25 * NM_PER_MM, 10 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "DP".into(),
+            origin: tracera_core::CopperOrigin::Manual(None),
+            locked: true,
+        });
+        Arc::make_mut(&mut st_dp.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(5 * NM_PER_MM, 15 * NM_PER_MM),
+            b: Pt::new(25 * NM_PER_MM, 15 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "DN".into(),
+            origin: tracera_core::CopperOrigin::Manual(None),
+            locked: true,
+        });
+        let rep_dp = verify_board(&st_dp);
+        let dp_err = rep_dp
+            .drc_errors
+            .iter()
+            .find(|e| e.plugin_code.as_deref() == Some("DIFF_PAIR_GAP"))
+            .expect("split diff pair must emit DIFF_PAIR_GAP");
+        assert!(
+            !dp_err.message.contains(" @ ("),
+            "DIFF_PAIR_GAP message must not duplicate @ (x,y): {}",
+            dp_err.message
+        );
+
+        // Hollow concentric silkscreen ring around a circular pad must NOT false-fire as a solid disk
+        let mut st_tp = BoardState::new();
+        st_tp.outline = Some(Arc::new(BoardOutline::rect(
+            20 * NM_PER_MM,
+            20 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let mut tp_pad = make_smd_pad("1", Pt::new(0, 0), NM_PER_MM, NM_PER_MM);
+        tp_pad.shape = PadShape::Circle;
+        let mut tp = make_comp("TP1", Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM), vec![tp_pad]);
+        tp.silk.push(SilkPrimitive::Circle {
+            center: Pt::new(0, 0),
+            radius_nm: 975_000,
+            width_nm: 150_000,
+            filled: false,
+        });
+        Arc::make_mut(&mut st_tp.components).insert("TP1".into(), tp);
+        let rep_tp = verify_board(&st_tp);
+        assert!(
+            !rep_tp.lint_warnings.iter().any(|w| w.kind == ViolationKind::DrcSilkscreen),
+            "concentric hollow silkscreen ring clear of mask must not warn: {:?}",
+            rep_tp.lint_warnings
         );
     }
 }

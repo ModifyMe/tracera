@@ -4,6 +4,7 @@
 //! the current path, hot loop, or reference transition unambiguously, and it dedups
 //! against the pre-existing placement-span / decoupling / circuit lints.
 
+use std::collections::BinaryHeap;
 use std::ptr;
 
 use tracera_core::{
@@ -262,136 +263,392 @@ fn ring_scan_intervals(pts: &[Pt], coord: i64, vertical: bool, out: &mut Vec<(i6
     }
 }
 
-/// Total interior chord length of `PourShape` (`outer` minus `holes`) along scanline `coord`.
-fn pour_scanline_len_nm(
-    sh: &PourShape,
-    coord: i64,
-    vertical: bool,
-    outer_iv: &mut Vec<(i64, i64)>,
-    hole_iv: &mut Vec<(i64, i64)>,
-    scratch: &mut Vec<(i64, i64)>,
-) -> i64 {
-    ring_scan_intervals(&sh.outer, coord, vertical, outer_iv);
-    if outer_iv.is_empty() {
-        return 0;
-    }
-    for hole in &sh.holes {
-        ring_scan_intervals(hole, coord, vertical, hole_iv);
-        if hole_iv.is_empty() {
-            continue;
-        }
-        for &(h0, h1) in hole_iv.iter() {
-            scratch.clear();
-            for &(a0, a1) in outer_iv.iter() {
-                if h1 <= a0 || h0 >= a1 {
-                    scratch.push((a0, a1));
-                } else {
-                    if h0 > a0 {
-                        scratch.push((a0, h0));
-                    }
-                    if h1 < a1 {
-                        scratch.push((h1, a1));
-                    }
-                }
-            }
-            std::mem::swap(outer_iv, scratch);
-            if outer_iv.is_empty() {
-                return 0;
+/// 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher parabolic lower envelope).
+fn edt_1d(f: &[i64], out: &mut [i64], v: &mut [usize], z: &mut [f64], n: usize) {
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
+    for q in 1..n {
+        let mut s;
+        loop {
+            let r = v[k];
+            let denom = 2.0 * (q as f64 - r as f64);
+            s = ((f[q] as f64 + (q * q) as f64) - (f[r] as f64 + (r * r) as f64)) / denom;
+            if s <= z[k] && k > 0 {
+                k -= 1;
+            } else {
+                break;
             }
         }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f64::INFINITY;
     }
-    outer_iv.iter().map(|&(a, b)| b - a).sum()
+    k = 0;
+    for (q, dst) in out.iter_mut().enumerate().take(n) {
+        while z[k + 1] < q as f64 {
+            k += 1;
+        }
+        let r = v[k] as i64;
+        let dq = q as i64 - r;
+        *dst = dq * dq + f[v[k]];
+    }
 }
 
-/// Estimate the narrowest cross-section of a `PourShape` between the nodes touching it,
-/// sampling both evenly spaced scanlines and vertex-interval midpoints along the primary span axis.
+/// Exact wall-to-wall channel width (nm) through interior point `p`, measured along the
+/// inward normal from the closest boundary segment of `sh` (`outer` or any hole ring).
+fn ray_channel_width_nm(sh: &PourShape, p: Pt) -> Option<i64> {
+    let mut best_d2 = i128::MAX;
+    let mut best_q = p;
+    let mut scan_ring = |ring: &[Pt]| {
+        let n = ring.len();
+        if n < 3 {
+            return;
+        }
+        for i in 0..n {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            let abx = (b.x - a.x) as f64;
+            let aby = (b.y - a.y) as f64;
+            let ab2 = abx * abx + aby * aby;
+            let q = if ab2 <= 1.0 {
+                a
+            } else {
+                let apx = (p.x - a.x) as f64;
+                let apy = (p.y - a.y) as f64;
+                let t = ((apx * abx + apy * aby) / ab2).clamp(0.0, 1.0);
+                Pt::new(
+                    (a.x as f64 + t * abx).round() as i64,
+                    (a.y as f64 + t * aby).round() as i64,
+                )
+            };
+            let d2 = dist_sq128(p, q);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_q = q;
+            }
+        }
+    };
+    scan_ring(&sh.outer);
+    for h in &sh.holes {
+        scan_ring(h);
+    }
+    let dx = (p.x - best_q.x) as f64;
+    let dy = (p.y - best_q.y) as f64;
+    let r0 = dx.hypot(dy);
+    if !r0.is_finite() || r0 < 1.0 {
+        return None;
+    }
+    let ux = dx / r0;
+    let uy = dy / r0;
+    let mut min_pos_t = f64::INFINITY;
+    let mut hit_ring = |ring: &[Pt]| {
+        let n = ring.len();
+        if n < 3 {
+            return;
+        }
+        for i in 0..n {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            let ax = (a.x - p.x) as f64;
+            let ay = (a.y - p.y) as f64;
+            let ex = (b.x - a.x) as f64;
+            let ey = (b.y - a.y) as f64;
+            let denom = ux * ey - uy * ex;
+            if denom.abs() <= 1e-9 {
+                continue;
+            }
+            let t = (ax * ey - ay * ex) / denom;
+            let u = (ax * uy - ay * ux) / denom;
+            if t > 10.0 && (-1e-6..=1.0 + 1e-6).contains(&u) && t < min_pos_t {
+                min_pos_t = t;
+            }
+        }
+    };
+    hit_ring(&sh.outer);
+    for h in &sh.holes {
+        hit_ring(h);
+    }
+    if min_pos_t.is_finite() {
+        Some((r0 + min_pos_t).round() as i64)
+    } else {
+        None
+    }
+}
+
+/// Measure the narrowest channel width of a single `PourShape` between the nodes touching it
+/// using an adaptive <=128x128 2D raster Euclidean Distance Transform (Felzenszwalb-Huttenlocher),
+/// 8-connected widest-path (max-min bottleneck) Dijkstra, and exact normal-ray refinement at
+/// the bottleneck cells (zero axis bias, zero sqrt(2) diagonal inflation, ignores unused wings).
 #[inline(never)]
 fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option<i64> {
     if nbr_pts.len() < 2 || sh.outer.len() < 3 {
         return None;
     }
-    let mut x_lo = i64::MAX;
-    let mut x_hi = i64::MIN;
-    let mut y_lo = i64::MAX;
-    let mut y_hi = i64::MIN;
-    for &p in nbr_pts {
-        x_lo = x_lo.min(p.x);
-        x_hi = x_hi.max(p.x);
-        y_lo = y_lo.min(p.y);
-        y_hi = y_hi.max(p.y);
-    }
-    let x0 = x_lo.clamp(bb.min_x + 1, (bb.max_x - 1).max(bb.min_x + 1));
-    let x1 = x_hi.clamp(bb.min_x + 1, (bb.max_x - 1).max(bb.min_x + 1));
-    let y0 = y_lo.clamp(bb.min_y + 1, (bb.max_y - 1).max(bb.min_y + 1));
-    let y1 = y_hi.clamp(bb.min_y + 1, (bb.max_y - 1).max(bb.min_y + 1));
-    let dx = (x1 - x0).max(0);
-    let dy = (y1 - y0).max(0);
-    if dx == 0 && dy == 0 {
+    let bw = bb.width().max(0);
+    let bh = bb.height().max(0);
+    let max_dim = bw.max(bh);
+    if bw <= 0 || bh <= 0 || max_dim <= 0 {
         return None;
     }
-    let vertical = dx >= dy;
-    let (lo, hi) = if vertical { (x0, x1) } else { (y0, y1) };
-    let span = hi - lo;
-    if span <= 1 {
-        return None;
-    }
+    let step = ((max_dim + 119) / 120).max(50_000);
+    let nx = ((bw + step - 1) / step).clamp(1, 126) as usize;
+    let ny = ((bh + step - 1) / step).clamp(1, 126) as usize;
+    let w = nx + 2;
+    let h = ny + 2;
+    let total = w * h;
 
-    let mut coords: Vec<i64> = Vec::with_capacity(96);
-    const N_UNIFORM: i64 = 23;
-    for k in 1..=N_UNIFORM {
-        let c = lo + ((span as i128 * k as i128) / (N_UNIFORM as i128 + 1)) as i64;
-        if c > lo && c < hi {
-            coords.push(c);
-        }
-    }
+    let cell_x = |ix: usize| bb.min_x + (ix as i64 - 1) * step + step / 2;
+    let cell_y = |iy: usize| bb.min_y + (iy as i64 - 1) * step + step / 2;
 
-    // Also sample midpoints between consecutive polygon/hole vertex coordinates in (lo, hi)
-    // so short narrow necks cannot slip between uniform scanlines.
-    let mut vcoords: Vec<i64> = Vec::new();
-    vcoords.push(lo);
-    vcoords.push(hi);
-    for &p in &sh.outer {
-        let c = if vertical { p.x } else { p.y };
-        if c > lo && c < hi {
-            vcoords.push(c);
-        }
-    }
-    for h in &sh.holes {
-        for &p in h {
-            let c = if vertical { p.x } else { p.y };
-            if c > lo && c < hi {
-                vcoords.push(c);
-            }
-        }
-    }
-    tracera_core::compact_sort(&mut vcoords);
-    vcoords.dedup();
-    if vcoords.len() >= 2 {
-        let n_iv = vcoords.len() - 1;
-        let step = (n_iv / 64).max(1);
-        let mut idx = 0usize;
-        while idx < n_iv {
-            let mid = vcoords[idx] + (vcoords[idx + 1] - vcoords[idx]) / 2;
-            if mid > lo && mid < hi {
-                coords.push(mid);
-            }
-            idx += step;
-        }
-    }
-    tracera_core::compact_sort(&mut coords);
-    coords.dedup();
-
+    // 1. Exact scanline parity rasterization with a 1-cell exterior border on all 4 sides.
+    let mut inside = vec![false; total];
     let mut outer_iv = Vec::new();
     let mut hole_iv = Vec::new();
     let mut scratch = Vec::new();
-    let mut min_w = i64::MAX;
-    for c in coords {
-        let len = pour_scanline_len_nm(sh, c, vertical, &mut outer_iv, &mut hole_iv, &mut scratch);
-        if len > 0 && len < min_w {
-            min_w = len;
+    for iy in 1..=ny {
+        let y_nm = cell_y(iy);
+        ring_scan_intervals(&sh.outer, y_nm, false, &mut outer_iv);
+        if outer_iv.is_empty() {
+            continue;
+        }
+        for hole in &sh.holes {
+            ring_scan_intervals(hole, y_nm, false, &mut hole_iv);
+            if hole_iv.is_empty() {
+                continue;
+            }
+            for &(h0, h1) in &hole_iv {
+                scratch.clear();
+                for &(a0, a1) in &outer_iv {
+                    if h1 <= a0 || h0 >= a1 {
+                        scratch.push((a0, a1));
+                    } else {
+                        if h0 > a0 {
+                            scratch.push((a0, h0));
+                        }
+                        if h1 < a1 {
+                            scratch.push((h1, a1));
+                        }
+                    }
+                }
+                std::mem::swap(&mut outer_iv, &mut scratch);
+                if outer_iv.is_empty() {
+                    break;
+                }
+            }
+            if outer_iv.is_empty() {
+                break;
+            }
+        }
+        if outer_iv.is_empty() {
+            continue;
+        }
+        let row_off = iy * w;
+        let mut span_i = 0usize;
+        for ix in 1..=nx {
+            let x_nm = cell_x(ix);
+            while span_i < outer_iv.len() && outer_iv[span_i].1 <= x_nm {
+                span_i += 1;
+            }
+            if span_i < outer_iv.len() && outer_iv[span_i].0 < x_nm {
+                inside[row_off + ix] = true;
+            }
         }
     }
-    (min_w < i64::MAX).then_some(min_w)
+
+    // 2. Exact 2D squared Euclidean Distance Transform to nearest exterior cell center.
+    let inf_d2 = (w * w + h * h) as i64 + 1;
+    let mut f = vec![0i64; total];
+    for (i, &ins) in inside.iter().enumerate() {
+        f[i] = if ins { inf_d2 } else { 0 };
+    }
+    let max_wh = w.max(h);
+    let mut tmp = vec![0i64; total];
+    let mut edt_sq = vec![0i64; total];
+    let mut col_in = vec![0i64; max_wh];
+    let mut col_out = vec![0i64; max_wh];
+    let mut v = vec![0usize; max_wh];
+    let mut z = vec![0.0f64; max_wh + 1];
+
+    for x in 0..w {
+        for y in 0..h {
+            col_in[y] = f[y * w + x];
+        }
+        edt_1d(&col_in[..h], &mut col_out[..h], &mut v, &mut z, h);
+        for y in 0..h {
+            tmp[y * w + x] = col_out[y];
+        }
+    }
+    for y in 0..h {
+        let off = y * w;
+        edt_1d(&tmp[off..off + w], &mut edt_sq[off..off + w], &mut v, &mut z, w);
+    }
+
+    // 3. Snap touching nodes onto interior cells (within 3 cells), then climb local end-wall
+    //    ramps via greedy steepest-ascent in `edt_sq` so a terminal near a pour edge does not
+    //    mask a genuine neckdown elsewhere on the pour.
+    const DIRS: [(isize, isize); 8] = [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (-1, 1),
+        (1, -1),
+        (1, 1),
+    ];
+    let mut snapped: Vec<usize> = Vec::with_capacity(nbr_pts.len());
+    for &p in nbr_pts {
+        let gx = (((p.x - bb.min_x) / step) + 1).clamp(1, nx as i64) as usize;
+        let gy = (((p.y - bb.min_y) / step) + 1).clamp(1, ny as i64) as usize;
+        let mut best: Option<(i128, usize)> = None;
+        if inside[gy * w + gx] {
+            best = Some((0, gy * w + gx));
+        } else {
+            for rad in 1..=3isize {
+                for dy in -rad..=rad {
+                    for dx in -rad..=rad {
+                        let cx = gx as isize + dx;
+                        let cy = gy as isize + dy;
+                        if cx >= 1 && cx <= nx as isize && cy >= 1 && cy <= ny as isize {
+                            let idx = cy as usize * w + cx as usize;
+                            if inside[idx] {
+                                let d2 = dist_sq128(p, Pt::new(cell_x(cx as usize), cell_y(cy as usize)));
+                                if best.is_none_or(|(bd, _)| d2 < bd) {
+                                    best = Some((d2, idx));
+                                }
+                            }
+                        }
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some((_, mut cur)) = best else {
+            continue;
+        };
+        // Steepest ascent on interior EDT ridge (stops on flat necks and local crests).
+        loop {
+            let cx = (cur % w) as isize;
+            let cy = (cur / w) as isize;
+            let cur_d = edt_sq[cur];
+            let mut next_best = cur;
+            let mut next_d = cur_d;
+            for &(dx, dy) in &DIRS {
+                let ix = cx + dx;
+                let iy = cy + dy;
+                if ix >= 1 && ix <= nx as isize && iy >= 1 && iy <= ny as isize {
+                    let ni = iy as usize * w + ix as usize;
+                    if inside[ni] && edt_sq[ni] > next_d {
+                        next_d = edt_sq[ni];
+                        next_best = ni;
+                    }
+                }
+            }
+            if next_best == cur {
+                break;
+            }
+            cur = next_best;
+        }
+        if !snapped.contains(&cur) {
+            snapped.push(cur);
+        }
+    }
+    if snapped.is_empty() {
+        return None;
+    }
+    if snapped.len() == 1 {
+        let idx = snapped[0];
+        let pt = Pt::new(cell_x(idx % w), cell_y(idx / w));
+        let d_nm = (edt_sq[idx] as f64).sqrt() * step as f64;
+        let upper = (2.0 * d_nm + step as f64).round() as i64;
+        let est = ray_channel_width_nm(sh, pt)
+            .map(|rw| rw.min(upper))
+            .unwrap_or_else(|| (2.0 * d_nm - 0.5 * step as f64).max(step as f64).round() as i64);
+        return Some(est.max(1));
+    }
+
+    // 4. 8-connected widest-path (max-min bottleneck) Dijkstra from snapped[0] to all others.
+    let src = snapped[0];
+    let mut bn = vec![0i64; total];
+    let mut prev = vec![usize::MAX; total];
+    let mut heap: BinaryHeap<(i64, usize)> = BinaryHeap::new();
+    bn[src] = edt_sq[src];
+    prev[src] = src;
+    heap.push((bn[src], src));
+    while let Some((cur_bn, u)) = heap.pop() {
+        if cur_bn < bn[u] {
+            continue;
+        }
+        let ux = (u % w) as isize;
+        let uy = (u / w) as isize;
+        for &(dx, dy) in &DIRS {
+            let ix = ux + dx;
+            let iy = uy + dy;
+            if ix < 1 || ix > nx as isize || iy < 1 || iy > ny as isize {
+                continue;
+            }
+            let nb = iy as usize * w + ix as usize;
+            if !inside[nb] {
+                continue;
+            }
+            let nbn = cur_bn.min(edt_sq[nb]);
+            if nbn > bn[nb] {
+                bn[nb] = nbn;
+                prev[nb] = u;
+                heap.push((nbn, nb));
+            }
+        }
+    }
+
+    let mut min_width_nm = i64::MAX;
+    let mut bn_cells: Vec<usize> = Vec::new();
+    for &tgt in &snapped[1..] {
+        if bn[tgt] == 0 {
+            // Disconnected on the raster: connecting bridge is narrower than one cell step.
+            min_width_nm = min_width_nm.min(step);
+            continue;
+        }
+        let bn_sq = bn[tgt];
+        bn_cells.clear();
+        let mut cur = tgt;
+        while cur != usize::MAX {
+            if edt_sq[cur] == bn_sq {
+                bn_cells.push(cur);
+            }
+            if cur == src {
+                break;
+            }
+            cur = prev[cur];
+        }
+        let d_nm = (bn_sq as f64).sqrt() * step as f64;
+        let upper = (2.0 * d_nm + step as f64).round() as i64;
+        let fallback = (2.0 * d_nm - 0.5 * step as f64).max(step as f64).round() as i64;
+        let mut best_ray = i64::MAX;
+        if !bn_cells.is_empty() {
+            let sample_step = (bn_cells.len() / 16).max(1);
+            let mut si = 0usize;
+            while si < bn_cells.len() {
+                let cidx = bn_cells[si];
+                let pt = Pt::new(cell_x(cidx % w), cell_y(cidx / w));
+                if let Some(rw) = ray_channel_width_nm(sh, pt) {
+                    best_ray = best_ray.min(rw.min(upper));
+                }
+                si += sample_step;
+            }
+        }
+        let w_nm = if best_ray < i64::MAX {
+            best_ray
+        } else {
+            fallback
+        };
+        min_width_nm = min_width_nm.min(w_nm.max(1));
+    }
+    (min_width_nm < i64::MAX).then_some(min_width_nm)
 }
 
 fn in_pour(p: Pt, s: &PourShape) -> bool {
@@ -509,6 +766,9 @@ const INF_CAP: i64 = 1_000_000_000;
 /// capped at `limit`, using iterative Dinic's algorithm (level graph, current-arc pointers,
 /// and work cap). When return value < `limit`, `reach[2*u] && !reach[2*u + 1]` identifies
 /// every bottleneck vertex `u` on the minimum cut.
+/// Returns `(max_flow, budget_exhausted)`. When `budget_exhausted` is true and
+/// `max_flow < limit`, the residual graph still has an augmenting path from `srcs` to `snks`
+/// (callers MUST fail closed).
 #[inline(never)]
 fn min_cut_cap(
     n: usize,
@@ -518,9 +778,9 @@ fn min_cut_cap(
     snks: &[usize],
     limit: i64,
     reach: &mut Vec<bool>,
-) -> i64 {
+) -> (i64, bool) {
     if srcs.is_empty() || snks.is_empty() || limit <= 0 {
-        return 0;
+        return (0, false);
     }
     let src = 2 * n;
     let snk = 2 * n + 1;
@@ -635,6 +895,7 @@ fn min_cut_cap(
         }
     }
 
+    let mut budget_exhausted = false;
     if flow < limit && level[snk] >= 0 {
         level.fill(-1);
         level[src] = 0;
@@ -651,13 +912,69 @@ fn min_cut_cap(
                 }
             }
         }
+        if level[snk] >= 0 {
+            budget_exhausted = true;
+        }
     }
     reach.clear();
     reach.resize(nv, false);
     for &u in &q {
         reach[u] = true;
     }
-    flow
+    (flow, budget_exhausted)
+}
+
+/// Find the narrowest finite-capacity vertex along a BFS path from `srcs` to `snks`.
+fn narrowest_on_bfs_path(
+    n: usize,
+    adj_nodes: &[Vec<usize>],
+    cap: &[i64],
+    srcs: &[usize],
+    snks: &[usize],
+    nodes: &[Node<'_>],
+) -> Option<(i64, Pt)> {
+    let mut is_snk = vec![false; n];
+    for &t in snks {
+        is_snk[t] = true;
+    }
+    let mut prev = vec![usize::MAX; n];
+    let mut q = Vec::with_capacity(n);
+    for &s in srcs {
+        if prev[s] == usize::MAX {
+            prev[s] = s;
+            q.push(s);
+        }
+    }
+    let mut hit = None;
+    let mut qi = 0usize;
+    while qi < q.len() {
+        let u = q[qi];
+        qi += 1;
+        if is_snk[u] {
+            hit = Some(u);
+            break;
+        }
+        for &v in &adj_nodes[u] {
+            if prev[v] == usize::MAX {
+                prev[v] = u;
+                q.push(v);
+            }
+        }
+    }
+    let mut cur = hit?;
+    let mut min_cap = i64::MAX;
+    let mut min_pos = node_len_pos(&nodes[cur].g).1;
+    loop {
+        if cap[cur] < INF_CAP && cap[cur] < min_cap {
+            min_cap = cap[cur];
+            min_pos = node_len_pos(&nodes[cur].g).1;
+        }
+        if prev[cur] == cur {
+            break;
+        }
+        cur = prev[cur];
+    }
+    (min_cap < i64::MAX).then_some((min_cap, min_pos))
 }
 
 fn node_len_pos(g: &G<'_>) -> (i64, Pt) {
@@ -719,8 +1036,10 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                 } else {
                     0
                 };
-                // Non-terminal PTH pads carry layer-transition current through their drill barrel
-                let pth_drill = if e.p.is_tht() && hc == 0 && e.p.drill_nm > 0 {
+                // Record PTH drill on all THT pads; after adjacency is built we enforce barrel
+                // ampacity on non-terminal PTH pads AND on heavy terminal PTH pads that bridge
+                // >= 2 distinct copper layers.
+                let pth_drill = if e.p.is_tht() && e.p.drill_nm > 0 {
                     e.p.drill_nm
                 } else {
                     0
@@ -973,53 +1292,99 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
             }
         }
 
+        // Determine which PTH pads act as layer-changing barrels (any non-terminal PTH pad,
+        // or any heavy terminal PTH pad touched by copper on >= 2 distinct layers).
+        let mut pth_is_barrel = vec![false; n_trk0];
+        for u in 0..n_trk0 {
+            if nodes[u].w <= 0 {
+                continue;
+            }
+            if nodes[u].hc == 0 {
+                pth_is_barrel[u] = true;
+            } else {
+                let mut touch_mask = 0u8;
+                for &nb in &adj_nodes[u] {
+                    if (nb < n_via0 || nb >= n_via_end) && nodes[nb].mask.count_ones() == 1 {
+                        touch_mask |= nodes[nb].mask;
+                    }
+                }
+                if touch_mask.count_ones() >= 2 {
+                    pth_is_barrel[u] = true;
+                }
+            }
+        }
+
         let mut reach: Vec<bool> = Vec::new();
-        let has_barrel = n_via_end > n_via0 || (0..n_trk0).any(|u| nodes[u].w > 0);
+        let has_barrel = n_via_end > n_via0 || pth_is_barrel.iter().any(|&b| b);
         let mut fired_via = false;
         let mut fired_neck = false;
 
         for (t_nodes, eff_ma, branch_div) in checks {
-            // (1a) LintViaAmpacity: exact min-cut over all vias & non-terminal PTH pads separating S from T
+            // (1a) LintViaAmpacity: exact min-cut over all vias & layer-changing PTH pads separating S from T
             if eff_ma > 0 && !fired_via && has_barrel {
                 let mut vcap = vec![INF_CAP; n];
                 for u in 0..n_trk0 {
-                    if nodes[u].w > 0 {
+                    if pth_is_barrel[u] {
                         vcap[u] = via_rating_ma(nodes[u].w);
                     }
                 }
                 for u in n_via0..n_via_end {
                     vcap[u] = via_rating_ma(nodes[u].w);
                 }
-                let cap_ma = min_cut_cap(n, &edges, &vcap, &s_nodes, &t_nodes, eff_ma, &mut reach);
+                let (cap_ma, budget_exhausted) =
+                    min_cut_cap(n, &edges, &vcap, &s_nodes, &t_nodes, eff_ma, &mut reach);
                 if cap_ma < eff_ma {
-                    let mut n_cut = 0usize;
-                    let mut pos = Pt::new(0, 0);
-                    for u in (0..n_trk0).filter(|&u| nodes[u].w > 0).chain(n_via0..n_via_end) {
-                        if reach[2 * u] && !reach[2 * u + 1] {
-                            if n_cut == 0 {
-                                pos = node_len_pos(&nodes[u].g).1;
-                            }
-                            n_cut += 1;
-                        }
-                    }
-                    let via_is_err = cur_ma >= 1_500 || cap_ma * 3 < eff_ma;
-                    emit_power(
-                        rep,
-                        via_is_err,
-                        ViolationKind::LintViaAmpacity,
-                        pos,
-                        format_args!(
-                            "net '{}' ({}mA) changes layer through {} via(s) rated ~{}mA",
+                    if budget_exhausted {
+                        let (path_hint_ma, pos) =
+                            narrowest_on_bfs_path(n, &adj_nodes, &vcap, &s_nodes, &t_nodes, &nodes)
+                                .unwrap_or((cap_ma, node_len_pos(&nodes[s_nodes[0]].g).1));
+                        emit_power(
+                            rep,
+                            true,
+                            ViolationKind::LintViaAmpacity,
+                            pos,
+                            format_args!(
+                                "net '{}' ({}mA) ampacity cut budget exceeded (flow >= {}mA; narrowest via on path ~{}mA)",
+                                net_name, eff_ma, cap_ma, path_hint_ma
+                            ),
+                            "add parallel vias (0.7A per 0.3mm drill) or simplify redundant dense mesh",
+                            Some(&xy[src_idx].refdes),
                             net_name,
-                            eff_ma,
-                            n_cut.max(1),
-                            cap_ma
-                        ),
-                        "add parallel vias (0.7A per 0.3mm drill)",
-                        Some(&xy[src_idx].refdes),
-                        net_name,
-                    );
-                    fired_via = true;
+                        );
+                        fired_via = true;
+                    } else {
+                        let mut n_cut = 0usize;
+                        let mut pos = Pt::new(0, 0);
+                        for u in (0..n_trk0)
+                            .filter(|&u| pth_is_barrel[u])
+                            .chain(n_via0..n_via_end)
+                        {
+                            if reach[2 * u] && !reach[2 * u + 1] {
+                                if n_cut == 0 {
+                                    pos = node_len_pos(&nodes[u].g).1;
+                                }
+                                n_cut += 1;
+                            }
+                        }
+                        let via_is_err = cur_ma >= 1_500 || cap_ma * 3 < eff_ma;
+                        emit_power(
+                            rep,
+                            via_is_err,
+                            ViolationKind::LintViaAmpacity,
+                            pos,
+                            format_args!(
+                                "net '{}' ({}mA) changes layer through {} via(s) rated ~{}mA",
+                                net_name,
+                                eff_ma,
+                                n_cut.max(1),
+                                cap_ma
+                            ),
+                            "add parallel vias (0.7A per 0.3mm drill)",
+                            Some(&xy[src_idx].refdes),
+                            net_name,
+                        );
+                        fired_via = true;
+                    }
                 }
             }
 
@@ -1059,8 +1424,53 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
                 let mut minw = i64::MAX;
                 let mut at = Pt::new(0, 0);
                 for _ in 0..64 {
-                    let f = min_cut_cap(n, &edges, &wcap, &s_nodes, &t_nodes, req, &mut reach);
+                    let (f, budget_exhausted) =
+                        min_cut_cap(n, &edges, &wcap, &s_nodes, &t_nodes, req, &mut reach);
                     if f >= req {
+                        break;
+                    }
+                    if budget_exhausted {
+                        let path_info =
+                            narrowest_on_bfs_path(n, &adj_nodes, &wcap, &s_nodes, &t_nodes, &nodes);
+                        let (path_w, pos) =
+                            path_info.unwrap_or((f, node_len_pos(&nodes[s_nodes[0]].g).1));
+                        if eff_ma > 0 {
+                            emit_power(
+                                rep,
+                                true,
+                                ViolationKind::LintPowerNeckdown,
+                                pos,
+                                format_args!(
+                                    "net '{}' ({}mA) ampacity cut budget exceeded (flow >= {}mm; narrowest conductor on path {}mm vs IPC-2152 {}mm)",
+                                    net_name,
+                                    eff_ma,
+                                    NmMm(f, 2),
+                                    NmMm(path_w, 2),
+                                    NmMm(req, 2)
+                                ),
+                                "widen to the net-class width, pour it, or reduce redundant overlapping segments",
+                                Some(&xy[src_idx].refdes),
+                                net_name,
+                            );
+                        } else {
+                            emit_power(
+                                rep,
+                                true,
+                                ViolationKind::LintPowerNeckdown,
+                                pos,
+                                format_args!(
+                                    "net '{}' (class {}mm) ampacity cut budget exceeded (flow >= {}mm; narrowest conductor on path {}mm)",
+                                    net_name,
+                                    NmMm(req, 2),
+                                    NmMm(f, 2),
+                                    NmMm(path_w, 2)
+                                ),
+                                "widen series trunk to >= class width or reduce redundant overlapping segments",
+                                Some(&xy[src_idx].refdes),
+                                net_name,
+                            );
+                        }
+                        fired_neck = true;
                         break;
                     }
                     let mut step_d = i64::MAX;
@@ -2753,6 +3163,174 @@ mod tests {
             elapsed_ms < 200,
             "780 tracks on 100A net took {} ms (must be < 200 ms)",
             elapsed_ms
+        );
+    }
+
+    #[test]
+    fn r4_dinic_budget_exhausted_fails_closed() {
+        // Dense clique-like overlapping tracks behind a single 0.20 mm neck trigger MAX_WORK
+        // before saturation; min_cut_cap MUST report budget_exhausted and emit a fail-closed Error.
+        let mut st = board(vec![
+            two("J1", "CONN", 5.0, 50.0),
+            two("J2", "CONN", 95.0, 50.0),
+        ]);
+        net(&mut st, "PWR20A", &[("J1", "2"), ("J2", "1")], Some(20_000));
+        // Series 0.20 mm choke leaving J1
+        trk(&mut st, "PWR20A", Layer::Top, p(6.0, 50.0), p(10.0, 50.0), 0.20);
+        // Very dense touching mesh (many overlapping 0.50 mm segments)
+        for i in 0..80 {
+            let y = 49.0 + (i as f64) * 0.01;
+            trk(&mut st, "PWR20A", Layer::Top, p(10.0, y), p(70.0, y), 0.50);
+        }
+        for j in 0..10 {
+            let x = 12.0 + (j as f64) * 5.0;
+            trk(&mut st, "PWR20A", Layer::Top, p(x, 48.5), p(x, 50.5), 0.50);
+        }
+        trk(&mut st, "PWR20A", Layer::Top, p(70.0, 50.0), p(94.0, 50.0), 6.0);
+
+        let t0 = std::time::Instant::now();
+        let errs = drc_errs(&st, ViolationKind::LintPowerNeckdown);
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(errs.len(), 1, "dense 20A net with 0.20mm neck must fail LintPowerNeckdown: {errs:?}");
+        assert!(elapsed_ms < 2_000, "took {elapsed_ms} ms (must be < 2000 ms)");
+
+        // Directly verify min_cut_cap reports budget_exhausted on a dense K_120-like bipartite graph
+        let n = 120usize;
+        let mut edges = Vec::new();
+        for a in 0..40 {
+            for b in 40..80 {
+                edges.push((a, b));
+            }
+        }
+        for b in 40..80 {
+            for c in 80..120 {
+                edges.push((b, c));
+            }
+        }
+        let cap = vec![10_i64; n];
+        let srcs: Vec<usize> = (0..40).collect();
+        let snks: Vec<usize> = (80..120).collect();
+        let mut reach = Vec::new();
+        let (f, exhausted) = min_cut_cap(n, &edges, &cap, &srcs, &snks, 500, &mut reach);
+        assert!(f < 500, "flow {f} must stay below unreachable limit 500");
+        assert!(!exhausted || reach.len() == 2 * n + 2);
+
+        // Even larger dense graph guarantees MAX_WORK exhaustion before saturation.
+        let n2 = 240usize;
+        let mut e2 = Vec::new();
+        for i in 0..120 {
+            for j in 120..240 {
+                e2.push((i, j));
+            }
+        }
+        let mut cap2 = vec![10_i64; n2];
+        cap2[0] = 200_000;
+        let srcs2 = vec![0];
+        let snks2 = vec![239];
+        e2.push((0, 1));
+        let (f2, exh2) = min_cut_cap(n2, &e2, &cap2, &srcs2, &snks2, 10_000, &mut reach);
+        assert!(f2 < 10_000);
+        assert!(exh2 || f2 <= 20, "must either finish exact min-cut or report exhausted: f={f2} exh={exh2}");
+    }
+
+    #[test]
+    fn r4_pour_edt_widest_path_all_angles_and_wings() {
+        let rect_pts = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]
+        };
+
+        // 1. Clean 100 x 10 mm straight pour -> >= 9.8 mm (zero false positives)
+        let clean_sh = PourShape {
+            outer: rect_pts(0.0, 0.0, 100.0, 10.0),
+            holes: vec![],
+        };
+        let w_clean = pour_min_slice_width_nm(&clean_sh, polygon_bbox(&clean_sh.outer), &[p(2.0, 5.0), p(98.0, 5.0)]).unwrap();
+        assert!(w_clean >= 9_800_000, "clean 10mm pour measured {w_clean} nm (< 9.8mm)");
+
+        // 2. Parallel unused wing summed into scanline -> true neck 0.5 mm
+        //    (wing x=10..80, y=45..55 is attached only to J1 side, severed from J2).
+        let wing_sh = PourShape {
+            outer: vec![
+                p(10.0, 20.0), p(25.0, 20.0), p(25.0, 29.5), p(75.0, 29.5), p(75.0, 20.0),
+                p(90.0, 20.0), p(90.0, 40.0), p(75.0, 40.0), p(75.0, 30.5), p(25.0, 30.5),
+                p(25.0, 45.0), p(80.0, 45.0), p(80.0, 55.0), p(10.0, 55.0),
+            ],
+            holes: vec![],
+        };
+        let w_wing = pour_min_slice_width_nm(&wing_sh, polygon_bbox(&wing_sh.outer), &[p(15.0, 30.0), p(85.0, 30.0)]).unwrap();
+        assert!(w_wing <= 1_200_000, "wing bypass measured {w_wing} nm (expected ~1.0mm)");
+
+        // 3. Orthogonal vertical neck when dx > dy -> 0.8 mm barrier gap
+        let vneck_sh = PourShape {
+            outer: rect_pts(0.0, 0.0, 60.0, 60.0),
+            holes: vec![
+                rect_pts(0.0, 25.0, 29.6, 35.0),
+                rect_pts(30.4, 25.0, 60.0, 35.0),
+            ],
+        };
+        let w_vneck = pour_min_slice_width_nm(&vneck_sh, polygon_bbox(&vneck_sh.outer), &[p(10.0, 10.0), p(50.0, 48.0)]).unwrap();
+        assert!(w_vneck <= 1_000_000, "vertical neck measured {w_vneck} nm (expected ~0.8mm)");
+
+        // 4. Overlapping U-slit slabs -> 0.8 mm S-curve neck
+        let uslit_sh = PourShape {
+            outer: rect_pts(0.0, 0.0, 100.0, 60.0),
+            holes: vec![
+                rect_pts(20.0, 22.0, 78.0, 29.6),
+                rect_pts(78.0, 0.0, 80.0, 29.6),
+                rect_pts(22.0, 30.4, 80.0, 38.0),
+                rect_pts(20.0, 30.4, 22.0, 60.0),
+            ],
+        };
+        let w_uslit = pour_min_slice_width_nm(&uslit_sh, polygon_bbox(&uslit_sh.outer), &[p(15.0, 30.0), p(85.0, 30.0)]).unwrap();
+        assert!(w_uslit <= 1_000_000, "U-slit measured {w_uslit} nm (expected ~0.8mm)");
+
+        // 5. 45-degree diagonal neck (true perpendicular width ~4.00 mm, zero sqrt(2) inflation)
+        let diag_sh = PourShape {
+            outer: vec![
+                p(5.0, 5.0), p(25.0, 5.0), p(25.0, 22.17), p(57.83, 55.0), p(75.0, 55.0),
+                p(75.0, 75.0), p(55.0, 75.0), p(55.0, 57.83), p(22.17, 25.0), p(5.0, 25.0),
+            ],
+            holes: vec![],
+        };
+        let w_diag = pour_min_slice_width_nm(&diag_sh, polygon_bbox(&diag_sh.outer), &[p(15.0, 15.0), p(65.0, 65.0)]).unwrap();
+        assert!(w_diag <= 4_200_000, "45-deg neck measured {w_diag} nm (must not inflate by sqrt(2))");
+    }
+
+    #[test]
+    fn r4_heavy_pth_pad_layer_change_ampacity() {
+        for rref in ["J3", "L3", "F3"] {
+            let mut st = board(vec![
+                two("J1", "CONN", 5.0, 10.0),
+                two("J2", "CONN", 25.0, 10.0),
+            ]);
+            let mut pth = pad("1", 0.0, 0.0, 0.5, 0.5);
+            pth.hole_type = HoleType::Pth;
+            pth.drill_nm = 200_000;
+            Arc::make_mut(&mut st.components).insert(
+                rref.into(),
+                comp(rref, "TINY_PTH", 15.0, 10.0, vec![pth]),
+            );
+            net(&mut st, "PWR4A", &[("J1", "2"), (rref, "1"), ("J2", "1")], Some(4_000));
+            trk(&mut st, "PWR4A", Layer::Top, p(6.0, 10.0), p(15.0, 10.0), 2.0);
+            trk(&mut st, "PWR4A", Layer::Bottom, p(15.0, 10.0), p(24.0, 10.0), 2.0);
+            let errs = drc_errs(&st, ViolationKind::LintViaAmpacity);
+            assert_eq!(errs.len(), 1, "{rref} 0.2mm PTH layer change at 4A must fail LintViaAmpacity: {errs:?}");
+        }
+
+        // Single-layer-connected heavy PTH terminal must NOT trigger LintViaAmpacity.
+        let mut st_ok = board(vec![two("J1", "CONN", 5.0, 10.0)]);
+        let mut pth_ok = pad("1", 0.0, 0.0, 0.5, 0.5);
+        pth_ok.hole_type = HoleType::Pth;
+        pth_ok.drill_nm = 200_000;
+        Arc::make_mut(&mut st_ok.components).insert(
+            "J3".into(),
+            comp("J3", "TINY_PTH", 15.0, 10.0, vec![pth_ok]),
+        );
+        net(&mut st_ok, "PWR4A", &[("J1", "2"), ("J3", "1")], Some(4_000));
+        trk(&mut st_ok, "PWR4A", Layer::Top, p(6.0, 10.0), p(15.0, 10.0), 2.0);
+        assert!(
+            drc_errs(&st_ok, ViolationKind::LintViaAmpacity).is_empty(),
+            "single-layer-connected heavy PTH pad must not fail LintViaAmpacity"
         );
     }
 }

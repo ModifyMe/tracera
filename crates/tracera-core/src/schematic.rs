@@ -6484,11 +6484,95 @@ fn assemble_sheet(
 
     populate_cross_refs(&mut sheet);
     emit_pwr_flags(&mut sheet);
+    if sheet_index == 1 {
+        emit_power_conflicts(ctx, &mut sheet);
+    }
     if let Some(rep) = report {
         resolve_erc_markers(&mut sheet, rep);
     }
 
     sheet
+}
+
+/// Preserve imported `PWR_CONFLICT*` synthetic markers across `.kicad_sch` round-trips by
+/// emitting their conflicting power rails as shorted `SchPowerPort` symbols joined by wires
+/// and junctions in an unoccupied spot inside the sheet border.
+#[inline(never)]
+fn emit_power_conflicts(ctx: &SchCtx<'_>, sheet: &mut SchematicSheet) {
+    let mut seq: usize = sheet
+        .power_ports
+        .iter()
+        .filter_map(|p| p.refdes.strip_prefix("#PWR").and_then(|s| s.parse::<usize>().ok()))
+        .max()
+        .unwrap_or(0);
+    let mut row_idx = 0i32;
+
+    for comp in ctx.state.components.values() {
+        let is_conflict = comp.footprint_name == "PWR_CONFLICT"
+            || comp.refdes.starts_with("PWR_CONFLICT");
+        if !is_conflict {
+            continue;
+        }
+        let rails: Vec<&String> = comp.pin_aliases.keys().collect();
+        if rails.len() < 2 {
+            continue;
+        }
+        let span_w = ((rails.len() - 1) as i32) * 8;
+        let x0 = sheet.border_rect.min_x + 12;
+        // Find a clear horizontal band starting near the bottom-left above the border margin,
+        // avoiding the title block, symbols, wires, labels, and existing power ports.
+        let mut chosen_y = (sheet.border_rect.max_y - 12 - row_idx * 14).max(sheet.border_rect.min_y + 12);
+        let mut y_cand = chosen_y;
+        while y_cand >= sheet.border_rect.min_y + 12 {
+            let probe = SchRect::new(x0 - 4, y_cand - 6, x0 + span_w + 4, y_cand + 6);
+            let blocked = probe.intersects(&sheet.title_block_rect)
+                || sheet.symbols.iter().any(|s| probe.intersects(&s.body_rect))
+                || sheet.wires.iter().any(|w| {
+                    let wr = SchRect::new(
+                        w.a.0.min(w.b.0),
+                        w.a.1.min(w.b.1),
+                        w.a.0.max(w.b.0),
+                        w.a.1.max(w.b.1),
+                    );
+                    probe.intersects(&wr)
+                })
+                || sheet.labels.iter().any(|l| probe.contains_pt(l.pos.0, l.pos.1))
+                || sheet.power_ports.iter().any(|p| probe.contains_pt(p.pos.0, p.pos.1));
+            if !blocked {
+                chosen_y = y_cand;
+                break;
+            }
+            y_cand -= 14;
+        }
+        row_idx += 1;
+
+        let wire_net = rails[0].as_str();
+        for (ri, rail) in rails.iter().enumerate() {
+            seq += 1;
+            let px = x0 + (ri as i32) * 8;
+            let is_gnd = BoardState::is_ground_net_name(rail);
+            sheet.power_ports.push(SchPowerPort {
+                refdes: format!("#PWR{:02}", seq),
+                net: (*rail).clone(),
+                pos: (px, chosen_y),
+                is_gnd,
+                up: !is_gnd,
+            });
+            if ri > 0 {
+                sheet.wires.push(SchWire {
+                    a: (px - 8, chosen_y),
+                    b: (px, chosen_y),
+                    net: wire_net.to_string(),
+                });
+            }
+            if ri > 0 && ri + 1 < rails.len() {
+                sheet.junctions.push(SchJunction {
+                    pos: (px, chosen_y),
+                    net: wire_net.to_string(),
+                });
+            }
+        }
+    }
 }
 
 /// Annotate labels on nets shared across multiple paginated sub-sheets with cross-sheet port

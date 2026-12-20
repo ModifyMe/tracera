@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { analyzeBoard } from "../src/checks.ts";
 import { handleRpcRequest, PLUGIN_INFO, processNdjsonLine } from "../src/index.ts";
 import type { BoardIr, ComponentIr } from "../src/ir.ts";
-import { buildCircuit, Circuit, diodeModelFor, emitDeck, ldoFixedVoltage, looksLikeGroundTypo, mosfetModelFor, regulatorSpecFor } from "../src/models.ts";
+import { buildCircuit, Circuit, diodeModelFor, emitDeck, isIsolatedGroundNet, ldoFixedVoltage, looksLikeGroundTypo, mosfetModelFor, regulatorSpecFor } from "../src/models.ts";
 import { renderJson, violationsOf } from "../src/report.ts";
 import {
   chooseBackend,
@@ -1064,5 +1064,157 @@ describe("Round 2 adversarial hardening fixes (R2-D1 - spice)", () => {
       nets: [{ name: "VBUS", power_source: true }, { name: "GND" }],
     };
     expect(buildCircuit(usbcBoard).sources[0].keyed).toBe(true);
+  });
+});
+
+describe("Round 4 adversarial hardening fixes (R4-D - spice)", () => {
+  test("R4-B P1 #1: series Schottky (SS34) protects 24V from reversed 24V_IN without leakage false FAIL, and downstream J_RGB is not promoted to an independent input source", async () => {
+    const makeBoard = (reversedDiode: boolean): BoardIr => ({
+      components: [
+        comp("J_PWR", "TerminalBlock_2P_5.08mm", "24V IN", [["1", "24V_IN"], ["2", "GND"]]),
+        comp("D_REV", "SMB", "SS34", reversedDiode ? [["1", "24V_IN"], ["2", "24V"]] : [["1", "24V"], ["2", "24V_IN"]], {
+          K: ["1"],
+          A: ["2"],
+        }),
+        // Output connector on protected 24V rail (must NOT be treated as an independent reverse-polarity input)
+        comp("J_RGB", "TerminalBlock_4P_5.08mm", "4-pin Header", [["1", "24V"], ["2", "GND"], ["3", "CH_R"], ["4", "CH_G"]]),
+        // Buck regulator on protected 24V rail with no extra load resistor on 24V
+        comp("U1", "SOIC-8-1EP", "TPS5430DDAR", [
+          ["4", "FB"], ["6", "GND"], ["7", "24V", "pwr_in"], ["8", "SW", "pwr_out"],
+        ], { VSENSE: ["4"], GND: ["6"], VIN: ["7"], PH: ["8"] }),
+        comp("L1", "IND_0630", "22uH", [["1", "SW"], ["2", "5V"]]),
+        comp("R_FB1", "R_0603", "31.6k", [["1", "5V"], ["2", "FB"]]),
+        comp("R_FB2", "R_0603", "10.2k", [["1", "FB"], ["2", "GND"]]),
+        comp("R_LOAD5", "R_0603", "1k", [["1", "5V"], ["2", "GND"]]),
+      ],
+      nets: [
+        { name: "24V_IN", power_source: true },
+        { name: "24V", power_source: true },
+        { name: "SW" },
+        { name: "5V" },
+        { name: "FB" },
+        { name: "CH_R" },
+        { name: "CH_G" },
+        { name: "GND" },
+      ],
+    });
+
+    // Properly oriented series SS34: only 24V_IN is an input source, reverse polarity PASSES with zero violations
+    const clean = makeBoard(false);
+    const circClean = buildCircuit(clean);
+    expect(circClean.sources.map((s) => s.net)).toEqual(["24V_IN"]);
+    const aClean = await analyzeBoard(clean, MNA);
+    expect(aClean.checks[2].status).toBe("PASS");
+    expect(aClean.checks[2].findings).toContainEqual(
+      expect.objectContaining({ status: "PASS", code: "spice.reverse_polarity", message: expect.stringMatching(/blocked by D_REV/) }),
+    );
+    expect(violationsOf(aClean)).toEqual([]);
+
+    // Backwards diode: conducts in reverse -> MUST still FAIL reverse polarity!
+    const broken = makeBoard(true);
+    const aBroken = await analyzeBoard(broken, MNA);
+    expect(aBroken.checks[2].status).toBe("FAIL");
+    expect(violationsOf(aBroken)).toContainEqual(
+      expect.objectContaining({ severity: "error", code: "spice:reverse_polarity" }),
+    );
+  });
+
+  test("R4-B P1 #2: EN tied directly to regulated buck output rail (5V) does not emit bogus spice:rc_timing WARN, while real passive EN pull-up still warns", async () => {
+    const board: BoardIr = {
+      components: [
+        comp("J1", "USB_C_Receptacle_16P", "USB-C", [["A4", "12V"], ["A1", "GND"]]),
+        comp("U1", "SOIC-8-1EP", "TPS5430DDAR", [
+          ["4", "FB"], ["6", "GND"], ["7", "12V", "pwr_in"], ["8", "SW", "pwr_out"],
+        ], { VSENSE: ["4"], GND: ["6"], VIN: ["7"], PH: ["8"] }),
+        comp("L1", "IND_0630", "22uH", [["1", "SW"], ["2", "5V"]]),
+        comp("R_FB1", "R_0603", "31.6k", [["1", "5V"], ["2", "FB"]]),
+        comp("R_FB2", "R_0603", "10.2k", [["1", "FB"], ["2", "GND"]]),
+        // U3.EN tied directly to actively regulated 5V output rail (no delay cap on 5V)
+        comp("U3", "SOT-23-5", "AP2112K-3.3TRG1", [
+          ["1", "5V", "pwr_in"], ["2", "GND"], ["3", "5V", "in"], ["5", "3V3", "pwr_out"],
+        ], { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }),
+        comp("R_LOAD3", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [
+        { name: "12V", power_source: true },
+        { name: "SW" },
+        { name: "5V" },
+        { name: "FB" },
+        { name: "3V3" },
+        { name: "GND" },
+      ],
+    };
+
+    const a = await analyzeBoard(board, MNA);
+    expect(a.checks[3].findings.some((f) => f.code === "spice.rc_timing" && (f.status === "WARN" || f.status === "FAIL"))).toBe(false);
+    expect(violationsOf(a)).toEqual([]);
+
+    // Adding a real passive MCU_EN pull-up without a delay cap MUST still emit spice:rc_timing WARN
+    const withPassiveEn: BoardIr = {
+      components: [
+        ...board.components,
+        comp("U4", "ESP32-S3-WROOM-1", "ESP32-S3", [
+          ["1", "GND"], ["2", "3V3", "pwr_in"], ["3", "MCU_EN", "in"],
+        ], { GND: ["1"], "3V3": ["2"], EN: ["3"] }),
+        comp("R_PU", "R_0603", "10k", [["1", "3V3"], ["2", "MCU_EN"]]),
+      ],
+      nets: [...board.nets!, { name: "MCU_EN" }],
+    };
+    const a2 = await analyzeBoard(withPassiveEn, MNA);
+    expect(a2.checks[3].findings).toContainEqual(
+      expect.objectContaining({ status: "WARN", code: "spice.rc_timing", net: "MCU_EN" }),
+    );
+  });
+
+  test("R4-B P1 #3: galvanically isolated grounds (HV_GND, ISO_GND, etc.) are INFO-only and isolated USB domain stays powered for rail_regulation", async () => {
+    for (const iso of ["HV_GND", "ISO_GND", "GND_ISO", "SEC_GND", "PRI_GND", "GND_HV", "GND_PRI", "GND_SEC", "AGND_ISO", "PGND_ISO"]) {
+      expect(isIsolatedGroundNet(iso)).toBe(true);
+      expect(looksLikeGroundTypo(iso)).toBe(false);
+    }
+    // Genuine ground typos remain flagged
+    for (const typo of ["GMD", "AGND1", "GNDA1", "MOTOR_GND"]) {
+      expect(isIsolatedGroundNet(typo)).toBe(false);
+      expect(looksLikeGroundTypo(typo)).toBe(true);
+    }
+
+    const isoBoard: BoardIr = {
+      components: [
+        // Isolated HV domain (unkeyed terminal block)
+        comp("J_HV", "TerminalBlock_2P_5.08mm", "48V HV", [["1", "HV_LINE"], ["2", "HV_GND"]]),
+        comp("R_HV", "R_0805", "100k", [["1", "HV_LINE"], ["2", "HV_GND"]]),
+        // Galvanically isolated USB-C logic domain (keyed USB-C -> AP2112K -> 3V3)
+        comp("J_USB", "USB_C_Receptacle_HRO_TYPE-C-31-M-12", "USB-C", [["A4B9", "VBUS"], ["A1B12", "GND"]]),
+        comp("U1", "SOT-23-5", "AP2112K-3.3TRG1", [
+          ["1", "VBUS", "pwr_in"], ["2", "GND"], ["3", "VBUS", "in"], ["5", "3V3", "pwr_out"],
+        ], { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }),
+        comp("R_3V3", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [
+        { name: "HV_LINE", power_source: true, class: { voltage_mv: 48_000 } },
+        { name: "HV_GND" },
+        { name: "VBUS", power_source: true },
+        { name: "3V3" },
+        { name: "GND" },
+      ],
+    };
+
+    const circ = buildCircuit(isoBoard);
+    expect(circ.floatingGrounds).toEqual([]);
+    expect(circ.intentionalIsolatedGrounds).toEqual(["HV_GND"]);
+
+    const a = await analyzeBoard(isoBoard, MNA);
+    expect(a.nominal.op.converged).toBe(true);
+    // Isolated USB domain stayed ON during nominal .op -> 3V3 regulates cleanly at 3.30 V
+    expect(railV(a, "VBUS")).toBeCloseTo(5.0, 2);
+    expect(railV(a, "3V3")).toBeCloseTo(3.3, 2);
+    expect(a.checks[0].findings).toContainEqual(
+      expect.objectContaining({ status: "INFO", code: "spice.isolated_ground", net: "HV_GND" }),
+    );
+    expect(a.checks[0].findings.some((f) => f.code === "spice.floating_ground")).toBe(false);
+    expect(a.checks[1].status).toBe("PASS");
+    expect(a.checks[1].findings).toContainEqual(
+      expect.objectContaining({ status: "PASS", code: "spice.rail_regulation", refdes: "U1" }),
+    );
+    expect(violationsOf(a)).toEqual([]);
   });
 });

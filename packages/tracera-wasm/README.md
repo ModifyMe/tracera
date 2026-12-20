@@ -63,9 +63,15 @@ All exports use pure `extern "C"` linear-memory passing with packed `u64` return
 | `tracera_alloc` | `(len: i32) -> i32` | Allocates `len` bytes (`align=1`) in linear memory |
 | `tracera_free` | `(ptr: i32, len: i32)` | Frees a buffer allocated by `tracera_alloc` or returned by any entry point |
 | `tracera_last_error` | `() -> i64` | Packed UTF-8 error message from the last failed artifact call (or `0`) |
-| `tracera_eval_json` | `(src_ptr, src_len) -> i64` | Evaluates `.trc` or `.kicad_pcb` → UTF-8 JSON (`status`, `summary`, `erc`, `drc`, `lint`, `airwires`, `parts`, `nets`) |
+| `tracera_eval_json` | `(src_ptr, src_len) -> i64` | Evaluates `.trc`, `.kicad_pcb`, or `.kicad_sch` → UTF-8 JSON (`status`, `mode`, `summary`, `erc`, `drc`, `lint`, `airwires`, `parts`, `nets`) |
 | `tracera_lint_kicad_json` | `(pcb_ptr, pcb_len, pro_ptr, pro_len) -> i64` | Lints `.kicad_pcb` + optional `.kicad_pro` → UTF-8 JSON |
-| `tracera_render_png` | `(src_ptr, src_len, view_code) -> i64` | Renders `.trc` or `.kicad_pcb` → PNG bytes (`0=both, 1=layers, 2=top, 3=bottom`) |
+| `tracera_lint_kicad_sch_json` | `(sch_ptr, sch_len) -> i64` | Lints `.kicad_sch` (v1.4+) → UTF-8 JSON |
+| `tracera_render_png` | `(src_ptr, src_len, view_code) -> i64` | Renders `.trc`, `.kicad_pcb`, or `.kicad_sch` → PNG bytes (`0=both, 1=layers, 2=top, 3=bottom, 4=in1, 5=in2, 6=schematic/"sch", 7=in3, 8=in4, 9=in5, 10=in6`) |
 | `tracera_render_svg` | `(src_ptr, src_len) -> i64` | Renders `.trc` or `.kicad_pcb` → UTF-8 SVG |
-| `tracera_export_gerber_zip` | `(src_ptr, src_len) -> i64` | Exports deterministic Gerber X2 + Excellon ZIP |
-| `tracera_export_kicad_pcb` | `(src_ptr, src_len) -> i64` | Exports KiCad 8 `.kicad_pcb` S-expression |
+| `tracera_render_schematic_svg` | `(src_ptr, src_len) -> i64` | Renders schematic vector SVG (Phase-1 or Phase-2, v1.4+) |
+| `tracera_render_schematic_png` | `(src_ptr, src_len) -> i64` | Renders schematic PNG (`view_code=6`, Phase-1 or Phase-2, v1.4+) |
+| `tracera_export_gerber_zip` | `(src_ptr, src_len) -> i64` | Exports panel-expanded deterministic Gerber X2 + Excellon ZIP (strictly gated on clean ERC/DRC/UNROUTED) |
+| `tracera_export_gerber_zip_force` | `(src_ptr, src_len, force) -> i64` | Same as `tracera_export_gerber_zip` with optional `force!=0` override (`exportGerberZip(src, { force: true })`) |
+| `tracera_export_kicad_pcb` | `(src_ptr, src_len) -> i64` | Exports panel-expanded KiCad 8 `.kicad_pcb` S-expression |
+| `tracera_export_kicad_sch` | `(src_ptr, src_len) -> i64` | Exports KiCad 8.0.9 `.kicad_sch` S-expression (v1.4+) |
+| `tracera_export_spice` | `(src_ptr, src_len) -> i64` | Exports SPICE3 / ngspice `.cir` netlist (v1.4+) |

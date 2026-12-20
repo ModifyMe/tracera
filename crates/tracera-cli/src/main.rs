@@ -1,5 +1,6 @@
 //! Single `tracera` binary — CLI + embedded 4-tool `tracera mcp` server (§7).
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
@@ -60,10 +61,19 @@ fn detect_input_kind(path: Option<&str>, src: &str) -> InputKind {
     }
 }
 
+fn strip_bom(mut s: String) -> String {
+    if s.starts_with('\u{FEFF}') {
+        s.drain(..'\u{FEFF}'.len_utf8());
+    }
+    s
+}
+
 #[inline(never)]
 fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
     if let Some(p) = path.filter(|s| s != "-") {
-        let src = fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {}", p, e))?;
+        let src = strip_bom(
+            fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {}", p, e))?,
+        );
         let kind = detect_input_kind(Some(&p), &src);
         let base_dir = fs::canonicalize(&p)
             .ok()
@@ -71,8 +81,12 @@ fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
         let (pro_src, dru_src) = if kind == InputKind::KicadPcb {
             let pb = PathBuf::from(&p);
             (
-                fs::read_to_string(pb.with_extension("kicad_pro")).ok(),
-                fs::read_to_string(pb.with_extension("kicad_dru")).ok(),
+                fs::read_to_string(pb.with_extension("kicad_pro"))
+                    .ok()
+                    .map(strip_bom),
+                fs::read_to_string(pb.with_extension("kicad_dru"))
+                    .ok()
+                    .map(strip_bom),
             )
         } else {
             (None, None)
@@ -89,6 +103,7 @@ fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
         io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| format!("stdin read failed: {}", e))?;
+        let buf = strip_bom(buf);
         let kind = detect_input_kind(None, &buf);
         Ok(InputSource {
             src: buf,
@@ -139,15 +154,76 @@ fn parse_plugin_flags(pargs: &mut pico_args::Arguments) -> Result<PluginHostConf
     Ok(cfg)
 }
 
+fn split_dashdash(args: Vec<OsString>) -> Result<(Vec<OsString>, VecDeque<String>), String> {
+    if let Some(idx) = args.iter().position(|a| a == "--") {
+        let before = args[..idx].to_vec();
+        let mut after = VecDeque::with_capacity(args.len() - idx - 1);
+        for a in &args[idx + 1..] {
+            let s = a
+                .to_str()
+                .ok_or_else(|| "non-UTF-8 positional argument after '--'".to_string())?;
+            after.push_back(s.to_string());
+        }
+        Ok((before, after))
+    } else {
+        Ok((args, VecDeque::new()))
+    }
+}
+
+fn take_opt_pos(
+    pargs: &mut pico_args::Arguments,
+    dd: &mut VecDeque<String>,
+) -> Result<Option<String>, String> {
+    if let Some(s) = pargs.opt_free_from_str::<String>().map_err(|e| e.to_string())? {
+        if s.starts_with('-') && s != "-" {
+            return Err(format!("unknown option '{}' (use '--' before filenames starting with '-')", s));
+        }
+        return Ok(Some(s));
+    }
+    Ok(dd.pop_front())
+}
+
+fn take_req_pos(
+    pargs: &mut pico_args::Arguments,
+    dd: &mut VecDeque<String>,
+    err_msg: &str,
+) -> Result<String, String> {
+    take_opt_pos(pargs, dd)?.ok_or_else(|| err_msg.to_string())
+}
+
+fn validate_export_ext(path: &str, allowed: &[&str], context: &str) -> Result<(), String> {
+    let lower = path.to_ascii_lowercase();
+    if allowed
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{}", ext)))
+    {
+        Ok(())
+    } else {
+        let list: Vec<String> = allowed.iter().map(|e| format!(".{}", e)).collect();
+        Err(format!("{} '{}' must end with {}", context, path, list.join(" or ")))
+    }
+}
+
 #[inline(never)]
-fn run_plugin_subcommand(mut pargs: pico_args::Arguments) -> Result<ExitCode, String> {
+fn run_plugin_subcommand(
+    mut pargs: pico_args::Arguments,
+    mut dd: VecDeque<String>,
+) -> Result<ExitCode, String> {
+    if pargs.contains(["-h", "--help"]) {
+        print_usage();
+        return Ok(ExitCode::SUCCESS);
+    }
     let Some(action) = pargs.subcommand().map_err(|e| e.to_string())? else {
         return Err("`tracera plugin` requires <list|info|init|run|check>".to_string());
     };
+    if pargs.contains(["-h", "--help"]) {
+        print_usage();
+        return Ok(ExitCode::SUCCESS);
+    }
     match action.as_str() {
         "list" => {
             let cfg = parse_plugin_flags(&mut pargs)?;
-            reject_remaining_args(pargs)?;
+            reject_remaining_args(pargs, dd)?;
             let list = discover_plugins(&cfg, None);
             if list.is_empty() {
                 println!("(no plugins discovered)");
@@ -167,10 +243,8 @@ fn run_plugin_subcommand(mut pargs: pico_args::Arguments) -> Result<ExitCode, St
         }
         "info" => {
             let cfg = parse_plugin_flags(&mut pargs)?;
-            let name: String = pargs
-                .free_from_str()
-                .map_err(|_| "`tracera plugin info` requires <name>".to_string())?;
-            reject_remaining_args(pargs)?;
+            let name = take_req_pos(&mut pargs, &mut dd, "`tracera plugin info` requires <name>")?;
+            reject_remaining_args(pargs, dd)?;
             let list = discover_plugins(&cfg, None);
             let m = list
                 .into_iter()
@@ -202,10 +276,8 @@ fn run_plugin_subcommand(mut pargs: pico_args::Arguments) -> Result<ExitCode, St
             let out_dir: Option<PathBuf> = pargs
                 .opt_value_from_str("--dir")
                 .map_err(|e| e.to_string())?;
-            let name: String = pargs
-                .free_from_str()
-                .map_err(|_| "`tracera plugin init` requires <name>".to_string())?;
-            reject_remaining_args(pargs)?;
+            let name = take_req_pos(&mut pargs, &mut dd, "`tracera plugin init` requires <name>")?;
+            reject_remaining_args(pargs, dd)?;
             if !is_valid_plugin_name(&name) {
                 return Err(format!("invalid plugin name '{}'", name));
             }
@@ -232,13 +304,17 @@ fn run_plugin_subcommand(mut pargs: pico_args::Arguments) -> Result<ExitCode, St
                 .opt_value_from_str("--params")
                 .map_err(|e| e.to_string())?
                 .unwrap_or_else(|| "{}".to_string());
-            let name: String = pargs
-                .free_from_str()
-                .map_err(|_| "`tracera plugin run` requires <name> <method>".to_string())?;
-            let method: String = pargs
-                .free_from_str()
-                .map_err(|_| "`tracera plugin run` requires <name> <method>".to_string())?;
-            reject_remaining_args(pargs)?;
+            let name = take_req_pos(
+                &mut pargs,
+                &mut dd,
+                "`tracera plugin run` requires <name> <method>",
+            )?;
+            let method = take_req_pos(
+                &mut pargs,
+                &mut dd,
+                "`tracera plugin run` requires <name> <method>",
+            )?;
+            reject_remaining_args(pargs, dd)?;
             if cfg.allow_plugins.is_empty() {
                 cfg.allow_plugins.push(name.clone());
             }
@@ -251,10 +327,13 @@ fn run_plugin_subcommand(mut pargs: pico_args::Arguments) -> Result<ExitCode, St
         }
         "check" => {
             let cfg = parse_plugin_flags(&mut pargs)?;
-            let dir: PathBuf = pargs
-                .free_from_str()
-                .map_err(|_| "`tracera plugin check` requires <manifest_dir>".to_string())?;
-            reject_remaining_args(pargs)?;
+            let dir_s = take_req_pos(
+                &mut pargs,
+                &mut dd,
+                "`tracera plugin check` requires <manifest_dir>",
+            )?;
+            let dir = PathBuf::from(dir_s);
+            reject_remaining_args(pargs, dd)?;
             let host = StdioPluginHost::new(cfg, None);
             let msg = host.check_plugin(&dir).map_err(|e| e.msg)?;
             println!("{}", msg);
@@ -267,13 +346,17 @@ fn run_plugin_subcommand(mut pargs: pico_args::Arguments) -> Result<ExitCode, St
     }
 }
 
-fn reject_remaining_args(pargs: pico_args::Arguments) -> Result<(), String> {
+fn reject_remaining_args(
+    pargs: pico_args::Arguments,
+    dd: VecDeque<String>,
+) -> Result<(), String> {
     let rem = pargs.finish();
-    if !rem.is_empty() {
-        let strs: Vec<String> = rem
-            .into_iter()
-            .map(|os| os.to_string_lossy().into_owned())
-            .collect();
+    let mut strs: Vec<String> = rem
+        .into_iter()
+        .map(|os| os.to_string_lossy().into_owned())
+        .collect();
+    strs.extend(dd);
+    if !strs.is_empty() {
         return Err(format!("unrecognized argument(s): {}", strs.join(" ")));
     }
     Ok(())
@@ -356,24 +439,31 @@ fn print_usage() {
 }
 
 fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
-    let mut pargs = pico_args::Arguments::from_vec(args);
+    let (before_dd, mut dd) = split_dashdash(args)?;
+    let mut pargs = pico_args::Arguments::from_vec(before_dd);
     let Some(sub) = pargs.subcommand().map_err(|e| e.to_string())? else {
         if pargs.contains(["-h", "--help"]) {
-            reject_remaining_args(pargs)?;
+            reject_remaining_args(pargs, dd)?;
             print_usage();
             return Ok(ExitCode::SUCCESS);
         }
         let rem = pargs.finish();
-        if rem.is_empty() {
+        if rem.is_empty() && dd.is_empty() {
             print_usage();
             return Ok(ExitCode::SUCCESS);
         }
-        let strs: Vec<String> = rem
+        let mut strs: Vec<String> = rem
             .into_iter()
             .map(|os| os.to_string_lossy().into_owned())
             .collect();
+        strs.extend(dd);
         return Err(format!("unrecognized argument(s): {}", strs.join(" ")));
     };
+
+    if sub != "plugin" && pargs.contains(["-h", "--help"]) {
+        print_usage();
+        return Ok(ExitCode::SUCCESS);
+    }
 
     match sub.as_str() {
         "spec" => {
@@ -381,7 +471,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let topic: Option<String> = pargs
                 .opt_value_from_str("--topic")
                 .map_err(|e| e.to_string())?;
-            reject_remaining_args(pargs)?;
+            reject_remaining_args(pargs, dd)?;
             if gbnf {
                 if topic.is_some() {
                     return Err("--gbnf cannot be combined with --topic".to_string());
@@ -394,7 +484,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        "plugin" => run_plugin_subcommand(pargs),
+        "plugin" => run_plugin_subcommand(pargs, dd),
         "mcp" => {
             let root: Option<PathBuf> = pargs
                 .opt_value_from_str("--root")
@@ -403,7 +493,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                 .opt_value_from_str("--log")
                 .map_err(|e| e.to_string())?;
             let pcfg = parse_plugin_flags(&mut pargs)?;
-            reject_remaining_args(pargs)?;
+            reject_remaining_args(pargs, dd)?;
             run_mcp_stdio_with_config(root, log_path, pcfg).map_err(|e| e.to_string())?;
             Ok(ExitCode::SUCCESS)
         }
@@ -413,9 +503,8 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                 .opt_value_from_str("--rules")
                 .map_err(|e| e.to_string())?;
             let pcfg = parse_plugin_flags(&mut pargs)?;
-            let script_path: Option<String> =
-                pargs.opt_free_from_str().map_err(|e| e.to_string())?;
-            reject_remaining_args(pargs)?;
+            let script_path = take_opt_pos(&mut pargs, &mut dd)?;
+            reject_remaining_args(pargs, dd)?;
 
             let input = read_input_source(script_path)?;
             let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
@@ -462,9 +551,8 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                 .opt_value_from_str("--topic")
                 .map_err(|e| e.to_string())?;
             let pcfg = parse_plugin_flags(&mut pargs)?;
-            let script_path: Option<String> =
-                pargs.opt_free_from_str().map_err(|e| e.to_string())?;
-            reject_remaining_args(pargs)?;
+            let script_path = take_opt_pos(&mut pargs, &mut dd)?;
+            reject_remaining_args(pargs, dd)?;
 
             if as_json && (view.is_some() || part.is_some() || net.is_some() || topic.is_some()) {
                 return Err(
@@ -473,6 +561,9 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             }
 
             if let Some(t) = topic.as_deref() {
+                if script_path.is_some() {
+                    return Err("--topic cannot be combined with an input file".to_string());
+                }
                 println!("{}", try_topic_spec_text(t).map_err(|e| e.msg)?);
                 return Ok(ExitCode::SUCCESS);
             }
@@ -511,9 +602,9 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                 .opt_value_from_str("--rules")
                 .map_err(|e| e.to_string())?;
             let pcfg = parse_plugin_flags(&mut pargs)?;
-            let arg1: Option<String> = pargs.opt_free_from_str().map_err(|e| e.to_string())?;
-            let arg2: Option<String> = pargs.opt_free_from_str().map_err(|e| e.to_string())?;
-            reject_remaining_args(pargs)?;
+            let arg1 = take_opt_pos(&mut pargs, &mut dd)?;
+            let arg2 = take_opt_pos(&mut pargs, &mut dd)?;
+            reject_remaining_args(pargs, dd)?;
 
             let (script_path, out_path) = match (arg1, arg2) {
                 (Some(in_p), Some(out_p)) => (Some(in_p), out_p),
@@ -563,6 +654,14 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                     .opt_value_from_str::<_, String>(flag)
                     .map_err(|e| e.to_string())?
                 {
+                    match flag {
+                        "--kicad" => validate_export_ext(&p, &["kicad_pcb"], flag)?,
+                        "--render" => validate_export_ext(&p, &["png", "svg"], flag)?,
+                        "--draw" => validate_export_ext(&p, &["svg", "png"], flag)?,
+                        "--gltf" => validate_export_ext(&p, &["gltf", "glb"], flag)?,
+                        "--step" => validate_export_ext(&p, &["step", "stp"], flag)?,
+                        _ => {}
+                    }
                     targets.push(ExportTarget::auto(p));
                 }
             }
@@ -576,6 +675,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                 .opt_value_from_str::<_, String>("--kicad-sch")
                 .map_err(|e| e.to_string())?
             {
+                validate_export_ext(&p, &["kicad_sch"], "--kicad-sch")?;
                 targets.push(ExportTarget::kicad_sch(p));
             }
             while let Some(p) = pargs
@@ -620,18 +720,20 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?
                 .unwrap_or_else(|| "both".to_string());
             let view = RenderView::parse(&view_str).map_err(|e| e.msg)?;
-            let script_path: Option<String> =
-                pargs.opt_free_from_str().map_err(|e| e.to_string())?;
+            let script_path = take_opt_pos(&mut pargs, &mut dd)?;
             // For `tracera render board.trc|board.kicad_pcb|- out.png` / `tracera draw ... out.svg`
             if sub == "render" || sub == "draw" {
-                if let Some(extra_out) = pargs
-                    .opt_free_from_str::<String>()
-                    .map_err(|e| e.to_string())?
-                {
+                if let Some(extra_out) = take_opt_pos(&mut pargs, &mut dd)? {
+                    let allowed: &[&str] = if sub == "render" {
+                        &["png", "svg"]
+                    } else {
+                        &["svg", "png"]
+                    };
+                    validate_export_ext(&extra_out, allowed, &format!("`tracera {}` output", sub))?;
                     targets.push(ExportTarget::auto(extra_out));
                 }
             }
-            reject_remaining_args(pargs)?;
+            reject_remaining_args(pargs, dd)?;
             if (sub == "render" || sub == "draw") && targets.is_empty() {
                 let ext = if sub == "render" { "png" } else { "svg" };
                 return Err(format!(
@@ -641,7 +743,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             }
             let input = read_input_source(script_path)?;
 
-            let gate_fab = strict || !force_export;
+            let gate_fab = !force_export;
             let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
             let mut res = eval_input(
                 &mut session,
@@ -673,9 +775,8 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                 .opt_value_from_str("--rules")
                 .map_err(|e| e.to_string())?;
             let pcfg = parse_plugin_flags(&mut pargs)?;
-            let script_path: Option<String> =
-                pargs.opt_free_from_str().map_err(|e| e.to_string())?;
-            reject_remaining_args(pargs)?;
+            let script_path = take_opt_pos(&mut pargs, &mut dd)?;
+            reject_remaining_args(pargs, dd)?;
 
             let input = read_input_source(script_path)?;
             let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
@@ -704,7 +805,7 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "help" | "-h" | "--help" => {
-            reject_remaining_args(pargs)?;
+            reject_remaining_args(pargs, dd)?;
             print_usage();
             Ok(ExitCode::SUCCESS)
         }
@@ -1070,6 +1171,77 @@ route("B", layer="top", width=0.25, pts=[R1.2, (10, 7.5), R2.2])
             ExitCode::SUCCESS
         );
         assert!(forced_zip.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r4_cli_hygiene_bom_help_dashdash_strict_force_and_exts() {
+        let dir = std::env::temp_dir().join(format!("tracera_cli_r4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Subcommand -h/--help exits 0 (never "failed to read --help")
+        for sub in ["spec", "eval", "lint", "inspect", "render", "draw", "schematic", "decompile", "mcp", "plugin"] {
+            assert_eq!(
+                run_with_args(os_args(&[sub, "--help"])).unwrap(),
+                ExitCode::SUCCESS,
+                "expected --help exit 0 on {}",
+                sub
+            );
+            assert_eq!(
+                run_with_args(os_args(&[sub, "-h"])).unwrap(),
+                ExitCode::SUCCESS,
+                "expected -h exit 0 on {}",
+                sub
+            );
+        }
+        assert_eq!(run_with_args(os_args(&["plugin", "list", "--help"])).unwrap(), ExitCode::SUCCESS);
+
+        // 2. Leading UTF-8 BOM stripped + filename starting with '-' works after '--'
+        let dash_trc = dir.join("-bom_board.trc");
+        fs::write(
+            &dash_trc,
+            "\u{FEFF}board(20, 15)\nR1 = res(\"0603\", \"10k\") | at(5, 7.5)\nR2 = res(\"0603\", \"10k\") | at(15, 7.5)\nnet(\"S\", [R1.1, R2.1])\n",
+        )
+        .unwrap();
+        let orig_cwd = std::env::current_dir().unwrap();
+        let _ = std::env::set_current_dir(&dir);
+        let dash_res = run_with_args(os_args(&["inspect", "--", "-bom_board.trc"]));
+        let _ = std::env::set_current_dir(&orig_cwd);
+        assert_eq!(dash_res.unwrap(), ExitCode::SUCCESS);
+
+        // 3. Unknown --* flags rejected instead of treated as filenames
+        assert!(run_with_args(os_args(&["eval", "--nonexistent-flag"])).is_err());
+        assert!(run_with_args(os_args(&["lint", "--bogus"])).is_err());
+        assert!(run_with_args(os_args(&["inspect", "--bogus"])).is_err());
+
+        // 4. --strict --force-export writes ZIP AND exits 2 on failing board
+        let forced_zip = dir.join("strict_forced.zip");
+        assert_eq!(
+            run_with_args(os_args(&[
+                "eval",
+                "--strict",
+                "--force-export",
+                "--out",
+                forced_zip.to_str().unwrap(),
+                dash_trc.to_str().unwrap(),
+            ]))
+            .unwrap(),
+            ExitCode::from(2)
+        );
+        assert!(forced_zip.is_file(), "--strict --force-export must write fab ZIP");
+
+        // 5. Typed export extension validation
+        let trc_s = dash_trc.to_str().unwrap();
+        assert!(run_with_args(os_args(&["eval", "--kicad", "bad.txt", trc_s])).is_err());
+        assert!(run_with_args(os_args(&["eval", "--gltf", "bad.txt", trc_s])).is_err());
+        assert!(run_with_args(os_args(&["eval", "--step", "bad.txt", trc_s])).is_err());
+        assert!(run_with_args(os_args(&["render", trc_s, "bad.txt"])).is_err());
+        assert!(run_with_args(os_args(&["draw", trc_s, "bad.txt"])).is_err());
+
+        // 6. Conflicting positional file with inspect --topic rejected
+        assert!(run_with_args(os_args(&["inspect", "--topic", "rules", trc_s])).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -123,6 +123,7 @@ export function isPrivateAddress(ip: string): boolean {
   if ((g[0] & 0xe000) !== 0x2000) return true; // enforce global unicast 2000::/3
   // IANA special-purpose ranges inside 2000::/3:
   if (g[0] === 0x2001 && g[1] === 0x0000) return true; // 2001::/32 Teredo
+  if (g[0] === 0x2001 && g[1] === 0x0001 && g[2] === 0x0000) return true; // 2001:1::/48 PCP/TURN/DNS-SD anycast
   if (g[0] === 0x2001 && g[1] === 0x0002 && g[2] === 0x0000) return true; // 2001:2::/48 Benchmarking
   if (g[0] === 0x2001 && g[1] === 0x0003) return true; // 2001:3::/32 AMT
   if (g[0] === 0x2001 && g[1] === 0x0004 && g[2] === 0x0112) return true; // 2001:4:112::/48 AS112-v6
@@ -131,6 +132,7 @@ export function isPrivateAddress(ip: string): boolean {
   if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0030) return true; // 2001:30::/28 Drone Remote ID
   if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // 2001:db8::/32 Documentation
   if (g[0] === 0x2002) return isPrivateAddress(embedded(g[1], g[2])); // 2002::/16 6to4
+  if (g[0] === 0x2620 && g[1] === 0x004f && g[2] === 0x8000) return true; // 2620:4f:8000::/48 AS112 direct delegation
   if (g[0] === 0x3fff && (g[1] & 0xf000) === 0x0000) return true; // 3fff::/20 Documentation (RFC 9637)
   return false;
 }

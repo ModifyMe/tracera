@@ -279,7 +279,8 @@ fn other_two_pin_net<'a>(
     }
 }
 
-/// Parse resistance value string into Ohms (supports `5.1k`, `4k7`, `49.9`, `100R`, `4R7`, `0.05`, `1M`, `10kΩ`).
+/// Parse resistance value string into Ohms (supports `5.1k`, `4k7`, `49.9`, `100R`, `4R7`, `R0`,
+/// `1mR`, `0.05`, `1M`, `10kΩ`, `0Ω`, case-insensitive `ohm`/`ohms`).
 #[inline(never)]
 pub(crate) fn parse_resistance_ohms(raw: &str) -> Option<f64> {
     let tok = raw
@@ -290,13 +291,13 @@ pub(crate) fn parse_resistance_ohms(raw: &str) -> Option<f64> {
     if tok.is_empty() {
         return None;
     }
-    let s = tok
-        .trim_end_matches("ohms")
-        .trim_end_matches("OHMS")
-        .trim_end_matches("ohm")
-        .trim_end_matches("OHM")
-        .trim_end_matches('Ω')
-        .trim_end_matches('ω');
+    let mut s = tok.trim_end_matches(['Ω', 'ω', 'Ω']);
+    for suf in ["ohms", "ohm"] {
+        if s.len() >= suf.len() && s[s.len() - suf.len()..].eq_ignore_ascii_case(suf) {
+            s = &s[..s.len() - suf.len()];
+            break;
+        }
+    }
     if s.is_empty() {
         return None;
     }
@@ -315,8 +316,23 @@ pub(crate) fn parse_resistance_ohms(raw: &str) -> Option<f64> {
         let ch = s[pos..].chars().next()?;
         let mult = mult_for(ch)?;
         let before = &s[..pos];
-        let after = &s[pos + ch.len_utf8()..];
-        if before.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()) {
+        let mut after = &s[pos + ch.len_utf8()..];
+        // Allow trailing 'R'/'r' after a metric prefix (e.g. "1mR", "10mR", "10kR").
+        if ch != 'R' && ch != 'r' && matches!(after, "R" | "r") {
+            after = "";
+        }
+        if before.is_empty() {
+            // Allow leading-R RKM forms such as "R0", "r0", "R05", "R001".
+            if matches!(ch, 'R' | 'r')
+                && !after.is_empty()
+                && after.bytes().all(|b| b.is_ascii_digit())
+            {
+                let v: f64 = format!("0.{}", after).parse().ok()?;
+                return if v >= 0.0 { Some(v * mult) } else { None };
+            }
+            return None;
+        }
+        if !after.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         let num_str = if after.is_empty() {
@@ -610,41 +626,46 @@ impl<'a> ZeroOhmGroups<'a> {
             has_merges: false,
         };
         for comp in state.components.values() {
-            let is_r = is_resistor(comp)
-                || (comp.refdes.starts_with('R')
-                    && comp.pads.iter().filter(|p| p.has_copper()).count() == 2);
-            if !is_r {
+            let cu_pads = comp.pads.iter().filter(|p| p.has_copper()).count();
+            let is_bridge = (2..=3).contains(&cu_pads)
+                && (is_resistor(comp)
+                    || is_inductor(comp)
+                    || comp.refdes.starts_with('R')
+                    || comp.refdes.starts_with("FB")
+                    || comp.refdes.starts_with("JP"));
+            if !is_bridge {
                 continue;
             }
-            if parse_resistance_ohms(&comp.value) != Some(0.0) {
+            if !parse_resistance_ohms(&comp.value).is_some_and(|ohms| ohms <= 0.1) {
                 continue;
             }
-            let mut nets: [&str; 2] = [""; 2];
+            let mut nets: [&str; 3] = [""; 3];
             let mut count = 0usize;
             for pad in &comp.pads {
                 if pad.has_copper() {
                     if let Some(nn) = pad_net(pad_to_net, &comp.refdes, &pad.id) {
-                        if count < 2 {
+                        if !nets[..count].contains(&nn) && count < 3 {
                             nets[count] = nn;
+                            count += 1;
                         }
-                        count += 1;
                     }
                 }
             }
-            if count == 2 && nets[0] != nets[1] {
-                if let (Ok(a), Ok(b)) = (
-                    g.names.binary_search(&nets[0]),
-                    g.names.binary_search(&nets[1]),
-                ) {
-                    let ra = g.find(a);
-                    let rb = g.find(b);
-                    if ra != rb {
-                        if ra < rb {
-                            g.parent[rb] = ra;
-                        } else {
-                            g.parent[ra] = rb;
+            if count >= 2 {
+                if let Ok(a) = g.names.binary_search(&nets[0]) {
+                    for &other in &nets[1..count] {
+                        if let Ok(b) = g.names.binary_search(&other) {
+                            let ra = g.find(a);
+                            let rb = g.find(b);
+                            if ra != rb {
+                                if ra < rb {
+                                    g.parent[rb] = ra;
+                                } else {
+                                    g.parent[ra] = rb;
+                                }
+                                g.has_merges = true;
+                            }
                         }
-                        g.has_merges = true;
                     }
                 }
             }
@@ -1141,17 +1162,30 @@ fn find_resistor_between<'a>(
 // Rule 4: CircuitLedCurrentLimit & CircuitLedPolarity (Warning)
 // ---------------------------------------------------------------------------
 
+fn is_discrete_fet(c: &Component) -> bool {
+    find_alias_ci(c, "VIN").is_none()
+        && find_alias_ci(c, "VOUT").is_none()
+        && find_alias_ci(c, "D").is_some()
+        && find_alias_ci(c, "S").is_some()
+}
+
 fn net_directly_driven(state: &BoardState, net: &Net) -> bool {
     net.pads.iter().any(|pr| {
         state.resolve_pad(pr).is_some_and(|(c, pad, _)| {
-            is_active_ic(c)
-                || is_connector(c)
-                || matches!(
-                    pad.pin_type,
-                    tracera_core::PinType::Out
-                        | tracera_core::PinType::Bidir
-                        | tracera_core::PinType::PwrOut
-                )
+            // Discrete MOSFETs (including DPAK/TO-252 packages) switch current passively across
+            // D <-> S; do not treat their channel pads as active IC drivers blocking LED sink resistors.
+            let is_fet_channel_pad = is_discrete_fet(c)
+                && (find_alias_ci(c, "D").is_some_and(|ids| ids.iter().any(|id| id == &pad.id))
+                    || find_alias_ci(c, "S").is_some_and(|ids| ids.iter().any(|id| id == &pad.id)));
+            !is_fet_channel_pad
+                && (is_active_ic(c)
+                    || is_connector(c)
+                    || matches!(
+                        pad.pin_type,
+                        tracera_core::PinType::Out
+                            | tracera_core::PinType::Bidir
+                            | tracera_core::PinType::PwrOut
+                    ))
         })
     })
 }
@@ -2101,18 +2135,61 @@ fn check_diode_and_mosfet_rail_shorts(
                         if nd == ns {
                             continue;
                         }
-                        let d_pwr = !BoardState::is_ground_net_name(nd)
-                            && state.nets.get(nd).is_some_and(is_power_rail_net);
-                        let s_pwr = !BoardState::is_ground_net_name(ns)
-                            && state.nets.get(ns).is_some_and(is_power_rail_net);
+                        let is_supply_rail = |net_name: &str| -> bool {
+                            if BoardState::is_ground_net_name(net_name) {
+                                return false;
+                            }
+                            let Some(net) = state.nets.get(net_name) else {
+                                return false;
+                            };
+                            if is_power_rail_net(net) {
+                                return true;
+                            }
+                            // Also treat a net driven by a regulator VOUT/OUT or PwrOut pin as a supply rail.
+                            net.pads.iter().any(|pr| {
+                                state.resolve_pad(pr).is_some_and(|(c, pad, _)| {
+                                    if pad.pin_type == tracera_core::PinType::PwrOut {
+                                        return true;
+                                    }
+                                    if c.mount_type == MountType::Mech
+                                        || is_passive(c)
+                                        || is_connector(c)
+                                    {
+                                        return false;
+                                    }
+                                    let has_in = find_alias_ci(c, "VIN").is_some()
+                                        || find_alias_ci(c, "IN").is_some();
+                                    if !has_in {
+                                        return false;
+                                    }
+                                    let is_out_pad = find_alias_ci(c, "VOUT")
+                                        .is_some_and(|ids| ids.iter().any(|id| id == &pad.id))
+                                        || find_alias_ci(c, "OUT")
+                                            .is_some_and(|ids| ids.iter().any(|id| id == &pad.id));
+                                    is_out_pad
+                                })
+                            })
+                        };
+                        let d_pwr = is_supply_rail(nd);
+                        let s_pwr = is_supply_rail(ns);
                         let d_gnd = BoardState::is_ground_net_name(nd);
                         let s_gnd = BoardState::is_ground_net_name(ns);
-                        let vd = state.nets.get(nd).and_then(infer_net_voltage_mv);
-                        let vs = state.nets.get(ns).and_then(infer_net_voltage_mv);
-                        let rail_diff = matches!(
-                            (vd, vs),
-                            (Some(a), Some(b)) if (a - b).abs() > 0
-                        );
+                        let vd = if d_pwr || d_gnd {
+                            state.nets.get(nd).and_then(infer_net_voltage_mv)
+                        } else {
+                            None
+                        };
+                        let vs = if s_pwr || s_gnd {
+                            state.nets.get(ns).and_then(infer_net_voltage_mv)
+                        } else {
+                            None
+                        };
+                        let rail_diff = d_pwr
+                            && s_pwr
+                            && matches!(
+                                (vd, vs),
+                                (Some(a), Some(b)) if (a - b).abs() > 0
+                            );
                         if (d_pwr && s_gnd) || (s_pwr && d_gnd) || rail_diff {
                             let (pwr_pad, pwr_net, other_net) = if d_pwr || vd.unwrap_or(0).abs() >= vs.unwrap_or(0).abs() {
                                 (pd.as_str(), nd, ns)
@@ -3220,5 +3297,102 @@ mod tests {
         assert!(!led_refs.contains("D_S1"), "series LED string D_S1 must pass: {:?}", led_refs);
         assert!(!led_refs.contains("D_S2"), "series LED string D_S2 must pass: {:?}", led_refs);
         assert!(!led_refs.contains("D_FET"), "low-side MOSFET sink resistor LED must pass: {:?}", led_refs);
+    }
+
+    #[test]
+    fn r4_mosfet_low_side_load_vs_real_rail_short() {
+        // Low-side N-MOSFET switching LED_R (class voltage=24V, NOT power_source) to GND must NOT false-fire.
+        let mut st = BoardState::new();
+        let mut q_r = comp("Q_R", "SOT-23", "AO3400", &["1", "2", "3"]);
+        q_r.pin_aliases.insert("G".into(), vec!["1".into()]);
+        q_r.pin_aliases.insert("S".into(), vec!["2".into()]);
+        q_r.pin_aliases.insert("D".into(), vec!["3".into()]);
+        let mut q_bad = comp("Q_BAD", "SOT-23", "AO3400", &["1", "2", "3"]);
+        q_bad.pin_aliases.insert("G".into(), vec!["1".into()]);
+        q_bad.pin_aliases.insert("S".into(), vec!["2".into()]);
+        q_bad.pin_aliases.insert("D".into(), vec!["3".into()]);
+        let mut q_r2r = comp("Q_R2R", "SOT-23", "AO3400", &["1", "2", "3"]);
+        q_r2r.pin_aliases.insert("G".into(), vec!["1".into()]);
+        q_r2r.pin_aliases.insert("S".into(), vec!["2".into()]);
+        q_r2r.pin_aliases.insert("D".into(), vec!["3".into()]);
+        add_comp(&mut st, q_r);
+        add_comp(&mut st, q_bad);
+        add_comp(&mut st, q_r2r);
+        add_net(&mut st, "LED_R", &[("Q_R", "3")], false, Some(24_000));
+        add_net(&mut st, "24V", &[("Q_BAD", "3")], false, None);
+        add_net(&mut st, "12V", &[("Q_R2R", "3")], true, None);
+        add_net(&mut st, "3V3", &[("Q_R2R", "2")], true, None);
+        add_net(&mut st, "GND", &[("Q_R", "2"), ("Q_BAD", "2")], false, None);
+        let rep = crate::verify_board(&st);
+        let short_refs: BTreeSet<_> = rep
+            .erc_errors
+            .iter()
+            .filter(|e| e.kind == ViolationKind::CircuitPowerDomainShort)
+            .filter_map(|e| e.refdes.as_deref())
+            .collect();
+        assert!(!short_refs.contains("Q_R"), "low-side LED_R MOSFET must not false-fire: {:?}", rep.erc_errors);
+        assert!(short_refs.contains("Q_BAD"), "MOSFET D=24V S=GND must fail CircuitPowerDomainShort");
+        assert!(short_refs.contains("Q_R2R"), "MOSFET D=12V S=3V3 must fail CircuitPowerDomainShort");
+    }
+
+    #[test]
+    fn r4_zero_ohm_bridges_and_dpak_led_sink() {
+        for (refd, fp, val) in [
+            ("R1", "RES_0603", "0Ohm"),
+            ("R1", "RES_0603", "0\u{2126}"),
+            ("R1", "RES_0603", "0\u{03A9}"),
+            ("R1", "RES_0603", "R0"),
+            ("R1", "RES_0603", "0.001R"),
+            ("R1", "RES_0603", "0R001"),
+            ("R1", "RES_0603", "1mR"),
+            ("FB1", "IND_0603", "0R"),
+            ("JP1", "JP", "0R"),
+        ] {
+            let mut st = BoardState::new();
+            add_comp(&mut st, comp(refd, fp, val, &["1", "2"]));
+            add_net(&mut st, "3V3", &[(refd, "1")], true, None);
+            add_net(&mut st, "5V", &[(refd, "2")], true, None);
+            let rep = crate::verify_board(&st);
+            assert!(
+                rep.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+                "{refd} ({fp}, {val:?}) must collapse and fail CircuitPowerDomainShort: {:?}",
+                rep.erc_errors
+            );
+        }
+
+        // 3-pad 0R jumper bridging 3V3, 5V, GND
+        let mut st3 = BoardState::new();
+        add_comp(&mut st3, comp("R1", "R3P", "0R", &["1", "2", "3"]));
+        add_net(&mut st3, "3V3", &[("R1", "1")], true, None);
+        add_net(&mut st3, "5V", &[("R1", "2")], true, None);
+        add_net(&mut st3, "GND", &[("R1", "3")], false, None);
+        let rep3 = crate::verify_board(&st3);
+        assert!(
+            rep3.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "3-pad 0R bridge must fail CircuitPowerDomainShort: {:?}",
+            rep3.erc_errors
+        );
+
+        // DPAK low-side MOSFET with 330R source sink resistor to GND -> zero CircuitLedCurrentLimit warning
+        let mut st_dpak = BoardState::new();
+        let d1 = comp("D1", "LED_0603", "green", &["1", "2"]);
+        let mut q1 = comp("Q1", "DPAK", "IRL540N", &["1", "2", "3"]);
+        q1.pin_aliases.insert("G".into(), vec!["1".into()]);
+        q1.pin_aliases.insert("D".into(), vec!["2".into()]);
+        q1.pin_aliases.insert("S".into(), vec!["3".into()]);
+        let r1 = comp("R1", "RES_0603", "330R", &["1", "2"]);
+        add_comp(&mut st_dpak, d1);
+        add_comp(&mut st_dpak, q1);
+        add_comp(&mut st_dpak, r1);
+        add_net(&mut st_dpak, "5V", &[("D1", "1")], true, None);
+        add_net(&mut st_dpak, "LED_K", &[("D1", "2"), ("Q1", "2")], false, None);
+        add_net(&mut st_dpak, "SRC", &[("Q1", "3"), ("R1", "1")], false, None);
+        add_net(&mut st_dpak, "GND", &[("R1", "2")], false, None);
+        let rep_dpak = crate::verify_board(&st_dpak);
+        assert!(
+            !rep_dpak.lint_warnings.iter().any(|w| w.kind == ViolationKind::CircuitLedCurrentLimit),
+            "DPAK low-side MOSFET with 330R sink resistor must not warn: {:?}",
+            rep_dpak.lint_warnings
+        );
     }
 }

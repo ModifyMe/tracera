@@ -634,6 +634,44 @@ impl PrimMesh {
         }
         self.push_flat_poly(&pts, z_nm, facing_top);
     }
+
+    fn push_copper_obround(
+        &mut self,
+        rect: &tracera_core::OrientedRoundRect,
+        z_nm: i64,
+        facing_top: bool,
+    ) {
+        if rect.half_w == rect.half_h {
+            self.push_copper_octagon(rect.center, rect.half_w, z_nm, facing_top);
+            return;
+        }
+        let r = rect.half_w.min(rect.half_h).max(10_000) as f64;
+        let straight = (rect.half_w - rect.half_h).abs();
+        let major_x = rect.half_w > rect.half_h;
+        let mut pts = [Pt::default(); 10];
+        for i in 0..5 {
+            let a0 = if major_x {
+                ((i as f64) - 2.0) * core::f64::consts::FRAC_PI_4
+            } else {
+                (i as f64) * core::f64::consts::FRAC_PI_4
+            };
+            let a1 = a0 + core::f64::consts::PI;
+            let (p0, p1) = if major_x {
+                (
+                    Pt::new(straight + (r * a0.cos()).round() as i64, (r * a0.sin()).round() as i64),
+                    Pt::new(-straight + (r * a1.cos()).round() as i64, (r * a1.sin()).round() as i64),
+                )
+            } else {
+                (
+                    Pt::new((r * a0.cos()).round() as i64, straight + (r * a0.sin()).round() as i64),
+                    Pt::new((r * a1.cos()).round() as i64, -straight + (r * a1.sin()).round() as i64),
+                )
+            };
+            pts[i] = rect.local_to_world(p0);
+            pts[i + 5] = rect.local_to_world(p1);
+        }
+        self.push_flat_poly(&pts, z_nm, facing_top);
+    }
 }
 
 /// RFC 4648 base64 encoder (zero external dependencies).
@@ -766,9 +804,13 @@ pub fn export_gltf(state: &BoardState) -> Result<String, CoreError> {
                 if !pad.occupies_layer(layer, comp.side) {
                     continue;
                 }
-                if matches!(pad.shape, PadShape::Circle) {
-                    let r = pad.size.0.min(pad.size.1) / 2;
+                if matches!(pad.shape, PadShape::Circle) && pad.size.0 == pad.size.1 {
+                    let r = pad.size.0 / 2;
                     meshes[MAT_COPPER].push_copper_octagon(rect.center, r, z_nm, top);
+                } else if matches!(pad.shape, PadShape::Obround)
+                    || (matches!(pad.shape, PadShape::Circle) && pad.size.0 != pad.size.1)
+                {
+                    meshes[MAT_COPPER].push_copper_obround(&rect, z_nm, top);
                 } else {
                     let corners = rect.corners();
                     meshes[MAT_COPPER].push_flat_poly(&corners, z_nm, top);
@@ -1538,5 +1580,27 @@ mod tests {
         let v = nm_to_m(1_234_567);
         let parsed: f32 = fmt_f32_json(v).parse().unwrap();
         assert_eq!(parsed.to_bits(), v.to_bits(), "f32 JSON must round-trip bit-exactly");
+    }
+
+    #[test]
+    fn test_r4_gltf_nonsquare_circle_pad_emits_obround_polygon() {
+        let rect = tracera_core::OrientedRoundRect::new(
+            Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            3_000_000,
+            1_000_000,
+            0,
+            0,
+        );
+        let mut mesh = PrimMesh::default();
+        mesh.push_copper_obround(&rect, 0, true);
+        // 10-vertex stadium polygon -> 8 fan triangles (24 indices), spanning X=[8.5..11.5] mm
+        assert_eq!(mesh.positions.len(), 10);
+        assert_eq!(mesh.indices.len(), 24);
+        let min_x = mesh.positions.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let max_x = mesh.positions.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = mesh.positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        let max_y = mesh.positions.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((max_x - min_x - 0.003).abs() < 1e-5, "obround X span must be 3.0mm, got {}", max_x - min_x);
+        assert!((max_y - min_y - 0.001).abs() < 1e-5, "obround Y span must be 1.0mm, got {}", max_y - min_y);
     }
 }

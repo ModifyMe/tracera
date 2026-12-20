@@ -35,7 +35,10 @@ const MAX_TRC_DELTA_BYTES: usize = 262_144;
 
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt, UnaryOp};
 use crate::parser::parse_script;
-use crate::placer::{check_placement_cycles, legalize, optimize_placement, resolve_placement};
+use crate::placer::{
+    check_placement_cycles, legalize_with_rot_locks, optimize_placement_with_rot_locks,
+    resolve_placement_with_rot_locks,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct EvalOutcome {
@@ -115,6 +118,7 @@ enum Val {
         constraint: Option<PlacementConstraint>,
         custom_ref: Option<String>,
         unused_nc: bool,
+        explicit_rot: bool,
     },
     CompRef(String),
     PadRefs(Vec<PadRef>),
@@ -296,6 +300,7 @@ fn make_comp_draft(comp: Component, unused_nc: bool) -> Val {
         constraint: None,
         custom_ref: None,
         unused_nc,
+        explicit_rot: false,
     }
 }
 
@@ -462,6 +467,7 @@ pub fn eval_script_with_forced_rules(
         auto_unused_nc_comps: BTreeSet::new(),
         module_nets: Vec::new(),
         clusters: Vec::new(),
+        explicit_rot_refs: BTreeSet::new(),
         outcome: EvalOutcome::default(),
     };
     let mut errs: Vec<String> = Vec::new();
@@ -516,7 +522,7 @@ pub fn eval_script_with_forced_rules(
     // Resolve any pending dirty placement constraints and refresh auto-refdes before exiting
     if ctx.state.outline.is_some() {
         if !ctx.state.placement_dirty.is_empty() {
-            resolve_placement(ctx.state, false)?;
+            resolve_placement_with_rot_locks(ctx.state, false, &ctx.explicit_rot_refs)?;
         }
         refresh_auto_refdes(ctx.state);
     }
@@ -543,6 +549,8 @@ struct Evaluator<'a> {
     module_nets: Vec<String>,
     /// Script-local `cluster([...])` groups pulled together by `autoplace()`.
     clusters: Vec<Vec<String>>,
+    /// Components that received an explicit `| rot(...)` pipe (including `rot(0)`).
+    explicit_rot_refs: BTreeSet<String>,
     outcome: EvalOutcome,
 }
 
@@ -955,6 +963,7 @@ impl<'a> Evaluator<'a> {
                     constraint,
                     custom_ref,
                     unused_nc,
+                    explicit_rot,
                 } = val
                 {
                     if comp.mount_type == MountType::Mech {
@@ -974,7 +983,14 @@ impl<'a> Evaluator<'a> {
                             }
                             format!("{}{}", prefix, n)
                         });
-                        return self.commit_component(refdes, *comp, constraint, unused_nc, *line);
+                        return self.commit_component(
+                            refdes,
+                            *comp,
+                            constraint,
+                            unused_nc,
+                            explicit_rot,
+                            *line,
+                        );
                     }
                     return Err(line_err(*line, "unassigned component draft (assign to a refdes like `R1 = ...`)"));
                 }
@@ -991,9 +1007,17 @@ impl<'a> Evaluator<'a> {
                 constraint,
                 custom_ref,
                 unused_nc,
+                explicit_rot,
             } => {
                 let refdes = custom_ref.unwrap_or_else(|| name.to_string());
-                self.commit_component(refdes.clone(), *comp, constraint, unused_nc, line)?;
+                self.commit_component(
+                    refdes.clone(),
+                    *comp,
+                    constraint,
+                    unused_nc,
+                    explicit_rot,
+                    line,
+                )?;
                 if name != refdes {
                     if !name.starts_with('_') {
                         Arc::make_mut(&mut self.state.scalars)
@@ -1015,10 +1039,18 @@ impl<'a> Evaluator<'a> {
                         constraint,
                         custom_ref,
                         unused_nc,
+                        explicit_rot,
                     } = item
                     {
                         let refdes = custom_ref.unwrap_or_else(|| format!("{}_{}", name, idx));
-                        self.commit_component(refdes.clone(), *comp, constraint, unused_nc, line)?;
+                        self.commit_component(
+                            refdes.clone(),
+                            *comp,
+                            constraint,
+                            unused_nc,
+                            explicit_rot,
+                            line,
+                        )?;
                         refs.push(ScalarValue::CompRef(refdes));
                     }
                 }
@@ -1075,6 +1107,7 @@ impl<'a> Evaluator<'a> {
         mut comp: Component,
         constraint: Option<PlacementConstraint>,
         unused_nc: bool,
+        explicit_rot: bool,
         line: usize,
     ) -> Result<(), CoreError> {
         if refdes.trim().is_empty() {
@@ -1103,6 +1136,9 @@ impl<'a> Evaluator<'a> {
         }
         comp.refdes = refdes.clone();
         Arc::make_mut(&mut self.state.components).insert(refdes.clone(), comp);
+        if explicit_rot {
+            self.explicit_rot_refs.insert(refdes.clone());
+        }
         if let Some(c) = constraint {
             Arc::make_mut(&mut self.state.placement_dag).insert(refdes.clone(), c);
             check_placement_cycles(&self.state.placement_dag)?;
@@ -1843,6 +1879,7 @@ impl<'a> Evaluator<'a> {
                     constraint,
                     custom_ref: None,
                     unused_nc: false,
+                    explicit_rot: false,
                 })
             }
             "hole" => {
@@ -2367,7 +2404,7 @@ impl<'a> Evaluator<'a> {
                 let moved = if optimize {
                     self.guarded_autoplace()?
                 } else {
-                    legalize(self.state)?
+                    legalize_with_rot_locks(self.state, &self.explicit_rot_refs)?
                 };
                 refresh_auto_refdes(self.state);
                 self.outcome.moved = moved;
@@ -2419,7 +2456,7 @@ impl<'a> Evaluator<'a> {
                 }
                 self.require_board("autoroute", line)?;
                 if !self.state.placement_dirty.is_empty() {
-                    resolve_placement(self.state, false)?;
+                    resolve_placement_with_rot_locks(self.state, false, &self.explicit_rot_refs)?;
                 }
                 let ripup_raw = kw
                     .get("ripup")
@@ -2624,12 +2661,12 @@ impl<'a> Evaluator<'a> {
             self.state.components.clone(),
             self.state.placement_dirty.clone(),
         );
-        let moved = optimize_placement(self.state, &self.clusters)?;
+        let moved = optimize_placement_with_rot_locks(self.state, &self.clusters, &self.explicit_rot_refs)?;
         let d = self.placement_drc()?;
         if d > 0 {
             let opt = std::mem::replace(&mut self.state.components, c0);
             self.state.placement_dirty = d0;
-            let plain = legalize(self.state)?;
+            let plain = legalize_with_rot_locks(self.state, &self.explicit_rot_refs)?;
             if self.placement_drc()? < d {
                 return Ok(plain);
             }
@@ -2663,7 +2700,7 @@ impl<'a> Evaluator<'a> {
             }
         };
         if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
-            resolve_placement(self.state, false)?;
+            resolve_placement_with_rot_locks(self.state, false, &self.explicit_rot_refs)?;
         }
         let Some(removed_comp) = Arc::make_mut(&mut self.state.components).remove(&refdes) else {
             return Err(line_err3(line, "component '", &refdes, "' does not exist"));
@@ -2677,6 +2714,7 @@ impl<'a> Evaluator<'a> {
         Arc::make_mut(&mut self.state.placement_dag).remove(&refdes);
         Arc::make_mut(&mut self.state.placement_dirty).remove(&refdes);
         self.auto_unused_nc_comps.remove(&refdes);
+        self.explicit_rot_refs.remove(&refdes);
         // Freeze any DAG children referencing `refdes` at their current resolved position
         let frozen_children: Vec<(String, Pt)> = self
             .state
@@ -3321,7 +3359,7 @@ impl<'a> Evaluator<'a> {
         )?;
         self.require_board("route", line)?;
         if !self.state.placement_dirty.is_empty() {
-            resolve_placement(self.state, false)?;
+            resolve_placement_with_rot_locks(self.state, false, &self.explicit_rot_refs)?;
         }
         let net_name = pos
             .first()
@@ -3880,7 +3918,7 @@ impl<'a> Evaluator<'a> {
         self.plugin_calls += 1;
         let params = kwargs_to_json(kw, &["op"], line)?;
         if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
-            resolve_placement(self.state, false)?;
+            resolve_placement_with_rot_locks(self.state, false, &self.explicit_rot_refs)?;
         }
         let snapshot = self.state.clone();
         let out = match self.hooks.apply_plugin_transform(self.state, op, &params) {
@@ -4163,6 +4201,7 @@ impl<'a> Evaluator<'a> {
                 mut constraint,
                 mut custom_ref,
                 mut unused_nc,
+                mut explicit_rot,
             } => {
                 if op == "unused_nc" {
                     reject_unknown_kwargs(&kw, &[], "unused_nc", line)?;
@@ -4180,12 +4219,16 @@ impl<'a> Evaluator<'a> {
                         &kw,
                         line,
                     )?;
+                    if op == "rot" {
+                        explicit_rot = true;
+                    }
                 }
                 Ok(Val::CompDraft {
                     comp,
                     constraint,
                     custom_ref,
                     unused_nc,
+                    explicit_rot,
                 })
             }
             Val::CompRef(refdes) => {
@@ -4227,6 +4270,9 @@ impl<'a> Evaluator<'a> {
                 // Allow Turn-2 auto-orient passive to re-evaluate when a passive's `near()` constraint changes
                 if op == "near" && comp.pads.len() == 2 && !comp.locked {
                     comp.rot_mdeg = 0;
+                }
+                if op == "rot" {
+                    self.explicit_rot_refs.insert(refdes.clone());
                 }
                 Arc::make_mut(&mut self.state.components).insert(refdes.clone(), comp.clone());
                 let geometry_changed = constraint != prev_constraint
@@ -4289,6 +4335,9 @@ impl<'a> Evaluator<'a> {
         comps.insert(new_ref.to_string(), comp);
         if self.auto_unused_nc_comps.remove(old_ref) {
             self.auto_unused_nc_comps.insert(new_ref.to_string());
+        }
+        if self.explicit_rot_refs.remove(old_ref) {
+            self.explicit_rot_refs.insert(new_ref.to_string());
         }
 
         {
@@ -5180,7 +5229,8 @@ impl<'a> Evaluator<'a> {
                         } else {
                             None
                         };
-                        net.class.current_ma = Some((current_a * 1000.0).round() as i64);
+                        let new_i_ma = (current_a * 1000.0).round() as i64;
+                        net.class.current_ma = Some(net.class.current_ma.unwrap_or(0).max(new_i_ma));
                         w
                     } else {
                         if let Some(tr) = kw.get("temp_rise") {
@@ -5195,7 +5245,25 @@ impl<'a> Evaluator<'a> {
                             .max(rules.min_trace_nm);
                         net.class.width_nm = Some(iw.max(base));
                     } else if let Some(ew) = explicit_w {
-                        net.class.width_nm = Some(ew);
+                        if let Some(i_ma) = net.class.current_ma.filter(|&i| i > 0) {
+                            let tr_opt = kw
+                                .get("temp_rise")
+                                .map(|tr| tr.as_num(line, "temp_rise"))
+                                .transpose()?;
+                            let ipc_floor = ipc2152_width_nm(
+                                (i_ma as f64) / 1000.0,
+                                copper_oz,
+                                tr_opt.unwrap_or(10.0),
+                            )?;
+                            let eff_floor = if tr_opt.is_some() {
+                                ipc_floor
+                            } else {
+                                net.class.width_nm.map_or(ipc_floor, |pw| pw.min(ipc_floor))
+                            };
+                            net.class.width_nm = Some(ew.max(eff_floor));
+                        } else {
+                            net.class.width_nm = Some(ew);
+                        }
                     }
 
                     let explicit_c = kw
@@ -5220,16 +5288,22 @@ impl<'a> Evaluator<'a> {
                             .transpose()?
                             .unwrap_or(false);
                         let clr_nm = ipc2221_clearance_nm(voltage_v, coated)?;
-                        net.class.voltage_mv = Some((voltage_v * 1000.0).round() as i64);
-                        if voltage_v > 30.0 && coated {
-                            let v_i32 = voltage_v.round() as i32;
-                            net.class.voltage_coated_warn_v = Some(v_i32);
-                            safety_note = Some(format!(
-                                "SAFETY: net '{}' uses IPC-2221 B4 coated clearance at {} V peak (requires permanent conformal coating, NOT standard soldermask)",
-                                net_name, v_i32
-                            ));
-                        } else {
-                            net.class.voltage_coated_warn_v = None;
+                        let new_v_mv = (voltage_v * 1000.0).round() as i64;
+                        let prev_v_mv = net.class.voltage_mv.unwrap_or(0);
+                        let was_uncoated_hv =
+                            prev_v_mv > 30_000 && net.class.voltage_coated_warn_v.is_none();
+                        net.class.voltage_mv = Some(prev_v_mv.max(new_v_mv));
+                        if new_v_mv >= prev_v_mv {
+                            if voltage_v > 30.0 && coated && !was_uncoated_hv {
+                                let v_i32 = voltage_v.round() as i32;
+                                net.class.voltage_coated_warn_v = Some(v_i32);
+                                safety_note = Some(format!(
+                                    "SAFETY: net '{}' uses IPC-2221 B4 coated clearance at {} V peak (requires permanent conformal coating, NOT standard soldermask)",
+                                    net_name, v_i32
+                                ));
+                            } else if !coated || voltage_v <= 30.0 {
+                                net.class.voltage_coated_warn_v = None;
+                            }
                         }
                         Some(clr_nm)
                     } else {
@@ -8609,5 +8683,52 @@ net("SIG", [R1.1])
                 cy_o
             );
         }
+    }
+
+    #[test]
+    fn test_r4_class_floor_downgrade_protection_and_explicit_rot_zero_lock() {
+        let mut hooks = NoopHooks;
+        let mut st = BoardState::new();
+        eval_script(
+            &mut st,
+            r#"
+board(50, 40)
+R1 = res("0603", "10k") | at(10, 15)
+R2 = res("0603", "10k") | at(20, 15)
+net("HV_ZERO", [R1.1, R2.1]) | class(voltage=250) | class(voltage=0) | class(clearance=0.2)
+net("HV_COAT_DOWN", [R1.2, R2.2]) | class(voltage=250) | class(voltage=250, coated=true) | class(clearance=0.2)
+net("HV_COAT_UP", [R1.1]) | class(voltage=250, coated=true) | class(voltage=250, coated=false)
+net("HI_CUR", [R2.1]) | class(current=4.0) | class(width=0.15)
+net("HI_CUR_ZERO", [R2.2]) | class(current=4.0) | class(current=0) | class(width=0.15)
+net("HI_CUR_TR20", [R1.2]) | class(current=4.0, temp_rise=20.0) | class(width=0.15)
+J_A = usb_c("16p_m12") | edge("north", inset=0) | rot(0)
+J_B = usb_c("16p_m12") | rot(360) | edge("east", inset=0)
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+
+        // Voltage downgrade & coated downgrade bypasses blocked
+        assert_eq!(st.nets["HV_ZERO"].class.voltage_mv, Some(250_000));
+        assert_eq!(st.nets["HV_ZERO"].class.clearance_nm, Some(1_250_000));
+        assert_eq!(st.nets["HV_COAT_DOWN"].class.voltage_mv, Some(250_000));
+        assert_eq!(st.nets["HV_COAT_DOWN"].class.voltage_coated_warn_v, None);
+        assert_eq!(st.nets["HV_COAT_DOWN"].class.clearance_nm, Some(1_250_000));
+        // Upgrading coated -> uncoated clears warning and raises clearance to 1.25 mm
+        assert_eq!(st.nets["HV_COAT_UP"].class.voltage_coated_warn_v, None);
+        assert_eq!(st.nets["HV_COAT_UP"].class.clearance_nm, Some(1_250_000));
+
+        // Current IPC-2152 min width floor enforced against subsequent width=0.15 and current=0
+        let w4_10 = ipc2152_width_nm(4.0, 1, 10.0).unwrap();
+        let w4_20 = ipc2152_width_nm(4.0, 1, 20.0).unwrap();
+        assert!(w4_10 > 1_000_000 && w4_20 < w4_10);
+        assert_eq!(st.nets["HI_CUR"].class.width_nm, Some(w4_10));
+        assert_eq!(st.nets["HI_CUR_ZERO"].class.current_ma, Some(4_000));
+        assert_eq!(st.nets["HI_CUR_ZERO"].class.width_nm, Some(w4_10));
+        assert_eq!(st.nets["HI_CUR_TR20"].class.width_nm, Some(w4_20));
+
+        // Explicit rot(0) and rot(360) must NOT be overwritten by edge() auto-rotation
+        assert_eq!(st.components["J_A"].rot_mdeg, 0, "edge('north') | rot(0) must stay 0");
+        assert_eq!(st.components["J_B"].rot_mdeg, 0, "rot(360) | edge('east') must stay 0");
     }
 }

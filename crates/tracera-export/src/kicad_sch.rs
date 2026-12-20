@@ -1780,5 +1780,59 @@ mod tests {
             sch
         );
     }
+
+    #[test]
+    fn test_r4_pwr_conflict_marker_exports_shorted_power_symbols() {
+        let mut st = BoardState::new();
+        let mut marker = mk_comp(
+            "PWR_CONFLICT_1",
+            "PWR_CONFLICT",
+            "+12V <-> +3V3 <-> +5V",
+            MountType::Mech,
+            vec![
+                Pad {
+                    size: (0, 0),
+                    ..mk_pad("1", PinType::PwrOut, HoleType::None)
+                },
+                Pad {
+                    size: (0, 0),
+                    ..mk_pad("2", PinType::PwrOut, HoleType::None)
+                },
+                Pad {
+                    size: (0, 0),
+                    ..mk_pad("3", PinType::PwrOut, HoleType::None)
+                },
+            ],
+            &[("+12V", &["1"]), ("+3V3", &["2"]), ("+5V", &["3"])],
+        );
+        marker.dnp = true;
+        Arc::make_mut(&mut st.components).insert("PWR_CONFLICT_1".into(), marker);
+        Arc::make_mut(&mut st.nets).insert(
+            "+12V".into(),
+            Net {
+                name: "+12V".into(),
+                pads: vec![
+                    PadRef::new("PWR_CONFLICT_1", "1"),
+                    PadRef::new("PWR_CONFLICT_1", "2"),
+                    PadRef::new("PWR_CONFLICT_1", "3"),
+                ],
+                class: NetClass::default(),
+                power_source: false,
+            },
+        );
+
+        let sch = export_kicad_sch(&st).unwrap();
+        assert_balanced_sexpr(&sch);
+        for rail in ["+12V", "+3V3", "+5V"] {
+            assert!(
+                sch.contains(&format!("(lib_id \"TraceraPower:{}\")", rail)),
+                "missing shorted power symbol {} in exported .kicad_sch:\n{}",
+                rail,
+                sch
+            );
+        }
+        assert_eq!(sch.matches("  (wire (pts ").count(), 2, "expected 2 wires linking 3 conflicting rails:\n{}", sch);
+        assert_eq!(sch.matches("  (junction ").count(), 1, "expected 1 junction at middle rail:\n{}", sch);
+    }
 }
 

@@ -1282,47 +1282,202 @@ describe("Round 1 adversarial hardening fixes (D3 - advanced)", () => {
     }
   });
 
-  test("P1: bus_match formatPreservedVia preserves lock=true/false on vias", () => {
+  test("P1 / R4-B P0 #3: bus_match does not duplicate locked vias under include_locked=false, and preserves lock=true under include_locked=true", () => {
     const board = makeBaseBoard(50, 30, 2, "2l");
     board.tracks.push(
       {
         layer: "top",
         a: [5_000_000, 15_000_000],
-        b: [25_000_000, 15_000_000],
+        b: [10_000_000, 15_000_000],
         width_nm: 200_000,
         net: "BUS_L",
-        origin: "manual",
-        locked: false,
+        origin: "plugin",
+        locked: true,
       },
       {
         layer: "bottom",
-        a: [25_000_000, 15_000_000],
+        a: [10_000_000, 15_000_000],
         b: [30_000_000, 15_000_000],
         width_nm: 200_000,
         net: "BUS_L",
-        origin: "manual",
+        origin: "auto",
         locked: false,
       },
     );
-    board.vias.push({
-      pos: [25_000_000, 15_000_000],
-      drill_nm: 300_000,
-      outer_dia_nm: 600_000,
-      net: "BUS_L",
-      origin: "manual",
-      tented_top: false,
-      tented_bottom: false,
-      locked: true,
-      start_layer: "top",
-      end_layer: "bottom",
-      kind: "through",
-      filled_capped: false,
+    board.vias.push(
+      {
+        pos: [10_000_000, 15_000_000],
+        drill_nm: 300_000,
+        outer_dia_nm: 600_000,
+        net: "BUS_L",
+        origin: "plugin",
+        tented_top: false,
+        tented_bottom: false,
+        locked: true,
+        start_layer: "top",
+        end_layer: "bottom",
+        kind: "through",
+        filled_capped: false,
+      },
+      {
+        pos: [30_000_000, 15_000_000],
+        drill_nm: 300_000,
+        outer_dia_nm: 600_000,
+        net: "BUS_L",
+        origin: "auto",
+        tented_top: true,
+        tented_bottom: true,
+        locked: false,
+        start_layer: "top",
+        end_layer: "bottom",
+        kind: "through",
+        filled_capped: false,
+      },
+    );
+
+    // Default (include_locked=false): locked fanout via & track remain on board and MUST NOT be re-emitted;
+    // unlocked via IS removed by unroute and re-emitted with lock=false.
+    const resDefault = applyBusMatch(board, { nets: ["BUS_L"], target_mm: 32.0, tol_mm: 0.5 });
+    assertSafeTrcDelta(resDefault.trc_delta);
+    expect(resDefault.trc_delta).toContain('unroute("BUS_L", include_locked=false)');
+    const defaultViaLines = resDefault.trc_delta.split("\n").filter((l) => l.startsWith("via("));
+    expect(defaultViaLines.length).toBe(1);
+    expect(defaultViaLines[0]).toContain("via(30, 15,");
+    expect(defaultViaLines[0]).toContain("lock=false");
+    expect(resDefault.trc_delta).not.toContain("via(10, 15,");
+
+    // Explicit include_locked=true: unroute removes ALL vias, so locked via IS re-emitted with lock=true.
+    const resLocked = applyBusMatch(board, {
+      nets: ["BUS_L"],
+      target_mm: 32.0,
+      tol_mm: 0.5,
+      include_locked: true,
     });
-    const res = applyBusMatch(board, { nets: ["BUS_L"], target_mm: 30.0, tol_mm: 0.5 });
-    assertSafeTrcDelta(res.trc_delta);
-    const viaLine = res.trc_delta.split("\n").find((l) => l.startsWith("via("));
-    expect(viaLine).toBeDefined();
-    expect(viaLine).toContain("lock=true");
+    assertSafeTrcDelta(resLocked.trc_delta, { allowIncludeLocked: true });
+    expect(resLocked.trc_delta).toContain('unroute("BUS_L", include_locked=true)');
+    const lockedViaLines = resLocked.trc_delta.split("\n").filter((l) => l.startsWith("via("));
+    expect(lockedViaLines.length).toBe(2);
+    expect(lockedViaLines.some((l) => l.includes("via(10, 15,") && l.includes("lock=true"))).toBe(true);
+    expect(lockedViaLines.some((l) => l.includes("via(30, 15,") && l.includes("lock=false"))).toBe(true);
+  });
+
+  test("R4-B P1 #5: bus_match meanders wide-open 44mm straight manual trace on 60x40 board (3.46mm & 13.46mm deficit)", () => {
+    for (const [extraY, expectedTargetMm] of [
+      [23_000_000, 47.46],
+      [28_000_000, 57.46],
+    ] as const) {
+      const board = makeBaseBoard(60, 40, 2, "2l");
+      board.components.push(
+        {
+          refdes: "J1",
+          footprint_name: "Header_2x1",
+          value: "",
+          side: "top",
+          pos: [8_000_000, 20_000_000],
+          rot_mdeg: 0,
+          courtyard: [-1_500_000, -2_800_000, 1_500_000, 2_800_000],
+          body: [-1_270_000, -2_540_000, 1_270_000, 2_540_000],
+          pads: [
+            {
+              id: "1",
+              pos: [0, 1_270_000],
+              world_pos: [8_000_000, 21_270_000],
+              size: [1_700_000, 1_700_000],
+              rot_mdeg: 0,
+              world_rot_mdeg: 0,
+              shape: "rect",
+              radius_nm: 0,
+              hole_type: "pth",
+              drill_nm: 1_000_000,
+              net: "A",
+            },
+            {
+              id: "2",
+              pos: [0, -1_270_000],
+              world_pos: [8_000_000, 18_730_000],
+              size: [1_700_000, 1_700_000],
+              rot_mdeg: 0,
+              world_rot_mdeg: 0,
+              shape: "circle",
+              radius_nm: 0,
+              hole_type: "pth",
+              drill_nm: 1_000_000,
+              net: "B",
+            },
+          ],
+        },
+        {
+          refdes: "J2",
+          footprint_name: "Header_2x1",
+          value: "",
+          side: "top",
+          pos: [52_000_000, 20_000_000],
+          rot_mdeg: 0,
+          courtyard: [-1_500_000, -2_800_000, 1_500_000, 2_800_000],
+          body: [-1_270_000, -2_540_000, 1_270_000, 2_540_000],
+          pads: [
+            {
+              id: "1",
+              pos: [0, 1_270_000],
+              world_pos: [52_000_000, 21_270_000],
+              size: [1_700_000, 1_700_000],
+              rot_mdeg: 0,
+              world_rot_mdeg: 0,
+              shape: "rect",
+              radius_nm: 0,
+              hole_type: "pth",
+              drill_nm: 1_000_000,
+              net: "A",
+            },
+            {
+              id: "2",
+              pos: [0, -1_270_000],
+              world_pos: [52_000_000, 18_730_000],
+              size: [1_700_000, 1_700_000],
+              rot_mdeg: 0,
+              world_rot_mdeg: 0,
+              shape: "circle",
+              radius_nm: 0,
+              hole_type: "pth",
+              drill_nm: 1_000_000,
+              net: "B",
+            },
+          ],
+        },
+      );
+      board.nets.push(
+        { name: "A", power_source: false, pads: [], class: { width_nm: null, clearance_nm: null, via_drill_nm: null, via_od_nm: null, priority: 0 } },
+        { name: "B", power_source: false, pads: [], class: { width_nm: null, clearance_nm: null, via_drill_nm: null, via_od_nm: null, priority: 0 } },
+      );
+      // Manual `route(...)` tracks in Tracera default to locked: true, origin: "manual"
+      board.tracks.push(
+        { layer: "top", a: [8_000_000, 21_270_000], b: [20_000_000, 21_270_000], width_nm: 250_000, net: "A", origin: "manual", locked: true },
+        { layer: "top", a: [20_000_000, 21_270_000], b: [20_000_000, extraY], width_nm: 250_000, net: "A", origin: "manual", locked: true },
+        { layer: "top", a: [20_000_000, extraY], b: [40_000_000, extraY], width_nm: 250_000, net: "A", origin: "manual", locked: true },
+        { layer: "top", a: [40_000_000, extraY], b: [40_000_000, 21_270_000], width_nm: 250_000, net: "A", origin: "manual", locked: true },
+        { layer: "top", a: [40_000_000, 21_270_000], b: [52_000_000, 21_270_000], width_nm: 250_000, net: "A", origin: "manual", locked: true },
+        { layer: "top", a: [8_000_000, 18_730_000], b: [52_000_000, 18_730_000], width_nm: 250_000, net: "B", origin: "manual", locked: true },
+      );
+
+      // End-to-end through JSON-RPC handler (verifies index.ts dispatchTransform allowIncludeLocked)
+      const rpcResp = handleRequest({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "transform/apply",
+        params: { board, op: "bus_match", params: { nets: ["A", "B"], tol_mm: 0.2 } },
+      });
+      expect(rpcResp.error).toBeUndefined();
+      const res = rpcResp.result as { trc_delta: string; notes: string[] };
+      expect(res.notes.join("\n")).not.toContain("no obstacle-free straight span");
+      const routes = parseEmittedRoutes(res.trc_delta);
+      const bRoute = routes.find((r) => r.net === "B");
+      expect(bRoute).toBeDefined();
+      let bLen = 0;
+      for (let i = 0; i + 1 < bRoute!.pts.length; i++) {
+        bLen += distPt(bRoute!.pts[i]!, bRoute!.pts[i + 1]!);
+      }
+      expect(Math.abs(bLen - expectedTargetMm * 1_000_000)).toBeLessThanOrEqual(200_000);
+    }
   });
 
   test("P1: specctra iterative parser enforces depth cap (2048) instead of throwing RangeError stack overflow", () => {

@@ -657,9 +657,16 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
     if !outline.vscore_lines.is_empty() {
         let _ = writeln!(out, "    (40 \"User.Drawings\" user)");
     }
+    let any_cpl_offset = state
+        .components
+        .values()
+        .any(|c| c.cpl_rot_offset_mdeg != 0 || c.cpl_xy_offset_nm != Pt::new(0, 0));
     let _ = writeln!(out, "    (44 \"Edge.Cuts\" user)");
     let _ = writeln!(out, "    (46 \"B.CrtYd\" user)");
     let _ = writeln!(out, "    (47 \"F.CrtYd\" user)");
+    if any_cpl_offset {
+        let _ = writeln!(out, "    (49 \"F.Fab\" user)");
+    }
     let _ = writeln!(out, "  )");
     if outline.layer_count >= 4 {
         let stackup = if outline.stackup.layer_count() == outline.layer_count {
@@ -877,6 +884,23 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                 silk_s,
                 det_uuid(&format!("fp:{}:tref", comp.refdes)),
                 mirror_j
+            );
+        }
+        if comp.cpl_rot_offset_mdeg != 0 {
+            let _ = writeln!(
+                out,
+                "    (property \"Tracera_Cpl_Rot_Mdeg\" \"{}\" (at 0 0 0) (layer \"F.Fab\") (hide yes) (uuid \"{}\") (effects (font (size 1 1) (thickness 0.15))))",
+                comp.cpl_rot_offset_mdeg,
+                det_uuid(&format!("fp:{}:cpl_rot", comp.refdes))
+            );
+        }
+        if comp.cpl_xy_offset_nm != Pt::new(0, 0) {
+            let _ = writeln!(
+                out,
+                "    (property \"Tracera_Cpl_Xy_Nm\" \"{},{}\" (at 0 0 0) (layer \"F.Fab\") (hide yes) (uuid \"{}\") (effects (font (size 1 1) (thickness 0.15))))",
+                comp.cpl_xy_offset_nm.x,
+                comp.cpl_xy_offset_nm.y,
+                det_uuid(&format!("fp:{}:cpl_xy", comp.refdes))
             );
         }
         let attr_s = if board_only {
@@ -1870,5 +1894,37 @@ mod tests {
         let line_a2 = pcb_txt.lines().find(|l| l.contains("(pad \"A2\"")).unwrap();
         assert!(line_a1.contains("(zone_connect 2)"), "BGA ball A1 must emit zone_connect 2: {}", line_a1);
         assert!(!line_a2.contains("(zone_connect 2)"), "non-fine-pitch pad A2 should keep thermal relief: {}", line_a2);
+    }
+
+    #[test]
+    fn test_r4_kicad_pcb_persists_nonzero_cpl_offsets() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            30 * NM_PER_MM,
+            20 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let mut c1 = mk_comp("J1", "USB_C", "USB", MountType::Smd, 2);
+        c1.cpl_rot_offset_mdeg = 180_000;
+        c1.cpl_xy_offset_nm = Pt::new(150_000, 2_500_000);
+        let c2 = mk_comp("R1", "R_0603", "10k", MountType::Smd, 2);
+        Arc::make_mut(&mut st.components).insert("J1".into(), c1);
+        Arc::make_mut(&mut st.components).insert("R1".into(), c2);
+
+        let pcb = export_kicad_pcb(&st).unwrap();
+        assert!(pcb.contains("(49 \"F.Fab\" user)"), "must declare F.Fab layer when emitting CPL offsets");
+        assert!(
+            pcb.contains("(property \"Tracera_Cpl_Rot_Mdeg\" \"180000\" (at 0 0 0) (layer \"F.Fab\") (hide yes)"),
+            "missing Tracera_Cpl_Rot_Mdeg:\n{}",
+            pcb
+        );
+        assert!(
+            pcb.contains("(property \"Tracera_Cpl_Xy_Nm\" \"150000,2500000\" (at 0 0 0) (layer \"F.Fab\") (hide yes)"),
+            "missing Tracera_Cpl_Xy_Nm:\n{}",
+            pcb
+        );
+        assert_eq!(pcb.matches("Tracera_Cpl_Rot_Mdeg").count(), 1);
+        assert_eq!(pcb.matches("Tracera_Cpl_Xy_Nm").count(), 1);
     }
 }

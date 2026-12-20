@@ -16,7 +16,8 @@ use std::sync::Arc;
 use tracera_core::json::{parse_json_with_limit, Json};
 use tracera_core::{
     cross128, deg_to_mdeg, dist_sq128, fmt_nm_mm, isqrt128, mm_to_nm, norm_mdeg, point_in_polygon,
-    polygon_area_2x, polygon_bbox, rect_with_corner_radius_poly, rotate_pt, validate_model3d_path,
+    polygon_area_2x, polygon_bbox, polygon_is_self_intersecting, rect_with_corner_radius_poly,
+    rotate_pt, validate_model3d_path,
     BoardOutline, BoardState, Component, CopperOrigin, CopperPour, CoreError, DesignRules,
     HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer, Model3dRef, MountType, Net, NetClass,
     Pad, PadRef, PadShape, PinType, PlacementConstraint, PlaneIntent, PourShape, Pt, RectNm,
@@ -321,14 +322,21 @@ pub fn parse_kicad_pcb_with_options(
             pts.pop();
         }
         if pts.len() >= 3 {
+            if polygon_is_self_intersecting(&pts) {
+                return Err(CoreError::from_str(
+                    "kicad_pcb: self-intersecting Edge.Cuts polygon",
+                ));
+            }
             let area2 = polygon_area_2x(&pts);
+            if area2 == 0 {
+                return Err(CoreError::from_str(
+                    "kicad_pcb: zero-area Edge.Cuts polygon",
+                ));
+            }
             if area2 < 0 {
                 pts.reverse();
             }
-            let abs_area = area2.abs();
-            if abs_area > 0 {
-                converted_loops.push((abs_area, pts));
-            }
+            converted_loops.push((area2.abs(), pts));
         }
     }
     tracera_core::compact_sort_by(&mut converted_loops, |a, b| b.0.cmp(&a.0));
@@ -342,6 +350,10 @@ pub fn parse_kicad_pcb_with_options(
             }
         }
         (outer, cuts)
+    } else if !edge_polys_k.is_empty() || !edge_segs_k.is_empty() {
+        return Err(CoreError::from_str(
+            "kicad_pcb: Edge.Cuts defines no valid non-zero-area closed outline",
+        ));
     } else {
         let w = mm_to_nm((max_kx - min_kx).max(2.0))?;
         let h = mm_to_nm((max_ky - min_ky).max(2.0))?;
@@ -441,23 +453,22 @@ pub fn parse_kicad_pcb_with_options(
                 let net_name = resolve_net_child(sub, &net_id_map);
                 let a = to_pt(x1, y1)?;
                 let b = to_pt(x2, y2)?;
-                if a != b {
-                    if tracks.len() >= MAX_PCB_TRACKS {
-                        return Err(CoreError::fmt(format_args!(
-                            "kicad_pcb: track segment count exceeds MAX_PCB_TRACKS ({})",
-                            MAX_PCB_TRACKS
-                        )));
-                    }
-                    tracks.push(TrackSegment {
-                        layer,
-                        a,
-                        b,
-                        width_nm,
-                        net: net_name,
-                        origin: CopperOrigin::Manual(None),
-                        locked: true,
-                    });
+                // Preserve zero-length copper segments (a == b) so copper-dot shorts stay visible to DRC.
+                if tracks.len() >= MAX_PCB_TRACKS {
+                    return Err(CoreError::fmt(format_args!(
+                        "kicad_pcb: track segment count exceeds MAX_PCB_TRACKS ({})",
+                        MAX_PCB_TRACKS
+                    )));
                 }
+                tracks.push(TrackSegment {
+                    layer,
+                    a,
+                    b,
+                    width_nm,
+                    net: net_name,
+                    origin: CopperOrigin::Manual(None),
+                    locked: true,
+                });
             }
             "arc" => {
                 let layer_s = find_child(sub, "layer")
@@ -1098,6 +1109,8 @@ fn parse_pcb_footprint(
     let mut refdes = String::new();
     let mut tracera_ref: Option<String> = None;
     let mut explicit_overhang = false;
+    let mut cpl_rot_offset_mdeg: i32 = 0;
+    let mut cpl_xy_offset_nm = Pt::new(0, 0);
     let mut value = String::new();
     let mut ref_label_info: Option<(f64, f64, i32, i64, i64, bool)> = None;
     let mut explicit_dnp = false;
@@ -1147,6 +1160,20 @@ fn parse_pcb_footprint(
                     tracera_ref = Some(val.to_string());
                 } else if key == "Tracera_Overhang" {
                     explicit_overhang = val.eq_ignore_ascii_case("true");
+                } else if key == "Tracera_Cpl_Rot_Mdeg" {
+                    if let Ok(v) = val.trim().parse::<i32>() {
+                        cpl_rot_offset_mdeg = norm_mdeg(v);
+                    }
+                } else if key == "Tracera_Cpl_Xy_Nm" {
+                    if let Some((xs, ys)) = val.trim().split_once(',') {
+                        if let (Ok(x), Ok(y)) =
+                            (xs.trim().parse::<i64>(), ys.trim().parse::<i64>())
+                        {
+                            if x.abs() <= MAX_COORD_NM && y.abs() <= MAX_COORD_NM {
+                                cpl_xy_offset_nm = Pt::new(x, y);
+                            }
+                        }
+                    }
                 }
             }
             "fp_text" if node.len() >= 3 => {
@@ -1825,8 +1852,8 @@ fn parse_pcb_footprint(
         locked: true,
         allow_edge_overhang,
         edge_datum_local: Pt::new(0, 0),
-        cpl_rot_offset_mdeg: 0,
-        cpl_xy_offset_nm: Pt::new(0, 0),
+        cpl_rot_offset_mdeg,
+        cpl_xy_offset_nm,
         height_nm: None,
         model3d,
         courtyard,
@@ -2894,16 +2921,59 @@ fn pts_bbox(pts: &[Pt]) -> Option<RectNm> {
     Some(r)
 }
 
-/// Linearize a 3-point KiCad circular arc (`start`, `mid`, `end`) into `steps` chords.
+/// Linearize a 3-point KiCad circular arc (`start`, `mid`, `end`) into adaptive chords
+/// bounded by `max_sagitta <= 0.01 mm` (clamped `8..=128`), including full-circle arcs where
+/// `start == end` and `mid != start`.
 fn linearize_arc_3pt(
     s: (f64, f64),
     m: (f64, f64),
     e: (f64, f64),
-    steps: usize,
+    min_steps: usize,
 ) -> Vec<(f64, f64)> {
+    const MAX_SAGITTA_MM: f64 = 0.01;
+    const MIN_STEPS: usize = 8;
+    const MAX_STEPS: usize = 128;
+
+    let adaptive_steps = |r: f64, sweep_abs: f64| -> usize {
+        let base = min_steps.max(MIN_STEPS);
+        if !r.is_finite() || r <= MAX_SAGITTA_MM {
+            return base.min(MAX_STEPS);
+        }
+        let cos_half = (1.0 - MAX_SAGITTA_MM / r).clamp(-1.0, 1.0);
+        let max_theta = 2.0 * cos_half.acos();
+        if !max_theta.is_finite() || max_theta <= 1e-6 {
+            return MAX_STEPS;
+        }
+        let req = (sweep_abs / max_theta).ceil() as usize;
+        req.clamp(base, MAX_STEPS)
+    };
+
     let (x1, y1) = s;
     let (x2, y2) = m;
     let (x3, y3) = e;
+
+    // Full-circle arc: start == end with distinct mid point (diameter = |mid - start|).
+    let dist_se = (x3 - x1).hypot(y3 - y1);
+    let dist_sm = (x2 - x1).hypot(y2 - y1);
+    if dist_se <= 1e-6 && dist_sm > 1e-6 {
+        let ux = 0.5 * (x1 + x2);
+        let uy = 0.5 * (y1 + y2);
+        let r = 0.5 * dist_sm;
+        if !r.is_finite() || r > 10_000.0 {
+            return vec![s, m, e];
+        }
+        let a1 = (y1 - uy).atan2(x1 - ux);
+        let n = adaptive_steps(r, std::f64::consts::TAU);
+        let mut out = Vec::with_capacity(n + 1);
+        out.push(s);
+        for k in 1..n {
+            let ang = a1 + std::f64::consts::TAU * (k as f64 / n as f64);
+            out.push((ux + r * ang.cos(), uy + r * ang.sin()));
+        }
+        out.push(s);
+        return out;
+    }
+
     let d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
     if d.abs() < 1e-9 {
         return vec![s, m, e];
@@ -2939,7 +3009,7 @@ fn linearize_arc_3pt(
         d_ccw_13 - std::f64::consts::TAU
     };
 
-    let n = steps.max(2);
+    let n = adaptive_steps(r, sweep.abs());
     let mut out = Vec::with_capacity(n + 1);
     out.push(s);
     for k in 1..n {
@@ -3540,10 +3610,10 @@ mod tests {
         assert_eq!(st.nets["GND"].pads.len(), 2);
         assert_eq!(st.vias.len(), 2);
         assert!(st.vias.iter().all(|v| v.net == "/MCU/UART4.TX"));
-        assert_eq!(st.tracks.len(), 10); // 1 seg + 8 arc chords + 1 In2 seg
+        assert_eq!(st.tracks.len(), 13); // 1 seg + 11 adaptive arc chords + 1 In2 seg
         assert_eq!(st.tracks[0].net, "/MCU/UART4.TX");
         assert_eq!(st.tracks[1].net, "/MCU/UART4.TX");
-        assert_eq!(st.tracks[9].net, "+3V3_ONLY_TRACK");
+        assert_eq!(st.tracks.last().unwrap().net, "+3V3_ONLY_TRACK");
 
         // Teardrop zone must be skipped; only the 2 GND plane layers (In1, In4) remain!
         assert_eq!(st.plane_intents.len(), 2);
@@ -3823,5 +3893,56 @@ mod tests {
           (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
           (via blind (at 10 10) (size 0.5) (drill 0.2) (layers "In1.Cu")))"#;
         assert!(parse_kicad_pcb(bad_via_one, &rules).is_err());
+    }
+
+    #[test]
+    fn r4_cpl_offsets_adaptive_arc_edge_validation_and_zero_len_seg() {
+        let rules = DesignRules::jlcpcb_2l();
+
+        // 1. CPL offset properties round-trip + zero-length copper segment preserved
+        let pcb = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "R_0603" (layer "F.Cu") (at 10 10 0)
+            (property "Reference" "R1" (at 0 0))
+            (property "Tracera_Cpl_Rot_Mdeg" "180000" (at 0 0) hide)
+            (property "Tracera_Cpl_Xy_Nm" "120000,-50000" (at 0 0) hide)
+            (pad "1" smd rect (at 0 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (net "SIG")))
+          (segment (start 5 5) (end 5 5) (width 0.5) (layer "F.Cu") (net "SIG")))"#;
+        let st = parse_kicad_pcb(pcb, &rules).unwrap();
+        let r1 = &st.components["R1"];
+        assert_eq!(r1.cpl_rot_offset_mdeg, 180_000);
+        assert_eq!(r1.cpl_xy_offset_nm, Pt::new(120_000, -50_000));
+        assert_eq!(st.tracks.len(), 1, "zero-length copper segment must be preserved");
+        assert_eq!(st.tracks[0].a, st.tracks[0].b);
+
+        // 2. Adaptive sagitta (<= 0.01 mm) and full-circle start == end arcs
+        let semi = linearize_arc_3pt((-20.0, 0.0), (0.0, 20.0), (20.0, 0.0), 8);
+        assert!(semi.len() > 20, "r=20mm semicircle needs adaptive subdivision: {}", semi.len());
+        let max_sag = semi
+            .windows(2)
+            .map(|w| {
+                let mx = 0.5 * (w[0].0 + w[1].0);
+                let my = 0.5 * (w[0].1 + w[1].1);
+                20.0 - mx.hypot(my)
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(max_sag <= 0.011, "max sagitta {max_sag} mm exceeded 0.01 mm");
+        let full = linearize_arc_3pt((0.0, 0.0), (10.0, 0.0), (0.0, 0.0), 8);
+        assert!(full.len() > 16, "full circle must produce > 16 points: {}", full.len());
+        assert_eq!(full.first(), full.last());
+
+        // 3. Reject self-intersecting outer Edge.Cuts, self-intersecting cutout, and zero-area Edge.Cuts
+        let bowtie_outer = r#"(kicad_pcb (version 20240108)
+          (gr_poly (pts (xy 0 0) (xy 20 20) (xy 20 0) (xy 0 20)) (layer "Edge.Cuts")))"#;
+        assert!(parse_kicad_pcb(bowtie_outer, &rules).is_err());
+
+        let bowtie_cutout = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
+          (gr_poly (pts (xy 10 10) (xy 20 20) (xy 20 10) (xy 10 20)) (layer "Edge.Cuts")))"#;
+        assert!(parse_kicad_pcb(bowtie_cutout, &rules).is_err());
+
+        let zero_area_rect = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 20 0) (layer "Edge.Cuts")))"#;
+        assert!(parse_kicad_pcb(zero_area_rect, &rules).is_err());
     }
 }

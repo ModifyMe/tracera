@@ -122,6 +122,16 @@ fn dirty_closure(
 
 /// Resolve dirty placement constraints (or all constraints if `force_all`).
 pub fn resolve_placement(state: &mut BoardState, force_all: bool) -> Result<(), CoreError> {
+    resolve_placement_with_rot_locks(state, force_all, &BTreeSet::new())
+}
+
+/// Resolve dirty placement constraints while preserving explicit `| rot(...)` angles
+/// (including `rot(0)` / `rot(360)`).
+pub(crate) fn resolve_placement_with_rot_locks(
+    state: &mut BoardState,
+    force_all: bool,
+    explicit_rot_refs: &BTreeSet<String>,
+) -> Result<(), CoreError> {
     let outline = state
         .outline
         .as_ref()
@@ -158,7 +168,15 @@ pub fn resolve_placement(state: &mut BoardState, force_all: bool) -> Result<(), 
         if !comps.contains_key(&refdes) {
             continue;
         }
-        let new_pos = solve_single(&refdes, constraint, comps, bbox, &outline.outer, &nets_snapshot)?;
+        let new_pos = solve_single(
+            &refdes,
+            constraint,
+            comps,
+            bbox,
+            &outline.outer,
+            &nets_snapshot,
+            explicit_rot_refs,
+        )?;
         if let Some(comp) = comps.get_mut(&refdes) {
             comp.pos = new_pos;
         }
@@ -175,6 +193,153 @@ fn is_axis_aligned_rect(outer: &[Pt], bb: RectNm) -> bool {
             .all(|p| (p.x == bb.min_x || p.x == bb.max_x) && (p.y == bb.min_y || p.y == bb.max_y))
 }
 
+fn local_copper_pad_bbox(comp: &Component) -> Option<RectNm> {
+    let mut bb: Option<RectNm> = None;
+    for pad in &comp.pads {
+        if !pad.has_copper() {
+            continue;
+        }
+        let pb = if tracera_core::norm_mdeg(pad.rot_mdeg) == 0 {
+            RectNm::from_center_size(pad.pos, pad.size.0, pad.size.1)
+        } else {
+            tracera_core::OrientedRoundRect::new(pad.pos, pad.size.0, pad.size.1, 0, pad.rot_mdeg)
+                .bbox()
+        };
+        bb = Some(match bb {
+            Some(cur) => cur.union(&pb),
+            None => pb,
+        });
+    }
+    bb
+}
+
+/// Infer which local body face overhangs past the copper pads (e.g. `+Y` / `North` for
+/// `pkg:esp32_s3_wroom_1`, `-Y` / `South` for `usb_c("16p_m12")` and `jst_sh`).
+fn local_overhang_face(comp: &Component) -> CardinalDir {
+    let Some(pad_bbox) = local_copper_pad_bbox(comp) else {
+        return CardinalDir::South;
+    };
+    let pos_y = comp.body.max_y - pad_bbox.max_y;
+    let neg_y = pad_bbox.min_y - comp.body.min_y;
+    let pos_x = comp.body.max_x - pad_bbox.max_x;
+    let neg_x = pad_bbox.min_x - comp.body.min_x;
+    let max_x = pos_x.max(neg_x);
+    let max_y = pos_y.max(neg_y);
+    if max_x > max_y + 500_000 {
+        if pos_x > neg_x + 500_000 {
+            CardinalDir::East
+        } else {
+            CardinalDir::West
+        }
+    } else if pos_y > neg_y + 500_000 {
+        CardinalDir::North
+    } else {
+        CardinalDir::South
+    }
+}
+
+fn dir_angle_mdeg(dir: CardinalDir) -> i32 {
+    match dir {
+        CardinalDir::East => 0,
+        CardinalDir::North => 90_000,
+        CardinalDir::West => 180_000,
+        CardinalDir::South => 270_000,
+    }
+}
+
+fn eff_local_dir_for_side(dir: CardinalDir, is_bottom: bool) -> CardinalDir {
+    if is_bottom {
+        match dir {
+            CardinalDir::East => CardinalDir::West,
+            CardinalDir::West => CardinalDir::East,
+            other => other,
+        }
+    } else {
+        dir
+    }
+}
+
+/// Shift an unset `(0, 0)` edge datum past any copper pads protruding toward `overhang_face`
+/// (with 0.50 mm margin) so `edge(..., inset=0)` keeps all copper pads safely inside the board.
+fn effective_edge_datum_local(comp: &Component, overhang_face: CardinalDir) -> Pt {
+    if !comp.allow_edge_overhang || comp.edge_datum_local != Pt::new(0, 0) {
+        return comp.edge_datum_local;
+    }
+    let Some(pad_bbox) = local_copper_pad_bbox(comp) else {
+        return comp.edge_datum_local;
+    };
+    const PAD_EDGE_MARGIN_NM: i64 = 500_000;
+    match overhang_face {
+        CardinalDir::North if pad_bbox.max_y > 0 => {
+            Pt::new(0, pad_bbox.max_y + PAD_EDGE_MARGIN_NM)
+        }
+        CardinalDir::South if pad_bbox.min_y < 0 => {
+            Pt::new(0, pad_bbox.min_y - PAD_EDGE_MARGIN_NM)
+        }
+        CardinalDir::East if pad_bbox.max_x > 0 => {
+            Pt::new(pad_bbox.max_x + PAD_EDGE_MARGIN_NM, 0)
+        }
+        CardinalDir::West if pad_bbox.min_x < 0 => {
+            Pt::new(pad_bbox.min_x - PAD_EDGE_MARGIN_NM, 0)
+        }
+        _ => comp.edge_datum_local,
+    }
+}
+
+fn inferred_overhang_dir(comp: &Component, board_bbox: RectNm, edge_margin: i64) -> Option<CardinalDir> {
+    if !comp.allow_edge_overhang {
+        return None;
+    }
+    let eff_local = eff_local_dir_for_side(local_overhang_face(comp), comp.is_bottom());
+    let local_vec = match eff_local {
+        CardinalDir::East => Pt::new(1_000, 0),
+        CardinalDir::North => Pt::new(0, 1_000),
+        CardinalDir::West => Pt::new(-1_000, 0),
+        CardinalDir::South => Pt::new(0, -1_000),
+    };
+    let wv = tracera_core::rotate_pt(local_vec, comp.rot_mdeg);
+    let world_dir = if wv.x.abs() >= wv.y.abs() {
+        if wv.x >= 0 {
+            CardinalDir::East
+        } else {
+            CardinalDir::West
+        }
+    } else if wv.y >= 0 {
+        CardinalDir::North
+    } else {
+        CardinalDir::South
+    };
+
+    // Only allow overhang if all copper pads are already inside the board outline bbox
+    // while the component body extends past `world_dir`.
+    let mut has_copper = false;
+    for pad in &comp.pads {
+        if !pad.has_copper() {
+            continue;
+        }
+        has_copper = true;
+        let pb = comp.pad_world_oriented(pad).bbox();
+        if pb.min_x < board_bbox.min_x
+            || pb.max_x > board_bbox.max_x
+            || pb.min_y < board_bbox.min_y
+            || pb.max_y > board_bbox.max_y
+        {
+            return None;
+        }
+    }
+    if !has_copper {
+        return None;
+    }
+    let body_bb = comp.world_body_oriented().bbox();
+    let overhangs = match world_dir {
+        CardinalDir::North => body_bb.max_y > board_bbox.max_y - edge_margin,
+        CardinalDir::South => body_bb.min_y < board_bbox.min_y + edge_margin,
+        CardinalDir::East => body_bb.max_x > board_bbox.max_x - edge_margin,
+        CardinalDir::West => body_bb.min_x < board_bbox.min_x + edge_margin,
+    };
+    overhangs.then_some(world_dir)
+}
+
 fn solve_single(
     refdes: &str,
     constraint: &PlacementConstraint,
@@ -182,6 +347,7 @@ fn solve_single(
     board_bbox: RectNm,
     outline_outer: &[Pt],
     nets: &BTreeMap<String, tracera_core::Net>,
+    explicit_rot_refs: &BTreeSet<String>,
 ) -> Result<Pt, CoreError> {
     match constraint {
         PlacementConstraint::Fixed(pt) => Ok(*pt),
@@ -192,17 +358,16 @@ fn solve_single(
             offset_nm,
         } => {
             let comp = comps.get_mut(refdes).unwrap();
-            // Auto-orient overhanging edge connectors (mouth local -Y faces the chosen edge),
+            let overhang_face = local_overhang_face(comp);
+            // Auto-orient overhanging parts so their inferred overhang face aligns with `side`,
             // and align single-row THT headers / screw terminals parallel to the chosen edge,
-            // without overwriting an explicit non-zero user rotation.
-            if comp.rot_mdeg == 0 {
+            // without overwriting an explicit user rotation (including `rot(0)`).
+            if comp.rot_mdeg == 0 && !explicit_rot_refs.contains(refdes) {
                 if comp.allow_edge_overhang {
-                    comp.rot_mdeg = match side {
-                        CardinalDir::South => 0,
-                        CardinalDir::East => 90_000,
-                        CardinalDir::North => 180_000,
-                        CardinalDir::West => 270_000,
-                    };
+                    let eff_face = eff_local_dir_for_side(overhang_face, comp.is_bottom());
+                    comp.rot_mdeg = tracera_core::norm_mdeg(
+                        dir_angle_mdeg(*side) - dir_angle_mdeg(eff_face),
+                    );
                 } else if comp.mount_type == tracera_core::MountType::Tht && comp.pads.len() >= 2 {
                     let row_horiz = comp.pads.iter().all(|p| p.pos.y == 0);
                     let row_vert = comp.pads.iter().all(|p| p.pos.x == 0);
@@ -241,9 +406,10 @@ fn solve_single(
                     )));
                 }
             }
-            // Shift so local edge_datum_local maps to datum_target
+            // Shift so effective local edge datum maps to datum_target
+            let datum_local = effective_edge_datum_local(comp, overhang_face);
             let datum_off = tracera_core::local_to_board(
-                comp.edge_datum_local,
+                datum_local,
                 Pt::new(0, 0),
                 comp.rot_mdeg,
                 comp.is_bottom(),
@@ -347,7 +513,15 @@ fn solve_single(
             target_ref,
             base,
         } => {
-            let mut pos = solve_single(refdes, base, comps, board_bbox, outline_outer, nets)?;
+            let mut pos = solve_single(
+                refdes,
+                base,
+                comps,
+                board_bbox,
+                outline_outer,
+                nets,
+                explicit_rot_refs,
+            )?;
             let target = comps.get(target_ref).ok_or_else(|| {
                 CoreError::new(format!(
                     "align() target component '{}' not found",
@@ -547,7 +721,7 @@ fn clamp_comp_to_board(
     let old = comp.pos;
     let b = comp.world_courtyard_bbox();
     let overhang_dir = if comp.allow_edge_overhang {
-        edge_lock
+        edge_lock.or_else(|| inferred_overhang_dir(comp, board_bbox, edge_margin))
     } else {
         None
     };
@@ -694,15 +868,26 @@ fn keepout_push(
 /// Damped iterative courtyard/keepout/outline legalizer (§5.2).
 /// Returns `(refdes, displacement_nm)` for every component moved > 10 um.
 pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError> {
-    legalize_impl(state, &[])
+    legalize_with_rot_locks(state, &BTreeSet::new())
+}
+
+pub(crate) fn legalize_with_rot_locks(
+    state: &mut BoardState,
+    explicit_rot_refs: &BTreeSet<String>,
+) -> Result<Vec<(String, i64)>, CoreError> {
+    legalize_impl(state, &[], explicit_rot_refs)
 }
 
 /// legalize() core; `pin[i]` additionally pins the i-th (sorted) component in place
 /// (autoplace pins explicit placements in its first pass, follower-carrying roots in its last).
 #[inline(never)]
-fn legalize_impl(state: &mut BoardState, pin: &[bool]) -> Result<Vec<(String, i64)>, CoreError> {
+fn legalize_impl(
+    state: &mut BoardState,
+    pin: &[bool],
+    explicit_rot_refs: &BTreeSet<String>,
+) -> Result<Vec<(String, i64)>, CoreError> {
     // 1. Resolve any dirty placement DAG subtrees first
-    resolve_placement(state, false)?;
+    resolve_placement_with_rot_locks(state, false, explicit_rot_refs)?;
 
     let outline = state
         .outline
@@ -1357,7 +1542,16 @@ pub fn optimize_placement(
     state: &mut BoardState,
     clusters: &[Vec<String>],
 ) -> Result<Vec<(String, i64)>, CoreError> {
-    resolve_placement(state, false)?;
+    optimize_placement_with_rot_locks(state, clusters, &BTreeSet::new())
+}
+
+#[inline(never)]
+pub(crate) fn optimize_placement_with_rot_locks(
+    state: &mut BoardState,
+    clusters: &[Vec<String>],
+    explicit_rot_refs: &BTreeSet<String>,
+) -> Result<Vec<(String, i64)>, CoreError> {
+    resolve_placement_with_rot_locks(state, false, explicit_rot_refs)?;
     let outline = state
         .outline
         .as_ref()
@@ -1560,10 +1754,10 @@ pub fn optimize_placement(
         }
     }
     mark_roots_dirty(state, &names, &root);
-    legalize_impl(state, &pin)?;
+    legalize_impl(state, &pin, explicit_rot_refs)?;
     // Re-attach followers to their (possibly shoved) roots so groups start rigidly consistent.
     mark_roots_dirty(state, &names, &root);
-    resolve_placement(state, false)?;
+    resolve_placement_with_rot_locks(state, false, explicit_rot_refs)?;
 
     // 3. Deterministic simulated annealing on weighted HPWL with strictly legal moves.
     for (i, c) in state.components.values().enumerate() {
@@ -1767,7 +1961,7 @@ pub fn optimize_placement(
         *p = roots.contains(&i) && mem_start[i + 1] - mem_start[i] > 1;
     }
     mark_roots_dirty(state, &names, &root);
-    legalize_impl(state, &pin)?;
+    legalize_impl(state, &pin, explicit_rot_refs)?;
     Ok(moved_since(state, names, initial_pos))
 }
 
@@ -2099,5 +2293,170 @@ mod tests {
             "board_poly([(0,0),(30,0),(30,14),(5,14),(5,30),(0,30)])\nU1 = soic(8) | at(2.0, 24.0)\nlegalize()\n",
         );
         assert_eq!(outside(&narrow), Vec::<String>::new(), "narrow concave arm must converge inside");
+    }
+
+    fn make_esp32_like_module() -> Component {
+        // Mirrors pkg:esp32_s3_wroom_1: body [-9..9] x [-12.75..12.75], copper pads max_y = +5.70 mm,
+        // antenna overhang zone +6.25..+12.75 mm (local +Y / North), edge_datum_local = (0, 0).
+        let pads = vec![
+            tracera_core::Pad {
+                id: "1".into(),
+                pos: Pt::new(-8_750_000, 5_250_000),
+                size: (1_500_000, 900_000),
+                rot_mdeg: 0,
+                shape: tracera_core::PadShape::Rect,
+                hole_type: tracera_core::HoleType::None,
+                drill_nm: 0,
+                slot_nm: None,
+                mask_expansion_nm: None,
+                paste_apertures: vec![],
+                pin_type: tracera_core::PinType::PwrIn,
+                thermal_relief: true,
+                fine_pitch: false,
+            },
+            tracera_core::Pad {
+                id: "15".into(),
+                pos: Pt::new(0, -12_500_000),
+                size: (900_000, 1_500_000),
+                rot_mdeg: 0,
+                shape: tracera_core::PadShape::Rect,
+                hole_type: tracera_core::HoleType::None,
+                drill_nm: 0,
+                slot_nm: None,
+                mask_expansion_nm: None,
+                paste_apertures: vec![],
+                pin_type: tracera_core::PinType::Bidir,
+                thermal_relief: true,
+                fine_pitch: false,
+            },
+            tracera_core::Pad {
+                id: "40".into(),
+                pos: Pt::new(8_750_000, 5_250_000),
+                size: (1_500_000, 900_000),
+                rot_mdeg: 0,
+                shape: tracera_core::PadShape::Rect,
+                hole_type: tracera_core::HoleType::None,
+                drill_nm: 0,
+                slot_nm: None,
+                mask_expansion_nm: None,
+                paste_apertures: vec![],
+                pin_type: tracera_core::PinType::PwrIn,
+                thermal_relief: true,
+                fine_pitch: false,
+            },
+        ];
+        Component {
+            refdes: "U3".into(),
+            footprint_name: "ESP32-S3-WROOM-1".into(),
+            value: "ESP32-S3-WROOM-1".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: tracera_core::MountType::Smd,
+            dnp: false,
+            side: tracera_core::Layer::Top,
+            pos: Pt::new(0, 0),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: true,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::new(-9_750_000, -13_500_000, 9_750_000, 13_000_000),
+            body: RectNm::new(-9_000_000, -12_750_000, 9_000_000, 12_750_000),
+            pads,
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: vec![],
+            courtyard_extra: vec![],
+            thermal_vias: vec![],
+        }
+    }
+
+    #[test]
+    fn test_r4_edge_overhang_infers_north_face_datum_rot_lock_and_at_legalize() {
+        let board_bb = RectNm::new(0, 0, 50_000_000, 40_000_000);
+        // 1. North overhang module on edge("north", inset=0): rot stays 0°, datum shifts to y=+6.20mm
+        //    so ALL copper pads stay >= 0.50 mm inside board edge while antenna overhangs +Y!
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(tracera_core::BoardOutline::rect(50_000_000, 40_000_000, 1_600_000, 1)));
+        Arc::make_mut(&mut st.components).insert("U3".into(), make_esp32_like_module());
+        Arc::make_mut(&mut st.placement_dag).insert(
+            "U3".into(),
+            PlacementConstraint::Edge {
+                side: CardinalDir::North,
+                inset_nm: 0,
+                offset_nm: 0,
+            },
+        );
+        Arc::make_mut(&mut st.placement_dirty).insert("U3".into());
+        resolve_placement(&mut st, false).unwrap();
+        let u3 = &st.components["U3"];
+        assert_eq!(u3.rot_mdeg, 0, "north-overhang module on edge('north') must NOT flip 180 deg");
+        assert_eq!(u3.pos, Pt::new(25_000_000, 33_800_000), "edge datum must shift to +6.20mm");
+        for p in &u3.pads {
+            let pb = RectNm::from_center_size(u3.pad_world_pos(p), p.size.0, p.size.1);
+            assert!(pb.max_y <= board_bb.max_y - 500_000, "pad {} too close to north edge: {:?}", p.id, pb);
+            assert!(pb.min_y >= board_bb.min_y, "pad {} outside south edge: {:?}", p.id, pb);
+        }
+        assert!(u3.world_body_oriented().bbox().max_y > board_bb.max_y, "antenna must overhang north edge");
+
+        // 2. Check all 4 sides for North-overhang module: East->270°, South->180°, West->90°
+        for (side, exp_rot) in [
+            (CardinalDir::East, 270_000),
+            (CardinalDir::South, 180_000),
+            (CardinalDir::West, 90_000),
+        ] {
+            let mut s2 = BoardState::new();
+            s2.outline = Some(Arc::new(tracera_core::BoardOutline::rect(50_000_000, 40_000_000, 1_600_000, 1)));
+            Arc::make_mut(&mut s2.components).insert("U3".into(), make_esp32_like_module());
+            Arc::make_mut(&mut s2.placement_dag).insert(
+                "U3".into(),
+                PlacementConstraint::Edge { side, inset_nm: 0, offset_nm: 0 },
+            );
+            Arc::make_mut(&mut s2.placement_dirty).insert("U3".into());
+            resolve_placement(&mut s2, false).unwrap();
+            assert_eq!(s2.components["U3"].rot_mdeg, exp_rot, "side={:?}", side);
+        }
+
+        // 3. Explicit rot(0) lock prevents edge("south") from overwriting rotation to 180°
+        let mut s_lock = BoardState::new();
+        s_lock.outline = Some(Arc::new(tracera_core::BoardOutline::rect(50_000_000, 40_000_000, 1_600_000, 1)));
+        Arc::make_mut(&mut s_lock.components).insert("U3".into(), make_esp32_like_module());
+        Arc::make_mut(&mut s_lock.placement_dag).insert(
+            "U3".into(),
+            PlacementConstraint::Edge {
+                side: CardinalDir::South,
+                inset_nm: 0,
+                offset_nm: 0,
+            },
+        );
+        Arc::make_mut(&mut s_lock.placement_dirty).insert("U3".into());
+        let mut rot_locks = BTreeSet::new();
+        rot_locks.insert("U3".to_string());
+        resolve_placement_with_rot_locks(&mut s_lock, false, &rot_locks).unwrap();
+        assert_eq!(s_lock.components["U3"].rot_mdeg, 0, "explicit rot(0) must not be overwritten");
+
+        // 4. usb_c("16p_m12") keeps South overhang face and (0, 0) edge datum untouched
+        let st_usb = run("board(50, 40)\nJ1 = usb_c(\"16p_m12\") | edge(\"north\", inset=0)\n");
+        assert_eq!(st_usb.components["J1"].rot_mdeg, 180_000);
+        assert_eq!(st_usb.components["J1"].pos, Pt::new(25_000_000, 40_000_000));
+
+        // 5. at() + legalize() preserves intentional antenna overhang when copper pads are inside board
+        let mut s_at = BoardState::new();
+        s_at.outline = Some(Arc::new(tracera_core::BoardOutline::rect(50_000_000, 40_000_000, 1_600_000, 1)));
+        let mut mod_at = make_esp32_like_module();
+        mod_at.pos = Pt::new(25_000_000, 33_800_000);
+        Arc::make_mut(&mut s_at.components).insert("U3".into(), mod_at);
+        Arc::make_mut(&mut s_at.placement_dag).insert("U3".into(), PlacementConstraint::Fixed(Pt::new(25_000_000, 33_800_000)));
+        legalize(&mut s_at).unwrap();
+        assert_eq!(
+            s_at.components["U3"].pos.y, 33_800_000,
+            "legalize() must NOT drag an at()-placed antenna back inside the board"
+        );
     }
 }

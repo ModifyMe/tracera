@@ -17,6 +17,7 @@ import {
   DiodeModel,
   Element,
   emitDeck,
+  G_ISO_REF,
   GLEAK,
   GMIN,
   MosModel,
@@ -198,6 +199,7 @@ interface Ctx {
 
 class MnaSystem {
   readonly nodeIdx = new Map<string, number>();
+  readonly isoNodeIdx = new Set<number>();
   readonly branchIdx = new Map<string, number>();
   readonly diodeInt = new Map<string, number>();
   readonly elements: Element[];
@@ -209,6 +211,11 @@ class MnaSystem {
     this.elements = circ.elements.filter((e) => !(e.kind === "V" && scen.disabled?.has(e.name)));
     let k = 0;
     for (const node of circ.nodes) this.nodeIdx.set(node, k++);
+    for (const g of circ.intentionalIsolatedGrounds ?? []) {
+      const node = circ.netToNode.get(g);
+      const i = node ? this.nodeIdx.get(node) : undefined;
+      if (i !== undefined) this.isoNodeIdx.add(i);
+    }
     for (const e of this.elements) {
       if (e.kind === "D" && e.model.rs > 0) this.diodeInt.set(e.name, k++);
     }
@@ -262,7 +269,7 @@ function assemble(
     add(a, c, -g);
     add(c, a, -g);
   };
-  for (let i = 0; i < sys.nNodes; i++) A[i * n + i] += GLEAK + ctx.gshunt;
+  for (let i = 0; i < sys.nNodes; i++) A[i * n + i] += (sys.isoNodeIdx.has(i) ? G_ISO_REF : GLEAK) + ctx.gshunt;
 
   for (const e of sys.elements) {
     switch (e.kind) {

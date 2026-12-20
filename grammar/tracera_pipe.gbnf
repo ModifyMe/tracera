@@ -14,7 +14,7 @@ add-expr       ::= mul-expr (ws ("+" | "-") ws mul-expr)*
 mul-expr       ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*
 unary-expr     ::= ("+" | "-") ws unary-expr | postfix
 
-postfix        ::= ref-atom ( "." (ident | [0-9]+) | "[" ws-nl expr ws-nl "]" )* | literal
+postfix        ::= ref-atom ( "." ident | "[" ws-nl expr ws-nl "]" )* ( "." [0-9]+ )? | literal
 ref-atom       ::= call | tuple-or-paren | list-lit | ident
 literal        ::= number | string | "true" | "false"
 call           ::= ident "(" ws-nl arg-list? ws-nl ")"

@@ -78,7 +78,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
     }
     let bytes = src.as_bytes();
     let n = bytes.len();
-    let mut i = 0usize;
+    // Skip a leading UTF-8 BOM (0xEF 0xBB 0xBF) without shifting Token.start/end byte offsets
+    // used by parser.rs to slice `def` sources out of the original `src`.
+    let mut i = if src.starts_with('\u{FEFF}') { 3 } else { 0 };
     let mut line = 1usize;
     let mut col = 1usize;
     let mut out = Vec::with_capacity(src.len() / 4 + 16);
@@ -321,9 +323,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
             });
             continue;
         }
+        let ch = src[i..].chars().next().unwrap_or(b as char);
         return Err(CoreError::fmt(format_args!(
             "line {}:{}: unexpected character '{}'",
-            line, col, b as char
+            line, col, ch
         )));
     }
 
@@ -335,4 +338,39 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
         end: n,
     });
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_r4_lexer_strips_leading_utf8_bom_and_decodes_unicode_error() {
+        // Leading UTF-8 BOM is ignored while preserving byte offsets for `def` slicing.
+        let src = "\u{FEFF}def f() = 1\nR1 = res(\"0603\", \"10k\")";
+        let toks = tokenize(src).unwrap();
+        assert_eq!(toks[0].kind, TokenKind::Def);
+        assert_eq!(toks[0].line, 1);
+        assert_eq!(toks[0].col, 1);
+        assert_eq!(&src[toks[0].start..toks[0].end], "def");
+
+        // Unexpected non-ASCII character decodes full UTF-8 scalar instead of Latin-1 byte.
+        let err = tokenize("R1 = §").unwrap_err().to_string();
+        assert!(
+            err.contains("'§'"),
+            "expected decoded Unicode char '§' in error, got: {}",
+            err
+        );
+        assert!(
+            !err.contains("'Â'"),
+            "must not print raw UTF-8 lead byte as Latin-1: {}",
+            err
+        );
+        let bom_mid = tokenize("R1 = 1\u{FEFF}").unwrap_err().to_string();
+        assert!(
+            !bom_mid.contains("'ï'"),
+            "mid-file BOM must not print raw 0xEF as Latin-1 'ï': {}",
+            bom_mid
+        );
+    }
 }

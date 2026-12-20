@@ -12,6 +12,7 @@ export type RenderView =
   | "schematic";
 export type SpecTopic =
   | "core"
+  | "workflow"
   | "footprints"
   | "routing"
   | "assembly"
@@ -22,15 +23,44 @@ export type TxAction = "checkpoint" | "rollback" | "undo" | "reset";
 
 export type {
   BoardIrV1,
+  ComponentIr,
   ComponentSpec,
+  ComponentSpecPad,
+  CopperLayerName,
+  DesignRulesIr,
+  DielectricLayerIr,
+  LocalThermalViaIr,
+  Model3dRefIr,
+  NetIr,
+  OutlineIr,
+  PadIr,
+  PanelIr,
+  PluginCapability,
   PluginExportFile,
   PluginTransformResult,
   PluginViolation,
+  PourIr,
+  PtNm,
+  RectNm,
+  SilkPrimitiveIr,
+  TrackIr,
   TraceraPluginManifest,
+  TraceraPluginPermissions,
+  ViaIr,
 } from "./plugin.d.ts";
 
-export interface EvalOptions {
+export interface PluginCliOptions {
+  pluginDir?: string | string[];
+  allowPlugins?: string[];
+  moduleDir?: string | string[];
+  trustWorkspacePlugins?: boolean;
+  allowPluginNet?: boolean;
+  offline?: boolean;
+}
+
+export interface EvalOptions extends PluginCliOptions {
   strict?: boolean;
+  forceExport?: boolean;
   critique?: boolean;
   rules?: string;
   out?: string;
@@ -44,6 +74,7 @@ export interface EvalOptions {
   draw?: string;
   gltf?: string;
   step?: string;
+  export?: string | string[];
   view?: RenderView;
 }
 
@@ -57,6 +88,7 @@ export interface LintViolation {
   refdes?: string;
   pad_id?: string;
   net?: string;
+  plugin_code?: string;
 }
 
 export interface LintReport {
@@ -90,6 +122,7 @@ export interface CliResult {
 
 export interface SessionEvalOptions {
   strict?: boolean;
+  force_export?: boolean;
   out?: string[];
   view?: RenderView;
 }
@@ -121,11 +154,14 @@ export function renderKicadFile(
 ): CliResult;
 
 export class TraceraSession {
-  static open(opts?: { root?: string; logPath?: string }): Promise<TraceraSession>;
+  static open(opts?: { root?: string; logPath?: string } & PluginCliOptions): Promise<TraceraSession>;
   eval(code: string, opts?: SessionEvalOptions): Promise<ToolCallResult>;
   inspect(opts?: SessionInspectOptions): Promise<ToolCallResult>;
   tx(action: TxAction, tag?: string): Promise<ToolCallResult>;
-  export(paths: string[], opts?: { view?: RenderView; strict?: boolean }): Promise<ToolCallResult>;
+  export(
+    paths: string[],
+    opts?: { view?: RenderView; strict?: boolean; force_export?: boolean }
+  ): Promise<ToolCallResult>;
   close(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }

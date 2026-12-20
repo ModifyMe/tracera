@@ -238,4 +238,28 @@ autoroute()
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R4 SDK parity: workflow topic, force_export, plugin flags, and -- flag-injection guard", async () => {
+    expect(getSpec("workflow")).toContain("Senior-EE");
+    expect(() => lintKicadFile("--bogus-flag.kicad_pcb")).toThrow();
+
+    const dir = mkdtempSync(join(tmpdir(), "tracera-sdk-r4-"));
+    try {
+      const dirty = `board(20, 15)\nR1 = res("0603", "10k") | at(5, 7.5)\nR2 = res("0603", "10k") | at(15, 7.5)\nnet("S", [R1.1, R2.1])\n`;
+      const forcedZip = join(dir, "forced.zip");
+      const rForced = evalBoard(dirty, { strict: true, forceExport: true, out: forcedZip });
+      expect(rForced.exitCode).toBe(2);
+      expect(existsSync(forcedZip)).toBe(true);
+
+      await using session = await TraceraSession.open({ root: dir, offline: true });
+      const ev = await session.eval(dirty, { strict: true, force_export: true, out: ["s_forced.zip"] });
+      expect(ev.isError).toBe(false);
+      expect(existsSync(join(dir, "s_forced.zip"))).toBe(true);
+      const ex = await session.export(["e_forced.zip"], { strict: true, force_export: true });
+      expect(ex.isError).toBe(false);
+      expect(existsSync(join(dir, "e_forced.zip"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

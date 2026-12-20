@@ -285,7 +285,7 @@ fn draw_svg_board_panel(
                     -(comp.pad_world_rot(pad) as f64) / 1000.0
                 };
                 match pad.shape {
-                    PadShape::Circle => {
+                    PadShape::Circle if pad.size.0 == pad.size.1 => {
                         let _ = writeln!(
                             s,
                             "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\"/>",
@@ -294,7 +294,7 @@ fn draw_svg_board_panel(
                     }
                     _ => {
                         let rx = match pad.shape {
-                            PadShape::Obround => pw.min(ph) * 0.5,
+                            PadShape::Obround | PadShape::Circle => pw.min(ph) * 0.5,
                             PadShape::RoundedRect { radius_nm } => (radius_nm as f64 / NM_PER_MM as f64) * scale,
                             _ => 0.0,
                         };
@@ -844,4 +844,97 @@ fn xml_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use tracera_core::{BoardOutline, Component, MountType, Pad, PinType, RectNm};
+
+    #[test]
+    fn test_r4_svg_renders_nonsquare_circle_pad_as_obround_rect() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            20 * NM_PER_MM,
+            20 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let comp = Component {
+            refdes: "J1".into(),
+            footprint_name: "OBROUND_TEST".into(),
+            value: "T".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(10 * NM_PER_MM, 10 * NM_PER_MM),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::new(-2 * NM_PER_MM, -2 * NM_PER_MM, 2 * NM_PER_MM, 2 * NM_PER_MM),
+            body: RectNm::new(-2 * NM_PER_MM, -2 * NM_PER_MM, 2 * NM_PER_MM, 2 * NM_PER_MM),
+            pads: vec![
+                Pad {
+                    id: "1".into(),
+                    pos: Pt::new(-2 * NM_PER_MM, 0),
+                    size: (2_400_000, 1_000_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Circle,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+                Pad {
+                    id: "2".into(),
+                    pos: Pt::new(2 * NM_PER_MM, 0),
+                    size: (1_000_000, 1_000_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Circle,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+            ],
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: vec![],
+            courtyard_extra: vec![],
+            thermal_vias: vec![],
+        };
+        Arc::make_mut(&mut st.components).insert("J1".into(), comp);
+        let svg = render_svg(&st, None).unwrap();
+        assert_eq!(
+            svg.matches("<circle ").count(),
+            1,
+            "only square Circle pad 2 should emit <circle>, got:\n{}",
+            svg
+        );
+        assert!(
+            svg.contains("transform=\"rotate("),
+            "non-square Circle pad 1 must emit rounded <rect> with rotate transform:\n{}",
+            svg
+        );
+    }
 }

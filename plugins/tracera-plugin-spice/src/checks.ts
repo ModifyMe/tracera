@@ -18,6 +18,7 @@ import {
   Element,
   fmtR,
   isGroundNet,
+  isIsolatedGroundNet,
   MosModel,
 } from "./models.ts";
 import { Backend, chooseBackend, ElementOp, elementOps, OpPoint, operatingPoint, Scenario, transient, TranResult } from "./solver.ts";
@@ -108,11 +109,13 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
   const decks: SpiceAnalysis["decks"] = [];
   const compByRef = new Map(board.components.map((c) => [c.refdes, c]));
 
+  const isAnyGround = (net: string) => isGroundNet(net) || isIsolatedGroundNet(net);
+
   // Nets whose simulation is compromised by parts left open (unknown values)
   const tainted = new Map<string, string[]>();
   for (const u of circ.unknownValues) {
     const c = compByRef.get(u.refdes);
-    for (const p of c?.pads ?? []) if (p.net && !isGroundNet(p.net)) tainted.set(p.net, [...(tainted.get(p.net) ?? []), `${u.refdes} '${u.value}'`]);
+    for (const p of c?.pads ?? []) if (p.net && !isAnyGround(p.net)) tainted.set(p.net, [...(tainted.get(p.net) ?? []), `${u.refdes} '${u.value}'`]);
   }
   const taintOf = (...nets: (string | null | undefined)[]): string | null => {
     const hits = new Set<string>();
@@ -120,31 +123,87 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
     return hits.size ? [...hits].join(", ") : null;
   };
 
+  // ---- Power-domain connected components (excluding global node "0")
+  // Galvanically isolated domains (e.g. HV_LINE/HV_GND vs USB VBUS/GND -> AP2112K -> 3V3) do not share
+  // non-ground circuit elements, so each domain keeps its own primary source active during nominal `.op`.
+  const domAdj = new Map<string, string[]>();
+  const linkDom = (a: string | null | undefined, b: string | null | undefined) => {
+    if (!a || !b || a === "0" || b === "0" || a === b) return;
+    domAdj.set(a, [...(domAdj.get(a) ?? []), b]);
+    domAdj.set(b, [...(domAdj.get(b) ?? []), a]);
+  };
+  for (const e of circ.elements) {
+    switch (e.kind) {
+      case "R":
+      case "C":
+      case "L":
+        linkDom(e.a, e.b);
+        break;
+      case "D":
+        linkDom(e.a, e.k);
+        break;
+      case "M":
+        linkDom(e.d, e.s);
+        linkDom(e.d, e.g);
+        linkDom(e.s, e.g);
+        break;
+      case "V":
+      case "I":
+      case "LOAD":
+        linkDom(e.p, e.n);
+        break;
+      case "REG":
+        linkDom(e.vin, e.out);
+        linkDom(e.out, e.fb);
+        linkDom(e.vin, e.gnd);
+        linkDom(e.out, e.gnd);
+        break;
+    }
+  }
+  const domainOfNode = new Map<string, number>();
+  let nextDomId = 0;
+  for (const n of circ.nodes) {
+    if (n === "0" || domainOfNode.has(n)) continue;
+    const id = nextDomId++;
+    const st = [n];
+    domainOfNode.set(n, id);
+    while (st.length) {
+      const cur = st.pop()!;
+      for (const nb of domAdj.get(cur) ?? []) {
+        if (!domainOfNode.has(nb)) {
+          domainOfNode.set(nb, id);
+          st.push(nb);
+        }
+      }
+    }
+  }
+
   // ---- Nominal operating point
-  // Nominal = primary (non-keyed) inputs only; keyed USB inputs are secondary (programming / OR-ed supply),
-  // otherwise e.g. VBUS through an OR-ing diode would mask a mis-set buck output.
-  const primary = circ.sources.filter((s) => !s.keyed);
-  const secondary = primary.length ? circ.sources.filter((s) => s.keyed) : [];
+  // Within each power domain, non-keyed inputs are primary and keyed USB inputs are secondary (OR-ed/programming),
+  // so VBUS through an OR-ing diode never masks a mis-set buck output in the same domain, while an isolated
+  // USB domain (with no non-keyed primary in its domain) keeps VBUS active so its regulators are verified.
+  const sourcesByDom = new Map<number, typeof circ.sources>();
+  for (const s of circ.sources) {
+    const id = domainOfNode.get(s.node) ?? nextDomId++;
+    sourcesByDom.set(id, [...(sourcesByDom.get(id) ?? []), s]);
+  }
+  const primary: typeof circ.sources = [];
+  const secondary: typeof circ.sources = [];
+  for (const domSources of sourcesByDom.values()) {
+    const domPrimary = domSources.filter((s) => !s.keyed);
+    if (domPrimary.length > 0) {
+      primary.push(...domPrimary);
+      secondary.push(...domSources.filter((s) => s.keyed));
+    } else {
+      primary.push(...domSources);
+    }
+  }
   if (secondary.length) circ.assumptions.push(`nominal operating point uses the primary input(s) ${primary.map((s) => s.net).join(", ")}; secondary keyed input(s) ${secondary.map((s) => s.net).join(", ")} off`);
   const nomScen: Scenario = { name: "nominal", disabled: new Set(secondary.map((s) => s.name)) };
   const nomOp = await operatingPoint(circ, nomScen, backend);
   decks.push({ name: "nominal .op", deck: nomOp.deck });
   const nominal: ScenarioResult = { name: "nominal", op: nomOp, ops: elementOps(circ, nomOp, nomScen) };
   const nodeV = (op: OpPoint, net: string | null | undefined) => (net ? op.v.get(circ.netToNode.get(net) ?? "") ?? 0 : 0);
-
-  // ---- Reverse polarity scenarios
-  const reverse: ScenarioResult[] = [];
-  for (const src of circ.sources) {
-    if (src.keyed) continue;
-    const scen: Scenario = {
-      name: `reverse ${src.net}`,
-      sourceValues: new Map([[src.name, -src.volts]]),
-      disabled: new Set(circ.sources.filter((s) => s.name !== src.name).map((s) => s.name)),
-    };
-    const op = await operatingPoint(circ, scen, backend);
-    decks.push({ name: `${scen.name} .op`, deck: op.deck });
-    reverse.push({ name: scen.name, op, ops: elementOps(circ, op, scen) });
-  }
 
   // ---- Power rails table & IC supply map (for reverse-polarity protection coverage)
   const IC_SUPPLY_ALIAS = /^(VIN|VCC|VDD|VM|VMOT|V_M|VS|VBUS|VPWR|AVDD|DVDD|IOVDD|VDDIO|3V3|5V|VBAT|V_BAT)$/i;
@@ -157,14 +216,14 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
     if (!isIc) continue;
     const seenForComp = new Set<string>();
     for (const p of c.pads) {
-      if (p.pin_type === "pwr_in" && p.net && !isGroundNet(p.net)) seenForComp.add(p.net);
+      if (p.pin_type === "pwr_in" && p.net && !isAnyGround(p.net)) seenForComp.add(p.net);
     }
     if ((c.voltage_rating_mv != null && c.voltage_rating_mv > 0) || seenForComp.size === 0) {
       for (const [alias, padIds] of Object.entries(c.pin_aliases ?? {})) {
         if (!IC_SUPPLY_ALIAS.test(alias)) continue;
         for (const pid of padIds) {
           const net = c.pads.find((p) => p.id === pid)?.net;
-          if (net && !isGroundNet(net)) seenForComp.add(net);
+          if (net && !isAnyGround(net)) seenForComp.add(net);
         }
       }
     }
@@ -178,14 +237,14 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
   const rails: RailRow[] = [];
   const railNets = new Set<string>();
   for (const s of circ.sources) railNets.add(s.net);
-  for (const n of board.nets ?? []) if (n.power_source && !isGroundNet(n.name)) railNets.add(n.name);
-  for (const n of regNets) railNets.add(n);
-  for (const n of icSupplyNets.keys()) railNets.add(n);
-  for (const p of circ.parts.values()) if (p.role === "load" && p.nets.vdd) railNets.add(p.nets.vdd);
+  for (const n of board.nets ?? []) if (n.power_source && !isAnyGround(n.name)) railNets.add(n.name);
+  for (const n of regNets) if (!isAnyGround(n)) railNets.add(n);
+  for (const n of icSupplyNets.keys()) if (!isAnyGround(n)) railNets.add(n);
+  for (const p of circ.parts.values()) if (p.role === "load" && p.nets.vdd && !isAnyGround(p.nets.vdd)) railNets.add(p.nets.vdd);
   for (const e of circ.seriesEdges) {
     if (railNets.has(e.a) || railNets.has(e.b)) {
-      railNets.add(e.a);
-      railNets.add(e.b);
+      if (!isAnyGround(e.a)) railNets.add(e.a);
+      if (!isAnyGround(e.b)) railNets.add(e.b);
     }
   }
   for (const net of [...railNets].sort()) {
@@ -193,6 +252,53 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
     const reg = circ.regulators.find((r) => r.railNet === net || r.outNet === net);
     const role = src ? `input (${src.volts} V${src.connector ? `, ${src.connector}` : ""})` : reg ? `${reg.refdes} ${reg.type === "buck" ? (reg.outNet === net ? "switch node" : "output") : "output"}` : circ.regulators.some((r) => r.vinNet === net) ? "regulator input" : "rail";
     rails.push({ net, volts: nodeV(nomOp, net), role });
+  }
+
+  const bi = new Map<string, string[]>();
+  for (const e of circ.seriesEdges) {
+    if (e.protective) continue;
+    bi.set(e.a, [...(bi.get(e.a) ?? []), e.b]);
+    bi.set(e.b, [...(bi.get(e.b) ?? []), e.a]);
+  }
+  const upstreamOf = (net: string) => {
+    const seen = new Set([net]);
+    const st = [net];
+    while (st.length) for (const nb of bi.get(st.pop()!) ?? []) if (!seen.has(nb)) (seen.add(nb), st.push(nb));
+    return seen;
+  };
+
+  // ---- Reverse polarity scenarios
+  // Add a realistic 20 kΩ off-state bleed impedance on downstream protected rails in the reversed
+  // source's domain so nanoamp diode reverse leakage against the 1 GΩ numerical Rleak never swings
+  // an open-circuit protected rail to -Vin (while backwards/missing protection still conducts > 100 µA).
+  const RP_BLEED_OHMS = 20e3;
+  const secondaryNames = new Set(secondary.map((s) => s.name));
+  const reverse: ScenarioResult[] = [];
+  for (const src of circ.sources) {
+    if (src.keyed) continue;
+    const up = upstreamOf(src.net);
+    const srcDom = domainOfNode.get(src.node);
+    const bleeds: Element[] = [];
+    for (const net of [...railNets].sort()) {
+      if (isAnyGround(net) || up.has(net)) continue;
+      const node = circ.netToNode.get(net);
+      if (!node || node === "0" || node === src.gndNode) continue;
+      if (srcDom !== undefined && domainOfNode.get(node) !== srcDom) continue;
+      bleeds.push({ kind: "R", name: `R_RPBLEED_${node}`, a: node, b: src.gndNode, r: RP_BLEED_OHMS, ref: "RPBLEED" });
+    }
+    const revCirc: Circuit = bleeds.length ? { ...circ, elements: [...circ.elements, ...bleeds] } : circ;
+    const scen: Scenario = {
+      name: `reverse ${src.net}`,
+      sourceValues: new Map([[src.name, -src.volts]]),
+      disabled: new Set(
+        circ.sources
+          .filter((s) => s.name !== src.name && (domainOfNode.get(s.node) === srcDom || secondaryNames.has(s.name)))
+          .map((s) => s.name),
+      ),
+    };
+    const op = await operatingPoint(revCirc, scen, backend);
+    decks.push({ name: `${scen.name} .op`, deck: op.deck });
+    reverse.push({ name: scen.name, op, ops: elementOps(circ, op, scen) });
   }
 
   const checks: CheckSummary[] = [];
@@ -221,6 +327,15 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
         net: fg.net,
         message: `floating ground/return net '${fg.net}': ${fg.reason}`,
         hint: `rename '${fg.net}' to 'GND' if it is a typo, or bond it to primary ground via a low-impedance return path`,
+      });
+    }
+    for (const ig of circ.intentionalIsolatedGrounds) {
+      f.push({
+        check: 1,
+        status: "INFO",
+        code: "spice.isolated_ground",
+        net: ig,
+        message: `galvanically isolated return domain '${ig}' is intentionally separated from primary ground`,
       });
     }
     for (const rs of circ.railShorts) {
@@ -500,18 +615,6 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
   // =========================================================================================
   {
     const f: Finding[] = [];
-    const bi = new Map<string, string[]>();
-    for (const e of circ.seriesEdges) {
-      if (e.protective) continue;
-      bi.set(e.a, [...(bi.get(e.a) ?? []), e.b]);
-      bi.set(e.b, [...(bi.get(e.b) ?? []), e.a]);
-    }
-    const upstreamOf = (net: string) => {
-      const seen = new Set([net]);
-      const st = [net];
-      while (st.length) for (const nb of bi.get(st.pop()!) ?? []) if (!seen.has(nb)) (seen.add(nb), st.push(nb));
-      return seen;
-    };
     for (const src of circ.sources) {
       if (src.keyed) {
         f.push({ check: 3, status: "SKIP", code: "spice.reverse_polarity", net: src.net, message: `${src.net}: keyed connector (${src.connector}) — reverse insertion impossible, not tested` });
@@ -536,7 +639,7 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
         ...[...circ.parts.values()].filter((p) => p.role === "load").map((p) => p.nets.vdd!),
         ...icSupplyNets.keys(),
       ]);
-      const protectedNets = [...railNets].filter((n) => !isGroundNet(n) && (!up.has(n) || mustProtect.has(n))).sort();
+      const protectedNets = [...railNets].filter((n) => !isAnyGround(n) && (!up.has(n) || mustProtect.has(n))).sort();
       if (protectedNets.length === 0) {
         f.push({ check: 3, status: "SKIP", code: "spice.reverse_polarity", net: src.net, message: `${src.net}: no downstream rails to protect` });
         continue;
@@ -562,7 +665,9 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
       }
       const hot = [...sr.ops.values()].filter((o) => o.kind === "D" && o.i > 0.5).map((o) => `${o.ref} ${mA(o.i)}`);
       const tag = `${src.net} reversed (${V(-src.volts)}, others off)`;
-      if (vw < -0.5) {
+      const unprotectedDirect = up.has(worstNet);
+      const reverseFault = vw < -0.5 && (unprotectedDirect || isrc >= 100e-6);
+      if (reverseFault) {
         f.push({
           check: 3,
           status: "FAIL",
@@ -693,6 +798,31 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
         message: "nominal operating point did not converge — timing and gate-drive checks could not be verified",
       });
     }
+    // Actively driven power/regulator rails (buck/LDO outputs, supply inputs, IC VOUT/SW/OUT/pwr_out)
+    // must NOT be treated as passive high-impedance RC timing nodes when an IC's EN pin is tied to them.
+    const REG_OUT_ALIAS = /^(VOUT|OUT|VO|SW|PH|LX|VSW|VREG)$/i;
+    const activelyDrivenRails = new Set<string>();
+    for (const r of circ.regulators) {
+      activelyDrivenRails.add(r.railNet);
+      activelyDrivenRails.add(r.outNet);
+    }
+    for (const s of circ.sources) activelyDrivenRails.add(s.net);
+    for (const n of board.nets ?? []) if (n.power_source) activelyDrivenRails.add(n.name);
+    for (const c of board.components) {
+      if (c.dnp) continue;
+      if (!loadRefs.has(c.refdes) && !/^(U|IC|MOD|REG|VR)\d/i.test(c.refdes)) continue;
+      for (const p of c.pads) {
+        if (p.pin_type === "pwr_out" && p.net && !isAnyGround(p.net)) activelyDrivenRails.add(p.net);
+      }
+      for (const [alias, pads] of Object.entries(c.pin_aliases ?? {})) {
+        if (!REG_OUT_ALIAS.test(alias)) continue;
+        for (const pid of pads) {
+          const net = c.pads.find((p) => p.id === pid)?.net;
+          if (net && !isAnyGround(net)) activelyDrivenRails.add(net);
+        }
+      }
+    }
+
     const enNets = new Map<string, string>();
     for (const c of board.components) {
       if (!nomOp.converged) break;
@@ -701,12 +831,18 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
         if (!EN_PIN.test(alias)) continue;
         for (const pid of pads) {
           const net = c.pads.find((p) => p.id === pid)?.net;
-          if (net && !isGroundNet(net) && !enNets.has(net)) enNets.set(net, `${c.refdes}.${alias}`);
+          if (net && !isAnyGround(net) && !activelyDrivenRails.has(net) && !enNets.has(net)) {
+            enNets.set(net, `${c.refdes}.${alias}`);
+          }
         }
       }
     }
     if (nomOp.converged) {
-      for (const n of board.nets ?? []) if (EN_PIN.test(n.name) && !enNets.has(n.name)) enNets.set(n.name, n.name);
+      for (const n of board.nets ?? []) {
+        if (EN_PIN.test(n.name) && !activelyDrivenRails.has(n.name) && !enNets.has(n.name)) {
+          enNets.set(n.name, n.name);
+        }
+      }
     }
     for (const [net, pin] of [...enNets.entries()].sort()) {
       const node = circ.netToNode.get(net);

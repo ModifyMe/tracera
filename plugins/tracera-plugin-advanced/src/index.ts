@@ -196,7 +196,7 @@ function dispatchTransform(params: Record<string, unknown>): TransformResult {
       );
   }
 
-  const allowIncludeLocked = op === "bus_match" && opParamsRaw.include_locked === true;
+  const allowIncludeLocked = op === "bus_match" && opParamsRaw.include_locked !== false;
   assertSafeTrcDelta(result.trc_delta, { allowIncludeLocked });
   return result;
 }

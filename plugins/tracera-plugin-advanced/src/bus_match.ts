@@ -527,7 +527,9 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
 
   const emitUnroute =
     typeof rawParams.emit_unroute === "boolean" ? rawParams.emit_unroute : true;
-  const includeLocked = rawParams.include_locked === true;
+  const explicitIncludeLocked =
+    typeof rawParams.include_locked === "boolean" ? rawParams.include_locked : null;
+  const includeLocked = explicitIncludeLocked === true;
 
   const statsList = nets.map((n) => computeNetLengthStats(board, n));
   let targetNm: number;
@@ -571,75 +573,109 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
       continue;
     }
 
-    // Collect candidate straight H/V tracks of this net
-    const candidates: { idx: number; seg: TrackSegmentIr; len: number; isPlane: boolean }[] = [];
-    for (let i = 0; i < board.tracks.length; i++) {
-      const seg = board.tracks[i]!;
-      if (seg.net !== st.net) continue;
-      if (!includeLocked && seg.locked) continue;
-      const isH = seg.a[1] === seg.b[1];
-      const isV = seg.a[0] === seg.b[0];
-      if (!isH && !isV) continue;
-      const len = isH
-        ? Math.abs(seg.b[0] - seg.a[0])
-        : Math.abs(seg.b[1] - seg.a[1]);
-      if (len < Math.max(seg.width_nm * 6, 1_000_000)) continue;
-      candidates.push({
-        idx: i,
-        seg,
-        len,
-        isPlane: planeLayers.has(seg.layer),
-      });
-    }
-
-    // Deterministic priority: non-plane layer first, outer layer before inner, longest span first, then coordinates
-    candidates.sort((a, b) => {
-      if (a.isPlane !== b.isPlane) return a.isPlane ? 1 : -1;
-      const aOuter = a.seg.layer === "top" || a.seg.layer === "bottom" ? 0 : 1;
-      const bOuter = b.seg.layer === "top" || b.seg.layer === "bottom" ? 0 : 1;
-      if (aOuter !== bOuter) return aOuter - bOuter;
-      if (a.len !== b.len) return b.len - a.len;
-      if (a.seg.layer !== b.seg.layer) return a.seg.layer < b.seg.layer ? -1 : 1;
-      if (a.seg.a[0] !== b.seg.a[0]) return a.seg.a[0] - b.seg.a[0];
-      return a.seg.a[1] - b.seg.a[1];
-    });
-
-    const replacements = new Map<number, PtNm[]>();
-    let remDeficit = deficit;
-    let totalAdded = 0;
-
-    for (const cand of candidates) {
-      if (remDeficit <= tolNm * 0.25) break;
-      const res = tryMeanderSegment(
-        board,
-        cand.idx,
-        cand.seg,
-        remDeficit,
-        tolNm,
-        maxAmpNm,
-        extraTracks,
-        replacedTrackIndices,
-      );
-      if (!res) continue;
-
-      replacements.set(cand.idx, res.pts);
-      replacedTrackIndices.add(cand.idx);
-      for (let k = 0; k + 1 < res.pts.length; k++) {
-        extraTracks.push({
-          layer: cand.seg.layer,
-          a: res.pts[k]!,
-          b: res.pts[k + 1]!,
-          width_nm: cand.seg.width_nm,
-          net: cand.seg.net,
+    // Collect candidate straight H/V tracks of this net.
+    // Prefer unlocked tracks (e.g. autoroute) first so locked fanout stubs remain untouched.
+    // Because manual `route(...)` in Tracera defaults to `lock=true`, fall back to locked
+    // manual spans when no unlocked span succeeds and the caller did not explicitly pass
+    // `include_locked=false`.
+    const collectCandidates = (allowLocked: boolean, manualOnlyLocked: boolean) => {
+      const list: { idx: number; seg: TrackSegmentIr; len: number; isPlane: boolean }[] = [];
+      for (let i = 0; i < board.tracks.length; i++) {
+        const seg = board.tracks[i]!;
+        if (seg.net !== st.net) continue;
+        if (seg.locked) {
+          if (!allowLocked) continue;
+          if (manualOnlyLocked && seg.origin !== "manual") continue;
+        }
+        const isH = seg.a[1] === seg.b[1];
+        const isV = seg.a[0] === seg.b[0];
+        if (!isH && !isV) continue;
+        const len = isH
+          ? Math.abs(seg.b[0] - seg.a[0])
+          : Math.abs(seg.b[1] - seg.a[1]);
+        if (len < Math.max(seg.width_nm * 6, 1_000_000)) continue;
+        list.push({
+          idx: i,
+          seg,
+          len,
+          isPlane: planeLayers.has(seg.layer),
         });
       }
-      remDeficit -= res.addedNm;
-      totalAdded += res.addedNm;
+      // Deterministic priority: non-plane layer first, outer layer before inner, longest span first, then coordinates
+      list.sort((a, b) => {
+        if (a.isPlane !== b.isPlane) return a.isPlane ? 1 : -1;
+        const aOuter = a.seg.layer === "top" || a.seg.layer === "bottom" ? 0 : 1;
+        const bOuter = b.seg.layer === "top" || b.seg.layer === "bottom" ? 0 : 1;
+        if (aOuter !== bOuter) return aOuter - bOuter;
+        if (a.len !== b.len) return b.len - a.len;
+        if (a.seg.layer !== b.seg.layer) return a.seg.layer < b.seg.layer ? -1 : 1;
+        if (a.seg.a[0] !== b.seg.a[0]) return a.seg.a[0] - b.seg.a[0];
+        return a.seg.a[1] - b.seg.a[1];
+      });
+      return list;
+    };
+
+    const runCandidates = (
+      candidates: { idx: number; seg: TrackSegmentIr; len: number; isPlane: boolean }[],
+      replacements: Map<number, PtNm[]>,
+      state: { remDeficit: number; totalAdded: number; usedLocked: boolean },
+    ) => {
+      for (const cand of candidates) {
+        if (state.remDeficit <= tolNm * 0.25) break;
+        if (replacements.has(cand.idx)) continue;
+        const res = tryMeanderSegment(
+          board,
+          cand.idx,
+          cand.seg,
+          state.remDeficit,
+          tolNm,
+          maxAmpNm,
+          extraTracks,
+          replacedTrackIndices,
+        );
+        if (!res) continue;
+
+        replacements.set(cand.idx, res.pts);
+        replacedTrackIndices.add(cand.idx);
+        if (cand.seg.locked) state.usedLocked = true;
+        for (let k = 0; k + 1 < res.pts.length; k++) {
+          extraTracks.push({
+            layer: cand.seg.layer,
+            a: res.pts[k]!,
+            b: res.pts[k + 1]!,
+            width_nm: cand.seg.width_nm,
+            net: cand.seg.net,
+          });
+        }
+        state.remDeficit -= res.addedNm;
+        state.totalAdded += res.addedNm;
+      }
+    };
+
+    const replacements = new Map<number, PtNm[]>();
+    const matchState = { remDeficit: deficit, totalAdded: 0, usedLocked: false };
+
+    const primaryCandidates = collectCandidates(includeLocked, false);
+    runCandidates(primaryCandidates, replacements, matchState);
+
+    if (replacements.size === 0 && explicitIncludeLocked === null) {
+      const manualLockedCandidates = collectCandidates(true, true);
+      if (manualLockedCandidates.length > 0) {
+        runCandidates(manualLockedCandidates, replacements, matchState);
+      }
     }
 
+    const totalAdded = matchState.totalAdded;
+    const netIncludeLocked = includeLocked || matchState.usedLocked;
+
     if (replacements.size === 0) {
+      const hasLockedStraight = collectCandidates(true, false).length > 0;
+      const reason =
+        !includeLocked && explicitIncludeLocked === false && hasLockedStraight
+          ? "all straight spans are locked (pass include_locked=true to meander locked routes)"
+          : "no obstacle-free straight span available for meander";
       notes.push(
-        `Net '${st.net}': ${fmtMm(st.totalNm)}mm (deficit ${fmtMm(deficit)}mm) — no obstacle-free straight span available for meander`,
+        `Net '${st.net}': ${fmtMm(st.totalNm)}mm (deficit ${fmtMm(deficit)}mm) — ${reason}`,
       );
       continue;
     }
@@ -651,11 +687,13 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
     );
 
     if (emitUnroute) {
-      lines.push(`unroute(${quoteTrcStr(st.net)}, include_locked=${includeLocked ? "true" : "false"})`);
-      // Re-emit all tracks of this net with replaced spans swapped to trombone meanders
+      lines.push(`unroute(${quoteTrcStr(st.net)}, include_locked=${netIncludeLocked ? "true" : "false"})`);
+      // Re-emit tracks removed by unroute(), swapping replaced spans to trombone meanders.
+      // When include_locked=false, locked tracks remain intact on the board and must NOT be duplicated.
       for (let i = 0; i < board.tracks.length; i++) {
         const seg = board.tracks[i]!;
         if (seg.net !== st.net) continue;
+        if (!netIncludeLocked && seg.locked) continue;
         const repPts = replacements.get(i);
         if (repPts) {
           lines.push(
@@ -679,9 +717,12 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
           );
         }
       }
-      // Re-emit board vias of this net
+      // Re-emit board vias removed by unroute().
+      // When include_locked=false, locked vias (e.g. from bga_fanout) remain intact on the board;
+      // re-emitting them would create 0.000mm duplicate overlapping drills.
       for (const v of board.vias) {
         if (v.net !== st.net) continue;
+        if (!netIncludeLocked && v.locked) continue;
         lines.push(formatPreservedVia(v));
       }
     } else {

@@ -9,6 +9,7 @@ const VIEW_CODES = Object.assign(Object.create(null), {
   in1: 4,
   in2: 5,
   schematic: 6,
+  sch: 6,
   in3: 7,
   in4: 8,
   in5: 9,
@@ -21,7 +22,7 @@ const decoder = new TextDecoder("utf-8");
 function viewToCode(view) {
   if (!Object.prototype.hasOwnProperty.call(VIEW_CODES, view)) {
     throw new Error(
-      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1..in6|schematic)`
+      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1..in6|schematic|sch)`
     );
   }
   return VIEW_CODES[view];
@@ -206,7 +207,14 @@ export function createTraceraWasm(instance) {
       return callArtifact(src, "renderSchematicPng", (ptr, len) => fn(ptr, len));
     },
 
-    exportGerberZip(src) {
+    exportGerberZip(src, opts) {
+      if (opts?.force) {
+        const fn = requireExport(
+          exports.tracera_export_gerber_zip_force,
+          "tracera_export_gerber_zip_force"
+        );
+        return callArtifact(src, "exportGerberZip", (ptr, len) => fn(ptr, len, 1));
+      }
       return callArtifact(src, "exportGerberZip", (ptr, len) =>
         exports.tracera_export_gerber_zip(ptr, len)
       );

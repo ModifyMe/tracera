@@ -20,6 +20,7 @@ export interface TraceraPluginManifest {
   version: string;
   description?: string;
   protocol?: "jsonrpc-2.0-stdio";
+  persistent?: boolean;
   command: string[];
   capabilities: PluginCapability[];
   part_prefixes?: string[];
@@ -28,6 +29,12 @@ export interface TraceraPluginManifest {
   drc_rules?: string[];
   timeout_ms?: number;
   permissions?: TraceraPluginPermissions;
+}
+
+export interface Model3dRefIr {
+  path: string;
+  offset_nm: [number, number, number];
+  rot_mdeg: [number, number, number];
 }
 
 export interface DielectricLayerIr {
@@ -141,7 +148,9 @@ export interface ComponentIr {
   cpl_rot_offset_mdeg: number;
   cpl_xy_offset_nm: PtNm;
   height_nm: number | null;
+  model3d: Model3dRefIr | null;
   courtyard: RectNm;
+  courtyard_extra?: RectNm[];
   body: RectNm;
   pads: PadIr[];
   pin_aliases: Record<string, string[]>;
@@ -206,7 +215,13 @@ export interface BoardIrV1 {
   panel: PanelIr | null;
   components: ComponentIr[];
   nets: NetIr[];
-  diff_pairs: Array<{ net_p: string; net_n: string; max_skew_nm: number }>;
+  diff_pairs: Array<{
+    net_p: string;
+    net_n: string;
+    max_skew_nm: number;
+    gap_nm: number | null;
+    impedance_ohm: number | null;
+  }>;
   plane_intents: Array<{
     net: string;
     layer: CopperLayerName;
@@ -265,10 +280,24 @@ export interface ComponentSpec {
   value?: string;
   lcsc?: string | null;
   mpn?: string | null;
+  voltage_rating_mv?: number | null;
+  power_rating_mw?: number | null;
+  sch_group?: string | null;
   mount_type?: "smd" | "tht" | "mech";
+  side?: "top" | "bottom";
+  pos?: PtNm;
+  rot_mdeg?: number;
+  locked?: boolean;
+  dnp?: boolean;
+  allow_edge_overhang?: boolean;
+  edge_datum_local?: PtNm;
+  cpl_rot_offset_mdeg?: number;
+  cpl_xy_offset_nm?: PtNm;
   height_nm?: number | null;
+  model3d?: Model3dRefIr | null;
   body?: RectNm;
   courtyard?: RectNm;
+  courtyard_extra?: RectNm[];
   pads: ComponentSpecPad[];
   pin_aliases?: Record<string, string | string[]>;
   nc_pads?: string[];

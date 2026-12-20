@@ -9,7 +9,8 @@ export type RenderView =
   | "in4"
   | "in5"
   | "in6"
-  | "schematic";
+  | "schematic"
+  | "sch";
 export type WasmSource = BufferSource | WebAssembly.Module | Response | URL | string;
 
 export interface WasmViolation {
@@ -95,6 +96,7 @@ export interface TraceraWasmExports extends WebAssembly.Exports {
   tracera_render_png: (srcPtr: number, srcLen: number, viewCode: number) => bigint;
   tracera_render_svg: (srcPtr: number, srcLen: number) => bigint;
   tracera_export_gerber_zip: (srcPtr: number, srcLen: number) => bigint;
+  tracera_export_gerber_zip_force?: (srcPtr: number, srcLen: number, force: number) => bigint;
   tracera_export_kicad_pcb: (srcPtr: number, srcLen: number) => bigint;
   tracera_render_schematic_svg?: (srcPtr: number, srcLen: number) => bigint;
   tracera_render_schematic_png?: (srcPtr: number, srcLen: number) => bigint;
@@ -111,7 +113,7 @@ export interface TraceraWasm {
   renderSvg(src: string): string;
   renderSchematicSvg(src: string): string;
   renderSchematicPng(src: string): Uint8Array;
-  exportGerberZip(src: string): Uint8Array;
+  exportGerberZip(src: string, opts?: { force?: boolean }): Uint8Array;
   exportKicadPcb(src: string): string;
   exportKicadSch(src: string): string;
   exportSpice(src: string): string;

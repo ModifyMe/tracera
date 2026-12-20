@@ -25,6 +25,7 @@ const MOUSEBITE_PITCH_NM: i64 = 800_000; // 0.8 mm center-to-center (0.3 mm web)
 const MOUSEBITE_OFFSET_NM: i64 = MOUSEBITE_DRILL_NM / 2; // 0.25 mm tangent snap-off into gap
 const MOUSEBITE_EDGE_INSET_NM: i64 = MOUSEBITE_DRILL_NM / 2 + 300_000; // 0.55 mm from comb cutout corners
 const RAILLESS_BRIDGE_INSET_NM: i64 = 1_200_000; // 1.2 mm (>= 1.1 mm) for >= 0.35 mm drill-to-edge web
+const MOUSEBITE_MIN_GAP_NM: i64 = 1_500_000; // 1.5 mm (2 x 0.5 mm drills + 0.5 mm drill-to-drill web)
 const VSCORE_MIN_NONZERO_GAP_NM: i64 = 2 * NM_PER_MM; // 2.0 mm minimum non-zero V-score strip
 
 /// Validate `cfg` against `state` before panelizing (called by both `panelize()` and `expand_panel_with()`).
@@ -38,9 +39,9 @@ pub fn validate_panel_config(state: &BoardState, cfg: PanelConfig) -> Result<(),
     if cfg.rail_nm < 0 || cfg.gap_nm < 0 {
         return Err(CoreError::from_str("panelize rail and gap must be non-negative"));
     }
-    if cfg.style == PanelStyle::MouseBite && cfg.gap_nm < NM_PER_MM {
+    if cfg.style == PanelStyle::MouseBite && cfg.gap_nm < MOUSEBITE_MIN_GAP_NM {
         return Err(CoreError::new(
-            "panelize style=\"mousebite\" requires gap >= 1.0 mm for routing bit clearance",
+            "panelize style=\"mousebite\" requires gap >= 1.5 mm (tangent 0.5 mm drills on facing edges need >= 0.5 mm drill-to-drill web)",
         ));
     }
 
@@ -1403,5 +1404,40 @@ mod tests {
             &st_ov,
             PanelConfig { cols: 2, rows: 1, rail_nm: 0, gap_nm: 2 * NM_PER_MM, style: PanelStyle::VScore }
         ).is_ok());
+    }
+
+    #[test]
+    fn test_r4_mousebite_min_gap_enforces_1_5mm_web() {
+        let st = sample_single_board();
+        for bad_gap in [1_000_000, 1_490_000, 1_499_999] {
+            let err = expand_panel_with(
+                &st,
+                PanelConfig {
+                    cols: 2,
+                    rows: 1,
+                    rail_nm: 0,
+                    gap_nm: bad_gap,
+                    style: PanelStyle::MouseBite,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("1.5 mm"),
+                "expected actionable 1.5 mm error for gap={}, got {}",
+                bad_gap,
+                err
+            );
+        }
+        assert!(expand_panel_with(
+            &st,
+            PanelConfig {
+                cols: 2,
+                rows: 1,
+                rail_nm: 0,
+                gap_nm: 1_500_000,
+                style: PanelStyle::MouseBite,
+            },
+        )
+        .is_ok());
     }
 }

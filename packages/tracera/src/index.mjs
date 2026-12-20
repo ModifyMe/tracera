@@ -27,11 +27,30 @@ export function getSpec(topic) {
   return r.stdout;
 }
 
+function pushPluginFlags(args, opts = {}) {
+  if (opts.allowPlugins?.length) args.push("--allow-plugins", opts.allowPlugins.join(","));
+  if (opts.pluginDir) {
+    for (const d of Array.isArray(opts.pluginDir) ? opts.pluginDir : [opts.pluginDir]) {
+      args.push("--plugin-dir", d);
+    }
+  }
+  if (opts.moduleDir) {
+    for (const d of Array.isArray(opts.moduleDir) ? opts.moduleDir : [opts.moduleDir]) {
+      args.push("--module-dir", d);
+    }
+  }
+  if (opts.trustWorkspacePlugins) args.push("--trust-workspace-plugins");
+  if (opts.allowPluginNet) args.push("--allow-plugin-net");
+  if (opts.offline) args.push("--offline");
+}
+
 export function evalBoard(code, opts = {}) {
   const args = ["eval"];
   if (opts.strict) args.push("--strict");
+  if (opts.forceExport) args.push("--force-export");
   if (opts.critique) args.push("--critique");
   if (opts.rules) args.push("--rules", opts.rules);
+  pushPluginFlags(args, opts);
   if (opts.out) args.push("--out", opts.out);
   if (opts.kicad) args.push("--kicad", opts.kicad);
   if (opts.schematic) args.push("--schematic", opts.schematic);
@@ -43,6 +62,11 @@ export function evalBoard(code, opts = {}) {
   if (opts.draw) args.push("--draw", opts.draw);
   if (opts.gltf) args.push("--gltf", opts.gltf);
   if (opts.step) args.push("--step", opts.step);
+  if (opts.export) {
+    for (const e of Array.isArray(opts.export) ? opts.export : [opts.export]) {
+      args.push("--export", e);
+    }
+  }
   if (opts.view) args.push("--view", opts.view);
   return runCli(args, code);
 }
@@ -56,7 +80,7 @@ export function lintBoard(code) {
 export function lintKicadFile(kicadPcbPath, rules) {
   const args = ["lint", "--json"];
   if (rules) args.push("--rules", rules);
-  args.push(kicadPcbPath);
+  args.push("--", kicadPcbPath);
   const r = runCli(args);
   if (!r.stdout.trim()) throw new Error(r.stderr || `tracera lint failed (${r.exitCode})`);
   return JSON.parse(r.stdout);
@@ -65,16 +89,17 @@ export function lintKicadFile(kicadPcbPath, rules) {
 export function renderKicadFile(kicadPcbPath, outPngPath, view = "both", rules) {
   const args = ["render", "--view", view];
   if (rules) args.push("--rules", rules);
-  args.push(kicadPcbPath, outPngPath);
+  args.push("--", kicadPcbPath, outPngPath);
   return runCli(args);
 }
 
 export class TraceraSession {
-  constructor(root, logPath) {
+  constructor(opts) {
     const bin = resolveTraceraBinary();
     const args = ["mcp"];
-    if (root) args.push("--root", root);
-    if (logPath) args.push("--log", logPath);
+    if (opts?.root) args.push("--root", opts.root);
+    if (opts?.logPath) args.push("--log", opts.logPath);
+    pushPluginFlags(args, opts);
     this.closedPromise = new Promise((resolve) => {
       this._resolveClosed = resolve;
     });
@@ -108,7 +133,7 @@ export class TraceraSession {
   }
 
   static async open(opts) {
-    const s = new TraceraSession(opts?.root, opts?.logPath);
+    const s = new TraceraSession(opts);
     try {
       await s._rpc("initialize", {
         protocolVersion: "2024-11-05",

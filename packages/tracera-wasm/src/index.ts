@@ -12,7 +12,8 @@ export type RenderView =
   | "in4"
   | "in5"
   | "in6"
-  | "schematic";
+  | "schematic"
+  | "sch";
 export type WasmSource = BufferSource | WebAssembly.Module | Response | URL | string;
 
 export interface WasmViolation {
@@ -98,6 +99,7 @@ export interface TraceraWasmExports extends WebAssembly.Exports {
   tracera_render_png: (srcPtr: number, srcLen: number, viewCode: number) => bigint;
   tracera_render_svg: (srcPtr: number, srcLen: number) => bigint;
   tracera_export_gerber_zip: (srcPtr: number, srcLen: number) => bigint;
+  tracera_export_gerber_zip_force?: (srcPtr: number, srcLen: number, force: number) => bigint;
   tracera_export_kicad_pcb: (srcPtr: number, srcLen: number) => bigint;
   tracera_render_schematic_svg?: (srcPtr: number, srcLen: number) => bigint;
   tracera_render_schematic_png?: (srcPtr: number, srcLen: number) => bigint;
@@ -114,7 +116,7 @@ export interface TraceraWasm {
   renderSvg(src: string): string;
   renderSchematicSvg(src: string): string;
   renderSchematicPng(src: string): Uint8Array;
-  exportGerberZip(src: string): Uint8Array;
+  exportGerberZip(src: string, opts?: { force?: boolean }): Uint8Array;
   exportKicadPcb(src: string): string;
   exportKicadSch(src: string): string;
   exportSpice(src: string): string;
@@ -128,6 +130,7 @@ const VIEW_CODES: Record<RenderView, number> = Object.assign(Object.create(null)
   in1: 4,
   in2: 5,
   schematic: 6,
+  sch: 6,
   in3: 7,
   in4: 8,
   in5: 9,
@@ -140,7 +143,7 @@ const decoder = new TextDecoder("utf-8");
 function viewToCode(view: RenderView): number {
   if (!Object.prototype.hasOwnProperty.call(VIEW_CODES, view)) {
     throw new Error(
-      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1..in6|schematic)`
+      `Invalid RenderView '${String(view)}' (expected both|layers|top|bottom|in1..in6|schematic|sch)`
     );
   }
   return VIEW_CODES[view];
@@ -337,7 +340,14 @@ export function createTraceraWasm(instance: WebAssembly.Instance): TraceraWasm {
       return callArtifact(src, "renderSchematicPng", (ptr, len) => fn(ptr, len));
     },
 
-    exportGerberZip(src: string): Uint8Array {
+    exportGerberZip(src: string, opts?: { force?: boolean }): Uint8Array {
+      if (opts?.force) {
+        const fn = requireExport(
+          exports.tracera_export_gerber_zip_force,
+          "tracera_export_gerber_zip_force"
+        );
+        return callArtifact(src, "exportGerberZip", (ptr, len) => fn(ptr, len, 1));
+      }
       return callArtifact(src, "exportGerberZip", (ptr, len) =>
         exports.tracera_export_gerber_zip(ptr, len)
       );

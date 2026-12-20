@@ -1147,7 +1147,9 @@ pub fn testpoint(dia_nm: i64, rules: &DesignRules) -> Result<Component, CoreErro
     p.shape = PadShape::Circle;
     p.paste_apertures.clear();
     let body = RectNm::from_center_size(Pt::new(0, 0), dia_nm, dia_nm);
-    let silk_r = dia_nm / 2 + 285_000;
+    let mask_exp = rules.mask_expansion_nm.max(0);
+    let min_s2m = rules.min_silk_to_mask_nm.max(150_000);
+    let silk_r = dia_nm / 2 + mask_exp + min_s2m + SILK_W / 2 + 200_000;
     let silk = vec![SilkPrimitive::Circle {
         center: Pt::new(0, 0),
         radius_nm: silk_r,
@@ -2646,5 +2648,20 @@ pub(crate) mod tests {
         assert_eq!(q.pin_aliases.get("EPAD"), Some(&vec!["epad".to_string()]));
         let d = dfn(8, 500_000, 2_000_000, 2_000_000, 1_000_000, 1_200_000, &rules).unwrap();
         assert_eq!(d.pin_aliases.get("EPAD"), Some(&vec!["epad".to_string()]));
+    }
+
+    #[test]
+    fn r4_testpoint_silk_clears_mask_expansion() {
+        let rules = DesignRules::jlcpcb_2l();
+        let tp = testpoint(1_000_000, &rules).unwrap();
+        let SilkPrimitive::Circle { radius_nm, width_nm, .. } = tp.silk[0] else {
+            panic!("expected circle silkscreen on testpoint");
+        };
+        let inner_edge = radius_nm - width_nm / 2;
+        let min_req = 500_000 + rules.mask_expansion_nm + rules.min_silk_to_mask_nm + 200_000;
+        assert!(
+            inner_edge >= min_req,
+            "testpoint silk inner edge {inner_edge} nm must be >= {min_req} nm"
+        );
     }
 }

@@ -1,6 +1,6 @@
 # Tracera (`v2.6.0`)
 
-**Pure-Rust, zero-bloat, modular AI-native headless 2L/4L/6L/8L PCB + on-demand schematic engine, plugin host, Context7-style Datasheet MCP, behavioral SPICE physics verifier, interactive 3D Layer Inspector + real `.wrl`/`.stl`/`.obj`/`.step` model import, and bidirectional KiCad 6/7/8/9/10 oracle** — **`2.45 MiB`** single binary (zero GPU, zero external runtime dependencies), with a **3-tier plugin & module architecture** so anyone can build part libraries, detailed 3D exporters, BGA/RF transforms, and manufacturing sign-off modules without bloating core.
+**Pure-Rust, zero-bloat, modular AI-native headless 2L/4L/6L/8L PCB + on-demand schematic engine, plugin host, Context7-style Datasheet MCP, behavioral SPICE physics verifier, interactive 3D Layer Inspector + real `.wrl`/`.stl`/`.obj`/`.step` model import, and bidirectional KiCad 6/7/8/9/10 oracle** — **`< 3.0 MiB`** single binary (`~2.63 MiB`, zero GPU, zero external runtime dependencies), with a **3-tier plugin & module architecture** so anyone can build part libraries, detailed 3D exporters, BGA/RF transforms, and manufacturing sign-off modules without bloating core.
 
 Built for LLM coding agents, automated hardware pipelines, and engineers who want declarative, version-controllable 2L–8L PCBs with optional on-demand schematics (vector SVG, `8.0 px/mm` zero-GPU PNG, UUID-linked KiCad 8.0 `.kicad_sch`, SPICE3/ngspice `.cir`) and pluggable modules — verified in CI by **real `kicad-cli 8.0.9` (`sch erc` + `pcb drc --schematic-parity`), `gerbv`, `ngspice -b`, and glTF/STEP watertightness checks**, and empirically proven with live local LLMs (`qwen4-35b-a3b` & `deepseek-v4.1-flash-coder`) autonomously designing **verified 8-layer 100-ball HDI BGA boards, 6-layer 64-part Multi-Sheet Flight Controllers, and engineer-reviewed 2-layer 2-zone 24V/4A ESP32-S3 RGB LED controllers (`ERC=0 DRC=0 UNROUTED=0` + KiCad 9.0.2 parity)**.
 
@@ -10,7 +10,7 @@ Built for LLM coding agents, automated hardware pipelines, and engineers who wan
 
 | Property | Tracera `v2.6.0` |
 |---|---|
-| **Razor-Thin Core (`< 2.5 MiB`)** | **`2.45 MiB`** stripped native binary (`48.8 KiB` headroom via LLD ICF + `compact_sort`) + compact `@tracera/wasm` (`627 KiB` `.tgz`) — zero GPU, zero proc-macros, only 9 tiny pure-Rust crates in `Cargo.lock` |
+| **Razor-Thin Core (`< 3.0 MiB`)** | **`~2.63 MiB`** stripped native binary (`< 3.0 MiB` budget via LLD ICF + `compact_sort`) + compact `@tracera/wasm` (`627 KiB` `.tgz`) — zero GPU, zero proc-macros, only 9 tiny pure-Rust crates in `Cargo.lock` |
 | **3-Tier Plugin & Module System** | **Tier 1:** `.trc` modules (`use()`/`import()`) incl. **6 KiCad-9-verified `modules/std/` reusable sub-circuits** (`usbc_5v`, `ldo_3v3`, `xtal_3225`, `i2c_pullups`, `can_bus`, `mosfet_lowside`, 0 B in core) · **Tier 2:** language-agnostic JSON-RPC 2.0 stdio plugins (`tracera-plugin-*` in TS/Bun, Python, Rust, Go with 5 hooks: `part`, `drc`, `export`, `transform`, `model3d`, **persistent warm workers** at `~2.6 ms`/RPC, **session `part_cache`** at `~1.8 ms`, default-deny sandbox, `-pgid` tree kill, host-only atomic writes) · **Tier 3:** zero-dep Rust traits (`tracera-core/src/plugin.rs`) |
 | **6 Official First-Party Plugins & MCPs (`plugins/`, 0 B in core)** | `tracera-mcp-datasheets` (**Context7-style Datasheet MCP**: zero-API-key LCSC/EasyEDA/KiCad symbol resolution + on-demand PDF BM25 RAG + auto-populating `TRACERA_CACHE_DIR`) · `tracera-plugin-parts` (~130 JLCPCB Basic Parts, EasyEDA v6 JSON, KiCad `.kicad_sym`, 17 IPC packages incl. `pkg:esp32_s3_wroom_1` + a 21-part datasheet-verified 80/20 catalog: ESP32 / RAK3172 modules, RP2040 / STM32 / ATmega MCUs, TPS5430 / MP1584 / TP4056 / AP2112K power, CH340N / CP2102N / USBLC6 / SN65HVD230, WS2812B, DRV8833, INA219, `.trc` modules) · `tracera-plugin-3d` (12 PBR materials, 10 closed 2-manifold glTF/STEP archetypes, **real vendor model import: VRML97 `.wrl` / STL / OBJ / STEP passthrough from sandboxed KiCad model dirs** + **`--export 3d-html`** WebGL2 viewer with **Solo/Peel/Stack/Ghost 3D Layer Inspector** & exact Morton Earcut pour triangulation) · `tracera-plugin-advanced` (BGA dogbone/POFV/microvia fanout, RF CPWG via fence, bus length matching, FreeRouting `.dsn`/`.ses`) · `tracera-plugin-manufacturing` (**`--export ibom`** mobile+desktop interactive HTML BOM & canvas viewer, 80-col IPC-D-356A, Fab & Assembly SVG drawings, 6 industrial DFM checks) · `tracera-plugin-spice` (**behavioral SPICE physics verifier**: ngspice `-b` or built-in pure-TS MNA solver; resistor/LED/diode stress, buck/LDO FB-divider rail check, reverse-polarity & Vgs(max), EN-RC / gate-drive `.tran`; `--export spice-report`) |
 | **Senior-EE Routing, Placement & DFM (`v2.6.0`)** | 2L/4L/6L/8L JLCPCB stackups + **`autoroute(incremental=true)`** (preserves clean tracks/vias on partially routed `.kicad_pcb` imports), **monotonic fine-pitch FPC bus ordering**, **2L split-GND pocket auto-healing**, **single-ended `90° -> 45°` corner chamfering & acute foldback elimination**, **multi-via parallel ampacity clusters**, **via-pair ping-pong pruning & high-speed return-via stitching**, **reserved plane-net via budget + configurable `timeout_ms` + fine-pitch (`<= 0.65 mm`) LGA/QFN off-grid escape on `grid=0.25`**, **same-net solder-mask bridge parity & multi-piece KiCad courtyard import**, **weighted-HPWL `autoplace()` / `cluster()`**, **2-pad & 3-pad coupled diff-pairs + BGA100 POFV escape**, plus hard EE ERC and senior-EE layout lints (`LintPlacementSpan`, `LintViaAmpacity`, `LintPowerNeckdown`, `LintHotLoopArea`, `LintNoiseCoupling`, `LintThermalAdequacy`, `LintReturnVia`, `LintConnectorAccess`, `LintMlccEdgeStress`) |
@@ -115,7 +115,7 @@ Add to Claude Desktop, Cursor, Windsurf, or Antigravity MCP config:
   }
 }
 ```
-Exposes exactly **4 tools** (`eval`, `inspect`, `tx`, `export`) with workspace sandboxing, atomic writes, Turn-2 delta summaries, `sync: stale(...)` export tracking, `catch_unwind` panic isolation, and optional `--log session.jsonl`. Supports `.zip`, `.kicad_pcb`, `.kicad_sch`, `.cir` (SPICE3), `.sch.png`/`.sch.svg`, `bom.csv`, `cpl.csv`, `.png` (`both|layers|top|bottom|in1|in2|schematic`), `.svg`, `.gltf`, and `.step`.
+Exposes exactly **4 tools** (`eval`, `inspect`, `tx`, `export`) with workspace sandboxing, atomic writes, Turn-2 delta summaries, `sync: stale(...)` export tracking, `catch_unwind` panic isolation, and optional `--log session.jsonl`. Supports `.zip`, `.kicad_pcb`, `.kicad_sch`, `.cir` (SPICE3), `.sch.png`/`.sch.svg`, `bom.csv`, `cpl.csv`, `.png` (`both|layers|top|bottom|in1..in6|schematic`), `.svg`, `.gltf`, `.step`, and `<fmt>:<dir>` plugin exports.
 
 ### 4. KiCad 6/7/8/9 `.kicad_pcb` & `.kicad_sch` ERC/DRC, Render & Decompiler Oracle
 Already have a 2L/4L KiCad board or schematic? Tracera natively parses `.kicad_pcb` (auto-loading sibling `.kicad_pro` + `.kicad_dru` custom DRC rules) **and** `.kicad_sch` (KiCad 6/7/8/9) so you can run exact-nm ERC/DRC/circuit-lint, zero-GPU PNG/SVG renders, or decompile directly into editable `.trc` — without installing KiCad:
@@ -130,7 +130,7 @@ Already have a 2L/4L KiCad board or schematic? Tracera natively parses `.kicad_p
 ./target/release/tracera decompile path/to/board.kicad_pcb -o board.trc
 ./target/release/tracera decompile path/to/board.kicad_sch -o circuit.trc
 
-# Render realistic dual-sided soldermask (--view both), 2L/4L X-ray (--view layers|in1|in2), or crisp 8 px/mm schematic PNG/SVG
+# Render realistic dual-sided soldermask (--view both), 2L-8L X-ray (--view layers|in1..in6), or crisp 8 px/mm schematic PNG/SVG
 ./target/release/tracera render path/to/board.kicad_pcb preview.png --view layers
 ./target/release/tracera schematic path/to/board.kicad_sch schematic.png
 ./target/release/tracera draw path/to/board.kicad_pcb blueprint.svg
@@ -176,7 +176,7 @@ flowchart TD
     EXPORT["tracera-export (2L/4L Gerber X2, Excellon G85, JLCPCB BOM/CPL, KiCad 8, glTF 2.0 & STEP AP214, ZIP)"]
     RENDER["tracera-render (zero-GPU 4-ch SDF 2L/4L PNG + SVG blueprint)"]
     MCP["tracera-mcp (Session, 4-tool stdio JSON-RPC, sandbox, native feature gate)"]
-    CLI["tracera-cli (single 1.96 MB binary)"]
+    CLI["tracera-cli (single ~2.63 MiB binary)"]
     WASM["tracera-wasm (zero-proc-macro cdylib -> 467 KB gzipped @tracera/wasm)"]
 
     CORE --> FP --> LANG

@@ -226,7 +226,7 @@ fn build_eval_json(session: &Session, res: &SessionEvalResult) -> String {
             m.insert("value".into(), Json::Str(c.value.clone()));
             m.insert("x_mm".into(), Json::Str(fmt_nm_mm(c.pos.x, 3)));
             m.insert("y_mm".into(), Json::Str(fmt_nm_mm(c.pos.y, 3)));
-            m.insert("rot_deg".into(), Json::Int((c.rot_mdeg / 1000) as i64));
+            m.insert("rot_deg".into(), Json::Num((c.rot_mdeg as f64) / 1000.0));
             m.insert("side".into(), Json::Str(c.side.as_str().into()));
             m.insert("dnp".into(), Json::Bool(c.dnp));
             m.insert("pad_count".into(), Json::Int(c.pads.len() as i64));
@@ -411,16 +411,55 @@ pub fn render_schematic_png_bytes(src: &str) -> Result<Vec<u8>, CoreError> {
     render_png_bytes(src, RenderView::Schematic)
 }
 
+fn expand_panel_for_fab(
+    state: &tracera_core::BoardState,
+) -> Result<tracera_core::BoardState, CoreError> {
+    let mut expanded = tracera_core::expand_panel(state)?;
+    if !expanded.pours.is_empty()
+        && state
+            .panel
+            .is_some_and(|p| p.style == tracera_core::PanelStyle::MouseBite)
+    {
+        tracera_route::subtract_panel_drills_from_pours(&mut expanded);
+    }
+    Ok(expanded)
+}
+
 /// Export a `.trc` or `.kicad_pcb` source to a deterministic Gerber X2 + Excellon ZIP bundle.
+/// Refuses unclean boards (`ERC/DRC/unrouted > 0`) unless `force == true`.
+pub fn export_gerber_zip_bytes_with_force(src: &str, force: bool) -> Result<Vec<u8>, CoreError> {
+    let (session, res) = eval_any_source(src)?;
+    if !force && !res.report.is_clean() {
+        return Err(CoreError::fmt(format_args!(
+            "fab export refused (ERC={} DRC={} UNROUTED={}); fix errors or pass force=true",
+            res.report.erc_count(),
+            res.report.drc_count(),
+            res.report.unrouted_count()
+        )));
+    }
+    if session.state.panel.is_some() {
+        let expanded = expand_panel_for_fab(&session.state)?;
+        export_gerber_zip(&expanded, "board")
+    } else {
+        export_gerber_zip(&session.state, "board")
+    }
+}
+
+/// Export a `.trc` or `.kicad_pcb` source to a deterministic Gerber X2 + Excellon ZIP bundle.
+/// Strictly gated on clean verification (`ERC=0 DRC=0 UNROUTED=0`).
 pub fn export_gerber_zip_bytes(src: &str) -> Result<Vec<u8>, CoreError> {
-    let (session, _res) = eval_any_source(src)?;
-    export_gerber_zip(&session.state, "board")
+    export_gerber_zip_bytes_with_force(src, false)
 }
 
 /// Export a `.trc` or `.kicad_pcb` source to a KiCad 8 `.kicad_pcb` S-expression.
 pub fn export_kicad_pcb_string(src: &str) -> Result<String, CoreError> {
     let (session, _res) = eval_any_source(src)?;
-    export_kicad_pcb(&session.state)
+    if session.state.panel.is_some() {
+        let expanded = expand_panel_for_fab(&session.state)?;
+        export_kicad_pcb(&expanded)
+    } else {
+        export_kicad_pcb(&session.state)
+    }
 }
 
 /// Export a `.trc`, `.kicad_pcb`, or `.kicad_sch` source to a KiCad 8.0.9 `.kicad_sch` S-expression.
@@ -633,6 +672,38 @@ pub unsafe extern "C" fn tracera_export_gerber_zip(src_ptr: *const u8, src_len: 
             }
             Err(_) => {
                 set_last_error("internal panic during tracera_export_gerber_zip");
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Export `.trc` or `.kicad_pcb` UTF-8 input to a deterministic Gerber X2 + Excellon ZIP bundle
+/// with explicit `force` override (`force == 0` gates unclean boards; non-zero overrides).
+///
+/// # Safety
+/// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn tracera_export_gerber_zip_force(
+    src_ptr: *const u8,
+    src_len: usize,
+    force: u32,
+) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let src = read_utf8_arg(src_ptr, src_len)?;
+            export_gerber_zip_bytes_with_force(src, force != 0)
+        }));
+        match res {
+            Ok(Ok(bytes)) => pack_bytes(bytes),
+            Ok(Err(e)) => {
+                set_last_error(e.msg);
+                0
+            }
+            Err(_) => {
+                set_last_error("internal panic during tracera_export_gerber_zip_force");
                 0
             }
         }
@@ -1297,5 +1368,47 @@ net("GND", [D1.K, R1.1, R1.2])
         assert_eq!(view_from_code(9).unwrap(), RenderView::In5);
         assert_eq!(view_from_code(10).unwrap(), RenderView::In6);
         assert!(view_from_code(11).is_err());
+    }
+
+    #[test]
+    fn test_r4_wasm_fab_gate_panel_expand_and_fractional_rot_deg() {
+        // 1. Unclean board refused by default strict Gerber ZIP export, allowed with force=1
+        let dirty = "board(20, 15)\nR1 = res(\"0603\", \"10k\") | at(5, 7.5) | rot(45.5)\nR2 = res(\"0603\", \"10k\") | at(15, 7.5)\nnet(\"SIG\", [R1.1, R2.1])\n";
+        let (p, n) = alloc_copy(dirty.as_bytes());
+        assert_eq!(unsafe { tracera_export_gerber_zip(p, n) }, 0);
+        let err = String::from_utf8(take_packed(tracera_last_error())).unwrap();
+        assert!(err.contains("refused"), "err={}", err);
+        let forced = unsafe { tracera_export_gerber_zip_force(p, n, 1) };
+        assert_ne!(forced, 0, "force=1 must override Gerber ZIP gate");
+        assert_eq!(&take_packed(forced)[..4], ZIP_MAGIC);
+
+        // 2. Exact fractional rot_deg (45.5, NOT truncated to 45)
+        let ej = String::from_utf8(take_packed(unsafe { tracera_eval_json(p, n) })).unwrap();
+        unsafe { tracera_free(p, n) };
+        assert!(
+            ej.contains("\"rot_deg\":45.5"),
+            "expected exact fractional rot_deg 45.5, got: {}",
+            ej
+        );
+
+        // 3. Panelized clean board expands panel in both Gerber ZIP and KiCad PCB exports
+        let panel_src = r#"
+board(15, 16, rules="jlcpcb_2l")
+R1 = res("0603", "1k") | at(5, 8)
+R2 = res("0603", "1k") | at(10, 8)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2]) | power_source()
+pour("GND", layer="bottom", clearance=0.25, thermal=true)
+autoroute()
+panelize(cols=2, rows=2, style="mousebite", rail=5.0, gap=2.0)
+"#;
+        let zip = export_gerber_zip_bytes(panel_src).expect("clean mousebite panel exports ZIP");
+        let zip_lossy = String::from_utf8_lossy(&zip);
+        assert!(zip_lossy.contains("board-NPTH.drl"), "expected mousebite NPTH drills in panel ZIP");
+        let kpcb = export_kicad_pcb_string(panel_src).expect("panel exports kicad_pcb");
+        assert!(
+            kpcb.contains("P1x1_R1") && kpcb.contains("P2x2_R1"),
+            "expected expanded panel refdeses in KiCad PCB"
+        );
     }
 }

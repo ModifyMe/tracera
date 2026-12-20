@@ -10,7 +10,7 @@ use tracera_core::CoreError;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Maximum size for workspace `.kicad_pcb` / `.kicad_pro` / `.kicad_dru` reads (4 MiB).
+/// Maximum size for workspace `.kicad_pcb` / `.kicad_pro` / `.kicad_dru` reads (32 MiB).
 pub const MAX_KICAD_INPUT_BYTES: usize = 32 * 1024 * 1024;
 
 const ALLOWED_EXTS: &[&str] = &[
@@ -131,6 +131,78 @@ pub fn resolve_safe_output_path(
         return Err(CoreError::from_str("refusing to write inside .git/"));
     }
     Ok(target)
+}
+
+/// Validate a plugin export output directory against `sandbox_root` without creating it
+/// (rejects empty paths, NUL bytes, `.git` components, `..` traversal, symlink escapes,
+/// dangling symlinks, and non-directory targets).
+#[inline(never)]
+pub fn validate_plugin_export_dir(
+    out_dir: &Path,
+    sandbox_root: Option<&Path>,
+) -> Result<(), CoreError> {
+    let raw = out_dir.to_string_lossy();
+    if out_dir.as_os_str().is_empty() || raw.bytes().any(|b| b < 0x20) || has_git_component(out_dir) {
+        return Err(CoreError::from_str("invalid plugin export output directory"));
+    }
+    let canon_root_opt = if let Some(root) = sandbox_root {
+        for comp in out_dir.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(CoreError::from_str("path traversal '..' refused in out_dir"));
+            }
+        }
+        Some(
+            fs::canonicalize(root)
+                .map_err(|e| CoreError::fmt(format_args!("invalid sandbox root: {}", e)))?,
+        )
+    } else {
+        None
+    };
+    let out_target = match &canon_root_opt {
+        Some(cr) if !out_dir.is_absolute() => cr.join(out_dir),
+        _ => out_dir.to_path_buf(),
+    };
+    let mut anc = out_target.as_path();
+    while fs::symlink_metadata(anc).is_err() {
+        anc = match anc.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if anc == Path::new(".") {
+            break;
+        }
+    }
+    let canon_out_anc = fs::canonicalize(anc)
+        .map_err(|e| CoreError::fmt(format_args!("invalid plugin out_dir ancestor: {}", e)))?;
+    if has_git_component(&canon_out_anc) {
+        return Err(CoreError::from_str("refusing plugin export inside .git/"));
+    }
+    if let Some(cr) = &canon_root_opt {
+        if !canon_out_anc.starts_with(cr) {
+            return Err(CoreError::from_str("plugin export out_dir escapes workspace root"));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&out_target) {
+        if meta.file_type().is_symlink() {
+            let canon_dir = fs::canonicalize(&out_target).map_err(|e| {
+                CoreError::fmt(format_args!("dangling symlink in plugin out_dir: {}", e))
+            })?;
+            if has_git_component(&canon_dir) {
+                return Err(CoreError::from_str("refusing plugin export inside .git/"));
+            }
+            if let Some(cr) = &canon_root_opt {
+                if !canon_dir.starts_with(cr) {
+                    return Err(CoreError::from_str("plugin export out_dir escapes workspace root"));
+                }
+            }
+            if !canon_dir.is_dir() {
+                return Err(CoreError::from_str("plugin export out_dir is not a directory"));
+            }
+        } else if !meta.is_dir() {
+            return Err(CoreError::from_str("plugin export out_dir is not a directory"));
+        }
+    }
+    Ok(())
 }
 
 /// Strictly validate a plugin-returned relative export path against `out_dir` (and optional `sandbox_root`).

@@ -23,9 +23,14 @@ describe("isPrivateAddress", () => {
     // R3-D1: IANA special-use IPv6 ranges
     "100::1", "64:ff9b:1::1", "64:ff9b:1::8.8.8.8", "2001::1", "2001:2::1",
     "2001:10::1", "2001:20::1", "2001:db8::1", "3fff::1",
+    // R4-A P2 #2: PCP/TURN/DNS-SD anycast (2001:1::/48) & AS112 direct delegation (2620:4f:8000::/48)
+    "2001:1::1", "2001:1::2", "2001:1:0:ffff::1", "2620:4f:8000::1", "2620:4f:8000:abcd::42",
   ])("blocks %s", (ip) => expect(isPrivateAddress(ip)).toBe(true));
 
-  test.each(["93.184.216.34", "8.8.8.8", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8"])("allows %s", (ip) =>
+  test.each([
+    "93.184.216.34", "8.8.8.8", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8",
+    "2001:1:1::1", "2620:4f:8001::1",
+  ])("allows %s", (ip) =>
     expect(isPrivateAddress(ip)).toBe(false)
   );
 });
