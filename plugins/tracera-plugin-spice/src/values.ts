@@ -73,18 +73,58 @@ export function parseVoltageToken(text: string | null | undefined): number | nul
   return v ? Number(v[1]) : null;
 }
 
+/** Nominal single-cell LiPo voltage (V) assumed for unnamed battery rails like `VBAT` when no net class voltage is set. */
+export const DEFAULT_BATTERY_VOLTS = 3.7;
+
+const BATTERY_SIGNAL_SUFFIX =
+  /(?:^|_)(?:SENSE|SNS|ADC|DIV|MON|MEAS|FB|NTC|TEMP|THM|STAT|CHG|CHRG|STDBY|EN|SHDN|FAULT|PG|GOOD|ALERT|DET|CHK)$/;
+
 /**
- * Nominal rail voltage from a net name: `3V3`, `+5V`, `24V`, `VIN24`, `VCC_5V`, `VBUS`, `1V8`, `12V0`.
+ * True for battery supply rail names without an explicit voltage (e.g. `VBAT`, `V_BAT`, `BATT`, `VBATT`,
+ * `VBAT_IN`, `BAT_POS`, `LIPO`), excluding sensing / status signals like `VBAT_SENSE`, `VBAT_ADC`, `BAT_NTC`.
  */
-export function netNameVoltage(name: string): number | null {
-  const n = name.toUpperCase().replace(/^\+/, "");
+export function isBatteryNetName(name: string): boolean {
+  const n = name.toUpperCase().trim().replace(/^\+/, "").replace(/\+$/, "");
+  if (BATTERY_SIGNAL_SUFFIX.test(n)) return false;
+  return /^(?:V_?BATT?|BATT?|BAT_?POS|BATT_?POS|LIPO)(?:_(?:IN|RAW|SW|FUSED|UNREG|PROT|PACK|LIPO|MAIN|SYS|POS|1|2))?$/.test(
+    n
+  );
+}
+
+/**
+ * Explicit nominal voltage encoded directly in a net name:
+ * `3V3`, `+5V`, `24V`, `VIN24`, `VCC_5V`, `VBUS`, `1V8`, `12V0`, or LiPo cell count (`VBAT_1S`, `VBAT_2S`, `3S`, `BATT_4S`).
+ * Returns `null` for generic battery rails like `VBAT` that carry no explicit voltage or cell count.
+ */
+export function explicitNetNameVoltage(name: string): number | null {
+  const n = name.toUpperCase().trim().replace(/^\+/, "").replace(/\+$/, "");
   if (/^(VBUS|VUSB|USB_VBUS|V_USB|USB5V)$/.test(n)) return 5;
   const rk = /(?:^|[^0-9])(\d{1,2})V(\d{1,2})(?![0-9])/.exec(n);
   if (rk) return Number(`${rk[1]}.${rk[2]}`);
   const plain = /(?:^|[^0-9.])(\d{1,3}(?:\.\d+)?)V(?![0-9A-Z])/.exec(n);
   if (plain) return Number(plain[1]);
-  const pre = /^V(?:IN|CC|DD|BUS|BAT|SYS|MOT|M|S|PWR|SUPPLY|EXT)?_?(\d{1,3})(?:V(\d{1,2}))?(?:_|$)/.exec(n);
+  const pre = /^V(?:IN|CC|DD|BUS|BAT|BATT|SYS|MOT|M|S|PWR|SUPPLY|EXT)?_?(\d{1,3})(?:V(\d{1,2}))?(?:_|$)/.exec(n);
   if (pre) return pre[2] ? Number(`${pre[1]}.${pre[2]}`) : Number(pre[1]);
+  // LiPo cell-count rails: `1S`, `2S`, `3S`, `VBAT_2S`, `BATT_3S`, `LIPO_4S`, `2S_VBAT` (never sense/ADC nets)
+  if (!BATTERY_SIGNAL_SUFFIX.test(n)) {
+    const standaloneS = /^(?:V_?)?([1-9]|1[0-2])S(?:_(?:IN|RAW|PWR|BAT|BATT|VBAT|LIPO|PACK|MAIN|SYS|POS))?$/.exec(n);
+    if (standaloneS) return Math.round(Number(standaloneS[1]) * DEFAULT_BATTERY_VOLTS * 10) / 10;
+    if (/(?:^|_)(?:V_?BATT?|BATT?|LIPO)/.test(n)) {
+      const batS = /(?:^|_|BAT|BATT|LIPO)([1-9]|1[0-2])S(?:$|_)/.exec(n);
+      if (batS) return Math.round(Number(batS[1]) * DEFAULT_BATTERY_VOLTS * 10) / 10;
+    }
+  }
+  return null;
+}
+
+/**
+ * Nominal rail voltage from a net name: `3V3`, `+5V`, `24V`, `VIN24`, `VCC_5V`, `VBUS`, `1V8`, `12V0`,
+ * cell-count battery rails (`VBAT_1S`/`2S`/`3S`), or generic battery rails (`VBAT`, `V_BAT`, `BATT`, `VBATT` -> 3.7 V).
+ */
+export function netNameVoltage(name: string): number | null {
+  const explicit = explicitNetNameVoltage(name);
+  if (explicit !== null) return explicit;
+  if (isBatteryNetName(name)) return DEFAULT_BATTERY_VOLTS;
   return null;
 }
 

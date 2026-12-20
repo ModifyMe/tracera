@@ -944,8 +944,8 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
             let shape_s = match pad.shape {
                 PadShape::Rect => "rect",
                 PadShape::RoundedRect { .. } => "roundrect",
-                PadShape::Circle => "circle",
-                PadShape::Obround => "oval",
+                PadShape::Circle if pad.size.0 == pad.size.1 => "circle",
+                PadShape::Circle | PadShape::Obround => "oval",
             };
             let custom_paste = !comp.dnp
                 && pad.hole_type == HoleType::None

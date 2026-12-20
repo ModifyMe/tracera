@@ -443,13 +443,12 @@ fn load_manifest_bounded(
     })
 }
 
-/// Zero-RCE static plugin discovery: reads ONLY static `tracera-plugin.json` manifests
-/// (never spawns subprocesses). Deduplicates deterministically by `name` (trusted dirs first).
+/// Ordered plugin search directories for `cfg` + `workspace_root` (deterministic, trusted first).
 #[inline(never)]
-pub fn discover_plugins(
+pub fn plugin_search_dirs(
     cfg: &PluginHostConfig,
     workspace_root: Option<&Path>,
-) -> Vec<PluginManifest> {
+) -> Vec<PathBuf> {
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     for d in &cfg.plugin_dirs {
         search_dirs.push(d.clone());
@@ -471,6 +470,17 @@ pub fn discover_plugins(
             search_dirs.push(cwd.join(".tracera").join("plugins"));
         }
     }
+    search_dirs
+}
+
+/// Zero-RCE static plugin discovery: reads ONLY static `tracera-plugin.json` manifests
+/// (never spawns subprocesses). Deduplicates deterministically by `name` (trusted dirs first).
+#[inline(never)]
+pub fn discover_plugins(
+    cfg: &PluginHostConfig,
+    workspace_root: Option<&Path>,
+) -> Vec<PluginManifest> {
+    let search_dirs = plugin_search_dirs(cfg, workspace_root);
 
     let mut found: Vec<PluginManifest> = Vec::new();
     for dir in search_dirs {
@@ -903,6 +913,7 @@ fn parse_and_validate_rpc_response(
 pub struct StdioPluginHost {
     config: PluginHostConfig,
     plugins: Vec<PluginManifest>,
+    search_dirs: Vec<PathBuf>,
     cache_root: PathBuf,
     part_cache: Mutex<Vec<(String, Component)>>,
     workers: Mutex<Vec<(String, PersistentWorker)>>,
@@ -929,15 +940,58 @@ impl Drop for StdioPluginHost {
 impl StdioPluginHost {
     #[inline(never)]
     pub fn new(config: PluginHostConfig, workspace_root: Option<&Path>) -> Self {
+        let search_dirs = plugin_search_dirs(&config, workspace_root);
         let plugins = discover_plugins(&config, workspace_root);
         let cache_root = default_plugin_cache_root();
         Self {
             config,
             plugins,
+            search_dirs,
             cache_root,
             part_cache: Mutex::new(Vec::new()),
             workers: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Return a hard error if any explicitly requested `--allow-plugins` name was not discovered
+    /// in the configured plugin directories (prevents silent skip of SPICE/DFM checks on typos or
+    /// wrong `--plugin-dir`!).
+    #[inline(never)]
+    pub fn validate_allowed_plugins(&self) -> Result<(), CoreError> {
+        let missing: Vec<&str> = self
+            .config
+            .allow_plugins
+            .iter()
+            .filter(|req| !self.plugins.iter().any(|p| p.name == **req))
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let avail = if self.plugins.is_empty() {
+            "none".to_string()
+        } else {
+            self.plugins
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let dirs = if self.search_dirs.is_empty() {
+            "none".to_string()
+        } else {
+            self.search_dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Err(CoreError::new(format!(
+            "unknown or undiscovered plugin(s) in --allow-plugins: [{}] (available: [{}]; searched dirs: [{}]; check --plugin-dir)",
+            missing.join(", "),
+            avail,
+            dirs
+        )))
     }
 
     pub fn config(&self) -> &PluginHostConfig {

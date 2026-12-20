@@ -421,6 +421,7 @@ fn clamp_comp_to_board(
     comp: &mut Component,
     edge_lock: Option<CardinalDir>,
     board_bbox: RectNm,
+    outer: &[Pt],
     edge_margin: i64,
 ) -> bool {
     let old = comp.pos;
@@ -441,6 +442,72 @@ fn clamp_comp_to_board(
     }
     if overhang_dir != Some(CardinalDir::North) && b.max_y > board_bbox.max_y - edge_margin {
         comp.pos.y -= b.max_y - (board_bbox.max_y - edge_margin);
+    }
+    // Concave / non-rectangular polygon outline: project any courtyard corner (or center)
+    // outside `outer` back inside across the nearest polygon edge.
+    if outer.len() > 4 && overhang_dir.is_none() {
+        let ccw = tracera_core::polygon_area_2x(outer) > 0;
+        for _ in 0..4 {
+            let cb = comp.world_courtyard_bbox();
+            let pts = [
+                comp.pos,
+                Pt::new(cb.min_x, cb.min_y),
+                Pt::new(cb.max_x, cb.min_y),
+                Pt::new(cb.max_x, cb.max_y),
+                Pt::new(cb.min_x, cb.max_y),
+            ];
+            let mut worst: Option<(i128, i64, i64)> = None;
+            for p in pts {
+                if tracera_core::point_in_polygon(p, outer) {
+                    continue;
+                }
+                let mut best_d2 = i128::MAX;
+                let mut best_dx = 0_i64;
+                let mut best_dy = 0_i64;
+                for k in 0..outer.len() {
+                    let a = outer[k];
+                    let b2 = outer[(k + 1) % outer.len()];
+                    let ex = (b2.x - a.x) as f64;
+                    let ey = (b2.y - a.y) as f64;
+                    let len2 = ex * ex + ey * ey;
+                    let t = if len2 > 0.0 {
+                        (((p.x - a.x) as f64 * ex + (p.y - a.y) as f64 * ey) / len2)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let qx = a.x + (ex * t).round() as i64;
+                    let qy = a.y + (ey * t).round() as i64;
+                    let dx = qx - p.x;
+                    let dy = qy - p.y;
+                    let d2 = (dx as i128) * (dx as i128) + (dy as i128) * (dy as i128);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        let len = len2.sqrt().max(1.0);
+                        // Inward unit normal for CCW polygon is (-ey, ex)/len (opposite for CW)
+                        let (nx, ny) = if ccw {
+                            (-ey / len, ex / len)
+                        } else {
+                            (ey / len, -ex / len)
+                        };
+                        best_dx = dx + (nx * edge_margin as f64).round() as i64;
+                        best_dy = dy + (ny * edge_margin as f64).round() as i64;
+                    }
+                }
+                if worst.is_none_or(|(wd2, _, _)| best_d2 > wd2) {
+                    worst = Some((best_d2, best_dx, best_dy));
+                }
+            }
+            if let Some((_, dx, dy)) = worst {
+                if dx == 0 && dy == 0 {
+                    break;
+                }
+                comp.pos.x += dx;
+                comp.pos.y += dy;
+            } else {
+                break;
+            }
+        }
     }
     comp.pos != old
 }
@@ -654,7 +721,7 @@ fn legalize_impl(state: &mut BoardState, pin: &[bool]) -> Result<Vec<(String, i6
             let comp = comps.get_mut(name).unwrap();
             comp.pos.x += dx;
             comp.pos.y += dy;
-            if clamp_comp_to_board(comp, edge_lock[i], board_bbox, edge_margin) {
+            if clamp_comp_to_board(comp, edge_lock[i], board_bbox, &outline.outer, edge_margin) {
                 any_clamped = true;
             }
         }
@@ -720,21 +787,21 @@ fn legalize_impl(state: &mut BoardState, pin: &[bool]) -> Result<Vec<(String, i6
                         let cj = comps.get_mut(nj).unwrap();
                         cj.pos.x -= sx;
                         cj.pos.y -= sy;
-                        clamp_comp_to_board(cj, edge_lock[j], board_bbox, edge_margin);
+                        clamp_comp_to_board(cj, edge_lock[j], board_bbox, &outline.outer, edge_margin);
                     } else if pj {
                         let ci = comps.get_mut(ni).unwrap();
                         ci.pos.x += sx;
                         ci.pos.y += sy;
-                        clamp_comp_to_board(ci, edge_lock[i], board_bbox, edge_margin);
+                        clamp_comp_to_board(ci, edge_lock[i], board_bbox, &outline.outer, edge_margin);
                     } else {
                         let ci = comps.get_mut(ni).unwrap();
                         ci.pos.x += sx / 2;
                         ci.pos.y += sy / 2;
-                        clamp_comp_to_board(ci, edge_lock[i], board_bbox, edge_margin);
+                        clamp_comp_to_board(ci, edge_lock[i], board_bbox, &outline.outer, edge_margin);
                         let cj = comps.get_mut(nj).unwrap();
                         cj.pos.x -= sx / 2;
                         cj.pos.y -= sy / 2;
-                        clamp_comp_to_board(cj, edge_lock[j], board_bbox, edge_margin);
+                        clamp_comp_to_board(cj, edge_lock[j], board_bbox, &outline.outer, edge_margin);
                     }
                 }
             }
@@ -769,7 +836,7 @@ fn legalize_impl(state: &mut BoardState, pin: &[bool]) -> Result<Vec<(String, i6
                     let comp = comps.get_mut(name).unwrap();
                     comp.pos.x += kdx;
                     comp.pos.y += kdy;
-                    clamp_comp_to_board(comp, edge_lock[i], board_bbox, edge_margin);
+                    clamp_comp_to_board(comp, edge_lock[i], board_bbox, &outline.outer, edge_margin);
                 }
             }
             if max_ov == 0 {
@@ -1826,10 +1893,10 @@ mod tests {
                 k + 16
             ));
         }
-        // Unplaced parts start in the rounded corner where legalize() (bbox clamp) leaves them
-        // illegal; annealing / re-insertion must escape that state (net-less C1 included).
+        // Unplaced parts start in the rounded corner; polygon-aware legalize() AND autoplace()
+        // must both pull them cleanly inside the rounded/concave outline (net-less C1 included).
         let round = "board(20,15)|corner_radius(r=4)\nJ1=header(1,2)|at(10,7.5)|lock()\nR1=res(\"0603\",\"1k\")\nC1=cap(\"0805\",\"1u\")\nnet(\"A\",[J1.1,R1.1])\n";
-        assert!(!outside(&run(&format!("{round}legalize()\n"))).is_empty());
+        assert_eq!(outside(&run(&format!("{round}legalize()\n"))), Vec::<String>::new());
         for src in [notch.as_str(), round] {
             let st = run(&format!("{src}autoplace()\n"));
             assert_eq!(outside(&st), Vec::<String>::new(), "{src}");

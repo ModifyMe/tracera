@@ -274,16 +274,12 @@ fn reject_remaining_args(pargs: pico_args::Arguments) -> Result<(), String> {
 
 fn reject_non_pcb_rules_flag(rules_preset: Option<&str>, kind: InputKind) -> Result<(), String> {
     if let Some(preset) = rules_preset {
-        return match kind {
-            InputKind::KicadSch => Err(format!(
-                "--rules '{}' is only supported for .kicad_pcb inputs, not .kicad_sch schematics",
+        if matches!(kind, InputKind::KicadSch) {
+            return Err(format!(
+                "--rules '{}' is only supported for PCB inputs (.trc / .kicad_pcb), not .kicad_sch schematics",
                 preset
-            )),
-            _ => Err(format!(
-                "--rules '{}' is only supported for .kicad_pcb inputs; set board(..., rules=\"{}\") inside .trc scripts",
-                preset, preset
-            )),
-        };
+            ));
+        }
     }
     Ok(())
 }
@@ -325,12 +321,9 @@ fn eval_input(
                 .eval_kicad_sch(&input.src, strict, targets, view)
                 .map_err(|e| e.msg)
         }
-        InputKind::Trc => {
-            reject_non_pcb_rules_flag(rules_preset, InputKind::Trc)?;
-            session
-                .eval_targets(&input.src, strict, targets, view)
-                .map_err(|e| e.msg)
-        }
+        InputKind::Trc => session
+            .eval_targets_with_rules(&input.src, rules_preset, strict, targets, view)
+            .map_err(|e| e.msg),
     }
 }
 
@@ -339,6 +332,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  tracera spec [--topic core|workflow|footprints|routing|assembly|rules|schematic|plugins] [--gbnf]");
     println!("  tracera eval [--strict] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
+    println!("               # NOTE: pass --strict to gate manufacturing exports & exit non-zero on ERC/DRC/UNROUTED");
     println!("               [--kicad-sch circuit.kicad_sch] [--spice circuit.cir] [--schematic out.svg|out.png]");
     println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom|in1..in6|schematic]");
     println!("               [--draw blueprint.svg] [--gltf board.gltf] [--step board.step] [--export <fmt>:<dir>]");
@@ -761,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn test_render_draw_require_output_path_and_trc_rules_rejected() {
+    fn test_render_draw_require_output_path_and_trc_rules_override() {
         let tmp = std::env::temp_dir().join(format!("tracera_cli_test_{}.trc", std::process::id()));
         fs::write(&tmp, "board(20, 20)\n").unwrap();
         let p = tmp.to_str().unwrap();
@@ -773,7 +767,10 @@ mod tests {
         assert!(run_with_args(os_args(&["schematic", p, "out.txt"])).is_err());
         assert!(run_with_args(os_args(&["eval", "--schematic", "out.txt", p])).is_err());
         assert!(run_with_args(os_args(&["eval", "--rules", "nonexistent", p])).is_err());
-        assert!(run_with_args(os_args(&["lint", "--rules", "jlcpcb_2l", p])).is_err());
+        assert_eq!(
+            run_with_args(os_args(&["lint", "--rules", "jlcpcb_2l", p])).unwrap(),
+            ExitCode::SUCCESS
+        );
 
         let _ = fs::remove_file(&tmp);
     }

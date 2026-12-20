@@ -120,13 +120,64 @@ impl NetInterner {
     }
 }
 
-type NetSpecEntry = (String, (u16, i64, i64, i64, i64, i64));
+struct NetSpec {
+    net_id: u16,
+    full_w: i64,
+    neck_w: i64,
+    clr: i64,
+    v_drill: i64,
+    v_od: i64,
+    fine_r: i64,
+    is_high_current: bool,
+    fine_pads: Vec<(u8, Pt)>,
+}
 
-fn lookup_net_spec(specs: &[NetSpecEntry], name: &str) -> (u16, i64, i64, i64, i64, i64) {
+type NetSpecEntry = (String, NetSpec);
+
+fn lookup_net_spec<'a>(specs: &'a [NetSpecEntry], name: &str) -> &'a NetSpec {
     let idx = specs
         .binary_search_by(|(k, _)| k.as_str().cmp(name))
         .expect("net_spec must exist for net");
-    specs[idx].1
+    &specs[idx].1
+}
+
+/// Compute proportional A* pop budgets scaled by board size AND user-requested `timeout_ms` / `ripup`.
+fn compute_pop_budgets(
+    n_components: usize,
+    total_pairs: usize,
+    max_iters: usize,
+    timeout_ms: Option<u64>,
+) -> (u64, usize, usize, usize) {
+    let scale_pct: usize = if n_components > 40 || total_pairs > 60 {
+        (total_pairs * 100 / 60).clamp(125, 200)
+    } else {
+        100
+    };
+    let default_timeout_ms = ROUTER_WATCHDOG_MS * scale_pct as u64 / 100;
+    let eff_timeout_ms = timeout_ms.unwrap_or(default_timeout_ms);
+    let time_scale_pct: usize = if eff_timeout_ms > default_timeout_ms {
+        ((eff_timeout_ms * 100) / default_timeout_ms.max(1)).clamp(100, 600) as usize
+    } else {
+        100
+    };
+    let ripup_scale_pct: usize = if max_iters > 25 {
+        (max_iters * 100 / 25).clamp(100, 200)
+    } else {
+        100
+    };
+    let budget_scale_pct = time_scale_pct.max(ripup_scale_pct);
+    let base_pair = if total_pairs <= 25 {
+        MAX_ASTAR_POPS_PER_PAIR
+    } else {
+        (MAX_ASTAR_POPS_GLOBAL / total_pairs.min(60)).clamp(20_000, MAX_ASTAR_POPS_PER_PAIR)
+    };
+    let pair_pop_cap = base_pair * budget_scale_pct / 100;
+    let global_pop_limit = MAX_ASTAR_POPS_GLOBAL
+        .max(total_pairs * 25_000)
+        .min(1_800_000 * scale_pct / 100)
+        * budget_scale_pct
+        / 100;
+    (eff_timeout_ms, pair_pop_cap, global_pop_limit, budget_scale_pct)
 }
 
 #[derive(Clone)]
@@ -470,8 +521,6 @@ struct RouteGrid {
     rows: usize,
     n_layers: usize,
     edf: Vec<Vec<i32>>,
-    /// Precomputed 1-byte mask: true if cell is within 1.2 mm of any fine-pitch pad (O(1) neckdown!).
-    fine_mask: Vec<bool>,
     history: Vec<Vec<u32>>,
     /// Lazily allocated PathFinder occupancy counters (empty in Phase 1 — zero 2L overhead!).
     occ: Vec<Vec<u16>>,
@@ -499,7 +548,6 @@ impl RouteGrid {
             rows,
             n_layers,
             edf: (0..n_layers).map(|_| vec![i32::MAX / 2; n]).collect(),
-            fine_mask: vec![false; n],
             history: (0..n_layers).map(|_| vec![0u32; n]).collect(),
             occ: Vec::new(),
             epoch: (0..n_layers).map(|_| vec![0u32; n]).collect(),
@@ -561,30 +609,6 @@ impl RouteGrid {
             self.cur_target_epoch = 1;
         }
         self.cur_target_epoch
-    }
-
-    fn build_fine_mask(&mut self, fine_zones: &[Pt]) {
-        let r = 1_200_000_i64;
-        let r2 = (r as i128) * (r as i128);
-        let rad_cells = ((r + self.step - 1) / self.step) as isize;
-        for &fp in fine_zones {
-            let (fcx, fcy) = self.pt_to_cell(fp);
-            let x0 = (fcx - rad_cells).max(0) as usize;
-            let x1 = (fcx + rad_cells).min(self.cols as isize - 1);
-            let y0 = (fcy - rad_cells).max(0) as usize;
-            let y1 = (fcy + rad_cells).min(self.rows as isize - 1);
-            if x1 < x0 as isize || y1 < y0 as isize {
-                continue;
-            }
-            for y in y0..=(y1 as usize) {
-                let off = y * self.cols;
-                for x in x0..=(x1 as usize) {
-                    if !self.fine_mask[off + x] && dist_sq128(self.cell_pt(x, y), fp) <= r2 {
-                        self.fine_mask[off + x] = true;
-                    }
-                }
-            }
-        }
     }
 
     /// Pure-integer `i32` Felzenszwalb-Huttenlocher O(N) exact squared Euclidean distance transform per layer.
@@ -981,6 +1005,221 @@ impl NetRoute {
     }
 }
 
+struct ExistingNetSeed {
+    term_comp: Vec<usize>,
+    term_on_plane: Vec<bool>,
+    track_comps: Vec<(usize, usize)>,
+    via_comps: Vec<(usize, usize)>,
+}
+
+/// Seed pad/track/via/pour connectivity from surviving copper on `net` so already-connected
+/// subsets are never re-routed or duplicated (incremental / locked / manual copper).
+#[inline(never)]
+fn seed_existing_connectivity(
+    net: &str,
+    terms: &[PadTerminal],
+    plane_mask: u8,
+    n_layers: usize,
+    existing_tracks: &[TrackSegment],
+    existing_vias: &[Via],
+    existing_pours: &[tracera_core::CopperPour],
+) -> Option<ExistingNetSeed> {
+    let t_idxs: Vec<usize> = existing_tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.net == net)
+        .map(|(i, _)| i)
+        .collect();
+    let v_idxs: Vec<usize> = existing_vias
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.net == net)
+        .map(|(i, _)| i)
+        .collect();
+    let p_idxs: Vec<(Layer, usize, usize)> = existing_pours
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.net == net)
+        .flat_map(|(pi, p)| (0..p.shapes.len()).map(move |si| (p.layer, pi, si)))
+        .collect();
+    if t_idxs.is_empty() && v_idxs.is_empty() && p_idxs.is_empty() {
+        return None;
+    }
+    let nt = terms.len();
+    let ns = t_idxs.len();
+    let nv = v_idxs.len();
+    let np = p_idxs.len();
+    let total = nt + ns + nv + np;
+    let mut par: Vec<usize> = (0..total).collect();
+    fn find(par: &mut [usize], mut x: usize) -> usize {
+        while par[x] != x {
+            par[x] = par[par[x]];
+            x = par[x];
+        }
+        x
+    }
+    fn unite(par: &mut [usize], a: usize, b: usize) {
+        let ra = find(par, a);
+        let rb = find(par, b);
+        if ra != rb {
+            if ra < rb {
+                par[rb] = ra;
+            } else {
+                par[ra] = rb;
+            }
+        }
+    }
+    let lc = n_layers as u8;
+    let off_s = nt;
+    let off_v = nt + ns;
+    let off_p = nt + ns + nv;
+
+    for (si, &ti_trk) in t_idxs.iter().enumerate() {
+        let s = &existing_tracks[ti_trk];
+        let sbit = 1u8 << s.layer.idx();
+        let shw = s.width_nm / 2;
+        for (pi, term) in terms.iter().enumerate() {
+            if (term.layer_mask & sbit) != 0
+                && segment_to_oriented_roundrect_dist(s.a, s.b, &term.rect) <= shw
+            {
+                unite(&mut par, pi, off_s + si);
+            }
+        }
+        for (sj, &tj_trk) in t_idxs[(si + 1)..].iter().enumerate() {
+            let s2 = &existing_tracks[tj_trk];
+            if s.layer == s2.layer {
+                let r = shw + s2.width_nm / 2;
+                if segment_to_segment_dist_sq(s.a, s.b, s2.a, s2.b) <= (r as i128) * (r as i128) {
+                    unite(&mut par, off_s + si, off_s + si + 1 + sj);
+                }
+            }
+        }
+    }
+    for (vi, &v_idx) in v_idxs.iter().enumerate() {
+        let v = &existing_vias[v_idx];
+        let vm = v.layer_mask(lc);
+        let vr = v.outer_dia_nm / 2;
+        for (pi, term) in terms.iter().enumerate() {
+            if (term.layer_mask & vm) != 0
+                && point_to_oriented_roundrect_dist(v.pos, &term.rect) <= vr
+            {
+                unite(&mut par, pi, off_v + vi);
+            }
+        }
+        for (si, &ti_trk) in t_idxs.iter().enumerate() {
+            let s = &existing_tracks[ti_trk];
+            if v.spans_layer(s.layer, lc) {
+                let r = vr + s.width_nm / 2;
+                if point_to_segment_dist_sq(v.pos, s.a, s.b) <= (r as i128) * (r as i128) {
+                    unite(&mut par, off_s + si, off_v + vi);
+                }
+            }
+        }
+        for (vj, &v2_idx) in v_idxs[(vi + 1)..].iter().enumerate() {
+            let v2 = &existing_vias[v2_idx];
+            if (vm & v2.layer_mask(lc)) != 0 {
+                let r = vr + v2.outer_dia_nm / 2;
+                if dist_sq128(v.pos, v2.pos) <= (r as i128) * (r as i128) {
+                    unite(&mut par, off_v + vi, off_v + vi + 1 + vj);
+                }
+            }
+        }
+    }
+    for (pk, &(pl, pi, si)) in p_idxs.iter().enumerate() {
+        let shape = &existing_pours[pi].shapes[si];
+        let pbit = 1u8 << pl.idx();
+        for (ti, term) in terms.iter().enumerate() {
+            if (term.layer_mask & pbit) != 0 && crate::pours::point_in_pour_shape(term.pos, shape) {
+                unite(&mut par, ti, off_p + pk);
+            }
+        }
+        for (sk, &t_idx) in t_idxs.iter().enumerate() {
+            let s = &existing_tracks[t_idx];
+            if s.layer == pl
+                && (crate::pours::point_in_pour_shape(s.a, shape)
+                    || crate::pours::point_in_pour_shape(s.b, shape))
+            {
+                unite(&mut par, off_s + sk, off_p + pk);
+            }
+        }
+        for (vk, &v_idx) in v_idxs.iter().enumerate() {
+            let v = &existing_vias[v_idx];
+            if v.spans_layer(pl, lc) && crate::pours::point_in_pour_shape(v.pos, shape) {
+                unite(&mut par, off_v + vk, off_p + pk);
+            }
+        }
+    }
+
+    let mut comp_on_plane = vec![false; total];
+    if plane_mask != 0 {
+        for (ti, term) in terms.iter().enumerate() {
+            if (term.layer_mask & plane_mask) != 0 {
+                let r = find(&mut par, ti);
+                comp_on_plane[r] = true;
+            }
+        }
+        for (vi, &v_idx) in v_idxs.iter().enumerate() {
+            if (existing_vias[v_idx].layer_mask(lc) & plane_mask) != 0 {
+                let r = find(&mut par, off_v + vi);
+                comp_on_plane[r] = true;
+            }
+        }
+        for (pk, &(pl, _, _)) in p_idxs.iter().enumerate() {
+            if ((1u8 << pl.idx()) & plane_mask) != 0 {
+                let r = find(&mut par, off_p + pk);
+                comp_on_plane[r] = true;
+            }
+        }
+    }
+
+    let term_comp: Vec<usize> = (0..nt).map(|i| find(&mut par, i)).collect();
+    let term_on_plane: Vec<bool> = term_comp.iter().map(|&r| comp_on_plane[r]).collect();
+    let track_comps: Vec<(usize, usize)> = t_idxs
+        .iter()
+        .enumerate()
+        .map(|(si, &idx)| (idx, find(&mut par, off_s + si)))
+        .collect();
+    let via_comps: Vec<(usize, usize)> = v_idxs
+        .iter()
+        .enumerate()
+        .map(|(vi, &idx)| (idx, find(&mut par, off_v + vi)))
+        .collect();
+    Some(ExistingNetSeed {
+        term_comp,
+        term_on_plane,
+        track_comps,
+        via_comps,
+    })
+}
+
+fn rasterize_copper_nodes(
+    grid: &RouteGrid,
+    segs: &[TrackSegment],
+    out: &mut Vec<(usize, usize, usize)>,
+) {
+    for s in segs {
+        let li = s.layer.idx();
+        let hw = s.width_nm / 2;
+        let (x0, y0) = grid.pt_to_cell(s.a);
+        let (x1, y1) = grid.pt_to_cell(s.b);
+        let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+        for k in 0..=steps {
+            let cx = x0 + (x1 - x0) * k / steps;
+            let cy = y0 + (y1 - y0) * k / steps;
+            if cx >= 1
+                && cy >= 1
+                && (cx as usize) < grid.cols - 1
+                && (cy as usize) < grid.rows - 1
+            {
+                let gp = grid.cell_pt(cx as usize, cy as usize);
+                if point_to_segment_dist_sq(gp, s.a, s.b) <= (hw as i128) * (hw as i128) {
+                    out.push((li, cx as usize, cy as usize));
+                }
+            }
+        }
+    }
+}
+
 /// Route a single net (either plane via-drop or multi-terminal A*) in strict (`negotiate=false`)
 /// or PathFinder congestion-negotiation (`negotiate=true`) mode.
 #[allow(clippy::too_many_arguments)]
@@ -990,7 +1229,9 @@ fn route_single_net(
     terms: &[PadTerminal],
     plane_mask: u8,
     plane_bounds: Option<RectNm>,
+    existing_tracks: &[TrackSegment],
     existing_vias: &[Via],
+    existing_pours: &[tracera_core::CopperPour],
     dyn_grid: &DynSegGrid,
     dyn_vias: &[DynVia],
     scratch: &mut Scratch,
@@ -1007,6 +1248,15 @@ fn route_single_net(
     let mut bottleneck = None;
     let mut failed_corridors = Vec::new();
     let n_layers = grid.n_layers;
+    let seed = seed_existing_connectivity(
+        ctx.net,
+        terms,
+        plane_mask,
+        n_layers,
+        existing_tracks,
+        existing_vias,
+        existing_pours,
+    );
 
     if plane_mask != 0 {
         let lc = n_layers as u8;
@@ -1036,6 +1286,25 @@ fn route_single_net(
         // directly to a sibling ball (0.8mm octilinear) and share one dogbone via across up to 4 hops!
         let mut connected_smd_pts: Vec<(Pt, u8)> = Vec::new();
         let mut routed_flag = vec![false; terms.len()];
+        if !need_link_via {
+            if let Some(ref sd) = seed {
+                for (ti, term) in terms.iter().enumerate() {
+                    if sd.term_on_plane[ti] {
+                        routed_flag[ti] = true;
+                        let esc_bit = if (term.layer_mask & (1 << 0)) != 0 {
+                            1u8 << 0
+                        } else if (term.layer_mask & (1 << 1)) != 0 {
+                            1u8 << 1
+                        } else {
+                            0
+                        };
+                        if esc_bit != 0 {
+                            connected_smd_pts.push((term.pos, esc_bit));
+                        }
+                    }
+                }
+            }
+        }
         for pass in 0..4 {
             let mut any_deferred = false;
             let mut any_progress = false;
@@ -1164,11 +1433,127 @@ fn route_single_net(
     if !couple.is_empty() {
         stamp_coupling_penalty(grid, ctx, dyn_grid, couple, &mut pen_cells);
     }
-    let ordered_pairs = mst_terminal_order(terms);
     let mut net_copper_nodes: Vec<(usize, usize, usize)> = Vec::new();
-    let mut net_pads_done: Vec<PadTerminal> = vec![terms[ordered_pairs[0].0]];
+    let mut net_pads_done: Vec<PadTerminal> = Vec::new();
+    let target_indices: Vec<usize>;
+    let lc = n_layers as u8;
+    let seed_comp_copper = |g: &RouteGrid,
+                            comp: usize,
+                            sd: &ExistingNetSeed,
+                            nodes: &mut Vec<(usize, usize, usize)>| {
+        let segs: Vec<TrackSegment> = sd
+            .track_comps
+            .iter()
+            .filter(|&&(_, c)| c == comp)
+            .map(|&(idx, _)| existing_tracks[idx].clone())
+            .collect();
+        rasterize_copper_nodes(g, &segs, nodes);
+        for &(v_idx, c) in &sd.via_comps {
+            if c != comp {
+                continue;
+            }
+            let v = &existing_vias[v_idx];
+            let (vx, vy) = g.pt_to_cell(v.pos);
+            let r2 = ((v.outer_dia_nm / 2) as i128).pow(2);
+            let rad = ((v.outer_dia_nm / 2 + g.step - 1) / g.step).max(1) as isize;
+            for li in 0..n_layers {
+                if !v.spans_layer(Layer::from_idx(li).unwrap(), lc) {
+                    continue;
+                }
+                for dy in -rad..=rad {
+                    for dx in -rad..=rad {
+                        let (cx, cy) = (vx + dx, vy + dy);
+                        if cx >= 1
+                            && cy >= 1
+                            && (cx as usize) < g.cols - 1
+                            && (cy as usize) < g.rows - 1
+                        {
+                            let gp = g.cell_pt(cx as usize, cy as usize);
+                            if dist_sq128(gp, v.pos) <= r2 {
+                                nodes.push((li, cx as usize, cy as usize));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
 
-    for &(_, dst_idx) in &ordered_pairs {
+    if let Some(ref sd) = seed {
+        // Group terminals by existing-copper component; start from the largest component.
+        let mut comp_counts: Vec<(usize, usize)> = Vec::new();
+        for &c in &sd.term_comp {
+            if let Some(e) = comp_counts.iter_mut().find(|(k, _)| *k == c) {
+                e.1 += 1;
+            } else {
+                comp_counts.push((c, 1));
+            }
+        }
+        if comp_counts.len() <= 1 {
+            apply_couple_pen(grid, &pen_cells, false);
+            return (out_tracks, out_vias, 0, None, failed_corridors);
+        }
+        let start_comp = comp_counts
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+            .map(|(c, _)| c)
+            .unwrap_or(sd.term_comp[0]);
+        let mut done_comps: Vec<usize> = vec![start_comp];
+        for (ti, &c) in sd.term_comp.iter().enumerate() {
+            if c == start_comp {
+                net_pads_done.push(terms[ti]);
+            }
+        }
+        seed_comp_copper(grid, start_comp, sd, &mut net_copper_nodes);
+
+        // Component-level Prim's MST: one representative target per remaining component.
+        let mut rem_comps: Vec<usize> = comp_counts
+            .iter()
+            .map(|&(c, _)| c)
+            .filter(|&c| c != start_comp)
+            .collect();
+        let mut order: Vec<usize> = Vec::with_capacity(rem_comps.len());
+        let mut planned_pts: Vec<Pt> = net_pads_done.iter().map(|t| t.pos).collect();
+        while !rem_comps.is_empty() {
+            let mut best_d2 = i128::MAX;
+            let mut best_ri = 0usize;
+            let mut best_ti = 0usize;
+            for (ri, &rc) in rem_comps.iter().enumerate() {
+                for (ti, &tc) in sd.term_comp.iter().enumerate() {
+                    if tc != rc {
+                        continue;
+                    }
+                    let d2 = planned_pts
+                        .iter()
+                        .map(|&p| dist_sq128(p, terms[ti].pos))
+                        .min()
+                        .unwrap_or(i128::MAX);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_ri = ri;
+                        best_ti = ti;
+                    }
+                }
+            }
+            let rc = rem_comps.remove(best_ri);
+            done_comps.push(rc);
+            for (ti, &tc) in sd.term_comp.iter().enumerate() {
+                if tc == rc {
+                    planned_pts.push(terms[ti].pos);
+                }
+            }
+            order.push(best_ti);
+        }
+        let _ = done_comps;
+        target_indices = order;
+    } else {
+        let ordered_pairs = mst_terminal_order(terms);
+        net_pads_done.push(terms[ordered_pairs[0].0]);
+        target_indices = ordered_pairs.into_iter().map(|(_, dst)| dst).collect();
+    }
+
+    for dst_idx in target_indices {
         let target = terms[dst_idx];
         let mut route_res = route_reversed_multi_terminal(
             grid,
@@ -1212,7 +1597,17 @@ fn route_single_net(
         }
         match route_res {
             Ok((segs, vias, _visited_cells)) => {
-                net_pads_done.push(target);
+                if let Some(ref sd) = seed {
+                    let rc = sd.term_comp[dst_idx];
+                    for (ti, &tc) in sd.term_comp.iter().enumerate() {
+                        if tc == rc {
+                            net_pads_done.push(terms[ti]);
+                        }
+                    }
+                    seed_comp_copper(grid, rc, sd, &mut net_copper_nodes);
+                } else {
+                    net_pads_done.push(target);
+                }
                 let polished = if negotiate {
                     merge_collinear_segments(segs)
                 } else {
@@ -1227,29 +1622,7 @@ fn route_single_net(
                     pinned.extend(vias.iter().map(|v| v.pos));
                     smooth_path_drc_gated(grid, ctx, segs, &pinned, dyn_grid, dyn_vias, scratch)
                 };
-                for s in &polished {
-                    let li = s.layer.idx();
-                    let hw = s.width_nm / 2;
-                    let (x0, y0) = grid.pt_to_cell(s.a);
-                    let (x1, y1) = grid.pt_to_cell(s.b);
-                    let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
-                    for k in 0..=steps {
-                        let cx = x0 + (x1 - x0) * k / steps;
-                        let cy = y0 + (y1 - y0) * k / steps;
-                        if cx >= 1
-                            && cy >= 1
-                            && (cx as usize) < grid.cols - 1
-                            && (cy as usize) < grid.rows - 1
-                        {
-                            let gp = grid.cell_pt(cx as usize, cy as usize);
-                            if point_to_segment_dist_sq(gp, s.a, s.b)
-                                <= (hw as i128) * (hw as i128)
-                            {
-                                net_copper_nodes.push((li, cx as usize, cy as usize));
-                            }
-                        }
-                    }
-                }
+                rasterize_copper_nodes(grid, &polished, &mut net_copper_nodes);
                 out_tracks.extend(polished);
                 out_vias.extend(vias);
             }
@@ -1490,7 +1863,7 @@ fn prune_ping_pong_vias(
                             layer: la,
                             a: w[0],
                             b: w[1],
-                            width_nm: ctx.seg_width_pts(grid, w[0], w[1]),
+                            width_nm: ctx.seg_width_pts(la, w[0], w[1]),
                             net: ctx.net.to_string(),
                             origin: CopperOrigin::Auto,
                             locked: false,
@@ -2120,7 +2493,7 @@ fn build_diff_fan_stub(
         }
     }
 
-    let w_neck = ctx.seg_width_pts(grid, pad_pos, trunk_pt).min(w_trunk);
+    let w_neck = ctx.seg_width_pts(layer, pad_pos, trunk_pt).min(w_trunk);
     let widths: &[i64] = if w_neck < w_trunk {
         &[w_trunk, w_neck]
     } else {
@@ -2985,7 +3358,7 @@ fn route_coupled_diff_pair_chain3(
 fn route_coupled_pairs_pass<'a>(
     coupled_pairs: &[(String, String, i64)],
     net_list: &'a [(i32, usize, String, Vec<PadTerminal>)],
-    net_specs: &[NetSpecEntry],
+    net_specs: &'a [NetSpecEntry],
     base_ctx: &RouteCtx<'a>,
     grid: &mut RouteGrid,
     dyn_grid: &mut DynSegGrid,
@@ -3008,15 +3381,18 @@ fn route_coupled_pairs_pass<'a>(
             continue;
         };
         let make_ctx = |name: &'a str| -> RouteCtx<'a> {
-            let (net_id, full_w, neck_w, clr, v_drill, v_od) = lookup_net_spec(net_specs, name);
+            let sp = lookup_net_spec(net_specs, name);
             RouteCtx {
                 net: name,
-                net_id,
-                full_w,
-                neck_w,
-                clr,
-                v_drill,
-                v_od,
+                net_id: sp.net_id,
+                full_w: sp.full_w,
+                neck_w: sp.neck_w,
+                clr: sp.clr,
+                v_drill: sp.v_drill,
+                v_od: sp.v_od,
+                fine_r: sp.fine_r,
+                is_high_current: sp.is_high_current,
+                fine_pads: &sp.fine_pads,
                 ..*base_ctx
             }
         };
@@ -3218,7 +3594,6 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     // 1. Build static obstacle index, static drills spatial index, EDF, and O(1) fine-pitch mask
     let mut static_obs: Vec<StaticObs> = Vec::new();
     let mut static_drills: Vec<StaticDrill> = Vec::new();
-    let mut fine_pitch_zones: Vec<Pt> = Vec::new();
     let mut via_keepouts: Vec<Keepout> = Vec::new();
     // Per-component fine-pitch flags (O(P^2) once) + world pad-bbox centre (fanout axis origin;
     // footprints with a pin-1 origin must not get inward necks).
@@ -3235,7 +3610,6 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         let centre = pbb.map_or(comp.pos, |b| b.center());
         comp_fan.insert(comp.refdes.as_str(), (fine_flags.clone(), centre));
         for pad in comp.pads.iter() {
-            let pos = comp.pad_world_pos(pad);
             let net = state.pad_net(&comp.refdes, &pad.id).unwrap_or("");
             let net_id = interner.get(net);
             let mask_clr = pad
@@ -3251,9 +3625,6 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 state.net_clearance(net).max(rules.min_clearance_nm)
             }
             .max(mask_clr);
-            if pad.fine_pitch {
-                fine_pitch_zones.push(pos);
-            }
 
             if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
                 let is_npth = pad.hole_type == HoleType::Npth;
@@ -3306,6 +3677,21 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 continue;
             }
             let rect = comp.pad_world_oriented(pad);
+            // Prevent solder-wicking via-in-pad on 0402/0603 SMD passive pads (matches LintViaInPad).
+            if layer_count <= 4
+                && !pad.is_tht()
+                && pad.thermal_relief
+                && (comp.footprint_name.contains("0402") || comp.footprint_name.contains("0603"))
+            {
+                via_keepouts.push(Keepout {
+                    label: String::new(),
+                    shape: KeepoutShape::Rect(rect.bbox()),
+                    layers: tracera_core::KeepoutLayers::Both,
+                    block_copper: false,
+                    block_vias: true,
+                    block_components: false,
+                });
+            }
             let mut outer_mask = 0u8;
             let mut inner_mask = 0u8;
             for &l in active_layers {
@@ -3495,7 +3881,6 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         rules.min_clearance_nm,
         is_simple_rect,
     );
-    grid.build_fine_mask(&fine_pitch_zones);
 
     let mut net_list: Vec<(i32, usize, String, Vec<PadTerminal>)> = Vec::new();
     // Monotonic fine-pitch connector bus order: (net, outer-to-inner rank) for signal nets on a
@@ -3581,32 +3966,20 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             .then(a.2.cmp(&b.2))
     });
 
+    let existing_tracks = Arc::clone(&state.tracks);
     let existing_vias = state.all_vias();
+    let existing_pours = Arc::clone(&state.pours);
     let total_pairs: usize = net_list
         .iter()
         .map(|n| n.1.saturating_sub(1))
         .sum::<usize>()
         .max(1);
-    // Large boards (> 40 parts or > 60 pairs) get proportionally more pops and wall-clock headroom
-    // (x1 .. x2 by pair count) instead of the fixed 1.8M / 15 s envelope sized for ~60 pairs.
-    let scale_pct: usize = if state.components.len() > 40 || total_pairs > 60 {
-        (total_pairs * 100 / 60).clamp(125, 200)
-    } else {
-        100
-    };
-    let watchdog = Watchdog::start(
-        cfg.timeout_ms
-            .unwrap_or(ROUTER_WATCHDOG_MS * scale_pct as u64 / 100),
-    );
-    let pair_pop_cap = if total_pairs <= 25 {
-        MAX_ASTAR_POPS_PER_PAIR
-    } else {
-        (MAX_ASTAR_POPS_GLOBAL / total_pairs.min(60)).clamp(20_000, MAX_ASTAR_POPS_PER_PAIR)
-    };
-    let global_pop_limit = MAX_ASTAR_POPS_GLOBAL
-        .max(total_pairs * 25_000)
-        .min(1_800_000 * scale_pct / 100);
+    let max_iters = cfg.ripup.clamp(1, 50);
+    let (eff_timeout_ms, pair_pop_cap, global_pop_limit, budget_scale_pct) =
+        compute_pop_budgets(state.components.len(), total_pairs, max_iters, cfg.timeout_ms);
+    let watchdog = Watchdog::start(eff_timeout_ms);
     let mut global_pops = 0usize;
+    let mut hit_budget = false;
     let mut scratch = Scratch::new();
     let mut dyn_grid = DynSegGrid::new(board_bb, n_layers);
 
@@ -3617,15 +3990,45 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     let mut last_bottleneck: Option<String> = None;
 
     let mut total_iters = 0usize;
-    let max_iters = cfg.ripup.clamp(1, 50);
     let mut net_specs: Vec<NetSpecEntry> = Vec::with_capacity(net_list.len());
-    for (_, _, net_name, _) in &net_list {
+    for (_, _, net_name, terms) in &net_list {
         let net_id = interner.get(net_name);
         let full_w = state.net_trace_width(net_name);
-        let neck_w = full_w.min(rules.min_trace_nm);
+        let current_ma = state
+            .nets
+            .get(net_name)
+            .and_then(|n| n.class.current_ma)
+            .unwrap_or(0);
+        let is_high_current = full_w >= 500_000 || current_ma >= 1_000;
+        let fine_pads: Vec<(u8, Pt)> = terms
+            .iter()
+            .filter(|t| t.fine_pitch)
+            .map(|t| (t.layer_mask, t.pos))
+            .collect();
+        // High-current power nets NEVER silently neck down outside their own fine-pitch pads;
+        // if a power net has no fine-pitch pads of its own, disable neckdown completely!
+        let neck_w = if is_high_current && fine_pads.is_empty() {
+            full_w
+        } else {
+            full_w.min(rules.min_trace_nm)
+        };
+        let fine_r = 1_200_000;
         let clr = state.net_clearance(net_name).max(rules.min_clearance_nm);
         let (v_drill, v_od) = state.net_via_spec(net_name);
-        net_specs.push((net_name.clone(), (net_id, full_w, neck_w, clr, v_drill, v_od)));
+        net_specs.push((
+            net_name.clone(),
+            NetSpec {
+                net_id,
+                full_w,
+                neck_w,
+                clr,
+                v_drill,
+                v_od,
+                fine_r,
+                is_high_current,
+                fine_pads,
+            },
+        ));
     }
     tracera_core::compact_sort_by(&mut net_specs, |a, b| a.0.cmp(&b.0));
     // Sensitive/noisy coupling classes (soft A* penalty ONLY when both classes exist)
@@ -3651,6 +4054,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         clr: 0,
         v_drill: 0,
         v_od: 0,
+        fine_r: 1_200_000,
+        is_high_current: false,
+        fine_pads: &[],
         via_cost: via_cost_u32,
         layer_mult,
         edge_clear: rules.min_copper_to_edge_nm,
@@ -3673,15 +4079,18 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
     macro_rules! build_ctx {
         ($net_name:expr) => {{
             let name_s: &str = $net_name;
-            let (net_id, full_w, neck_w, clr, v_drill, v_od) = lookup_net_spec(&net_specs, name_s);
+            let sp = lookup_net_spec(&net_specs, name_s);
             RouteCtx {
                 net: name_s,
-                net_id,
-                full_w,
-                neck_w,
-                clr,
-                v_drill,
-                v_od,
+                net_id: sp.net_id,
+                full_w: sp.full_w,
+                neck_w: sp.neck_w,
+                clr: sp.clr,
+                v_drill: sp.v_drill,
+                v_od: sp.v_od,
+                fine_r: sp.fine_r,
+                is_high_current: sp.is_high_current,
+                fine_pads: &sp.fine_pads,
                 ..base_ctx
             }
         }};
@@ -3778,6 +4187,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 // (each via drop is locally bounded); only the hard 2x pop / time cap stops them.
                 let hard = global_pops >= 2 * global_pop_limit || watchdog.hard_expired();
                 if hard || (pmask == 0 && (global_pops >= global_pop_limit || watchdog.expired())) {
+                    hit_budget = true;
                     unrouted += terms.len().saturating_sub(1).max(1);
                     continue;
                 }
@@ -3789,7 +4199,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     terms,
                     pmask,
                     pbounds,
+                    &existing_tracks,
                     &existing_vias,
+                    &existing_pours,
                     &dyn_grid,
                     &dyn_vias,
                     &mut scratch,
@@ -3852,7 +4264,12 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         // Lazily allocates `grid.occ` ONLY when Phase 1 exits with `unrouted > 0`!
         // Guarantee Phase 2+3 has a dedicated pop budget even if Phase 1 saturated `global_pop_limit`.
         // =========================================================================
-        let pf_pop_limit = global_pop_limit.max(global_pops + 1_600_000).min(4_800_000);
+        let pf_pop_limit = global_pop_limit
+            .max(global_pops + 1_600_000 * budget_scale_pct / 100)
+            .min(4_800_000 * budget_scale_pct / 100);
+        if unrouted > 0 && (global_pops >= pf_pop_limit || watchdog.expired()) {
+            hit_budget = true;
+        }
         if unrouted > 0
             && total_iters < max_iters
             && global_pops < pf_pop_limit
@@ -3921,6 +4338,7 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     let pmask = plane_mask_of(net_name);
                     let hard = global_pops >= 2 * pf_pop_limit || watchdog.hard_expired();
                     if hard || (pmask == 0 && (global_pops >= pf_pop_limit || watchdog.expired())) {
+                        hit_budget = true;
                         conflicts[ni] = true;
                         continue;
                     }
@@ -3932,7 +4350,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                         terms,
                         pmask,
                         pbounds,
+                        &existing_tracks,
                         &existing_vias,
+                        &existing_pours,
                         &dyn_grid,
                         &dyn_vias,
                         &mut scratch,
@@ -3963,7 +4383,8 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 dyn_vias.clear();
                 for ni in 0..num_nets {
                     let net_name = &net_list[ni].2;
-                    let (nid, _, _, clr, _, _) = lookup_net_spec(&net_specs, net_name);
+                    let sp = lookup_net_spec(&net_specs, net_name);
+                    let (nid, clr) = (sp.net_id, sp.clr);
                     for s in &net_routes[ni].tracks {
                         dyn_grid.push(dyn_seg_of(s, nid, clr));
                     }
@@ -4106,13 +4527,16 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 }
             }
 
-            let p3_pop_limit = pf_pop_limit.max(global_pops + 500_000).min(5_400_000);
+            let p3_pop_limit = pf_pop_limit
+                .max(global_pops + 500_000 * budget_scale_pct / 100)
+                .min(5_400_000 * budget_scale_pct / 100);
             let mut final_unrouted = 0usize;
             for ni in dirty_nets {
                 let (_, _, ref net_name, ref terms) = net_list[ni];
                 let pmask = plane_mask_of(net_name);
                 let hard = global_pops >= 2 * p3_pop_limit || watchdog.hard_expired();
                 if hard || (pmask == 0 && (global_pops >= p3_pop_limit || watchdog.expired())) {
+                    hit_budget = true;
                     final_unrouted += terms.len().saturating_sub(1).max(1);
                     continue;
                 }
@@ -4124,7 +4548,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     terms,
                     pmask,
                     pbounds,
+                    &existing_tracks,
                     &existing_vias,
+                    &existing_pours,
                     &dyn_grid,
                     &dyn_vias,
                     &mut scratch,
@@ -4209,18 +4635,18 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             net_specs
                 .binary_search_by(|(k, _)| k.as_str().cmp(n))
                 .ok()
-                .map(|i| net_specs[i].1)
+                .map(|i| &net_specs[i].1)
         };
         dyn_grid.clear();
         let mut dvs: Vec<DynVia> = Vec::new();
         for s in &post_tracks {
-            if let Some((nid, _, _, clr, _, _)) = spec_of(&s.net) {
-                dyn_grid.push(dyn_seg_of(s, nid, clr));
+            if let Some(sp) = spec_of(&s.net) {
+                dyn_grid.push(dyn_seg_of(s, sp.net_id, sp.clr));
             }
         }
         for v in &post_vias {
-            if let Some((nid, _, _, clr, _, _)) = spec_of(&v.net) {
-                dvs.push(dyn_via_of(v, nid, clr, layer_count));
+            if let Some(sp) = spec_of(&v.net) {
+                dvs.push(dyn_via_of(v, sp.net_id, sp.clr, layer_count));
             }
         }
         for (_, _, name, terms) in net_list.iter() {
@@ -4346,12 +4772,24 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             total_iters, global_pops
         ))
     } else {
-        let mut bneck = last_bottleneck.unwrap_or_else(|| "congested".into());
-        append_bottleneck_components(state, &mut bneck);
-        Ok(format!(
-            "partial route: {} unrouted ({} iters; bottleneck: {})",
-            best_unrouted, total_iters, bneck
-        ))
+        let budget_exhausted = hit_budget || watchdog.expired() || global_pops >= global_pop_limit;
+        let bneck_is_budget = last_bottleneck
+            .as_deref()
+            .is_some_and(|s| s.contains("budget exhausted"));
+        if budget_exhausted && (last_bottleneck.is_none() || bneck_is_budget || watchdog.expired())
+        {
+            Ok(format!(
+                "partial route: {} unrouted ({} iters, {} pops; budget exhausted: timeout={}ms — try increasing timeout_ms/ripup or grid=0.25)",
+                best_unrouted, total_iters, global_pops, eff_timeout_ms
+            ))
+        } else {
+            let mut bneck = last_bottleneck.unwrap_or_else(|| "congested".into());
+            append_bottleneck_components(state, &mut bneck);
+            Ok(format!(
+                "partial route: {} unrouted ({} iters; bottleneck: {})",
+                best_unrouted, total_iters, bneck
+            ))
+        }
     }
 }
 
@@ -4399,8 +4837,10 @@ fn append_bottleneck_components(state: &BoardState, bneck: &mut String) {
         }
         bneck.push_str(r);
     }
-    // Suggest a concrete 2.0 mm shift away from the bottleneck for the nearest movable non-edge part
-    if let Some(bb) = state.outline.as_ref().map(|o| o.bbox()) {
+    // Suggest a concrete 2.0 mm shift away from the bottleneck ONLY if it fits safely inside
+    // the board outline and does NOT overlap any other component's courtyard/pads!
+    if let Some(outline) = state.outline.as_ref() {
+        let bb = outline.bbox();
         let shift_cand = near.iter().find_map(|&(_, r)| {
             let c = state.components.get(r)?;
             if c.locked
@@ -4422,23 +4862,77 @@ fn append_bottleneck_components(state: &BoardState, bneck: &mut String) {
                 dx = ctr.x - pt.x;
                 dy = ctr.y - pt.y;
             }
-            let (sx, sy) = if dx.abs() >= dy.abs() {
-                (if dx >= 0 { 2_000_000 } else { -2_000_000 }, 0)
+            let pref = if dx.abs() >= dy.abs() {
+                let sx = if dx >= 0 { 2_000_000 } else { -2_000_000 };
+                let sy = if dy >= 0 { 2_000_000 } else { -2_000_000 };
+                [(sx, 0), (0, sy), (0, -sy), (-sx, 0)]
             } else {
-                (0, if dy >= 0 { 2_000_000 } else { -2_000_000 })
+                let sx = if dx >= 0 { 2_000_000 } else { -2_000_000 };
+                let sy = if dy >= 0 { 2_000_000 } else { -2_000_000 };
+                [(0, sy), (sx, 0), (-sx, 0), (0, -sy)]
             };
-            let nx = (c.pos.x + sx).clamp(bb.min_x + 2_000_000, bb.max_x - 2_000_000);
-            let ny = (c.pos.y + sy).clamp(bb.min_y + 2_000_000, bb.max_y - 2_000_000);
-            let _ = std::fmt::Write::write_fmt(
-                bneck,
-                format_args!(
-                    " — try {} | at({:.1}, {:.1})",
-                    r,
-                    nx as f64 / 1e6,
-                    ny as f64 / 1e6
-                ),
-            );
-            return;
+            // Safe clamp margins that never panic even on tiny (< 4 mm) boards!
+            let mx = (bb.width() / 4).min(2_000_000);
+            let my = (bb.height() / 4).min(2_000_000);
+            let (lo_x, hi_x) = (bb.min_x + mx, bb.max_x - mx);
+            let (lo_y, hi_y) = (bb.min_y + my, bb.max_y - my);
+            let orig_bb = c.world_courtyard_bbox();
+            let c_tht = c.pads.iter().any(|p| p.hole_type != HoleType::None);
+            for (sx, sy) in pref {
+                let nx = if lo_x <= hi_x {
+                    (c.pos.x + sx).clamp(lo_x, hi_x)
+                } else {
+                    c.pos.x
+                };
+                let ny = if lo_y <= hi_y {
+                    (c.pos.y + sy).clamp(lo_y, hi_y)
+                } else {
+                    c.pos.y
+                };
+                if nx == c.pos.x && ny == c.pos.y {
+                    continue;
+                }
+                let ddx = nx - c.pos.x;
+                let ddy = ny - c.pos.y;
+                let cand_bb = RectNm::new(
+                    orig_bb.min_x + ddx,
+                    orig_bb.min_y + ddy,
+                    orig_bb.max_x + ddx,
+                    orig_bb.max_y + ddy,
+                );
+                let inside = point_in_polygon(Pt::new(nx, ny), &outline.outer)
+                    && point_in_polygon(Pt::new(cand_bb.min_x, cand_bb.min_y), &outline.outer)
+                    && point_in_polygon(Pt::new(cand_bb.max_x, cand_bb.max_y), &outline.outer)
+                    && point_in_polygon(Pt::new(cand_bb.min_x, cand_bb.max_y), &outline.outer)
+                    && point_in_polygon(Pt::new(cand_bb.max_x, cand_bb.min_y), &outline.outer)
+                    && !outline.cutouts.iter().any(|cut| {
+                        point_in_polygon(Pt::new(nx, ny), cut)
+                    });
+                if !inside {
+                    continue;
+                }
+                let overlaps = state.components.iter().any(|(other_ref, other)| {
+                    if other_ref == r {
+                        return false;
+                    }
+                    let same_side_or_tht = other.side == c.side
+                        || c_tht
+                        || other.pads.iter().any(|p| p.hole_type != HoleType::None);
+                    same_side_or_tht && cand_bb.intersects(&other.world_courtyard_bbox())
+                });
+                if !overlaps {
+                    let _ = std::fmt::Write::write_fmt(
+                        bneck,
+                        format_args!(
+                            " — try {} | at({:.1}, {:.1})",
+                            r,
+                            nx as f64 / 1e6,
+                            ny as f64 / 1e6
+                        ),
+                    );
+                    return;
+                }
+            }
         }
     }
     bneck.push_str(" — increase spacing/gap");
@@ -4453,6 +4947,9 @@ struct RouteCtx<'a> {
     clr: i64,
     v_drill: i64,
     v_od: i64,
+    fine_r: i64,
+    is_high_current: bool,
+    fine_pads: &'a [(u8, Pt)],
     via_cost: u32,
     layer_mult: [u32; 8],
     edge_clear: i64,
@@ -4474,34 +4971,52 @@ struct RouteCtx<'a> {
 }
 
 impl<'a> RouteCtx<'a> {
-    /// O(1) neckdown width lookup using precomputed `grid.fine_mask`!
+    /// True iff `p` on `layer` lies within `self.fine_r` of a fine-pitch pad belonging to THIS net.
     #[inline]
-    fn seg_width_cells(&self, grid: &RouteGrid, ci1: usize, ci2: usize) -> i64 {
-        if self.neck_w < self.full_w && (grid.fine_mask[ci1] || grid.fine_mask[ci2]) {
-            self.neck_w
-        } else {
-            self.full_w
+    fn in_own_fine_zone(&self, layer: Layer, p: Pt) -> bool {
+        if self.fine_pads.is_empty() {
+            return false;
         }
+        let lbit = 1u8 << layer.idx();
+        let r2 = (self.fine_r as i128) * (self.fine_r as i128);
+        self.fine_pads
+            .iter()
+            .any(|&(lmask, fp)| (lmask & lbit) != 0 && dist_sq128(p, fp) <= r2)
+    }
+
+    /// Per-net, per-layer neckdown width lookup: ONLY necks down around THIS net's own fine-pitch pads!
+    #[inline]
+    fn seg_width_cells(&self, grid: &RouteGrid, layer: Layer, ci1: usize, ci2: usize) -> i64 {
+        if self.neck_w < self.full_w && !self.fine_pads.is_empty() {
+            let p1 = grid.cell_pt(ci1 % grid.cols, ci1 / grid.cols);
+            let p2 = grid.cell_pt(ci2 % grid.cols, ci2 / grid.cols);
+            let in_zone = if self.is_high_current {
+                let mid = Pt::new((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
+                self.in_own_fine_zone(layer, mid)
+            } else {
+                self.in_own_fine_zone(layer, p1) || self.in_own_fine_zone(layer, p2)
+            };
+            if in_zone {
+                return self.neck_w;
+            }
+        }
+        self.full_w
     }
 
     #[inline]
-    fn seg_width_pts(&self, grid: &RouteGrid, a: Pt, b: Pt) -> i64 {
-        if self.neck_w >= self.full_w {
-            return self.full_w;
+    fn seg_width_pts(&self, layer: Layer, a: Pt, b: Pt) -> i64 {
+        if self.neck_w < self.full_w && !self.fine_pads.is_empty() {
+            let in_zone = if self.is_high_current {
+                let mid = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+                self.in_own_fine_zone(layer, mid)
+            } else {
+                self.in_own_fine_zone(layer, a) || self.in_own_fine_zone(layer, b)
+            };
+            if in_zone {
+                return self.neck_w;
+            }
         }
-        let check = |p: Pt| {
-            let (cx, cy) = grid.pt_to_cell(p);
-            cx >= 0
-                && cy >= 0
-                && (cx as usize) < grid.cols
-                && (cy as usize) < grid.rows
-                && grid.fine_mask[grid.idx(cx as usize, cy as usize)]
-        };
-        if check(a) || check(b) {
-            self.neck_w
-        } else {
-            self.full_w
-        }
+        self.full_w
     }
 
     /// Exact board outline & cutout clearance check for segment `(a, b)` with clearance `ec = edge_clear + half_w`.
@@ -5046,7 +5561,8 @@ fn emit_pad_escape(
     out: &mut Vec<TrackSegment>,
 ) {
     let stub_w = if term.fine_pitch { ctx.neck_w } else { ctx.full_w };
-    if term.out_dir != Pt::new(0, 0) {
+    let allow_neck_escape = term.out_dir != Pt::new(0, 0) && (!ctx.is_high_current || term.fine_pitch);
+    if allow_neck_escape {
         if let Some((3, mut pts)) =
             pad_escape_path(grid, ctx, layer, term, gp, stub_w, dyn_grid, dyn_vias, scratch, negotiate, true)
         {
@@ -5070,7 +5586,7 @@ fn emit_pad_escape(
     // Legacy stub, drawn in the caller's direction (pad -> grid, or grid -> pad for targets) so
     // miter choice and collinear merging match the pre-neck router exactly.
     let (a, b) = if to_pad { (gp, term.pos) } else { (term.pos, gp) };
-    let w = ctx.seg_width_pts(grid, a, b);
+    let w = ctx.seg_width_pts(layer, a, b);
     emit_octilinear_escape(grid, ctx, layer, a, b, w, dyn_grid, dyn_vias, scratch, negotiate, out);
 }
 
@@ -5087,6 +5603,7 @@ fn live_pad_entry_cells(
     let mut seeds: Vec<(u8, i128, usize, usize, usize, i64)> = Vec::new();
     let mut neck_seeds: Vec<(u8, i128, usize, usize, usize, i64)> = Vec::new();
     let stub_w = if term.fine_pitch { ctx.neck_w } else { ctx.full_w };
+    let necks = necks && (!ctx.is_high_current || term.fine_pitch);
     let search_r = (term.pad_w.max(term.pad_h) / 2 + grid.step * 2).min(1_200_000);
     let cells_r = (((search_r + grid.step - 1) / grid.step).clamp(1, 8)) as isize;
     let (bcx, bcy) = grid.pt_to_cell(term.pos);
@@ -5543,7 +6060,7 @@ fn route_plane_via_drop_pass(
                 continue;
             }
             let np = grid.cell_pt(ux, uy);
-            let w = ctx.seg_width_cells(grid, ci, nci);
+            let w = ctx.seg_width_cells(grid, escape_layer, ci, nci);
             if !ctx.seg_is_clear_mode(
                 grid, escape_layer, p, np, w, dyn_grid, dyn_vias, scratch, negotiate,
             ) {
@@ -5592,7 +6109,7 @@ fn route_plane_via_drop_pass(
                 layer: escape_layer,
                 a: win[0],
                 b: win[1],
-                width_nm: ctx.seg_width_pts(grid, win[0], win[1]),
+                width_nm: ctx.seg_width_pts(escape_layer, win[0], win[1]),
                 net: ctx.net.to_string(),
                 origin: CopperOrigin::Auto,
                 locked: false,
@@ -5727,12 +6244,14 @@ fn route_reversed_multi_terminal_pass(
 
     let mut best_frontier_pt = source_pads[0].pos;
     let mut best_frontier_h = u32::MAX;
+    let mut hit_pop_cap = false;
     // Focus PathFinder negotiation (1.5x) so high congestion history does not degrade A* into Dijkstra
     let (h_num, h_den): (u32, u32) = if negotiate { (3, 2) } else { (5, 4) };
     let mut prev_exhaustive: Option<(usize, usize, usize, usize, bool)> = None;
 
     for (corridor, reverse, pass_cap) in passes {
         if *global_pops >= global_pop_limit {
+            hit_pop_cap = true;
             break;
         }
         let min_cx = ((corridor.min_x - grid.ox).div_euclid(grid.step)).max(1) as usize;
@@ -5827,6 +6346,7 @@ fn route_reversed_multi_terminal_pass(
             pops += 1;
             *global_pops += 1;
             if pops > pass_cap || *global_pops > global_pop_limit {
+                hit_pop_cap = true;
                 break;
             }
             if grid.target_epoch[li][ci] == tep {
@@ -5898,7 +6418,7 @@ fn route_reversed_multi_terminal_pass(
                     continue;
                 }
                 let next_pt = grid.cell_pt(ux, uy);
-                let w = ctx.seg_width_cells(grid, ci, nci);
+                let w = ctx.seg_width_cells(grid, cur_layer, ci, nci);
                 if !ctx.seg_is_clear_mode(
                     grid, cur_layer, cur_pt, next_pt, w, dyn_grid, dyn_vias, scratch, negotiate,
                 ) {
@@ -6055,11 +6575,12 @@ fn route_reversed_multi_terminal_pass(
                         CopperOrigin::Auto,
                     ));
                 } else if p0 != p1 {
+                    let seg_layer = Layer::from_idx(l0).unwrap();
                     segs.push(TrackSegment {
-                        layer: Layer::from_idx(l0).unwrap(),
+                        layer: seg_layer,
                         a: p0,
                         b: p1,
-                        width_nm: ctx.seg_width_pts(grid, p0, p1),
+                        width_nm: ctx.seg_width_pts(seg_layer, p0, p1),
                         net: ctx.net.to_string(),
                         origin: CopperOrigin::Auto,
                         locked: false,
@@ -6076,12 +6597,21 @@ fn route_reversed_multi_terminal_pass(
         }
     }
 
-    Err(format!(
-        "net '{}' blocked @ ({:.1},{:.1})",
-        ctx.net,
-        best_frontier_pt.x as f64 / 1e6,
-        best_frontier_pt.y as f64 / 1e6
-    ))
+    if hit_pop_cap {
+        Err(format!(
+            "net '{}' search budget exhausted @ ({:.1},{:.1})",
+            ctx.net,
+            best_frontier_pt.x as f64 / 1e6,
+            best_frontier_pt.y as f64 / 1e6
+        ))
+    } else {
+        Err(format!(
+            "net '{}' blocked @ ({:.1},{:.1})",
+            ctx.net,
+            best_frontier_pt.x as f64 / 1e6,
+            best_frontier_pt.y as f64 / 1e6
+        ))
+    }
 }
 
 /// Strictly octilinear (`0°/45°/90°`) DRC-gated path shortcut smoother with `>= 90°` bend angle
@@ -7318,6 +7848,9 @@ mod tests {
             clr: 200_000,
             v_drill: 300_000,
             v_od: 600_000,
+            fine_r: 1_200_000,
+            is_high_current: false,
+            fine_pads: &[],
             via_cost: 80,
             layer_mult: [1; 8],
             edge_clear: 300_000,
@@ -7390,6 +7923,9 @@ mod tests {
             clr: 200_000,
             v_drill: 300_000,
             v_od: 600_000,
+            fine_r: 1_200_000,
+            is_high_current: false,
+            fine_pads: &[],
             via_cost: 80,
             layer_mult: [1; 8],
             edge_clear: 300_000,
@@ -9539,6 +10075,9 @@ mod tests {
             clr: 200_000,
             v_drill: 300_000,
             v_od: 600_000,
+            fine_r: 1_200_000,
+            is_high_current: false,
+            fine_pads: &[],
             via_cost: 80,
             layer_mult: [1; 8],
             edge_clear: 300_000,
@@ -9885,6 +10424,8 @@ mod tests {
                 0,
                 None,
                 &[],
+                &[],
+                &[],
                 &dyn_grid,
                 &[],
                 &mut Scratch::new(),
@@ -9899,5 +10440,210 @@ mod tests {
             g.history
         };
         assert_eq!(run(&couple), run(&[]));
+    }
+
+    #[test]
+    fn test_high_current_power_net_never_necks_to_min_trace_near_fine_pitch() {
+        let mut st = base_board(30, 20);
+        // Place a fine-pitch component (0.5 mm pitch SMD pads) right in the middle of the board
+        let mut qfn_pads = Vec::new();
+        for i in 0..8 {
+            qfn_pads.push(Pad {
+                id: format!("{}", i + 1),
+                pos: Pt::new((i as i64 - 4) * 500_000, 0),
+                size: (250_000, 700_000),
+                rot_mdeg: 0,
+                shape: PadShape::Rect,
+                hole_type: HoleType::None,
+                drill_nm: 0,
+                slot_nm: None,
+                mask_expansion_nm: None,
+                paste_apertures: Vec::new(),
+                pin_type: PinType::Passive,
+                thermal_relief: false,
+                fine_pitch: true,
+            });
+        }
+        let u1 = Component {
+            refdes: "U1".into(),
+            footprint_name: "QFN_FINE".into(),
+            value: "IC".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+            rot_mdeg: 0,
+            locked: true,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: Some(900_000),
+            model3d: None,
+            pads: qfn_pads,
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            courtyard: RectNm::new(-2_500_000, -1_000_000, 2_500_000, 1_000_000),
+            courtyard_extra: Vec::new(),
+            body: RectNm::new(-2_000_000, -800_000, 2_000_000, 800_000),
+            thermal_vias: Vec::new(),
+            silk: Vec::new(),
+        };
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        // High-current 3 A (width = 1.05 mm) power pads bracketing U1 closely (within 1.2 mm!)
+        s1_comp(&mut st, "P1", Layer::Top, 11, 10, 1_200_000);
+        s1_comp(&mut st, "P2", Layer::Top, 19, 10, 1_200_000);
+        let pwr = Net {
+            name: "VBAT".into(),
+            pads: vec![
+                tracera_core::PadRef::new("P1", "1"),
+                tracera_core::PadRef::new("P2", "1"),
+            ],
+            class: NetClass {
+                width_nm: Some(1_050_000),
+                clearance_nm: None,
+                via_drill_nm: None,
+                via_od_nm: None,
+                priority: 10,
+                current_ma: Some(3_000),
+                voltage_mv: Some(4_200),
+                voltage_coated_warn_v: None,
+            },
+            power_source: true,
+        };
+        Arc::make_mut(&mut st.nets).insert("VBAT".into(), pwr);
+        autoroute_board(&mut st, RouteConfig::default()).unwrap();
+        let vbat_segs: Vec<&TrackSegment> =
+            st.tracks.iter().filter(|t| t.net == "VBAT").collect();
+        assert!(!vbat_segs.is_empty(), "VBAT must route around U1");
+        for s in &vbat_segs {
+            assert!(
+                s.width_nm >= 1_050_000,
+                "3A VBAT segment must NEVER neck down to 0.15mm near unrelated fine-pitch pads (got {} nm)",
+                s.width_nm
+            );
+        }
+    }
+
+    #[test]
+    fn test_pop_budgets_scale_with_timeout_ms_and_ripup() {
+        let (t_def, pair_def, glob_def, sc_def) = compute_pop_budgets(80, 100, 25, None);
+        let (t_hi, pair_hi, glob_hi, sc_hi) = compute_pop_budgets(80, 100, 25, Some(t_def * 3));
+        assert_eq!(t_hi, t_def * 3);
+        assert!(sc_hi > sc_def);
+        assert!(pair_hi > pair_def, "larger timeout_ms must scale pair_pop_cap");
+        assert!(glob_hi > glob_def, "larger timeout_ms must scale global_pop_limit");
+        let (_, pair_rip, glob_rip, _) = compute_pop_budgets(80, 100, 50, None);
+        assert!(pair_rip > pair_def, "larger ripup must scale pair_pop_cap");
+        assert!(glob_rip > glob_def, "larger ripup must scale global_pop_limit");
+    }
+
+    #[test]
+    fn test_tiny_3x3_board_does_not_panic() {
+        let mut st = base_board(3, 3);
+        s1_comp(&mut st, "R1", Layer::Top, 1, 1, 600_000);
+        s1_comp(&mut st, "R2", Layer::Top, 2, 2, 600_000);
+        // Add an impassable wall keepout across the 3x3mm board so routing fails & invokes
+        // append_bottleneck_components on a < 4 mm board (previously panicked in .clamp!).
+        Arc::make_mut(&mut st.keepouts).push(Keepout {
+            label: "WALL".into(),
+            layers: KeepoutLayers::Both,
+            shape: KeepoutShape::Rect(RectNm::new(
+                1_300_000, 0, 1_700_000, 3_000_000,
+            )),
+            block_copper: true,
+            block_vias: true,
+            block_components: false,
+        });
+        s1_net(&mut st, "SIG", &[("R1", "1"), ("R2", "1")], None);
+        let summary = autoroute_board(&mut st, RouteConfig { ripup: 2, ..RouteConfig::default() })
+            .expect("3x3mm board must not panic");
+        assert!(summary.contains("partial route") || summary.contains("routed"));
+    }
+
+    #[test]
+    fn test_bottleneck_suggestion_avoids_overlapping_other_component() {
+        let mut st = base_board(20, 20);
+        // Put R1 at (10, 10) and surround all 4 cardinal 2mm shifts with other components
+        s1_comp(&mut st, "R1", Layer::Top, 10, 10, 1_400_000);
+        s1_comp(&mut st, "E1", Layer::Top, 12, 10, 1_400_000);
+        s1_comp(&mut st, "W1", Layer::Top, 8, 10, 1_400_000);
+        s1_comp(&mut st, "N1", Layer::Top, 10, 12, 1_400_000);
+        s1_comp(&mut st, "S1", Layer::Top, 10, 8, 1_400_000);
+        let mut msg = "net 'SIG' blocked @ (10.0,10.0)".to_string();
+        append_bottleneck_components(&st, &mut msg);
+        assert!(
+            !msg.contains("try R1 | at("),
+            "must not suggest moving R1 onto an occupied neighbor courtyard: {}",
+            msg
+        );
+        assert!(msg.contains("increase spacing/gap"));
+    }
+
+    #[test]
+    fn test_incremental_seeds_existing_copper_without_rerouting_connected_pair() {
+        let mut st = base_board(30, 20);
+        s1_comp(&mut st, "R1", Layer::Top, 5, 10, 800_000);
+        s1_comp(&mut st, "R2", Layer::Top, 15, 10, 800_000);
+        s1_comp(&mut st, "R3", Layer::Top, 25, 10, 800_000);
+        s1_net(&mut st, "SIG", &[("R1", "1"), ("R2", "1"), ("R3", "1")], None);
+        // Pre-route R1 <-> R2 as an unlocked Auto track with a distinct detour (y=14) so we can
+        // prove incremental=true preserves it verbatim instead of ripping and re-routing R1<->R2!
+        let pre = vec![
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(5 * NM_PER_MM, 10 * NM_PER_MM),
+                b: Pt::new(5 * NM_PER_MM, 14 * NM_PER_MM),
+                width_nm: 250_000,
+                net: "SIG".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(5 * NM_PER_MM, 14 * NM_PER_MM),
+                b: Pt::new(15 * NM_PER_MM, 14 * NM_PER_MM),
+                width_nm: 250_000,
+                net: "SIG".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+            TrackSegment {
+                layer: Layer::Top,
+                a: Pt::new(15 * NM_PER_MM, 14 * NM_PER_MM),
+                b: Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+                width_nm: 250_000,
+                net: "SIG".into(),
+                origin: CopperOrigin::Auto,
+                locked: false,
+            },
+        ];
+        Arc::make_mut(&mut st.tracks).extend(pre.clone());
+        let msg = autoroute_board(
+            &mut st,
+            RouteConfig {
+                incremental: true,
+                ..RouteConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(msg.contains("unrouted 1 -> 0"), "unexpected msg: {}", msg);
+        // Every pre-existing segment of the already-connected R1<->R2 pair must still exist intact!
+        for s in &pre {
+            assert!(
+                st.tracks.iter().any(|t| t.layer == s.layer && t.a == s.a && t.b == s.b && !t.locked),
+                "incremental=true must preserve existing connected pair segment {:?}->{:?} (and restore unlocked flag)",
+                s.a,
+                s.b
+            );
+        }
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(rep.unrouted_count(), 0);
+        assert_eq!(rep.drc_count(), 0);
     }
 }

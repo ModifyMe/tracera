@@ -20,7 +20,7 @@ use tracera_core::{
     point_to_segment_dist_sq, polygon_area_2x, polygon_bbox, segment_to_oriented_roundrect_dist,
     segment_to_segment_dist_sq, BoardOutline, BoardState, CopperOrigin, CopperPour, CoreError,
     HoleType, KeepoutShape, Layer, OrientedRoundRect, PlaneIntent, PourShape, Pt,
-    StitchConfig, ThermalSpoke, Via, MAX_STITCH_VIAS, POUR_GUARD_BAND_NM,
+    StitchConfig, ThermalSpoke, TrackSegment, Via, MAX_STITCH_VIAS, POUR_GUARD_BAND_NM,
 };
 
 /// Scale factor: 1 i_overlay unit = 10 nm (safe i32 range = +/- 10.7 m >> +/- 1 m board limit).
@@ -304,7 +304,7 @@ fn segment_clears_outline_and_cutouts(
     true
 }
 
-fn point_in_pour_shape(p: Pt, shape: &PourShape) -> bool {
+pub(crate) fn point_in_pour_shape(p: Pt, shape: &PourShape) -> bool {
     point_in_polygon(p, &shape.outer) && !shape.holes.iter().any(|h| point_in_polygon(p, h))
 }
 
@@ -729,6 +729,7 @@ fn via_site_clear(
     existing_vias: &[Via],
     added: &[Via],
     layer_pours: &[(Layer, Vec<PourShape>)],
+    min_pour_layers: usize,
 ) -> bool {
     let Some(outline) = state.outline.as_ref() else {
         return false;
@@ -762,7 +763,7 @@ fn via_site_clear(
         return false;
     }
 
-    // Must sit inside pours on >= 2 layers with full od/2 inset!
+    // Must sit inside pours on >= `min_pour_layers` layers with full od/2 inset!
     if layer_pours
         .iter()
         .filter(|(_, shapes)| {
@@ -771,7 +772,7 @@ fn via_site_clear(
                 .any(|s| point_in_pour_with_inset(pt, s, od / 2))
         })
         .count()
-        < 2
+        < min_pour_layers
     {
         return false;
     }
@@ -932,7 +933,7 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
         let mut x = bb.min_x + margin;
         while x <= bb.max_x - margin && added.len() < MAX_STITCH_VIAS {
             let pt = Pt::new(x, y);
-            if via_site_clear(state, &cfg.net, pt, &existing_vias, &added, &layer_pours) {
+            if via_site_clear(state, &cfg.net, pt, &existing_vias, &added, &layer_pours, 2) {
                 added.push(Via::through(
                     pt,
                     drill,
@@ -957,13 +958,171 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
     Ok(count)
 }
 
+/// Exact DRC clearance check for an opposite-layer jumper segment `(a, b)` of width `w` on `layer`
+/// bridging two islands of a single-layer poured plane (e.g. 2L bottom-only GND pour).
+#[inline(never)]
+fn bridge_seg_clear(
+    state: &BoardState,
+    net: &str,
+    layer: Layer,
+    a: Pt,
+    b: Pt,
+    w: i64,
+) -> bool {
+    let Some(outline) = state.outline.as_ref() else {
+        return false;
+    };
+    let rules = &state.rules;
+    let hw = w / 2;
+    let net_clr = state.net_clearance(net).max(rules.min_clearance_nm);
+    let ec = rules.min_copper_to_edge_nm + hw + 50_000;
+    let ec2 = (ec as i128) * (ec as i128);
+    let mid = Pt::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+    if !point_in_polygon(a, &outline.outer)
+        || !point_in_polygon(b, &outline.outer)
+        || !point_in_polygon(mid, &outline.outer)
+        || outline
+            .cutouts
+            .iter()
+            .any(|c| point_in_polygon(a, c) || point_in_polygon(b, c) || point_in_polygon(mid, c))
+    {
+        return false;
+    }
+    let n_edge = outline.outer.len();
+    for ei in 0..n_edge {
+        if segment_to_segment_dist_sq(a, b, outline.outer[ei], outline.outer[(ei + 1) % n_edge])
+            < ec2
+        {
+            return false;
+        }
+    }
+    for cut in &outline.cutouts {
+        let cn = cut.len();
+        if cn >= 3 {
+            for ci in 0..cn {
+                if segment_to_segment_dist_sq(a, b, cut[ci], cut[(ci + 1) % cn]) < ec2 {
+                    return false;
+                }
+            }
+        }
+    }
+    let lc = state.layer_count();
+    let lbit = 1u8 << layer.idx();
+    for k in state.keepouts.iter() {
+        if !k.block_copper || (k.layers.layer_mask(lc) & lbit) == 0 {
+            continue;
+        }
+        match k.shape {
+            KeepoutShape::Circle { center, radius_nm } => {
+                let req = radius_nm + hw + 50_000;
+                if point_to_segment_dist_sq(center, a, b) < (req as i128) * (req as i128) {
+                    return false;
+                }
+            }
+            KeepoutShape::Rect(r) => {
+                let rr = OrientedRoundRect::new(r.center(), r.width(), r.height(), 0, 0);
+                if segment_to_oriented_roundrect_dist(a, b, &rr) < hw + 50_000 {
+                    return false;
+                }
+            }
+        }
+    }
+    for c in state.components.values() {
+        for p in c.pads.iter() {
+            let pnet = state.pad_net(&c.refdes, &p.id).unwrap_or("");
+            let same = !pnet.is_empty() && pnet == net;
+            if let Some((p0, p1, dia)) = c.pad_slot_capsule(p) {
+                let is_npth = p.hole_type == HoleType::Npth;
+                if is_npth || !same {
+                    let req = dia / 2
+                        + hw
+                        + if is_npth {
+                            rules.min_npth_to_copper_nm
+                        } else {
+                            rules.min_pth_to_copper_nm.max(net_clr)
+                        }
+                        + 50_000;
+                    if segment_to_segment_dist_sq(a, b, p0, p1) < (req as i128) * (req as i128) {
+                        return false;
+                    }
+                }
+            }
+            if !p.has_copper() || same || !p.occupies_layer(layer, c.side) {
+                continue;
+            }
+            let rect = c.pad_world_oriented(p);
+            let pclr = if pnet.is_empty() {
+                net_clr
+            } else {
+                net_clr.max(state.net_clearance(pnet))
+            };
+            if segment_to_oriented_roundrect_dist(a, b, &rect) < hw + pclr + 50_000 {
+                return false;
+            }
+        }
+    }
+    for t in state.tracks.iter() {
+        if t.layer != layer || t.net == net {
+            continue;
+        }
+        let req = hw + t.width_nm / 2 + net_clr.max(state.net_clearance(&t.net)) + 50_000;
+        if segment_to_segment_dist_sq(a, b, t.a, t.b) < (req as i128) * (req as i128) {
+            return false;
+        }
+    }
+    for v in state.all_vias() {
+        if v.net == net || !v.spans_layer(layer, lc) {
+            continue;
+        }
+        let req = hw
+            + (v.outer_dia_nm / 2 + net_clr.max(state.net_clearance(&v.net)))
+                .max(v.drill_nm / 2 + rules.min_pth_to_copper_nm)
+            + 50_000;
+        if point_to_segment_dist_sq(v.pos, a, b) < (req as i128) * (req as i128) {
+            return false;
+        }
+    }
+    for td in state.teardrops.iter() {
+        if td.layer != layer || td.net == net {
+            continue;
+        }
+        let req = hw + net_clr.max(state.net_clearance(&td.net)) + 50_000;
+        if seg_to_poly_dist(a, b, &td.poly) < req {
+            return false;
+        }
+    }
+    for p in state.pours.iter() {
+        if p.layer != layer || p.net == net {
+            continue;
+        }
+        let pclr = net_clr.max(p.clearance_nm).max(state.net_clearance(&p.net));
+        for sp in &p.spokes {
+            let req = hw + sp.width_nm / 2 + pclr + 50_000;
+            if segment_to_segment_dist_sq(a, b, sp.a, sp.b) < (req as i128) * (req as i128) {
+                return false;
+            }
+        }
+        if state.plane_intents.is_empty() {
+            let req = hw + pclr + 50_000;
+            if p.shapes.iter().any(|s| {
+                !point_clears_pour_shape(a, s, req)
+                    || !point_clears_pour_shape(b, s, req)
+                    || !point_clears_pour_shape(mid, s, req)
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Split-plane pocket heal (after pours materialize): while a poured net of `nets` is still
-/// split into islands, drop ONE DRC-clear through via (exact `via_site_clear` gate: inside that
-/// net's pours on `>= 2` layers) at the site nearest an island airwire endpoint (0.125 mm square
-/// rings out to 3 mm). A via is kept only if that net's island count drops AND no other poured
-/// net gets more split (its antipads must not cut a foreign plane); each pour-shape pair is
-/// tried once per round. Returns the number of vias added (0 and no change on boards whose
-/// planes are already whole).
+/// split into islands, stitch isolated islands:
+/// - `>= 2` poured layers: drop ONE DRC-clear through via inside `net`'s pours on `>= 2` layers.
+/// - `1` poured layer (e.g. 2L bottom-only GND): drop 0..=2 DRC-clear through vias on opposite
+///   islands and bridge them with a short DRC-clear jumper track on the opposite outer layer.
+///
+/// Kept only if that net's island count drops AND no other poured net gets more split.
 #[inline(never)]
 pub(crate) fn heal_plane_pockets(state: &mut BoardState, nets: &[String]) -> Result<usize, CoreError> {
     let mut all: Vec<String> = state.plane_intents.iter().map(|p| p.net.clone()).collect();
@@ -980,50 +1139,230 @@ pub(crate) fn heal_plane_pockets(state: &mut BoardState, nets: &[String]) -> Res
             continue;
         }
         let mut tried: Vec<Vec<(usize, usize)>> = Vec::new();
-        // Every kept via lowers this net's island count, so this terminates.
+        // Every kept stitch/bridge lowers this net's island count, so this terminates.
         loop {
             let (n0, wires) = tracera_drc::net_connected_components(state, net);
             let layer_pours = net_layer_pours(state, net);
-            if n0 <= 1 || layer_pours.len() < 2 {
+            if n0 <= 1 || layer_pours.is_empty() {
                 break;
             }
             let base = before.get_or_insert_with(|| splits(state)).clone();
             let existing = state.all_vias();
             let (drill, od) = state.net_via_spec(net);
             let mut healed = false;
-            'site: for c in wires.iter().flat_map(|w| [w.a, w.b]) {
-                for r in 0..=24i64 {
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            if dx.abs().max(dy.abs()) != r {
+            if layer_pours.len() >= 2 {
+                'site: for c in wires.iter().flat_map(|w| [w.a, w.b]) {
+                    for r in 0..=24i64 {
+                        for dy in -r..=r {
+                            for dx in -r..=r {
+                                if dx.abs().max(dy.abs()) != r {
+                                    continue;
+                                }
+                                let pt = Pt::new(c.x + dx * step, c.y + dy * step);
+                                if !via_site_clear(state, net, pt, &existing, &[], &layer_pours, 2)
+                                {
+                                    continue;
+                                }
+                                let pair: Vec<(usize, usize)> = layer_pours
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(li, (_, sh))| {
+                                        sh.iter()
+                                            .position(|s| point_in_pour_shape(pt, s))
+                                            .map(|si| (li, si))
+                                    })
+                                    .collect();
+                                if tried.contains(&pair) {
+                                    continue;
+                                }
+                                tried.push(pair);
+                                Arc::make_mut(&mut state.vias).push(Via::through(
+                                    pt,
+                                    drill,
+                                    od,
+                                    net.clone(),
+                                    CopperOrigin::Auto,
+                                ));
+                                state.pours_dirty = true;
+                                materialize_pours(state)?;
+                                let after = splits(state);
+                                if after[ni] < base[ni]
+                                    && after.iter().zip(&base).all(|(a, b)| a <= b)
+                                {
+                                    before = Some(after);
+                                    added += 1;
+                                    healed = true;
+                                    break 'site;
+                                }
+                                Arc::make_mut(&mut state.vias).pop();
+                                state.pours_dirty = true;
+                                materialize_pours(state)?;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Single-layer pour (e.g., 2L bottom-only GND): bridge two islands on the opposite
+                // outer layer using 0..=2 vias + 1..=2 DRC-clear jumper track segments.
+                let pour_layer = layer_pours[0].0;
+                let shapes = &layer_pours[0].1;
+                let bridge_layer = if pour_layer == Layer::Bottom {
+                    Layer::Top
+                } else {
+                    Layer::Bottom
+                };
+                let bridge_w = state.net_trace_width(net).max(state.rules.min_trace_nm);
+                let net_clr = state
+                    .net_clearance(net)
+                    .max(state.rules.min_clearance_nm);
+                let self_via_req = (od + net_clr)
+                    .max(drill + state.rules.min_drill_to_drill_same_nm)
+                    + 50_000;
+                let self_via_req2 = (self_via_req as i128) * (self_via_req as i128);
+                let bstep = 250_000i64;
+                let find_anchors = |st: &BoardState, c: Pt| -> Vec<(Pt, bool, usize)> {
+                    let mut out: Vec<(Pt, bool, usize)> = Vec::new();
+                    // Prefer reusing an existing same-net via within 3 mm inside a pour shape.
+                    let mut near_v: Vec<(i128, Pt, usize)> = existing
+                        .iter()
+                        .filter(|v| v.net == *net)
+                        .filter_map(|v| {
+                            let d2 = dist_sq128(v.pos, c);
+                            if d2 > (3_000_000_i128).pow(2) {
+                                return None;
+                            }
+                            let si = shapes.iter().position(|s| point_in_pour_shape(v.pos, s))?;
+                            Some((d2, v.pos, si))
+                        })
+                        .collect();
+                    tracera_core::compact_sort_by(&mut near_v, |a, b| a.0.cmp(&b.0));
+                    for (_, vp, si) in near_v.into_iter().take(2) {
+                        out.push((vp, false, si));
+                    }
+                    for r in 0..=24i64 {
+                        for dy in -r..=r {
+                            for dx in -r..=r {
+                                if dx.abs().max(dy.abs()) != r {
+                                    continue;
+                                }
+                                let pt = Pt::new(c.x + dx * bstep, c.y + dy * bstep);
+                                if !via_site_clear(st, net, pt, &existing, &[], &layer_pours, 1) {
+                                    continue;
+                                }
+                                let Some(si) = shapes
+                                    .iter()
+                                    .position(|s| point_in_pour_with_inset(pt, s, od / 2))
+                                else {
+                                    continue;
+                                };
+                                out.push((pt, true, si));
+                                if out.len() >= 4 {
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
+                'bridge: for w in &wires {
+                    let ca = find_anchors(state, w.a);
+                    let cb = find_anchors(state, w.b);
+                    for &(pa, va, sa) in &ca {
+                        for &(pb, vb, sb) in &cb {
+                            if pa == pb || sa == sb {
                                 continue;
                             }
-                            let pt = Pt::new(c.x + dx * step, c.y + dy * step);
-                            if !via_site_clear(state, net, pt, &existing, &[], &layer_pours) {
+                            if va && vb && dist_sq128(pa, pb) < self_via_req2 {
                                 continue;
                             }
-                            let pair: Vec<(usize, usize)> = layer_pours
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(li, (_, sh))| sh.iter().position(|s| point_in_pour_shape(pt, s)).map(|si| (li, si)))
-                                .collect();
+                            let pair = if sa < sb {
+                                vec![(0, sa), (0, sb)]
+                            } else {
+                                vec![(0, sb), (0, sa)]
+                            };
                             if tried.contains(&pair) {
                                 continue;
                             }
-                            tried.push(pair);
-                            Arc::make_mut(&mut state.vias).push(Via::through(pt, drill, od, net.clone(), CopperOrigin::Auto));
-                            state.pours_dirty = true;
-                            materialize_pours(state)?;
-                            let after = splits(state);
-                            if after[ni] < base[ni] && after.iter().zip(&base).all(|(a, b)| a <= b) {
-                                before = Some(after);
-                                added += 1;
-                                healed = true;
-                                break 'site;
+                            // Candidate bridge paths: straight (if octilinear), 45-deg miters, L-bends.
+                            let dx = pb.x - pa.x;
+                            let dy = pb.y - pa.y;
+                            let m = dx.abs().min(dy.abs());
+                            let (sx, sy) = (dx.signum(), dy.signum());
+                            let cands: [Vec<Pt>; 5] = [
+                                vec![pa, pb],
+                                vec![pa, Pt::new(pb.x - sx * m, pb.y - sy * m), pb],
+                                vec![pa, Pt::new(pa.x + sx * m, pa.y + sy * m), pb],
+                                vec![pa, Pt::new(pb.x, pa.y), pb],
+                                vec![pa, Pt::new(pa.x, pb.y), pb],
+                            ];
+                            for (ci, pts) in cands.iter().enumerate() {
+                                if ci == 0 && dx != 0 && dy != 0 && dx.abs() != dy.abs() {
+                                    continue;
+                                }
+                                let ok = pts.windows(2).all(|seg| {
+                                    seg[0] == seg[1]
+                                        || bridge_seg_clear(
+                                            state,
+                                            net,
+                                            bridge_layer,
+                                            seg[0],
+                                            seg[1],
+                                            bridge_w,
+                                        )
+                                });
+                                if !ok {
+                                    continue;
+                                }
+                                tried.push(pair.clone());
+                                let v0 = state.vias.len();
+                                let t0 = state.tracks.len();
+                                if va {
+                                    Arc::make_mut(&mut state.vias).push(Via::through(
+                                        pa,
+                                        drill,
+                                        od,
+                                        net.clone(),
+                                        CopperOrigin::Auto,
+                                    ));
+                                }
+                                if vb {
+                                    Arc::make_mut(&mut state.vias).push(Via::through(
+                                        pb,
+                                        drill,
+                                        od,
+                                        net.clone(),
+                                        CopperOrigin::Auto,
+                                    ));
+                                }
+                                for seg in pts.windows(2) {
+                                    if seg[0] != seg[1] {
+                                        Arc::make_mut(&mut state.tracks).push(TrackSegment {
+                                            layer: bridge_layer,
+                                            a: seg[0],
+                                            b: seg[1],
+                                            width_nm: bridge_w,
+                                            net: net.clone(),
+                                            origin: CopperOrigin::Auto,
+                                            locked: false,
+                                        });
+                                    }
+                                }
+                                state.pours_dirty = true;
+                                materialize_pours(state)?;
+                                let after = splits(state);
+                                if after[ni] < base[ni]
+                                    && after.iter().zip(&base).all(|(a, b)| a <= b)
+                                {
+                                    before = Some(after);
+                                    added += (va as usize) + (vb as usize) + 1;
+                                    healed = true;
+                                    break 'bridge;
+                                }
+                                Arc::make_mut(&mut state.vias).truncate(v0);
+                                Arc::make_mut(&mut state.tracks).truncate(t0);
+                                state.pours_dirty = true;
+                                materialize_pours(state)?;
                             }
-                            Arc::make_mut(&mut state.vias).pop();
-                            state.pours_dirty = true;
-                            materialize_pours(state)?;
                         }
                     }
                 }
@@ -1101,7 +1440,7 @@ pub(crate) fn add_gnd_return_vias(
         let mut r = (sig_od + od) / 2 + state.rules.min_clearance_nm;
         'ring: while r <= RET_R {
             for pt in ring8(sp, r) {
-                if via_site_clear(state, gnd, pt, &existing_vias, &added, &layer_pours) {
+                if via_site_clear(state, gnd, pt, &existing_vias, &added, &layer_pours, 2) {
                     added.push(Via::through(
                         pt,
                         drill,
@@ -1317,5 +1656,111 @@ mod tests {
         v.extend(both("GND", 0, 1_000_000));
         st.pours = Arc::new(v);
         assert_eq!(gnd_return_net(&st, right), Some("GND"));
+    }
+
+    #[test]
+    fn test_2l_single_bottom_pour_pocket_healed_with_top_bridge() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            20_000_000, 14_000_000, 1_600_000, 1,
+        )));
+        let make_pth = |refdes: &str, x_mm: i64, y_mm: i64| Component {
+            refdes: refdes.into(),
+            footprint_name: "TP".into(),
+            value: "TP".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Tht,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(x_mm * 1_000_000, y_mm * 1_000_000),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: Some(1_500_000),
+            model3d: None,
+            pads: vec![Pad {
+                id: "1".into(),
+                pos: Pt::new(0, 0),
+                size: (1_400_000, 1_400_000),
+                rot_mdeg: 0,
+                shape: PadShape::Circle,
+                hole_type: HoleType::Pth,
+                drill_nm: 700_000,
+                slot_nm: None,
+                mask_expansion_nm: None,
+                paste_apertures: Vec::new(),
+                pin_type: PinType::Passive,
+                thermal_relief: true,
+                fine_pitch: false,
+            }],
+            pin_aliases: std::collections::BTreeMap::new(),
+            nc_pads: std::collections::BTreeSet::new(),
+            courtyard: RectNm::new(-800_000, -800_000, 800_000, 800_000),
+            courtyard_extra: Vec::new(),
+            body: RectNm::new(-700_000, -700_000, 700_000, 700_000),
+            thermal_vias: Vec::new(),
+            silk: Vec::new(),
+        };
+        let comps = Arc::make_mut(&mut st.components);
+        comps.insert("J1".into(), make_pth("J1", 4, 7));
+        comps.insert("J2".into(), make_pth("J2", 16, 7));
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![
+                    tracera_core::PadRef::new("J1", "1"),
+                    tracera_core::PadRef::new("J2", "1"),
+                ],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        // Bottom-only GND pour (standard 2L setup) sliced top-to-bottom by a foreign bottom track.
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Bottom,
+            a: Pt::new(10_000_000, 500_000),
+            b: Pt::new(10_000_000, 13_500_000),
+            width_nm: 400_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: true,
+        });
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: None,
+        });
+        st.pours_dirty = true;
+        materialize_pours(&mut st).unwrap();
+        assert_eq!(
+            tracera_drc::net_connected_components(&st, "GND").0,
+            2,
+            "bottom GND pour must initially be split into 2 islands by the bottom trace"
+        );
+        let healed = heal_plane_pockets(&mut st, &["GND".into()]).unwrap();
+        assert!(healed > 0, "single-layer 2L bottom pour pocket must be healed");
+        assert_eq!(
+            tracera_drc::net_connected_components(&st, "GND").0,
+            1,
+            "GND must be unified into 1 connected component after top-layer bridge heal"
+        );
+        let rep = tracera_drc::verify_board(&st);
+        assert_eq!(
+            rep.drc_count(),
+            0,
+            "healed 2L single-pour bridge must have 0 DRC errors: {:?}",
+            rep.drc_errors
+        );
     }
 }

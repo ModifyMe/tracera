@@ -104,13 +104,46 @@ pub(crate) fn autoroute_incremental(
         let hit = |n: &String| ripped.contains(n);
         Arc::make_mut(&mut st.tracks).retain(|t| !(hit(&t.net) && movable(&t.origin, t.locked)));
         Arc::make_mut(&mut st.vias).retain(|v| !(hit(&v.net) && movable(&v.origin, v.locked)));
-        // The router strips unlocked Stitch vias of every selected net: pin user stitching /
-        // return vias for this pass so "untouched" really means untouched.
-        let pinned: Vec<Pt> = st.vias.iter().filter(|v| !v.locked && v.origin == CopperOrigin::Stitch).map(|v| v.pos).collect();
+        // The router strips unlocked Auto/Stitch copper of selected nets:
+        // - Always pin user Stitch vias so "untouched" really means untouched.
+        // - On attempt 0, also pin existing Auto tracks/vias of `targets` so already-connected
+        //   pairs on partially routed nets are preserved & seeded rather than ripped up!
+        let preserve_targets = attempt == 0;
+        let pinned_vias: Vec<(Pt, CopperOrigin)> = st
+            .vias
+            .iter()
+            .filter(|v| {
+                !v.locked
+                    && (v.origin == CopperOrigin::Stitch
+                        || (preserve_targets
+                            && v.origin == CopperOrigin::Auto
+                            && targets.contains(&v.net)))
+            })
+            .map(|v| (v.pos, v.origin.clone()))
+            .collect();
+        let pinned_tracks: Vec<(tracera_core::Layer, Pt, Pt)> = if preserve_targets {
+            st.tracks
+                .iter()
+                .filter(|t| !t.locked && t.origin == CopperOrigin::Auto && targets.contains(&t.net))
+                .map(|t| (t.layer, t.a, t.b))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let pin = |st: &mut BoardState, lock: bool| {
             for v in Arc::make_mut(&mut st.vias).iter_mut() {
-                if v.origin == CopperOrigin::Stitch && v.locked != lock && pinned.contains(&v.pos) {
+                if v.locked != lock && pinned_vias.contains(&(v.pos, v.origin.clone())) {
                     v.locked = lock;
+                }
+            }
+            if !pinned_tracks.is_empty() {
+                for t in Arc::make_mut(&mut st.tracks).iter_mut() {
+                    if t.origin == CopperOrigin::Auto
+                        && t.locked != lock
+                        && pinned_tracks.contains(&(t.layer, t.a, t.b))
+                    {
+                        t.locked = lock;
+                    }
                 }
             }
         };

@@ -31,27 +31,33 @@
 ## CLI Quick Reference
 - `tracera spec [--topic core|workflow|footprints|routing|assembly|rules|schematic|plugins] [--gbnf]`
 - `tracera plugin list --plugin-dir ./plugins`
-- `tracera eval --strict --critique --plugin-dir ./plugins --allow-plugins parts,3d,spice,manufacturing --out board.zip --kicad board.kicad_pcb --kicad-sch circuit.kicad_sch --bom bom.csv --cpl cpl.csv --render preview.png --schematic sch.png --export 3d-html:./out --export ibom:./out --export spice-report:./out board.trc`
-- `tracera lint [--json] --plugin-dir ./plugins --allow-plugins parts,spice [board.trc|board.kicad_pcb]`
+- `tracera eval --strict --critique --plugin-dir ./plugins --allow-plugins parts,3d,spice,manufacturing --out board.zip --kicad board.kicad_pcb --kicad-sch circuit.kicad_sch --bom bom.csv --cpl cpl.csv --render preview.png --schematic sch.png --export 3d-html:./out --export ibom:./out --export spice-report:./out board.trc` # ALWAYS pass `--strict` to gate manufacturing exports!
+- `tracera lint [--json] [--rules <preset>] --plugin-dir ./plugins --allow-plugins parts,spice [board.trc|board.kicad_pcb]`
 - `tracera inspect [--json] [--view parts|nets] [--part U1] [--net 3V3] [board.trc|board.kicad_pcb]`
 - `tracera decompile board.kicad_pcb -o board.trc`
 
 ## Tracera-Pipe DSL Cheat Sheet (units = mm, origin = bottom-left)
 ```
-# Board (2L/4L/6L/8L; declare teardrops & rules upfront)
+# Board: rectangular OR polygon / X-frame outline (2L/4L/6L/8L; declare teardrops & rules upfront)
 board(74, 58, rules="jlcpcb_2l", layers=2, thickness=1.6, copper_oz=2)
   | corner_radius(2.0) | mount_holes(dia=2.2, head_dia=4.5, inset=3.5, corners=["nw","ne","sw","se"])
   | cutout(w, h, at=(x,y)) | teardrops()
+# Polygon / X-frame board outline (3+ vertices; do NOT pipe | corner_radius onto board_poly!):
+# board_poly([(0,0), (20,0), (20,8), (12,8), (12,20), (0,20)], rules="jlcpcb_2l", layers=2, thickness=1.6)
 
 # Verified 80/20 Parts (--allow-plugins parts) & Built-In Presets (NO |pins override!)
-U3 = part("pkg:esp32_s3_wroom_1") | at(55.5, 44.5) | thermal_vias(grid=(3,3), drill=0.3, net="GND") | unused_nc()
+# Always wire ALL power/GND pins explicitly! unused_nc() marks ONLY non-power signal pins as NC, never power/GND.
+U3 = part("pkg:esp32_s3_wroom_1") | at(55.5, 44.5) | thermal_vias(grid=(3,3), drill=0.3, net="GND")
 U1 = part("pkg:tps5430ddar") | at(30.0, 45.0)       # 36V/3A buck w/ real TI SOIC-8-EP pinout
 U2 = ams1117() | at(41.5, 26.5)                     # 1=GND, 2/4=VOUT, 3=VIN (MAX 15V!)
-J3 = usb_c("16p_m12") | edge("south", inset=2.5, offset=13.0) | unused_nc()  # offset from EDGE CENTER!
+J3 = usb_c("16p_m12") | edge("south", inset=2.5, offset=13.0)  # wire VBUS/GND/CC1/CC2; use nc([...]) for unused data pins
 Q3 = dpak() | at(18.0, 29.0)                        # 1=G/GATE, 2=D/DRAIN/TAB, 3=S/SOURCE
 SW1 = tact_switch() | at(54.0, 19.0)                # SW1.A (1/2) -> signal, SW1.B (3/4) -> GND!
+# Custom footprints (LGA-14, FPC-24, sensors, non-standard packages):
+# U_IMU = custom_footprint("LGA-14", pads=[pad(1, at=(-1.2,-1.5), size=(0.55,0.28), shape="rect"), ...], body=(2.5,3.0)) | pins(1="SDO", ...)
+# J_CAM = custom_footprint("FPC-24", pads=[pad(1, at=(-5.75,0), size=(0.3,1.2)), ..., pad("M1", at=(-6.8,-1.5), size=(1.2,1.8))], body=(14.5,4.5))
 # Also: res|cap|ind|led|diode("0402".."2512"|"SOD-123"|"SMA"|"SMB", val), sot23(3|5|6), sot223(),
-# soic|ssop|tssop, lqfp, qfn|dfn(..., epad=...), bga(r,c,pitch), header, screw_terminal, jst_ph(<=2A), jst_sh(<=1A),
+# soic|ssop|tssop, lqfp, qfn|dfn(n, pitch=0.5, body=3.0, epad=0), bga(r,c,pitch), header, screw_terminal, jst_ph(<=2A), jst_sh(<=1A),
 # part("lcsc:Cxxxx"), part("basic:res:0603:10k"), | model3d("path.wrl|.stl|.obj|.step"), use("std/usbc_5v")
 
 # Nets, Classes, Clustering & Copper-Only Antenna Keepout
@@ -60,20 +66,20 @@ diff_pair("USB_DP", "USB_DN", max_skew=2.0)
 cluster([U1, C1, C2, L1, D3])
 keepout(w=19.0, h=7.5, at=(55.5, 53.75), components=false)  # components=false -> copper-only antenna keepout!
 
-# CRITICAL: Declare pour() BEFORE autoroute()! Use grid=0.25 on >=60mm boards!
+# CRITICAL: Declare pour() BEFORE autoroute()! True defaults: ripup=25, via_cost=8, grid=0.125, timeout_ms=15000
 pour("GND", layer="bottom", clearance=0.25, thermal=true)
 autoplace()                                         # optional weighted-HPWL pre-placement
 legalize()
-autoroute(ripup=35, via_cost=8, grid=0.25, timeout_ms=45000) # add incremental=true to finish partially routed KiCad PCBs!
+autoroute(ripup=25, via_cost=8, grid=0.125, timeout_ms=15000) # bump timeout_ms/ripup for larger pop budget; incremental=true preserves existing copper!
 stitch_vias("GND", pitch=5.0)                       # only across >=2 poured GND layers
 ```
 
 ## Top 8 Rules That Save Hours
-1. **Never hallucinate IC pinouts:** use `part("pkg:...")` (21 verified workhorse ICs) or `tracera-mcp-datasheets` (`resolve_part` → `query_datasheet` → `cache_for_tracera`) first.
-2. **Use `grid=0.25` (NOT `0.1` or `0.125`) on `>= 60 mm` boards:** fine-pitch `<= 0.65 mm` off-grid LGA/QFN/FPC escapes run automatically on `grid=0.25` without hitting the pop/watchdog cap.
-3. **Use `autoroute(incremental=true)` on partially routed KiCad boards:** keeps clean tracks, selectively rips up blocking nets, and auto-heals 2L isolated `GND` pockets.
+1. **Never hallucinate IC pinouts:** use `part("pkg:...")` (21 verified workhorse ICs), `custom_footprint(...)` + `pad(...)` for LGA/FPC/sensors, or `tracera-mcp-datasheets` (`resolve_part` → `query_datasheet` → `cache_for_tracera`).
+2. **Always wire power/GND pins explicitly:** `| unused_nc()` marks ONLY non-power signal pins as NC (never power/GND); never rely on it to hide missing power connections.
+3. **Scale router budget explicitly when needed:** defaults are `ripup=25, grid=0.125, timeout_ms=15000`; increasing `timeout_ms` or `ripup` proportionally scales A* pop budgets. Use `autoroute(incremental=true)` on partially routed boards to preserve already-connected pairs and heal single-layer 2L `GND` pockets.
 4. **Always pass `components=false` on PCB antenna `keepout(...)`:** otherwise `legalize()` pushes the wireless module off its own antenna.
 5. **Remember `edge(..., offset=0)` is relative to edge CENTER**, not `0 mm`.
-6. **Partition into 2 zones (Power/thick-traces together vs. Logic/USB/RF together):** `LintPlacementSpan`, `LintHotLoopArea`, and `LintNoiseCoupling` audit this automatically.
-7. **Always run `--allow-plugins parts,spice`** to catch resistor over-power, wrong buck feedback dividers, and broken reverse-polarity protection before fab.
+6. **Partition into 2 zones (Power/thick-traces together vs. Logic/USB/RF together):** `LintPlacementSpan`, `LintHotLoopArea`, and `LintNoiseCoupling` audit this automatically, and high-current nets never silently neck down to `0.15 mm` across the board.
+7. **Always pass `--strict` to `tracera eval` and `--allow-plugins parts,spice`** (unknown plugin names return a hard error; `--rules <preset>` enforces fab rules on `.trc` and `.kicad_pcb`).
 8. **Verify `ERC=0 DRC=0 UNROUTED=0`** + visually inspect `preview.png`, `sch.png`, `board_3d.html`, and `board_ibom.html`.

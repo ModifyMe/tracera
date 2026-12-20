@@ -165,8 +165,8 @@ fn via_touches_pour(pos: Pt, r: i64, shape: &PourShape) -> bool {
     false
 }
 
-/// Touch tolerance (5 um) to handle integer grid rounding at pad centers / junctions.
-const TOUCH_TOL_NM: i64 = 5_000;
+/// Touch tolerance (0 nm — require physical copper contact/overlap; never bridge open gaps).
+const TOUCH_TOL_NM: i64 = 0;
 
 fn rings_touch(r1: &[Pt], r2: &[Pt], tol2: i128) -> bool {
     let n1 = r1.len();
@@ -265,7 +265,7 @@ fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
             if (layer_mask & (1u8 << layer.idx())) == 0 {
                 return false;
             }
-            segment_to_oriented_roundrect_dist(*sa, *sb, rect) <= *half_w + TOUCH_TOL_NM
+            segment_to_oriented_roundrect_dist(*sa, *sb, rect) < *half_w
         }
         (
             CopperNode::Pad {
@@ -294,7 +294,7 @@ fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
             if (mp & mv) == 0 {
                 return false;
             }
-            point_to_oriented_roundrect_dist(*pos, rect) <= *r + TOUCH_TOL_NM
+            point_to_oriented_roundrect_dist(*pos, rect) < *r
         }
         (
             CopperNode::Pad {
@@ -337,8 +337,8 @@ fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
             if l1 != l2 {
                 return false;
             }
-            let r = hw1 + hw2 + TOUCH_TOL_NM;
-            segment_to_segment_dist_sq(*a1, *b1, *a2, *b2) <= (r as i128) * (r as i128)
+            let r = hw1 + hw2;
+            segment_to_segment_dist_sq(*a1, *b1, *a2, *b2) < (r as i128) * (r as i128)
         }
         (
             CopperNode::Track {
@@ -369,8 +369,8 @@ fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
             if (layer_mask & (1u8 << layer.idx())) == 0 {
                 return false;
             }
-            let tol = half_w + r + TOUCH_TOL_NM;
-            point_to_segment_dist_sq(*pos, *sa, *sb) <= (tol as i128) * (tol as i128)
+            let tol = half_w + r;
+            point_to_segment_dist_sq(*pos, *sa, *sb) < (tol as i128) * (tol as i128)
         }
         (
             CopperNode::Track {
@@ -427,8 +427,8 @@ fn nodes_touch(a: &CopperNode, b: &CopperNode) -> bool {
             if (m1 & m2) == 0 {
                 return false;
             }
-            let d = r1 + r2 + TOUCH_TOL_NM;
-            dist_sq128(*p1, *p2) <= (d as i128) * (d as i128)
+            let d = r1 + r2;
+            dist_sq128(*p1, *p2) < (d as i128) * (d as i128)
         }
         (
             CopperNode::Via {

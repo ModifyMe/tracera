@@ -59,7 +59,8 @@ Full proofs live in [docs/agent_notes/README.md](docs/agent_notes/README.md) and
 5. **Pure-Integer `i32` FH DT & Sound Router (`router.rs`, `incremental.rs`, `pours.rs`):**
    - Always use `num.div_euclid(den)` (NEVER Rust `/`), `DT_INF = 100_000_000`, skip `f[q] >= DT_INF` + all-`DT_INF` guard.
    - EDF fast path MUST use Euclidean `ceil(L2/2) + snap_nm` (never Chebyshev $L_\infty$). Never fast-reject `via_is_clear` on an all-net EDF; use `drill_hash`. Never skip `net_id == 0` obstacles.
-   - Always preserve reserved plane-via drop budget for poured nets, run single-ended acute-foldback + `90° -> 45°` corner chamfering strictly DRC-gated, and never mutate untouched nets during `incremental=true` except via transactional rip-up/rollback.
+   - Fine-pitch neckdown MUST be strictly per-net and per-layer (only around that net's own fine-pitch pads; high-current power nets never silently neck down across the board).
+   - Always scale pop budgets with `timeout_ms`/`ripup`, preserve reserved plane-via drop budget for poured nets, seed existing copper connectivity in `incremental=true`, support single-layer 2L split-pour pocket healing (`heal_plane_pockets`), validate `--allow-plugins` loudly against discovered plugins (`StdioPluginHost::validate_allowed_plugins`), run single-ended acute-foldback + `90° -> 45°` corner chamfering strictly DRC-gated, and never mutate untouched nets during `incremental=true` except via transactional rip-up/rollback.
 6. **DRC & EE Lints (`drc.rs`, `circuit_lint.rs`, `drc_ee_opt.rs`, `drc_dfm_opt.rs`):**
    - Same-net pad pairs are exempt from `DrcMaskBridge` (gang solder-mask openings are legal in KiCad/JLCPCB).
    - Multi-piece KiCad courtyards live on `Component` so concave/annotated modules don't trigger false overlaps.

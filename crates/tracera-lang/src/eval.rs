@@ -7,16 +7,16 @@ use std::sync::Arc;
 use tracera_core::json::Json;
 use tracera_core::{
     deg_to_mdeg, fmt_nm_mm, imp_width_on_layer_nm, ipc2152_width_nm, ipc2221_clearance_nm,
-    mm_to_nm, norm_mdeg, polygon_area_2x, polygon_is_self_intersecting,
-    rect_with_corner_radius_poly, refresh_auto_refdes, validate_model3d_path, BoardOutline,
-    BoardState, CardinalDir, Component, CopperOrigin, CoreError, DesignRules, DiffPair, EvalHooks,
-    HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer, Model3dRef, MountType, Net, NetClass,
-    PadRef, PadShape, PanelConfig, PanelStyle, PinType, PlacementConstraint, PlaneIntent, Pt,
-    RectNm, RouteConfig, ScalarValue, SilkLabel, StackupKind, StitchConfig, TeardropConfig,
-    TrackSegment, Via, ViaKind, MAX_BOARD_DIM_NM, MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION,
-    MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS, MAX_LIST_LEN, MAX_NETS, MAX_OUTLINE_VERTS,
-    MAX_PADS, MAX_PAYLOAD_BYTES, MAX_RIPUP, MAX_VIA_COST, MIN_BOARD_DIM_NM, MIN_RIPUP,
-    MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
+    mm_to_nm, norm_mdeg, point_in_polygon, polygon_area_2x, polygon_is_self_intersecting,
+    rect_with_corner_radius_poly, refresh_auto_refdes, segment_to_segment_dist_sq,
+    validate_model3d_path, BoardOutline, BoardState, CardinalDir, Component, CopperOrigin,
+    CoreError, DesignRules, DiffPair, EvalHooks, HoleType, Keepout, KeepoutLayers, KeepoutShape,
+    Layer, Model3dRef, MountType, Net, NetClass, Pad, PadRef, PadShape, PanelConfig, PanelStyle,
+    PinType, PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue, SilkLabel,
+    StackupKind, StitchConfig, TeardropConfig, TrackSegment, Via, ViaKind, MAX_BOARD_DIM_NM,
+    MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS,
+    MAX_LIST_LEN, MAX_NETS, MAX_OUTLINE_VERTS, MAX_PADS, MAX_PAYLOAD_BYTES, MAX_RIPUP,
+    MAX_VIA_COST, MIN_BOARD_DIM_NM, MIN_RIPUP, MIN_VIA_COST, NM_PER_MIL, NM_PER_MM,
 };
 use tracera_fp::{
     ams1117, bga, ch340c, configure_thermal_vias, custom_footprint, dfn, diode_pkg, dpak, fiducial,
@@ -511,6 +511,124 @@ struct Evaluator<'a> {
     outcome: EvalOutcome,
 }
 
+/// Returns true if a pin name or alias represents a power/ground rail that `unused_nc()`
+/// must NEVER waive (prevents unpowered ICs/LDOs/connectors from passing ERC=0).
+fn is_power_or_ground_pin_name(name: &str) -> bool {
+    let up = name.trim().trim_start_matches('+').to_ascii_uppercase();
+    if matches!(
+        up.as_str(),
+        "GND"
+            | "AGND"
+            | "DGND"
+            | "PGND"
+            | "SGND"
+            | "VSS"
+            | "AVSS"
+            | "DVSS"
+            | "EPAD"
+            | "VDD"
+            | "VCC"
+            | "AVDD"
+            | "DVDD"
+            | "VDDIO"
+            | "VDDA"
+            | "VDDD"
+            | "VCCA"
+            | "3V3"
+            | "3.3V"
+            | "5V"
+            | "1V8"
+            | "2V8"
+            | "VBAT"
+            | "VBUS"
+            | "VIN"
+            | "VOUT"
+    ) {
+        return true;
+    }
+    for pfx in ["GND", "VSS", "VDD", "VCC", "AVDD", "DVDD", "EPAD"] {
+        if let Some(rest) = up.strip_prefix(pfx) {
+            if let Some(b) = rest.as_bytes().first() {
+                if b.is_ascii_digit() || *b == b'_' || *b == b'-' {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_power_or_ground_pad(comp: &Component, pad: &Pad) -> bool {
+    if matches!(pad.pin_type, PinType::PwrIn | PinType::PwrOut)
+        || is_power_or_ground_pin_name(&pad.id)
+    {
+        return true;
+    }
+    comp.pin_aliases
+        .iter()
+        .any(|(alias, ids)| ids.iter().any(|id| id == &pad.id) && is_power_or_ground_pin_name(alias))
+}
+
+fn is_rect_outline(outline: &BoardOutline) -> bool {
+    let bb = outline.bbox();
+    if outline.corner_radius_nm > 0 {
+        let mut expected = rect_with_corner_radius_poly(
+            outline.width_nm,
+            outline.height_nm,
+            outline.corner_radius_nm,
+        );
+        for p in &mut expected {
+            p.x += bb.min_x;
+            p.y += bb.min_y;
+        }
+        return outline.outer == expected;
+    }
+    outline.outer.len() == 4
+        && outline.outer.iter().all(|p| {
+            (p.x == bb.min_x || p.x == bb.max_x) && (p.y == bb.min_y || p.y == bb.max_y)
+        })
+}
+
+fn suggest_builtin_fn(name: &str) -> Option<&'static str> {
+    const BUILTINS: &[&str] = &[
+        "res", "cap", "ind", "led", "diode", "sot23", "sot223", "soic", "ssop", "tssop", "qfn",
+        "dfn", "lqfp", "bga", "dpak", "usblc6", "xtal_3225", "tact_switch", "jst_ph",
+        "screw_terminal", "kicad_mod", "pad", "custom_footprint", "header", "testpoint",
+        "fiducial", "hole", "usb_c", "jst_sh", "ch340c", "ams1117", "part", "board", "board_poly",
+        "panelize", "keepout", "legalize", "autoplace", "autoroute", "cluster", "stitch_vias",
+        "label", "teardrops", "remove", "drc", "erc", "net", "net_add", "net_remove", "diff_pair",
+        "pour", "unpour", "via", "route", "unroute", "use", "import", "plugin", "mil", "str",
+        "ipc_width", "ipc_clearance", "imp_width", "range", "import_kicad", "import_kicad_sch",
+        "import_netlist",
+    ];
+    let a = name.as_bytes();
+    let mut best: Option<(usize, &'static str)> = None;
+    for &cand in BUILTINS {
+        let b = cand.as_bytes();
+        if a.len().abs_diff(b.len()) > 2 || b.len() > 32 {
+            continue;
+        }
+        let mut prev = [0usize; 33];
+        let mut curr = [0usize; 33];
+        for (j, slot) in prev.iter_mut().take(b.len() + 1).enumerate() {
+            *slot = j;
+        }
+        for (i, &ca) in a.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, &cb) in b.iter().enumerate() {
+                let cost = usize::from(!ca.eq_ignore_ascii_case(&cb));
+                curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            }
+            prev[..=b.len()].copy_from_slice(&curr[..=b.len()]);
+        }
+        let d = prev[b.len()];
+        if d <= 2 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, cand));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
 impl<'a> Evaluator<'a> {
     #[inline(never)]
     fn finalize_unused_nc(&mut self) {
@@ -531,7 +649,9 @@ impl<'a> Evaluator<'a> {
                 for pad in &comp.pads {
                     if pad.has_copper() {
                         if connected.binary_search(&(refdes.as_str(), pad.id.as_str())).is_err() {
-                            comp.nc_pads.insert(pad.id.clone());
+                            if !is_power_or_ground_pad(comp, pad) {
+                                comp.nc_pads.insert(pad.id.clone());
+                            }
                         } else if pad.pin_type != PinType::Nc {
                             comp.nc_pads.remove(&pad.id);
                         }
@@ -1244,10 +1364,19 @@ impl<'a> Evaluator<'a> {
                 self.eval_misc_builtin(name, &pos, &kw, line)
             }
 
-            other => Err(CoreError::new(format!(
-                "line {}: unknown function '{}'",
-                line, other
-            ))),
+            other => {
+                if let Some(hint) = suggest_builtin_fn(other) {
+                    Err(CoreError::new(format!(
+                        "line {}: unknown function '{}'; did you mean '{}()'?",
+                        line, other, hint
+                    )))
+                } else {
+                    Err(CoreError::new(format!(
+                        "line {}: unknown function '{}'",
+                        line, other
+                    )))
+                }
+            }
         }
     }
 
@@ -1917,11 +2046,6 @@ impl<'a> Evaluator<'a> {
                         "board_poly bbox must be within [2.0, 500.0] mm",
                     ));
                 }
-                // Normalize origin so Edge.Cuts bbox bottom-left is (0, 0)
-                for p in &mut pts {
-                    p.x -= bb.min_x;
-                    p.y -= bb.min_y;
-                }
                 let (rules, layer_count, stackup, copper_oz, thickness) =
                     self.parse_board_common(kw, line)?;
                 let outline = BoardOutline {
@@ -2126,6 +2250,12 @@ impl<'a> Evaluator<'a> {
                     "autoroute",
                     line,
                 )?;
+                if !pos.is_empty() {
+                    return Err(line_err(
+                        line,
+                        "autoroute() takes keyword arguments only (ripup, via_cost, grid, nets, timeout_ms, incremental)",
+                    ));
+                }
                 self.require_board("autoroute", line)?;
                 if !self.state.placement_dirty.is_empty() {
                     resolve_placement(self.state, false)?;
@@ -2153,14 +2283,21 @@ impl<'a> Evaluator<'a> {
                 if !(50_000..=500_000).contains(&grid_nm) {
                     return Err(line_err(line, "routing grid must be 0.05..=0.50 mm"));
                 }
-                let nets = if let Some(Val::List(xs)) = kw.get("nets") {
-                    let mut v = Vec::with_capacity(xs.len());
-                    for x in xs {
-                        v.push(x.as_str(line, "nets item")?.to_string());
+                let nets = match kw.get("nets") {
+                    None => None,
+                    Some(Val::List(xs)) => {
+                        let mut v = Vec::with_capacity(xs.len());
+                        for x in xs {
+                            v.push(x.as_str(line, "nets item")?.to_string());
+                        }
+                        Some(v)
                     }
-                    Some(v)
-                } else {
-                    None
+                    Some(_) => {
+                        return Err(line_err(
+                            line,
+                            "autoroute(nets=...) expects a list of net names, e.g. nets=[\"A\", \"B\"]",
+                        ));
+                    }
                 };
                 let timeout_ms = kw
                     .get("timeout_ms")
@@ -2512,6 +2649,13 @@ impl<'a> Evaluator<'a> {
                     ));
                 }
                 reject_unknown_kwargs(kw, &[], name, line)?;
+                if pos.len() > 2 {
+                    return Err(bad_args(
+                        line,
+                        name,
+                        "(name, [pad1, pad2, ...]) takes 2 arguments; wrap pads in a list [...]",
+                    ));
+                }
                 let net_name = pos
                     .first()
                     .ok_or_else(|| bad_args(line, name, "(name, [...]) requires net name"))?
@@ -4041,6 +4185,12 @@ impl<'a> Evaluator<'a> {
         match op {
             "corner_radius" => {
                 reject_unknown_kwargs(kw, &["r", "radius"], "corner_radius", line)?;
+                if !is_rect_outline(outline) {
+                    return Err(line_err(
+                        line,
+                        "corner_radius() is only supported on rectangular board(w, h) outlines, not board_poly([...]); round vertices in the polygon directly",
+                    ));
+                }
                 let r = mm_to_nm(
                     pos.first()
                         .or_else(|| kw.get("r"))
@@ -4054,8 +4204,14 @@ impl<'a> Evaluator<'a> {
                         line
                     )));
                 }
+                let bb = outline.bbox();
+                let mut poly = rect_with_corner_radius_poly(outline.width_nm, outline.height_nm, r);
+                for p in &mut poly {
+                    p.x += bb.min_x;
+                    p.y += bb.min_y;
+                }
                 outline.corner_radius_nm = r;
-                outline.outer = rect_with_corner_radius_poly(outline.width_nm, outline.height_nm, r);
+                outline.outer = poly;
                 self.state.pours_dirty = true;
                 Ok(())
             }
@@ -4066,6 +4222,12 @@ impl<'a> Evaluator<'a> {
                     "mount_holes",
                     line,
                 )?;
+                if !is_rect_outline(outline) {
+                    return Err(line_err(
+                        line,
+                        "mount_holes() is only supported on rectangular board(w, h) outlines; on board_poly([...]) place explicit `H1 = hole(3.2) | at(x, y)` inside the outline",
+                    ));
+                }
                 let dia = mm_to_nm(
                     kw.get("dia")
                         .or_else(|| pos.first())
@@ -4096,24 +4258,30 @@ impl<'a> Evaluator<'a> {
                     .map(|v| v.as_bool(line, "plated"))
                     .transpose()?
                     .unwrap_or(false);
-                let corners: Vec<String> = if let Some(Val::List(xs)) = kw.get("corners") {
-                    let mut out = Vec::new();
-                    for x in xs {
-                        out.push(x.as_str(line, "corner")?.to_string());
+                let corners: Vec<String> = match kw.get("corners") {
+                    None => vec!["nw".into(), "ne".into(), "sw".into(), "se".into()],
+                    Some(Val::List(xs)) => {
+                        let mut out = Vec::with_capacity(xs.len());
+                        for x in xs {
+                            out.push(x.as_str(line, "corner")?.to_string());
+                        }
+                        out
                     }
-                    out
-                } else {
-                    vec!["nw".into(), "ne".into(), "sw".into(), "se".into()]
+                    Some(_) => {
+                        return Err(line_err(
+                            line,
+                            "mount_holes(corners=...) expects a list of corners, e.g. corners=[\"nw\", \"ne\"]",
+                        ));
+                    }
                 };
-                let w = outline.width_nm;
-                let h = outline.height_nm;
+                let bb = outline.bbox();
                 let rules = self.state.rules.clone();
                 for c in corners {
                     let pt = match c.as_str() {
-                        "sw" => Pt::new(inset, inset),
-                        "se" => Pt::new(w - inset, inset),
-                        "nw" => Pt::new(inset, h - inset),
-                        "ne" => Pt::new(w - inset, h - inset),
+                        "sw" => Pt::new(bb.min_x + inset, bb.min_y + inset),
+                        "se" => Pt::new(bb.max_x - inset, bb.min_y + inset),
+                        "nw" => Pt::new(bb.min_x + inset, bb.max_y - inset),
+                        "ne" => Pt::new(bb.max_x - inset, bb.max_y - inset),
                         other => {
                             return Err(CoreError::new(format!(
                                 "line {}: unknown corner '{}' (expected nw|ne|sw|se)",
@@ -4195,23 +4363,47 @@ impl<'a> Evaluator<'a> {
                     .ok_or_else(|| CoreError::new(format!("line {}: cutout requires at=(x,y)", line)))?
                     .as_pt_mm(line, "at")?;
                 let r = RectNm::from_center_size(at, cw, ch);
-                let bb = outline.bbox();
-                if r.min_x <= bb.min_x
-                    || r.max_x >= bb.max_x
-                    || r.min_y <= bb.min_y
-                    || r.max_y >= bb.max_y
-                {
+                let cut_pts = vec![
+                    Pt::new(r.min_x, r.min_y),
+                    Pt::new(r.max_x, r.min_y),
+                    Pt::new(r.max_x, r.max_y),
+                    Pt::new(r.min_x, r.max_y),
+                ];
+                if !cut_pts.iter().all(|&p| point_in_polygon(p, &outline.outer)) {
                     return Err(CoreError::new(format!(
                         "line {}: cutout must lie strictly inside board outline",
                         line
                     )));
                 }
-                outline.cutouts.push(vec![
-                    Pt::new(r.min_x, r.min_y),
-                    Pt::new(r.max_x, r.min_y),
-                    Pt::new(r.max_x, r.max_y),
-                    Pt::new(r.min_x, r.max_y),
-                ]);
+                const MIN_CUTOUT_WEB_NM: i64 = 500_000;
+                let min_web_sq = (MIN_CUTOUT_WEB_NM as i128) * (MIN_CUTOUT_WEB_NM as i128);
+                let ring_too_close = |ring: &[Pt]| -> bool {
+                    let n = ring.len();
+                    if n < 3 {
+                        return false;
+                    }
+                    for i in 0..4 {
+                        let ca = cut_pts[i];
+                        let cb = cut_pts[(i + 1) % 4];
+                        for j in 0..n {
+                            if segment_to_segment_dist_sq(ca, cb, ring[j], ring[(j + 1) % n])
+                                < min_web_sq
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                };
+                if ring_too_close(&outline.outer)
+                    || outline.cutouts.iter().any(|c| ring_too_close(c))
+                {
+                    return Err(CoreError::new(format!(
+                        "line {}: cutout must leave at least 0.50 mm web thickness to board outline and other cutouts",
+                        line
+                    )));
+                }
+                outline.cutouts.push(cut_pts);
                 self.state.pours_dirty = true;
                 Ok(())
             }
@@ -4555,6 +4747,12 @@ impl<'a> Evaluator<'a> {
             }
             "thermal_vias" => {
                 reject_unknown_kwargs(kw, &["grid", "drill", "net"], "thermal_vias", line)?;
+                if !pos.is_empty() {
+                    return Err(line_err(
+                        line,
+                        "thermal_vias() takes keyword arguments only (grid, drill, net)",
+                    ));
+                }
                 let drill = mm_to_nm(
                     kw.get("drill")
                         .map(|v| v.as_num(line, "drill"))
@@ -4562,7 +4760,7 @@ impl<'a> Evaluator<'a> {
                         .unwrap_or(0.3),
                 )?;
                 let (rows, cols) = match kw.get("grid") {
-                    Some(Val::Tuple(xs)) if xs.len() == 2 => (
+                    Some(Val::Tuple(xs) | Val::List(xs)) if xs.len() == 2 => (
                         xs[0].as_pos_usize(line, "grid rows")?,
                         xs[1].as_pos_usize(line, "grid cols")?,
                     ),
@@ -4570,7 +4768,12 @@ impl<'a> Evaluator<'a> {
                     Some(Val::Str(g)) if g == "auto" => {
                         auto_thermal_grid(comp, drill, &self.state.rules)
                     }
-                    _ => (1, 1),
+                    Some(_) => {
+                        return Err(line_err(
+                            line,
+                            "thermal_vias(grid=...) expects (rows, cols), [rows, cols], or \"auto\"",
+                        ));
+                    }
                 };
                 let net = kw
                     .get("net")
@@ -7774,5 +7977,142 @@ legalize()
         assert!(opt.x < 15_000_000, "optimizer pulls R1 toward J1: {opt:?}");
         assert_eq!(free("autoplace()\n", &mut LeftR1IsDirty), plain);
         assert_eq!(free("legalize(optimize=true)\n", &mut LeftR1IsDirty), plain);
+    }
+
+    #[test]
+    fn test_t4_t10_board_poly_guards_and_cutout_web() {
+        let l_poly = "board_poly([(0,0),(30,0),(30,15),(15,15),(15,30),(0,30)])";
+
+        // T4: mount_holes() on non-rectangular polygon outline must error clearly
+        let mut st = BoardState::new();
+        let err = eval_script(&mut st, &format!("{l_poly} | mount_holes(dia=3.2)\n"), &mut NoopHooks)
+            .unwrap_err();
+        assert!(
+            err.msg.contains("hole(") && err.msg.contains("board_poly"),
+            "unexpected T4 err: {}",
+            err.msg
+        );
+
+        // T10: corner_radius() on non-rectangular polygon outline must error instead of replacing polygon
+        let mut st = BoardState::new();
+        let err = eval_script(&mut st, &format!("{l_poly} | corner_radius(2.0)\n"), &mut NoopHooks)
+            .unwrap_err();
+        assert!(
+            err.msg.contains("corner_radius") && err.msg.contains("board_poly"),
+            "unexpected T10 corner_radius err: {}",
+            err.msg
+        );
+
+        // T10: cutout leaving < 0.50 mm web must be rejected
+        let mut st = BoardState::new();
+        let err = eval_script(
+            &mut st,
+            "board(20, 20) | cutout(w=5.0, h=5.0, at=(2.51, 10.0))\n",
+            &mut NoopHooks,
+        )
+        .unwrap_err();
+        assert!(
+            err.msg.contains("0.50 mm"),
+            "unexpected T10 cutout web err: {}",
+            err.msg
+        );
+
+        // T10: board_poly preserves user coordinates without silent re-origining
+        let mut st = BoardState::new();
+        eval_script(
+            &mut st,
+            "board_poly([(-10,-10),(10,-10),(10,10),(-10,10)])\n",
+            &mut NoopHooks,
+        )
+        .unwrap();
+        let bb = st.outline.as_ref().unwrap().bbox();
+        assert_eq!(bb.min_x, -10 * NM_PER_MM);
+        assert_eq!(bb.min_y, -10 * NM_PER_MM);
+        assert_eq!(bb.max_x, 10 * NM_PER_MM);
+        assert_eq!(bb.max_y, 10 * NM_PER_MM);
+    }
+
+    #[test]
+    fn test_t5_unused_nc_never_waives_power_or_ground_pins() {
+        let src = r#"
+board(40, 30)
+J1 = usb_c("16p_m12") | edge("south") | unused_nc()
+U1 = ams1117() | at(20, 15) | unused_nc()
+U2 = custom_footprint("IC_PWR", [
+  pad("GND", (-2, 0), (1, 1)),
+  pad("VDD", (0, 0), (1, 1)),
+  pad("GPIO1", (2, 0), (1, 1)),
+]) | at(10, 20) | unused_nc()
+U3 = qfn(16, pitch=0.5, body=3.0, epad=1.6, unused="nc") | at(30, 20)
+"#;
+        let mut st = BoardState::new();
+        eval_script(&mut st, src, &mut NoopHooks).unwrap();
+
+        // USB-C: SBU/CC/DP/DN signals can be auto-NC'd, but GND (A1B12/B1A12) and VBUS (A4B9/B4A9) MUST NOT!
+        let j1 = &st.components["J1"];
+        assert!(j1.nc_pads.contains("A8"), "signal pin SBU1 (A8) should be auto-NC'd");
+        assert!(!j1.nc_pads.contains("A1B12"), "GND pin A1B12 must NEVER be auto-NC'd");
+        assert!(!j1.nc_pads.contains("A4B9"), "VBUS pin A4B9 must NEVER be auto-NC'd");
+
+        // AMS1117: VIN/VOUT/GND power pins MUST NOT be auto-NC'd!
+        let u1 = &st.components["U1"];
+        assert!(!u1.nc_pads.contains("1"), "AMS1117 GND must NEVER be auto-NC'd");
+        assert!(!u1.nc_pads.contains("2"), "AMS1117 VOUT must NEVER be auto-NC'd");
+        assert!(!u1.nc_pads.contains("3"), "AMS1117 VIN must NEVER be auto-NC'd");
+
+        // Custom footprint: GPIO1 auto-NC'd, GND and VDD NOT auto-NC'd!
+        let u2 = &st.components["U2"];
+        assert!(u2.nc_pads.contains("GPIO1"), "signal pin GPIO1 should be auto-NC'd");
+        assert!(!u2.nc_pads.contains("GND"), "custom GND pad must NEVER be auto-NC'd");
+        assert!(!u2.nc_pads.contains("VDD"), "custom VDD pad must NEVER be auto-NC'd");
+
+        // QFN with unused="nc": signal pin 1 auto-NC'd, epad MUST NOT be auto-NC'd!
+        let u3 = &st.components["U3"];
+        assert!(u3.nc_pads.contains("1"), "signal pin 1 should be auto-NC'd");
+        assert!(!u3.nc_pads.contains("epad"), "QFN epad must NEVER be auto-NC'd");
+    }
+
+    #[test]
+    fn test_strict_arg_validation_and_did_you_mean() {
+        // autoroute(nets="A") must error instead of routing everything
+        let mut st = BoardState::new();
+        let err = eval_script(&mut st, "board(20, 20)\nautoroute(nets=\"A\")\n", &mut NoopHooks)
+            .unwrap_err();
+        assert!(err.msg.contains("list of net names"), "got: {}", err.msg);
+
+        // net("A", R1.1, R2.1) with extra positional arg must error instead of dropping R2.1
+        let mut st = BoardState::new();
+        let err = eval_script(
+            &mut st,
+            "board(20, 20)\nR1 = res(\"0603\", \"1k\")\nR2 = res(\"0603\", \"1k\")\nnet(\"A\", R1.1, R2.1)\n",
+            &mut NoopHooks,
+        )
+        .unwrap_err();
+        assert!(err.msg.contains("wrap pads in a list"), "got: {}", err.msg);
+
+        // thermal_vias(grid=[2, 2]) accepts list cleanly and creates 4 vias
+        let mut st = BoardState::new();
+        eval_script(
+            &mut st,
+            "board(20, 20)\nU1 = qfn(24, pitch=0.5, body=4.0, epad=2.4) | at(10, 10) | thermal_vias(grid=[2, 2])\n",
+            &mut NoopHooks,
+        )
+        .unwrap();
+        assert_eq!(st.components["U1"].thermal_vias.len(), 4);
+
+        // thermal_vias(grid="bad") errors instead of silently placing 1 via
+        let mut st = BoardState::new();
+        let err = eval_script(
+            &mut st,
+            "board(20, 20)\nU1 = qfn(24, pitch=0.5, body=4.0, epad=2.4) | thermal_vias(grid=\"bad\")\n",
+            &mut NoopHooks,
+        )
+        .unwrap_err();
+        assert!(err.msg.contains("thermal_vias(grid=...)"), "got: {}", err.msg);
+
+        // Unknown function name gets a compact "did you mean" hint
+        let mut st = BoardState::new();
+        let err = eval_script(&mut st, "board(20, 20)\nautoroote()\n", &mut NoopHooks).unwrap_err();
+        assert!(err.msg.contains("did you mean 'autoroute()'"), "got: {}", err.msg);
     }
 }

@@ -331,53 +331,64 @@ function buildGeometryForSymbol(sym: ParsedKicadSymbol): ComponentSpec {
     null;
   const value = sym.properties["Value"] || sym.name;
 
+  const fpTrimmed = fpClean.trim();
+  if (fpTrimmed.length === 0) {
+    throw new Error(
+      `KiCad symbol '${sym.name}' has no Footprint property; refusing to fabricate a default SOIC/SOT-23 footprint. Specify a supported Footprint or use lcsc:<LCSC_ID>, pkg:<name>, a .kicad_mod file, or custom_footprint.`
+    );
+  }
+
+  const hasExposedPad = /(?:^|[-_])1?ep(?:$|[-_0-9])/i.test(fpLower) || fpLower.includes("epad");
+
   let base: ComponentSpec;
-  if (/dip[-_]?(\d+)/i.test(fpLower)) {
-    const m = fpLower.match(/dip[-_]?(\d+)/i);
+  if (/(?:^|[^a-z])dip[-_]?(\d+)(?!\d)/i.test(fpLower)) {
+    const m = fpLower.match(/(?:^|[^a-z])dip[-_]?(\d+)(?!\d)/i);
     const n = m ? Math.max(4, Number.parseInt(m[1], 10)) : Math.max(4, evenPins);
     const wide = fpLower.includes("w15.24") || n >= 32;
-    base = buildDipSpec(n, wide, { footprint_name: fpClean || `DIP-${n}` });
-  } else if (/tssop[-_]?(\d+)/i.test(fpLower)) {
-    const m = fpLower.match(/tssop[-_]?(\d+)/i);
+    base = buildDipSpec(n, wide, { footprint_name: fpTrimmed || `DIP-${n}` });
+  } else if (!hasExposedPad && /(?:^|[^a-z])tssop[-_]?(\d+)(?!\d)/i.test(fpLower)) {
+    const m = fpLower.match(/(?:^|[^a-z])tssop[-_]?(\d+)(?!\d)/i);
     const n = m ? Number.parseInt(m[1], 10) : Math.max(8, evenPins);
-    base = buildGullwingSpec("TSSOP", n, 650_000, 4_400_000, { footprint_name: fpClean || `TSSOP-${n}` });
-  } else if (/ssop[-_]?(\d+)/i.test(fpLower)) {
-    const m = fpLower.match(/ssop[-_]?(\d+)/i);
+    base = buildGullwingSpec("TSSOP", n, 650_000, 4_400_000, { footprint_name: fpTrimmed || `TSSOP-${n}` });
+  } else if (!hasExposedPad && /(?:^|[^a-z])ssop[-_]?(\d+)(?!\d)/i.test(fpLower)) {
+    const m = fpLower.match(/(?:^|[^a-z])ssop[-_]?(\d+)(?!\d)/i);
     const n = m ? Number.parseInt(m[1], 10) : Math.max(8, evenPins);
-    base = buildGullwingSpec("SSOP", n, 650_000, 5_300_000, { footprint_name: fpClean || `SSOP-${n}` });
-  } else if (/soic[-_]?(\d+)/i.test(fpLower)) {
-    const m = fpLower.match(/soic[-_]?(\d+)/i);
+    base = buildGullwingSpec("SSOP", n, 650_000, 5_300_000, { footprint_name: fpTrimmed || `SSOP-${n}` });
+  } else if (!hasExposedPad && /(?:^|[^a-z])soic[-_]?(\d+)(?!\d)/i.test(fpLower)) {
+    const m = fpLower.match(/(?:^|[^a-z])soic[-_]?(\d+)(?!\d)/i);
     const n = m ? Number.parseInt(m[1], 10) : Math.max(8, evenPins);
     const wide = fpLower.includes("7.5mm") || n >= 18;
     base = buildGullwingSpec("SOIC", n, 1_270_000, wide ? 7_500_000 : 3_900_000, {
-      footprint_name: fpClean || `SOIC-${n}`,
+      footprint_name: fpTrimmed || `SOIC-${n}`,
     });
-  } else if (fpLower.includes("sot-223") || fpLower.includes("sot223")) {
-    base = buildSot223Spec({ footprint_name: fpClean || "SOT-223" });
-  } else if (fpLower.includes("sot-23-6") || fpLower.includes("sot23-6")) {
-    base = buildSot23Spec(6, { footprint_name: fpClean || "SOT-23-6" });
-  } else if (fpLower.includes("sot-23-5") || fpLower.includes("sot23-5")) {
-    base = buildSot23Spec(5, { footprint_name: fpClean || "SOT-23-5" });
-  } else if (fpLower.includes("sot-23") || fpLower.includes("sot23")) {
-    base = buildSot23Spec(3, { footprint_name: fpClean || "SOT-23-3" });
-  } else if (fpLower.includes("to-220") || fpLower.includes("to220")) {
+  } else if (/(?:^|[^a-z])sot[-_]?223(?:$|[^0-9])/i.test(fpLower)) {
+    base = buildSot223Spec({ footprint_name: fpTrimmed || "SOT-223" });
+  } else if (/(?:^|[^a-z])sot[-_]?23[-_]?6(?:$|[^0-9])/i.test(fpLower)) {
+    base = buildSot23Spec(6, { footprint_name: fpTrimmed || "SOT-23-6" });
+  } else if (/(?:^|[^a-z])sot[-_]?23[-_]?5(?:$|[^0-9])/i.test(fpLower)) {
+    base = buildSot23Spec(5, { footprint_name: fpTrimmed || "SOT-23-5" });
+  } else if (/(?:^|[^a-z])sot[-_]?23(?:[-_]?3)?(?:$|[^0-9])/i.test(fpLower)) {
+    base = buildSot23Spec(3, { footprint_name: fpTrimmed || "SOT-23-3" });
+  } else if (/(?:^|[^a-z])to[-_]?220(?:$|[^0-9])/i.test(fpLower)) {
     base = buildTo220Spec(value);
-  } else if (fpLower.includes("to-92") || fpLower.includes("to92")) {
+  } else if (/(?:^|[^a-z])to[-_]?92(?:$|[^0-9])/i.test(fpLower)) {
     base = buildTo92Spec(undefined, value);
-  } else if (fpLower.includes("0603") && pinCount === 2) {
-    base = buildChipSpec("res", "0603", value, { footprint_name: fpClean || "R_0603" });
-  } else if (fpLower.includes("0402") && pinCount === 2) {
-    base = buildChipSpec("res", "0402", value, { footprint_name: fpClean || "R_0402" });
-  } else if (fpLower.includes("0805") && pinCount === 2) {
-    base = buildChipSpec("res", "0805", value, { footprint_name: fpClean || "R_0805" });
-  } else if (pinCount === 3) {
-    base = buildSot23Spec(3, { footprint_name: fpClean || `${sym.name}_SOT23` });
+  } else if (/(?:^|[^0-9])0603(?:$|[^0-9])/i.test(fpLower) && pinCount === 2) {
+    base = buildChipSpec("res", "0603", value, { footprint_name: fpTrimmed || "R_0603" });
+  } else if (/(?:^|[^0-9])0402(?:$|[^0-9])/i.test(fpLower) && pinCount === 2) {
+    base = buildChipSpec("res", "0402", value, { footprint_name: fpTrimmed || "R_0402" });
+  } else if (/(?:^|[^0-9])0805(?:$|[^0-9])/i.test(fpLower) && pinCount === 2) {
+    base = buildChipSpec("res", "0805", value, { footprint_name: fpTrimmed || "R_0805" });
   } else {
-    // Default IC package: SOIC with matching even pin count
-    const n = Math.max(4, evenPins);
-    base = buildGullwingSpec("SOIC", n, 1_270_000, n >= 18 ? 7_500_000 : 3_900_000, {
-      footprint_name: fpClean || `SOIC-${n}`,
-    });
+    throw new Error(
+      `KiCad symbol '${sym.name}' requests unsupported footprint '${fpProp}'; refusing to fabricate a substitute SOIC/SOT-23 footprint. Supported kicad_sym: synthesis families are DIP, SOIC, SSOP, TSSOP (without exposed pad), SOT-23, SOT-223, TO-220, TO-92, and 2-pin 0402/0603/0805. Use lcsc:<LCSC_ID>, pkg:<name>, a .kicad_mod file, or custom_footprint instead.`
+    );
+  }
+
+  if (sym.pins.length > base.pads.length) {
+    throw new Error(
+      `KiCad symbol '${sym.name}' has ${sym.pins.length} pins but synthesized footprint '${fpProp}' only has ${base.pads.length} pads; refusing to drop pins.`
+    );
   }
 
   // Re-map pad IDs if symbol uses non-numeric pin numbers (e.g. A1, K, G, D, S)

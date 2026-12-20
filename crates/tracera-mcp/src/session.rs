@@ -81,6 +81,7 @@ fn merge_plugin_drc(
     let Some(h) = host else {
         return Ok(());
     };
+    h.validate_allowed_plugins()?;
     if !h.has_enabled_drc_plugins() {
         return Ok(());
     }
@@ -348,10 +349,10 @@ impl Session {
 
     #[cfg(feature = "native")]
     #[inline(never)]
-    fn ensure_plugin_host(&mut self) -> Option<Arc<StdioPluginHost>> {
+    fn ensure_plugin_host(&mut self) -> Result<Option<Arc<StdioPluginHost>>, CoreError> {
         if self.plugin_config.allow_plugins.is_empty() {
             self.plugin_host = None;
-            return None;
+            return Ok(None);
         }
         let ws = self
             .sandbox_root
@@ -359,15 +360,17 @@ impl Session {
             .or_else(|| self.base_dir.clone());
         if let Some((cached_ws, host)) = &self.plugin_host {
             if cached_ws == &ws && host.config() == &self.plugin_config {
-                return Some(Arc::clone(host));
+                host.validate_allowed_plugins()?;
+                return Ok(Some(Arc::clone(host)));
             }
         }
         let host = Arc::new(StdioPluginHost::new(
             self.plugin_config.clone(),
             ws.as_deref(),
         ));
+        host.validate_allowed_plugins()?;
         self.plugin_host = Some((ws, Arc::clone(&host)));
-        Some(host)
+        Ok(Some(host))
     }
 
     #[cfg(feature = "native")]
@@ -423,9 +426,24 @@ impl Session {
         targets: &[ExportTarget],
         view: RenderView,
     ) -> Result<SessionEvalResult, CoreError> {
+        self.eval_targets_with_rules(src, None, strict, targets, view)
+    }
+
+    pub fn eval_targets_with_rules(
+        &mut self,
+        src: &str,
+        rules_preset: Option<&str>,
+        strict: bool,
+        targets: &[ExportTarget],
+        view: RenderView,
+    ) -> Result<SessionEvalResult, CoreError> {
+        let forced_rules = match rules_preset {
+            Some(preset) => Some(Arc::new(tracera_core::DesignRules::from_preset(preset)?)),
+            None => None,
+        };
         let trimmed = src.trim();
         if trimmed.starts_with("(kicad_pcb") {
-            return self.eval_kicad_with_dru(trimmed, None, None, None, strict, targets, view);
+            return self.eval_kicad_with_dru(trimmed, None, None, rules_preset, strict, targets, view);
         }
         if trimmed.starts_with("(kicad_sch") {
             return self.eval_kicad_sch(trimmed, strict, targets, view);
@@ -469,7 +487,7 @@ impl Session {
                 &ksrc,
                 pro_src.as_deref(),
                 dru_src.as_deref(),
-                None,
+                rules_preset,
                 strict,
                 targets,
                 view,
@@ -479,17 +497,26 @@ impl Session {
         let prev = self.state.clone();
         let mut candidate = self.state.clone();
         #[cfg(feature = "native")]
-        let host = self.ensure_plugin_host();
+        let host = self.ensure_plugin_host()?;
         #[cfg(feature = "native")]
         let mut hooks = EngineHooks::new(
             Some(self.make_module_loader()),
             host.as_deref(),
-            candidate.rules.clone(),
+            forced_rules.clone().unwrap_or_else(|| candidate.rules.clone()),
         );
         #[cfg(not(feature = "native"))]
         let mut hooks = EngineHooks::new_wasm();
 
-        let outcome = eval_script(&mut candidate, src, &mut hooks)?;
+        let mut outcome = eval_script(&mut candidate, src, &mut hooks)?;
+        if let Some(fr) = forced_rules {
+            if candidate.rules.name != fr.name {
+                outcome.notes.push(format!(
+                    "--rules override: verifying with '{}' (script specified '{}')",
+                    fr.name, candidate.rules.name
+                ));
+            }
+            candidate.rules = fr;
+        }
         let report = hooks.verify(&mut candidate)?;
         self.commit_and_export(prev, candidate, outcome, report, strict, targets, view)
     }
@@ -549,7 +576,7 @@ impl Session {
         }
         notes.extend(parse_notes);
         #[cfg(feature = "native")]
-        let host = self.ensure_plugin_host();
+        let host = self.ensure_plugin_host()?;
         #[cfg(feature = "native")]
         let mut hooks = EngineHooks::new(None, host.as_deref(), candidate.rules.clone());
         #[cfg(not(feature = "native"))]
@@ -584,7 +611,7 @@ impl Session {
             candidate.pours_dirty = true;
         }
         #[cfg(feature = "native")]
-        let host = self.ensure_plugin_host();
+        let host = self.ensure_plugin_host()?;
         #[cfg(feature = "native")]
         let mut hooks = EngineHooks::new(None, host.as_deref(), candidate.rules.clone());
         #[cfg(not(feature = "native"))]
@@ -706,7 +733,7 @@ impl Session {
         let rep = tracera_drc::verify_board(&self.state);
         #[cfg(feature = "native")]
         {
-            let host = self.ensure_plugin_host();
+            let host = self.ensure_plugin_host()?;
             merge_plugin_drc(&self.state, host.as_deref(), &mut rep)?;
         }
         Ok(rep)
@@ -735,7 +762,7 @@ impl Session {
                 refused: vec![format!("{}:{}", format, out_dir.display())],
             });
         }
-        let host = self.ensure_plugin_host().ok_or_else(|| {
+        let host = self.ensure_plugin_host()?.ok_or_else(|| {
             CoreError::new(format!(
                 "no plugins enabled for export format '{}' (pass --plugin-dir & --allow-plugins)",
                 format
@@ -1752,27 +1779,28 @@ fn nearest_pad_tag(state: &BoardState, net_name: &str, pt: tracera_core::Pt) -> 
 }
 
 pub fn core_spec_text() -> &'static str {
-    r#"# Tracera-Pipe Core (<750 tok, 2L-8L PCB+Sch DSL, mm, origin=bottom-left)
-# Topics: tracera spec --topic workflow|footprints|routing|plugins|schematic|rules|assembly
-board(w, h, rules="jlcpcb_2l".."jlcpcb_8l", layers=2|4|6|8, stackup="7628"|"3313", thickness=1.6, copper_oz=1)
-  | corner_radius(r) | mount_holes(dia=2.2,head_dia=4.5,inset=2.8,corners=["nw","ne"]) | cutout(w,h,at=(x,y)) | teardrops()
-Parts: res|cap|ind|led|diode("0402".."2512"|"SOD-123"|"SMA"|"SMB", val) # led/diode:.A/.K cap:.P/.N
-  sot23(3|5|6), sot223(), soic|ssop|tssop(n,pitch,body_w), lqfp(n), dpak(), bga(r,c,pitch), header(r,c,pitch=2.54), screw_terminal(n,pitch=5.08)
-  qfn|dfn(n, pitch=0.5, body=3.0, epad=1.6, unused="nc"), testpoint(dia), fiducial(at=(x,y)), hole(dia), part("pkg:..."|"lcsc:C...")
-Presets (pre-aliased, no |pins): usb_c("16p_m12"), jst_sh(n), jst_ph(n), ch340c(), ams1117(), usblc6(), xtal_3225(), tact_switch()
-Ops: | value(s) | lcsc(s) | mpn(s) | dnp() | lock() | side("top"|"bottom") | flip() | ref(name) | unused_nc() | model3d(path)
-  | pins(1="3V3", epad="GND") | nc([...]) | thermal_vias(grid=(3,3), drill=0.3, net="GND")
-  | at(x,y)|at("center") | rot(deg) | edge("north"|"south"|"east"|"west", inset=0, offset=0) # offset from edge CENTER
-  | near(U1.VDD, gap=0.8, side="west") | beside(R1, gap=0.8, dir="north") | align("x"|"y", to=U1)
-Nets: net("3V3",[J1["3V3"],U1.VDD]) | class(width=0.35,current=1.0,voltage=24) | power_source()
-  net_add(n,[...]), net_remove(n,[...]), diff_pair(p,n,max_skew=2.0), cluster([U1,C1,L1])
-Pours/Route (pour BEFORE autoroute! layers=top|in1..in6|bottom):
-  pour("GND", layer="bottom", clearance=0.25, thermal=true, rect=(x1,y1,x2,y2)?), unpour(net,layer)
-  autoplace(), legalize(), autoroute(ripup=30, via_cost=8, grid=0.25, incremental=false, timeout_ms=30000), stitch_vias("GND", pitch=5.0)
-  route(net, layer="top", width=0.35, pts=[U1.VDD, via(x,y,to="in2"), C1.1], lock=true)
-  keepout(w,h, at=(x,y), components=false) # copper-only RF antenna keepout
-  unroute(net?), remove(R1), label(text, at=(x,y), size=1.0), panelize(cols=2, rows=2)
-Helpers: def f(x)=..., range(n), str(x), mil(x), ipc_width(a), ipc_clearance(v), imp_width(z, diff=false)
+    r#"# Tracera-Pipe Core (<750 tok, 2L-8L PCB+Sch, mm, origin=bottom-left)
+# Topics: --topic workflow|footprints|routing|plugins|schematic|rules|assembly
+board(w,h,rules="jlcpcb_2l".."jlcpcb_8l",layers=2|4|6|8,stackup="7628"|"3313",thickness=1.6,copper_oz=1)
+board_poly([(x,y),...],rules=,layers=) # polygon/X-frame outline
+  |corner_radius(r)|mount_holes(dia=2.2,head_dia=4.5,inset=2.8,corners=[])|cutout(w,h,at=(x,y))|teardrops()
+Parts: res|cap|ind|led|diode("0402".."2512"|"SOD-123"|"SMA"|"SMB",val) # led/diode:.A/.K cap:.P/.N
+  sot23(3|5|6),sot223(),soic|ssop|tssop(n,pitch,body_w),lqfp(n),dpak(),bga(r,c,pitch),header(r,c,pitch=2.54),screw_terminal(n,pitch=5.08)
+  qfn|dfn(n,pitch=0.5,body=3.0,epad=0),testpoint(dia),fiducial(at=(x,y)),hole(dia),part("pkg:..."|"lcsc:C...")
+  custom_footprint(name,pads=[pad(id,at=(x,y),size=(w,h),shape="rect"|"roundrect"|"circle"|"oval",drill=0,hole="pth"|"npth")],body=(w,h))
+Presets(no|pins): usb_c("16p_m12"),jst_sh(n),jst_ph(n),ch340c(),ams1117(),usblc6(),xtal_3225(),tact_switch()
+Ops:|value(s)|lcsc(s)|mpn(s)|dnp()|lock()|side("top"|"bottom")|flip()|ref(n)|unused_nc()|model3d(p) # non-pwr NC
+  |pins(1="3V3",epad="GND")|nc([...])|thermal_vias(grid=(3,3),drill=0.3,net="GND")
+  |at(x,y)|at("center")|rot(deg)|edge("north"|"south"|"east"|"west",inset=0,offset=0) # offset=edge center
+  |near(U1.VDD,gap=0.8,side="west")|beside(R1,gap=0.8,dir="north")|align("x"|"y",to=U1)
+Nets: net("3V3",[J1["3V3"],U1.VDD])|class(width=0.35,current=1.0,voltage=24)|power_source()
+  net_add(n,[...]),net_remove(n,[...]),diff_pair(p,n,max_skew=2.0),cluster([U1,C1,L1])
+Pours/Route(pour BEFORE autoroute; top|in1..in6|bottom; eval --strict):
+  pour("GND",layer="bottom",clearance=0.25,thermal=true,rect=?),unpour(n,l)
+  autoplace(),legalize(),autoroute(ripup=25,via_cost=8,grid=0.125,incremental=false,timeout_ms=15000),stitch_vias("GND",pitch=5.0)
+  route(net,layer="top",width=0.35,pts=[U1.VDD,via(x,y,to="in2"),C1.1],lock=true)
+  keepout(w,h,at=(x,y),components=false),unroute(n?),remove(R1),label(t,at=(x,y)),panelize(cols=2,rows=2)
+Helpers: def f(x)=...,range(n),str(x),mil(x),ipc_width(a),ipc_clearance(v),imp_width(z,diff=false)
 "#
 }
 
@@ -1782,30 +1810,34 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
         "workflow" | "playbook" => Ok(
             "Senior-EE AI PCB Workflow Playbook:\n\
             1. NEVER guess IC pinouts: check built-in `pkg:` 80/20 catalog (`--topic footprints`) OR query `tracera-mcp-datasheets` (`resolve_part` -> `query_datasheet` -> `cache_for_tracera`) for verified pins, NC pins, and abs-max ratings before writing `pins(...)`.\n\
-            2. Layer & area discipline: default to compact 2L (`layers=2`, `copper_oz=2` for >=2A) for <60-part boards without BGA/impedance; use 4L/6L/8L for dense buses, BGA, or controlled impedance. Keep board area tight (avoid >50% empty FR4).\n\
+            2. Board outline & layers: use `board(w,h, ...)` for rectangles or `board_poly([(x,y),...], ...)` for non-rectangular / X-frame outlines (do NOT pipe `| corner_radius` onto `board_poly`). Default to compact 2L (`layers=2`, `copper_oz=2` for >=2A) for <60-part boards without BGA/impedance; use 4L/6L/8L for dense buses, BGA, or controlled impedance.\n\
             3. Functional 2-zone floorplan: co-locate high-current power + MOSFETs + power connectors in one zone (short thick traces) and MCU + USB-C + crystal + UART in a separate quiet zone. Put PCB antennas on a board edge with `keepout(w,h,at=(x,y), components=false)` (copper-only!).\n\
-            4. Placement gotchas: `edge(..., offset=0)` is measured from the EDGE CENTER (not x=0!). Place `100nF` decoupling <=5mm from every IC power pin, `Y1`+load caps <=10mm from MCU XTAL pins, `>=3` asymmetric fiducials >=3.85mm from edges for fine-pitch PCBA, and `>=0805` MLCCs >=2mm from board edges.\n\
-            5. Grounding & pours: declare `pour(\"GND\", layer=\"bottom\")` BEFORE `autoroute()` on 2L (solid bottom GND plane; avoid top GND pour unless needed so small islands don't isolate SMD pads). Add `| thermal_vias(grid=(3,3), drill=0.3, net=\"GND\")` on grounded EPADs.\n\
-            6. Grid & incremental routing: use `grid=0.125` ONLY on compact <55mm boards; ALWAYS use `grid=0.25` (with `timeout_ms=45000` if >50 parts) on >=60mm boards — Tracera auto-generates off-grid fine-pitch (<=0.65mm) escapes on `grid=0.25`! To finish an already partially-routed `.kicad_pcb`, use `autoroute(incremental=true, grid=0.25, timeout_ms=45000)` instead of re-routing from scratch.\n\
-            7. Verify physics & DFM: run `tracera lint --plugin-dir ./plugins --allow-plugins parts,spice` to catch ERC, DRC, placement-span, hot-loop, ampacity, connector-recess, AND SPICE resistor wattage / FB-divider / reverse-polarity bugs.\n\
+            4. Placement & pin gotchas: `edge(..., offset=0)` is measured from the EDGE CENTER (not x=0!). Place `100nF` decoupling <=5mm from every IC power pin, `Y1`+load caps <=10mm from MCU XTAL pins, `>=3` asymmetric fiducials >=3.85mm from edges, and `>=0805` MLCCs >=2mm from board edges. ALWAYS wire all power/GND pins explicitly (`unused_nc()` marks ONLY non-power signal pins as NC, never power/GND!).\n\
+            5. Grounding & pours: declare `pour(\"GND\", layer=\"bottom\")` BEFORE `autoroute()` on 2L (solid bottom GND plane; 2L single-pour split pockets are auto-bridged on top). Add `| thermal_vias(grid=(3,3), drill=0.3, net=\"GND\")` on grounded EPADs.\n\
+            6. Routing defaults & budget: defaults are `autoroute(ripup=25, via_cost=8, grid=0.125, timeout_ms=15000)`. Increasing `timeout_ms` or `ripup` proportionally scales A* search pop budgets. Use `grid=0.25` when large boards need speed; use `autoroute(incremental=true)` to finish partially routed boards while preserving already-connected pairs.\n\
+            7. Verify physics & DFM: run `tracera lint --plugin-dir ./plugins --allow-plugins parts,spice` (unknown plugin names fail loudly). ALWAYS pass `--strict` to `tracera eval` for manufacturing gating (`eval` without `--strict` exits 0 on failing boards!). Use `--rules <preset>` to enforce fab rules on `.kicad_pcb` or `.trc`.\n\
             8. Human-reviewable outputs: export `--schematic sch.png`, `--render preview.png`, `--export 3d-html:<dir>`, `--export ibom:<dir>`, `--export spice-report:<dir>`, and `--kicad board.kicad_pcb` (zones are emitted pre-filled for direct `kicad-cli pcb drc`).",
         ),
         "footprints" => Ok(
-            "Footprints: res/cap/ind/led/diode (0402|0603|0805|1206|1210|2512|SOD-123|SMA|SMB; pads 1,2), sot23(3|5|6), sot223 (pads 1..4), dpak(), soic/ssop/tssop, lqfp(n, pitch=, body=), qfn(n, pitch=, body=, epad=), dfn(n, pitch=, body=, epad=), bga(rows, cols, pitch=), header(rows, cols, pitch=2.54), screw_terminal(n, pitch=5.08), jst_ph(n) [max 2A], jst_sh(n) [max 1A — use screw_terminal() for >1A!], testpoint(dia), fiducial(), hole(dia).\n\
-            Pre-aliased presets (DO NOT override with | pins(...)): usb_c(\"16p_m12\") [VBUS/GND/DP/DN/DM/CC1/CC2/SBU1/SBU2/SHIELD; use | unused_nc() for power-only], ams1117() [GND=1, VOUT=2/4, VIN=3; MAX VIN=15V — step >=16V rails down with a buck first!], dpak() [TO-252 MOSFET: 1=G/GATE, 2=D/DRAIN/TAB, 3=S/SOURCE], sot23(3) [1=G/GATE, 2=S/SOURCE, 3=D/DRAIN], usblc6() [1=IO1, 2=GND, 3=IO2, 4=IO3, 5=VBUS, 6=IO4], xtal_3225() [X1=1, GND=2/4, X2=3], tact_switch() [SW1.A (1/2) & SW1.B (3/4) — tie B to GND!], ch340c() [C84681].\n\
+            "Footprints: res/cap/ind/led/diode (0402|0603|0805|1206|1210|2512|SOD-123|SMA|SMB; pads 1,2), sot23(3|5|6), sot223 (pads 1..4), dpak(), soic/ssop/tssop, lqfp(n, pitch=, body=), qfn(n, pitch=0.5, body=3.0, epad=0), dfn(n, pitch=0.5, body=3.0, epad=0) [epad omitted unless >0], bga(rows, cols, pitch=), header(rows, cols, pitch=2.54), screw_terminal(n, pitch=5.08), jst_ph(n) [max 2A], jst_sh(n) [max 1A — use screw_terminal() for >1A!], testpoint(dia), fiducial(), hole(dia).\n\
+            Custom Footprints (LGA, FPC, sensors, non-standard packages): `custom_footprint(name, pads=[pad(id, at=(x,y), size=(w,h), shape=\"rect\"|\"roundrect\"|\"circle\"|\"oval\", rot=0, drill=0, hole=\"none\"|\"pth\"|\"npth\", slot=(w,h)?, mask=0?, thermal=true?, paste=true?)], body=(w,h)?)`.\n\
+            - Example LGA-14 (0.5mm pitch): `U = custom_footprint(\"LGA-14\", pads=[pad(i+1, at=(-1.2, -1.5+i*0.5), size=(0.55,0.28)) for ...] + [...], body=(2.5,3.0))` (or list all pads explicitly) `| pins(1=\"SDO\", ...)`.\n\
+            - Example FPC-24 (0.5mm pitch): `J = custom_footprint(\"FPC-24\", pads=[pad(1, at=(-5.75, 0), size=(0.3, 1.2)), ..., pad(\"M1\", at=(-6.8, -1.5), size=(1.2, 1.8))], body=(14.5, 4.5))`.\n\
+            - Custom polygon outline: `board_poly([(0,0), (20,0), (20,8), (12,8), (12,20), (0,20)], rules=\"jlcpcb_2l\", layers=2)`.\n\
+            Pre-aliased presets (DO NOT override with | pins(...)): usb_c(\"16p_m12\") [VBUS/GND/DP/DN/DM/CC1/CC2/SBU1/SBU2/SHIELD], ams1117() [GND=1, VOUT=2/4, VIN=3; MAX VIN=15V], dpak() [1=G/GATE, 2=D/DRAIN/TAB, 3=S/SOURCE], sot23(3) [1=G/GATE, 2=S/SOURCE, 3=D/DRAIN], usblc6() [1=IO1, 2=GND, 3=IO2, 4=IO3, 5=VBUS, 6=IO4], xtal_3225() [X1=1, GND=2/4, X2=3], tact_switch() [SW1.A (1/2) & SW1.B (3/4) — tie B to GND!], ch340c() [C84681].\n\
             Plugin 80/20 verified IC catalog (--plugin-dir ./plugins --allow-plugins parts; ZERO pin guessing, pre-aliased + real voltage_rating_mv + EPAD):\n\
             - Wireless (castellated, allow_edge_overhang, 3.6V, silver 3D RF shield): pkg:esp32_s3_wroom_1, pkg:esp32_wroom_32e, pkg:esp32_c3_wroom_02, pkg:esp32_c3_mini_1, pkg:esp32_c6_wroom_1, pkg:esp32_s3_mini_1, pkg:rak3172\n\
             - Bare MCUs: pkg:rp2040 (QFN-56+EPAD), pkg:stm32f103c8t6 (LQFP-48), pkg:stm32f405rgt6 (LQFP-64), pkg:atmega328p (TQFP-32)\n\
             - Power / USB / Comms / LED / Motor: pkg:tps5430ddar (36V/3A buck), pkg:mp1584en (28V/3A buck), pkg:tp4056 (LiPo 1A), pkg:ap2112k_3v3 (600mA LDO), pkg:ch340n (SOIC-8 USB-UART), pkg:cp2102n (QFN-24), pkg:usblc6_2sc6, pkg:sn65hvd230 (3.3V CAN), pkg:ws2812b_5050, pkg:drv8833 (dual H-bridge), pkg:ina219 (I2C current)\n\
             - Extended packages: pkg:0201, pkg:smc, pkg:sod523, pkg:sot89, pkg:sot323, pkg:d2pak, pkg:to220, pkg:to92, pkg:dip:N, pkg:xtal_2pin, pkg:inductor_shielded, pkg:electrolytic_smd, pkg:electrolytic_radial, pkg:microsd, pkg:rj45, pkg:barrel_jack. Also part(\"lcsc:Cxxxx\") & part(\"basic:res:0603:10k\").\n\
             IC pin sides (CCW from pin 1): QFN/LQFP 1..N/4=west, N/4+1..N/2=south, N/2+1..3N/4=east, 3N/4+1..N=north. BGA pads use JEDEC row letters + col numbers (A1..K10, skips I/O/Q/S/X/Z).\n\
-            Rules: | thermal_vias(grid=(r,c), drill=0.3, net=\"GND\") works on ANY component with an 'epad' pad or \"EPAD\" pin alias (QFN, DFN, ESP32 modules, SOIC-EP) and centers automatically on offset EPADs! Add | unused_nc() on parts with intentional NC pins. Attach external 3D models via | model3d(\"path.wrl|.stl|.obj|.step\").",
+            Rules: | thermal_vias(grid=(r,c), drill=0.3, net=\"GND\") works on ANY component with an 'epad' pad or \"EPAD\" pin alias. `| unused_nc()` marks ONLY non-power signal pins as NC (NEVER power/GND — wire all power/GND pins explicitly!). Attach external 3D models via | model3d(\"path.wrl|.stl|.obj|.step\").",
         ),
         "routing" => Ok(
             "2L/4L/6L/8L Plane-Preserving, Incremental & PathFinder Routing:\n\
-            - Pours: Declare pours BEFORE autoroute() (2L: pour(\"GND\", layer=\"bottom\"); 4L: pour(\"GND\", layer=\"in1\") + pour(\"3V3\", layer=\"in2\")) so dedicated planes stay unbroken (1 full-board pour per layer; use disjoint rect=(x1,y1,x2,y2) split pours for HV/isolated domains). On 0.8mm BGA 6L/8L boards, use clearance=0.15. Exported KiCad `.kicad_pcb` zones include pre-filled `(filled_polygon ...)` copper for direct `kicad-cli pcb drc`.\n\
-            - Grid & Timeout Sizing: Use `grid=0.125` on small (<55mm) boards; ALWAYS use `grid=0.25` on large (>=60mm) or concave boards (`autoroute(ripup=35, via_cost=8, grid=0.25, timeout_ms=45000)`). On `grid=0.25`, fine-pitch (<=0.65mm) LGA/QFN/FPC pads automatically get off-grid necked fanout stubs + monotonic multi-pin FPC bus ordering, and poured plane nets get a reserved via-drop budget (never starved by watchdog).\n\
-            - Incremental Rip-Up & Reroute: `autoroute(incremental=true, grid=0.25, timeout_ms=45000)` preserves all already-routed DRC-clean nets (e.g. imported `.kicad_pcb` tracks) and selectively rips up ONLY blocking foreign nets to finish remaining airwires + auto-heal isolated 2L `GND` pour pockets.\n\
+            - Pours: Declare pours BEFORE autoroute() (2L: pour(\"GND\", layer=\"bottom\"); 4L: pour(\"GND\", layer=\"in1\") + pour(\"3V3\", layer=\"in2\")) so dedicated planes stay unbroken (1 full-board pour per layer; use disjoint rect=(x1,y1,x2,y2) split pours for HV/isolated domains). Single-layer 2L split-GND pockets are automatically healed with opposite-layer bridges. Exported KiCad `.kicad_pcb` zones include pre-filled `(filled_polygon ...)` copper for direct `kicad-cli pcb drc`.\n\
+            - Defaults & Budget Scaling: Defaults are `autoroute(ripup=25, via_cost=8, grid=0.125, incremental=false, timeout_ms=15000)`. Passing larger `timeout_ms` or `ripup` proportionally scales per-pair and global A* pop budgets. Fine-pitch neckdown is strictly scoped to each net's OWN fine-pitch pads on the pad's layer (high-current power nets never silently neck down across the board!). Use `grid=0.25` when large boards need faster convergence.\n\
+            - Incremental Rip-Up & Reroute: `autoroute(incremental=true)` seeds connectivity from existing copper (tracks/vias/pours) so already-connected pairs are preserved without redundant rerouting, selectively rips up blocking foreign nets only if needed, and rolls back unless strictly better with no DRC regression.\n\
             - Router Polish (automatic): single-ended `90° -> 45°` corner chamfering + acute-foldback elimination, multi-via parallel ampacity clusters on `current >= 1.5A` layer hops, via-pair ping-pong pruning, high-speed return-via stitching, BGA 45° dogbone + 6L/8L POFV escape, 2/3-pad coupled diff_pair + meandering, teardrops, and `stitch_vias(\"GND\", pitch=5.0)` across >=2 poured layers.\n\
             - Placement & Keepouts: `autoplace()` or `cluster([...])` + `legalize(optimize=true)` runs weighted-HPWL force/SA clustering + 90° rotation optimization while honoring `edge()`/`lock()`/`keepout()`. Use `keepout(w, h, at=(x,y), components=false)` for copper-only RF antenna keepouts so `legalize()` never pushes the wireless module off its own antenna. Manual HDI via: `via(x, y, net=\"GND\", span=(\"top\",\"in1\"), kind=\"micro\"|\"blind\")`.",
         ),
@@ -2632,5 +2664,81 @@ for line in sys.stdin:
             !res_explicit.report.drc_errors.is_empty(),
             "explicit --rules jlcpcb_2l must flag 0.12mm trace < 0.15mm"
         );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_unknown_allow_plugins_returns_hard_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_t6_unknown_plugin_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["spcie_typo".into()],
+            plugin_dirs: vec![dir.clone()],
+            ..PluginHostConfig::default()
+        };
+        let mut s = Session::with_plugins(None, None, cfg);
+        let err = s
+            .eval(MINI_2L, true, &[], RenderView::Both)
+            .expect_err("misspelt --allow-plugins name must fail with hard error instead of OK");
+        assert!(
+            err.msg.contains("spcie_typo")
+                && err.msg.contains("available:")
+                && err.msg.contains("searched dirs:"),
+            "error must list missing plugin, available plugins, and searched dirs: {}",
+            err.msg
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trc_rules_preset_override_enforces_strict_fab_rules() {
+        let trc_4l = r#"
+board(20, 15, rules="jlcpcb_4l", layers=4)
+R1 = res("0603", "10k") | at(6, 7.5)
+R2 = res("0603", "10k") | at(14, 7.5)
+net("SIG", [R1.1, R2.1])
+net("GND", [R1.2, R2.2])
+route("SIG", layer="top", width=0.10, pts=[R1.1, R2.1])
+route("GND", layer="top", width=0.15, pts=[R1.2, R2.2])
+"#;
+        let mut s = Session::new(None);
+        let res = s
+            .eval_targets_with_rules(trc_4l, Some("jlcpcb_2l"), false, &[], RenderView::Both)
+            .unwrap();
+        assert_eq!(s.state.rules.name, "jlcpcb_2l");
+        assert!(
+            !res.report.drc_errors.is_empty(),
+            "--rules jlcpcb_2l on a jlcpcb_4l .trc must catch 0.10mm trace < 0.15mm"
+        );
+    }
+
+    #[test]
+    fn test_core_spec_under_2200_bytes_and_accurate() {
+        let spec = core_spec_text();
+        assert!(
+            spec.len() < 2200,
+            "core_spec_text() must stay strictly < 2200 bytes (got {})",
+            spec.len()
+        );
+        for tok in [
+            "board_poly(",
+            "custom_footprint(",
+            "pad(",
+            "ripup=25",
+            "grid=0.125",
+            "timeout_ms=15000",
+            "epad=0",
+            "eval --strict",
+        ] {
+            assert!(
+                spec.contains(tok),
+                "core_spec_text() missing required token '{}'",
+                tok
+            );
+        }
     }
 }

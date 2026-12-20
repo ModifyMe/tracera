@@ -18,27 +18,30 @@ Follow this exact workflow on every board so you avoid every common AI PCB mista
 1. **NEVER guess IC pinouts or abs-max ratings:**
    - First check the **21-part datasheet-verified 80/20 `pkg:` catalog** (`--plugin-dir ./plugins --allow-plugins parts`, full list in `tracera spec --topic footprints` and Section 3 below).
    - For any other IC, call **`tracera-mcp-datasheets`** (`resolve_part` → `query_datasheet(part_id, "pinout"|"abs_max"|"equations")` → `cache_for_tracera(lcsc_id)` → then use `part("lcsc:Cxxxx")`) so pins, NC pins, footprints, and abs-max ratings come from real EasyEDA/KiCad/PDF ground truth.
-2. **Choose layer count & board area honestly:**
-   - Default to **compact 2-layer (`layers=2, rules="jlcpcb_2l", copper_oz=2` for ≥ 2 A)** for `< 60`-part boards without BGA/controlled impedance.
-   - Use **4L (`jlcpcb_4l`) / 6L (`jlcpcb_6l`) / 8L (`jlcpcb_8l`)** for dense parallel buses, BGA, or impedance-controlled high-speed boards.
+2. **Choose board outline, layer count & custom footprints honestly:**
+   - Use `board(w, h, ...)` for rectangles or **`board_poly([(x, y), ...], rules="jlcpcb_2l", layers=2)`** for polygon / X-frame outlines (3+ vertices; do NOT pipe `| corner_radius` onto `board_poly`).
+   - Build custom LGA / FPC / sensor packages with **`custom_footprint(name, pads=[pad(id, at=(x, y), size=(w, h), shape="rect"|"roundrect"|"circle"|"oval", drill=0, hole="none"|"pth"|"npth", slot=(w, h)?)], body=(w, h))`**.
+   - Default to **compact 2-layer (`layers=2, rules="jlcpcb_2l", copper_oz=2` for ≥ 2 A)** for `< 60`-part boards without BGA/controlled impedance; use **4L (`jlcpcb_4l`) / 6L (`jlcpcb_6l`) / 8L (`jlcpcb_8l`)** for dense parallel buses, BGA, or impedance-controlled high-speed boards.
    - Keep board dimensions tight (avoid leaving 50% empty FR4).
 3. **Partition into functional zones BEFORE placing:**
    - **Power / high-current zone:** co-locate power input connectors, fuses, protection FETs, buck converters, load MOSFETs, and high-current output connectors together so thick traces stay `< 15–30 mm` (`LintPlacementSpan` enforces this automatically!).
    - **Logic / USB / RF zone:** put the MCU, USB-C connector (directly adjacent to MCU USB pins), crystal + load caps (`<= 10 mm`), and UART/debug header together away from noisy switching loops.
    - **RF / PCB antennas:** place wireless modules at a board edge and clear copper under the antenna with **`keepout(w, h, at=(x, y), components=false)`** — **ALWAYS pass `components=false`** on antenna keepouts so `legalize()` never pushes the wireless module off its own antenna!
-4. **Watch the top 4 DSL gotchas:**
+4. **Watch the top 5 DSL gotchas:**
    - **`edge("north"|"south"|"east"|"west", inset=..., offset=...)` measures `offset` from the EDGE CENTER**, NOT `x=0` / `y=0`! (`offset=0.0` = dead center of that edge.)
-   - **Declare `pour(...)` BEFORE `autoroute()`** (on 2L, prefer solid `pour("GND", layer="bottom", clearance=0.25, thermal=true)` alone so top-layer GND islands don't isolate SMD pads; on 4L, `in1=GND` + `in2=power`).
+   - **Declare `pour(...)` BEFORE `autoroute()`** (on 2L, prefer solid `pour("GND", layer="bottom", clearance=0.25, thermal=true)` alone — single-layer 2L split-GND pockets are automatically healed with top-layer jumper bridges; on 4L, `in1=GND` + `in2=power`).
    - **Do NOT override preset pin aliases with `| pins(...)`** on `usb_c()`, `ams1117()`, `dpak()`, `sot23(3)`, `usblc6()`, `xtal_3225()`, `tact_switch()`, `ch340c()`, or `pkg:*` catalog parts. On `tact_switch()`, connect `SW.A` to the signal and `SW.B` to `GND` (never `nc(["3","4"])`!).
-   - **Use `| thermal_vias(grid=(3,3), drill=0.3, net="GND")`** on ANY grounded exposed pad (`epad` or `"EPAD"` alias on QFN, DFN, ESP32 modules, SOIC-EP — automatically centers on off-center EPADs!).
-5. **Choose `grid` and routing mode by board size:**
-   - Small boards (`< 55 mm`): `autoroute(ripup=25, via_cost=8, grid=0.125)`
-   - **Medium/large or concave boards (`>= 60 mm`):** **ALWAYS use `grid=0.25`** (e.g. `autoroute(ripup=35, via_cost=8, grid=0.25, timeout_ms=45000)`). Never use `grid=0.1` on a 100×100 mm board! Tracera automatically generates off-grid fine-pitch (`<= 0.65 mm`) LGA/QFN/FPC escapes and monotonic multi-pin FPC bus fanout on `grid=0.25`, reserves a dedicated plane-via budget for `GND`, chamfers single-ended `90° -> 45°` corners, emits parallel ampacity via clusters on high-current hops, and prunes redundant via ping-pongs.
-   - **Finishing an already partially-routed `.kicad_pcb`:** use **`autoroute(incremental=true, grid=0.25, timeout_ms=45000)`** — it keeps all existing clean tracks, selectively rips up only blocking foreign nets, and auto-heals isolated 2L `GND` pour pockets (never hand-write custom Python A* scripts!).
+   - **ALWAYS wire all power and GND pins explicitly:** `| unused_nc()` marks **ONLY non-power signal pins** as NC (never power/GND pins — never rely on `unused_nc()` to silence power ERC!).
+   - **Use `| thermal_vias(grid=(3,3), drill=0.3, net="GND")`** on ANY grounded exposed pad (`epad` or `"EPAD"` alias on QFN, DFN, ESP32 modules, SOIC-EP — note `qfn`/`dfn` default `epad=0` unless explicitly specified!).
+5. **Choose `grid`, budget, and routing mode honestly:**
+   - **True defaults:** `autoroute(ripup=25, via_cost=8, grid=0.125, incremental=false, timeout_ms=15000)`. Increasing `timeout_ms` or `ripup` proportionally scales per-pair and global A* pop budgets.
+   - Use `grid=0.125` by default; try `grid=0.25` when large boards need faster convergence or more headroom (`autoroute(ripup=35, via_cost=8, grid=0.25, timeout_ms=45000)`). Fine-pitch neckdown is strictly scoped to each net's OWN fine-pitch pads on that pad's layer (high-current power nets never silently neck down across the board!).
+   - **Finishing an already partially-routed board or `.kicad_pcb`:** use **`autoroute(incremental=true)`** — it seeds connectivity from existing copper (preserving already-connected pairs without re-routing them), selectively rips up blocking foreign nets only when needed, and auto-heals isolated 2L `GND` pour pockets.
 6. **Use semantic placement & auto-clustering:**
    - Use `autoplace()`, `cluster([U1, C1, L1, D3])`, `near()`, `beside()`, `align()`, and `legalize()` (or `legalize(optimize=true)`) to tighten wirelength and eliminate overlaps cleanly.
-7. **Verify both DRC/DFM AND SPICE physics:**
-   - Run `tracera lint --plugin-dir ./plugins --allow-plugins parts,spice board.trc`.
+7. **Verify both DRC/DFM AND SPICE physics (`--strict` required for fab gating!):**
+   - Run `tracera lint --plugin-dir ./plugins --allow-plugins parts,spice board.trc` (unknown/misspelt `--allow-plugins` names fail with a hard error). Pass `--rules <preset>` to enforce fab rules on `.kicad_pcb` OR `.trc`.
+   - **ALWAYS pass `--strict` to `tracera eval`** when gating manufacturing exports (`eval` without `--strict` exits 0 and writes Gerbers even on a failing board!).
    - Fix **all** `ERC`, `DRC`, `UNROUTED`, hard EE ERC (regulator/IC overvoltage, JST overcurrent, forward-biased shunt diodes, MOSFET D–S shorts), senior-EE layout lints (`LintPlacementSpan`, `LintViaAmpacity`, `LintHotLoopArea`, `LintNoiseCoupling`, `LintThermalAdequacy`, `LintReturnVia`, `LintConnectorAccess`, `LintMlccEdgeStress`), and SPICE physics checks (resistor wattage, LED current, buck FB-divider voltage, reverse-polarity `Vgs`).
 8. **Export complete human-reviewable bundles:**
    - Export `--schematic sch.png`, `--render preview.png --view both`, `--export 3d-html:<dir>`, `--export ibom:<dir>`, `--export spice-report:<dir>`, `--kicad board.kicad_pcb` (zones are pre-filled with `(filled_polygon ...)` for direct `kicad-cli pcb drc`), `--kicad-sch circuit.kicad_sch`, `--bom bom.csv`, `--cpl cpl.csv`, and `--out board_gerbers.zip`.

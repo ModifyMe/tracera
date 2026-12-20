@@ -572,11 +572,12 @@ function solveWithModes(
     if (!changed) return last;
     const nk = regs.map((e) => modes.get(e.name)).join(",");
     if (seen.has(nk)) {
-      notes.push("regulator mode oscillation; kept last consistent operating point");
-      return last;
+      notes.push("regulator mode oscillation; operating point did not settle");
+      return { ...last, ok: false };
     }
   }
-  return last;
+  notes.push("regulator mode loop did not settle within 40 iterations");
+  return { ...last, ok: false };
 }
 
 /** DC operating point with the built-in MNA solver. */

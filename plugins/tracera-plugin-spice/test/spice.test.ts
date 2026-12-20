@@ -5,8 +5,9 @@ import { join, resolve } from "node:path";
 
 import { analyzeBoard } from "../src/checks.ts";
 import { handleRpcRequest, PLUGIN_INFO, processNdjsonLine } from "../src/index.ts";
-import type { ComponentIr } from "../src/ir.ts";
+import type { BoardIr, ComponentIr } from "../src/ir.ts";
 import { buildCircuit, Circuit, diodeModelFor, emitDeck, ldoFixedVoltage, mosfetModelFor, regulatorSpecFor } from "../src/models.ts";
+import { renderJson, violationsOf } from "../src/report.ts";
 import {
   chooseBackend,
   diodeCurrent,
@@ -416,5 +417,126 @@ describe("source detection on real-board patterns", () => {
     for (const n of b.nets!) if (n.name === "LED_R") n.class = { voltage_mv: 30000 };
     const c = buildCircuit(b);
     expect(c.sources.map((s) => s.net)).toEqual(["VBUS", "VIN24"]);
+  });
+
+  test("recognizes battery rail net names (VBAT, V_BAT, BATT, VBATT, 1S/2S/3S) and respects net class voltage", async () => {
+    expect(netNameVoltage("VBAT")).toBeCloseTo(3.7, 9);
+    expect(netNameVoltage("+VBAT")).toBeCloseTo(3.7, 9);
+    expect(netNameVoltage("VBAT+")).toBeCloseTo(3.7, 9);
+    expect(netNameVoltage("V_BAT")).toBeCloseTo(3.7, 9);
+    expect(netNameVoltage("BATT")).toBeCloseTo(3.7, 9);
+    expect(netNameVoltage("VBATT")).toBeCloseTo(3.7, 9);
+    expect(netNameVoltage("VBAT_1S")).toBeCloseTo(3.7, 9);
+    expect(netNameVoltage("VBAT_2S")).toBeCloseTo(7.4, 9);
+    expect(netNameVoltage("VBAT_3S")).toBeCloseTo(11.1, 9);
+    expect(netNameVoltage("BATT_4S")).toBeCloseTo(14.8, 9);
+    expect(netNameVoltage("2S")).toBeCloseTo(7.4, 9);
+    expect(netNameVoltage("3S_LIPO")).toBeCloseTo(11.1, 9);
+    expect(netNameVoltage("VBAT_4V2")).toBeCloseTo(4.2, 9);
+
+    // Battery sensing / status / unrelated signal nets must NOT be treated as voltage rails
+    for (const nonRail of ["VBAT_SENSE", "VBAT_ADC", "VBAT_DIV", "BAT_NTC", "BAT_TEMP", "BATT_STAT", "VBAT_2S_ADC", "I2S_SCK", "SPI1_CS"]) {
+      expect(netNameVoltage(nonRail)).toBeNull();
+    }
+
+    const mkBatteryBoard = (netName: string, netClass?: { voltage_mv?: number }, powerSource = false): BoardIr => ({
+      components: [
+        comp("BT1", "Connector_JST:JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical", "LIPO_BAT", [
+          ["1", netName],
+          ["2", "GND"],
+        ]),
+        comp("U1", "SOT-23-5", "AP2112K-3.3TRG1", [
+          ["1", netName],
+          ["2", "GND"],
+          ["3", netName],
+          ["5", "3V3"],
+        ], { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }),
+        comp("R1", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [
+        { name: netName, power_source: powerSource, ...(netClass ? { class: netClass } : {}) },
+        { name: "3V3" },
+        { name: "GND" },
+      ],
+    });
+
+    // Default 1S LiPo (3.7 V) on VBAT, V_BAT, BATT, VBATT
+    for (const rail of ["VBAT", "V_BAT", "BATT", "VBATT"]) {
+      const c = buildCircuit(mkBatteryBoard(rail));
+      expect(c.sources.map((s) => [s.net, s.volts])).toEqual([[rail, 3.7]]);
+    }
+
+    // Explicit cell-count net name (VBAT_2S -> 7.4 V, VBAT_3S -> 11.1 V)
+    expect(buildCircuit(mkBatteryBoard("VBAT_2S")).sources.map((s) => [s.net, s.volts])).toEqual([["VBAT_2S", 7.4]]);
+    expect(buildCircuit(mkBatteryBoard("VBAT_3S")).sources.map((s) => [s.net, s.volts])).toEqual([["VBAT_3S", 11.1]]);
+
+    // Net voltage class overrides default 1S voltage when explicitly provided on VBAT
+    const vbat2sClass = buildCircuit(mkBatteryBoard("VBAT", { voltage_mv: 7400 }));
+    expect(vbat2sClass.sources.map((s) => [s.net, s.volts])).toEqual([["VBAT", 7.4]]);
+    const vbatFullClass = buildCircuit(mkBatteryBoard("VBAT", { voltage_mv: 4200 }, true));
+    expect(vbatFullClass.sources.map((s) => [s.net, s.volts])).toEqual([["VBAT", 4.2]]);
+
+    // End-to-end 1S VBAT -> AP2112K-3.3 -> 3V3 simulation regulates cleanly
+    const a = await analyzeBoard(mkBatteryBoard("VBAT"), MNA);
+    expect(a.nominal.op.converged).toBe(true);
+    expect(railV(a, "VBAT")).toBeCloseTo(3.7, 2);
+    expect(railV(a, "3V3")).toBeCloseTo(3.3, 2);
+    expect(a.checks[1].status).toBe("PASS");
+  });
+});
+
+describe("non-convergence never reports clean pass / OK", () => {
+  test("non-converging MNA operating point fails checks and emits error violation in drc/check", async () => {
+    // Miswire buck FB top resistor R2 to 24V instead of 5V -> FB is independent of buck output -> singular MNA matrix!
+    const b = cleanBoard();
+    const r2 = b.components.find((c) => c.refdes === "R2")!;
+    r2.pads[0].net = "24V";
+
+    const a = await analyzeBoard(b, MNA);
+    expect(a.nominal.op.converged).toBe(false);
+    // Affected checks must FAIL (never silently PASS or SKIP!)
+    expect(a.checks[0].status).toBe("FAIL");
+    expect(a.checks[1].status).toBe("FAIL");
+    expect(a.checks[2].status).toBe("FAIL");
+    expect(a.checks[3].status).toBe("FAIL");
+    // Q4 Vgs(max) must NEVER report PASS when nominal operating point did not converge
+    expect(a.checks[2].findings.some((f) => f.refdes === "Q4" && f.status === "PASS")).toBe(false);
+
+    // drc/check MUST return error-severity spice:convergence violation(s), never a clean pass
+    const rpc = (await handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 99,
+      method: "drc/check",
+      params: { board: b, config: { backend: "mna" } },
+    })) as { result: { violations: { severity: string; code: string; message: string }[] } };
+    const convErrors = rpc.result.violations.filter((v) => v.code === "spice:convergence" && v.severity === "error");
+    expect(convErrors.length).toBeGreaterThan(0);
+
+    // JSON report reflects non-convergence and error violations
+    const report = JSON.parse(renderJson(a));
+    expect(report.operating_points[0].converged).toBe(false);
+    expect(report.summary.check1).toBe("FAIL");
+    expect(report.summary.check2).toBe("FAIL");
+    expect(report.summary.check3).toBe("FAIL");
+    expect(report.violations.some((v: { severity: string; code: string }) => v.severity === "error" && v.code === "spice:convergence")).toBe(true);
+  });
+
+  test("violationsOf safety net emits error even if checks array has no convergence finding", async () => {
+    const a = await analyzeBoard(cleanBoard(), MNA);
+    const fakeFailedOp = {
+      ...a,
+      checks: [],
+      nominal: { ...a.nominal, op: { ...a.nominal.op, converged: false, notes: ["singular matrix"] } },
+    };
+    const vOp = violationsOf(fakeFailedOp);
+    expect(vOp).toContainEqual(expect.objectContaining({ severity: "error", code: "spice:convergence" }));
+
+    const fakeFailedTran = {
+      ...a,
+      checks: [],
+      trans: [{ ...a.trans[0], result: { ...a.trans[0].result, ok: false, notes: ["transient Newton failure"] } }],
+    };
+    const vTran = violationsOf(fakeFailedTran);
+    expect(vTran).toContainEqual(expect.objectContaining({ severity: "error", code: "spice:convergence" }));
   });
 });

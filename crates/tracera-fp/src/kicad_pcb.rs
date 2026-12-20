@@ -638,6 +638,7 @@ pub fn parse_kicad_pcb_with_options(
 }
 
 /// Optional helper: apply design rule limits from a companion KiCad 8 `.kicad_pro` JSON file.
+/// Tighten-only: never weakens the selected fab preset below its safety floor.
 pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
     let extract_mm = |key: &str| -> Option<i64> {
         let pat = format!("\"{}\"", key);
@@ -658,22 +659,22 @@ pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
         }
     };
     if let Some(v) = extract_mm("min_track_width") {
-        rules.min_trace_nm = v;
+        rules.min_trace_nm = rules.min_trace_nm.max(v);
     }
     if let Some(v) = extract_mm("min_clearance") {
-        rules.min_clearance_nm = v;
+        rules.min_clearance_nm = rules.min_clearance_nm.max(v);
     }
     if let Some(v) = extract_mm("min_via_diameter") {
-        rules.min_via_od_nm = v;
+        rules.min_via_od_nm = rules.min_via_od_nm.max(v);
     }
     if let Some(v) = extract_mm("min_through_hole_diameter") {
-        rules.min_via_drill_nm = v;
+        rules.min_via_drill_nm = rules.min_via_drill_nm.max(v);
     }
     if let Some(v) = extract_mm("min_copper_edge_clearance") {
-        rules.min_copper_to_edge_nm = v;
+        rules.min_copper_to_edge_nm = rules.min_copper_to_edge_nm.max(v);
     }
     if let Some(v) = extract_mm("min_silk_clearance") {
-        rules.min_silk_to_mask_nm = v;
+        rules.min_silk_to_mask_nm = rules.min_silk_to_mask_nm.max(v);
     }
 }
 
@@ -881,7 +882,11 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
             }
         }
 
-        for child in &rule_node[2..] {
+        let Some(children) = rule_node.get(2..) else {
+            notes.push(format!("dru: malformed rule '{}' (missing constraints)", rule_name));
+            continue;
+        };
+        for child in children {
             let Some(cnode) = child.as_list() else {
                 continue;
             };
@@ -904,76 +909,61 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
                 continue;
             };
 
-            let applied = match ctype {
-                "clearance" => {
-                    rules.min_clearance_nm = val_nm;
+            // Tighten-only: never loosen below the active fab preset safety floor.
+            let tighten = |slot: &mut i64| -> bool {
+                if val_nm > *slot {
+                    *slot = val_nm;
                     true
+                } else {
+                    false
                 }
-                "track_width" => {
-                    rules.min_trace_nm = val_nm;
-                    true
-                }
-                "via_diameter" => {
-                    rules.min_via_od_nm = val_nm;
-                    true
-                }
-                "via_drill" => {
-                    rules.min_via_drill_nm = val_nm;
-                    true
-                }
+            };
+            let outcome: Option<bool> = match ctype {
+                "clearance" => Some(tighten(&mut rules.min_clearance_nm)),
+                "track_width" => Some(tighten(&mut rules.min_trace_nm)),
+                "via_diameter" => Some(tighten(&mut rules.min_via_od_nm)),
+                "via_drill" => Some(tighten(&mut rules.min_via_drill_nm)),
                 "hole_clearance" => {
-                    rules.min_pth_to_copper_nm = val_nm;
-                    rules.min_npth_to_copper_nm = val_nm;
-                    true
+                    let a = tighten(&mut rules.min_pth_to_copper_nm);
+                    let b = tighten(&mut rules.min_npth_to_copper_nm);
+                    Some(a || b)
                 }
                 "edge_clearance" | "copper_edge_clearance" => {
-                    rules.min_copper_to_edge_nm = val_nm;
-                    true
+                    Some(tighten(&mut rules.min_copper_to_edge_nm))
                 }
                 "annular_width" => {
-                    rules.min_via_annular_nm = val_nm;
-                    rules.min_tht_annular_nm = val_nm;
-                    true
+                    let a = tighten(&mut rules.min_via_annular_nm);
+                    let b = tighten(&mut rules.min_tht_annular_nm);
+                    Some(a || b)
                 }
-                "silk_clearance" => {
-                    rules.min_silk_to_mask_nm = val_nm;
-                    true
-                }
-                "solder_mask_bridge" => {
-                    rules.min_mask_bridge_nm = val_nm;
-                    true
-                }
-                "hole_to_hole" => {
-                    rules.min_drill_to_drill_diff_nm = val_nm;
-                    true
-                }
-                "solder_mask_expansion" => {
-                    rules.mask_expansion_nm = val_nm;
-                    true
-                }
-                "text_thickness" => {
-                    rules.min_silk_width_nm = val_nm;
-                    true
-                }
-                "text_height" => {
-                    rules.min_silk_height_nm = val_nm;
-                    true
-                }
+                "silk_clearance" => Some(tighten(&mut rules.min_silk_to_mask_nm)),
+                "solder_mask_bridge" => Some(tighten(&mut rules.min_mask_bridge_nm)),
+                "hole_to_hole" => Some(tighten(&mut rules.min_drill_to_drill_diff_nm)),
+                "solder_mask_expansion" => Some(tighten(&mut rules.mask_expansion_nm)),
+                "text_thickness" => Some(tighten(&mut rules.min_silk_width_nm)),
+                "text_height" => Some(tighten(&mut rules.min_silk_height_nm)),
                 _ => {
                     notes.push(format!(
                         "dru: unsupported constraint '{}' in rule '{}'",
                         ctype, rule_name
                     ));
-                    false
+                    None
                 }
             };
-            if applied {
-                notes.push(format!(
+            match outcome {
+                Some(true) => notes.push(format!(
                     "dru: rule '{}' applied {} >= {}mm",
                     rule_name,
                     ctype,
                     fmt_nm_mm(val_nm, 4)
-                ));
+                )),
+                Some(false) => notes.push(format!(
+                    "dru: rule '{}' ignored looser {} ({}mm < preset floor)",
+                    rule_name,
+                    ctype,
+                    fmt_nm_mm(val_nm, 4)
+                )),
+                None => {}
             }
         }
     }
@@ -993,6 +983,11 @@ fn parse_pcb_footprint(
     nets_map: &mut BTreeMap<String, Net>,
     labels: &mut Vec<SilkLabel>,
 ) -> Result<(), CoreError> {
+    let Some(fp_body) = sub.get(2..) else {
+        return Err(CoreError::new(
+            "kicad_pcb: malformed footprint (missing library name)",
+        ));
+    };
     let fp_name = sub
         .get(1)
         .and_then(|e| e.as_atom())
@@ -1024,7 +1019,7 @@ fn parse_pcb_footprint(
     let mut explicit_dnp = false;
     let mut attr_mount: Option<MountType> = None;
 
-    for item in &sub[2..] {
+    for item in fp_body {
         let Some(node) = item.as_list() else {
             continue;
         };
@@ -1111,7 +1106,7 @@ fn parse_pcb_footprint(
     let mut body_pts: Vec<Pt> = Vec::new();
     let mut model3d: Option<Model3dRef> = None;
 
-    for item in &sub[2..] {
+    for item in fp_body {
         let Some(node) = item.as_list() else {
             continue;
         };
@@ -2812,7 +2807,8 @@ mod tests {
 
     #[test]
     fn test_apply_kicad_pro_rules() {
-        let mut r = DesignRules::jlcpcb_2l();
+        // Tighten-only from jlcpcb_4l (0.09 trace, 0.10 clearance, 0.45 via OD, 0.30 edge)
+        let mut r = DesignRules::jlcpcb_4l();
         apply_kicad_pro_rules(
             r#"{ "board": { "design_settings": { "rules": { "min_track_width": 0.127, "min_clearance": 0.127, "min_via_diameter": 0.500, "min_copper_edge_clearance": 0.381 } } } }"#,
             &mut r,
@@ -2826,6 +2822,46 @@ mod tests {
         apply_kicad_pro_rules(r#"{ "min_track_width": 1.5e-1, "min_clearance": 2.0E-1 }"#, &mut r);
         assert_eq!(r.min_trace_nm, 150_000);
         assert_eq!(r.min_clearance_nm, 200_000);
+
+        // T7 regression: zero or looser .kicad_pro / .kicad_dru rules must NEVER weaken preset!
+        let mut r2 = DesignRules::jlcpcb_2l();
+        apply_kicad_pro_rules(
+            r#"{ "min_track_width": 0.01, "min_clearance": 0.0, "min_via_diameter": 0.10, "min_copper_edge_clearance": 0.05 }"#,
+            &mut r2,
+        );
+        assert_eq!(r2.min_trace_nm, 150_000);
+        assert_eq!(r2.min_clearance_nm, 150_000);
+        assert_eq!(r2.min_via_od_nm, 600_000);
+        assert_eq!(r2.min_copper_to_edge_nm, 300_000);
+
+        apply_kicad_pro_rules(r#"{ "min_clearance": 0.0001 }"#, &mut r2);
+        assert_eq!(r2.min_clearance_nm, 150_000);
+
+        let dru_notes = apply_kicad_dru_rules(
+            r#"(version 1) (rule "zero_clr" (constraint clearance (min 0mm)) (constraint track_width (min 0.02mm)))"#,
+            &mut r2,
+        );
+        assert_eq!(r2.min_clearance_nm, 150_000);
+        assert_eq!(r2.min_trace_nm, 150_000);
+        assert!(dru_notes.iter().any(|n| n.contains("ignored looser")));
+    }
+
+    #[test]
+    fn test_malformed_kicad_input_returns_err_without_panic() {
+        // Malformed (footprint) without library name must return Err (no panic at kicad_pcb.rs:1027/1114)
+        let bad_pcb = r#"(kicad_pcb (version 20240108)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+          (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+          (footprint)
+        )"#;
+        let err = parse_kicad_pcb(bad_pcb, &DesignRules::jlcpcb_2l()).unwrap_err();
+        assert!(err.msg.contains("malformed footprint"), "unexpected err: {}", err.msg);
+
+        // Malformed (rule) without name must not panic in apply_kicad_dru_rules (line 884)
+        let mut r = DesignRules::jlcpcb_2l();
+        let notes = apply_kicad_dru_rules("(version 1) (rule)", &mut r);
+        assert!(notes.iter().any(|n| n.contains("malformed rule")));
+        assert_eq!(r.min_clearance_nm, 150_000);
     }
 
     #[test]

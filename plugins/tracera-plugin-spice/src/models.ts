@@ -18,7 +18,14 @@
  */
 
 import { aliasNet, aliasPads, BoardIr, ComponentIr, NetIr, padNet, partText } from "./ir.ts";
-import { netNameVoltage, parsePassiveValue, parseVoltageToken } from "./values.ts";
+import {
+  DEFAULT_BATTERY_VOLTS,
+  explicitNetNameVoltage,
+  isBatteryNetName,
+  netNameVoltage,
+  parsePassiveValue,
+  parseVoltageToken,
+} from "./values.ts";
 
 export const VT_27C = 0.025865; // thermal voltage at 300.15 K
 export const GMIN = 1e-12;
@@ -428,8 +435,8 @@ export interface Circuit {
 }
 
 const GROUND_RE = /^(GND|AGND|DGND|PGND|SGND|GNDA|GNDD|GNDPWR|VSS|GROUND|0|EARTH|CHASSIS|GND_?\d+)$/i;
-const CONNECTOR_REF = /^(J|P|CN|CON|X|BT|USB|PWR)\d/i;
-const CONNECTOR_FP = /TERMINAL|BARREL|JACK|CONN|USB|HEADER|PINHEADER|JST|SCREW|BATTERY|XT30|XT60|MOLEX|PHOENIX|DC_?JACK/i;
+const CONNECTOR_REF = /^(J|P|CN|CON|X|BT|BAT|USB|PWR)\d/i;
+const CONNECTOR_FP = /TERMINAL|BARREL|JACK|CONN|USB|HEADER|PINHEADER|JST|SCREW|BATTERY|BATT|LIPO|XT30|XT60|MOLEX|PHOENIX|DC_?JACK/i;
 
 export function isGroundNet(name: string): boolean {
   return GROUND_RE.test(name.trim());
@@ -816,20 +823,30 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     if (isGroundNet(name) || downstream.has(name)) continue;
     const conns = connectorsOn.get(name) ?? [];
     if (conns.length === 0 && !net.power_source && opts.sourceVolts?.[name] === undefined) continue;
-    const fromName = opts.sourceVolts?.[name] ?? netNameVoltage(name);
+    const isBatRail = isBatteryNetName(name);
+    const explicitName = explicitNetNameVoltage(name);
     // `class.voltage_mv` is often a clearance class (e.g. 30 V on LED-strip outputs), so it only names a
-    // supply voltage for nets explicitly declared with power_source().
-    const fromClass = net.power_source && net.class?.voltage_mv ? net.class.voltage_mv / 1000 : null;
-    const volts = fromName ?? fromClass;
+    // supply voltage for nets explicitly declared with power_source() or battery rails without an explicit
+    // voltage in the net name (e.g. `VBAT` with class voltage 7400 mV = 2S LiPo).
+    const fromClass = (net.power_source || isBatRail) && net.class?.voltage_mv ? net.class.voltage_mv / 1000 : null;
+    const fromBatDefault = isBatRail ? DEFAULT_BATTERY_VOLTS : null;
+    const volts = opts.sourceVolts?.[name] ?? explicitName ?? fromClass ?? fromBatDefault;
     if (volts === null || !(volts > 0)) continue;
     let score = 0;
-    if (/^(VIN|V_IN|IN|INPUT|VEXT|DCIN|DC_IN|VBAT|BAT|VSUP|VSUPPLY|PWR_IN|VPWR|VCC_IN)/i.test(name)) score += 4;
+    if (/^(VIN|V_IN|IN|INPUT|VEXT|DCIN|DC_IN|VBAT|V_BAT|VBATT|BATT|BAT|LIPO|VSUP|VSUPPLY|PWR_IN|VPWR|VCC_IN)/i.test(name)) score += 4;
     const conn = conns.find((c) => !/OUT/i.test(c.value ?? "")) ?? conns[0] ?? null;
     if (conns.length) score += 2;
-    if (conn && /\bIN\b|INPUT|PWR|POWER|DC|BAT|SUPPLY/i.test(conn.value ?? "")) score += 1;
+    if (conn && /\bIN\b|INPUT|PWR|POWER|DC|BAT|BATT|LIPO|SUPPLY/i.test(conn.value ?? "")) score += 1;
     if (conns.length && conns.every((c) => /OUT/i.test(c.value ?? ""))) score -= 3;
     if (net.power_source) score += 1;
-    const basis = opts.sourceVolts?.[name] !== undefined ? "user override" : fromName !== null ? `net name '${name}'` : `net class voltage ${fromClass} V`;
+    const basis =
+      opts.sourceVolts?.[name] !== undefined
+        ? "user override"
+        : explicitName !== null
+          ? `net name '${name}'`
+          : fromClass !== null
+            ? `net class voltage ${fromClass} V`
+            : `battery rail '${name}' (default 1S LiPo ${DEFAULT_BATTERY_VOLTS} V)`;
     cands.push({ net: name, volts, score, basis, conn });
   }
   cands.sort((a, b) => b.score - a.score || b.volts - a.volts || (a.net < b.net ? -1 : 1));

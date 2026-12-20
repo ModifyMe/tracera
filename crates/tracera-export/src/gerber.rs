@@ -309,9 +309,8 @@ fn obround_key(w: i64, h: i64, m: i32) -> ApertureKey {
 fn pad_aperture_key(w: i64, h: i64, shape: PadShape, rot_mdeg: i32) -> ApertureKey {
     let m = norm_mdeg(rot_mdeg) % 180_000;
     match shape {
-        PadShape::Circle => ApertureKey::Circle { dia_nm: w.max(h) },
+        PadShape::Circle | PadShape::Obround => obround_key(w, h, m),
         PadShape::Rect => rect_key(w, h, m),
-        PadShape::Obround => obround_key(w, h, m),
         PadShape::RoundedRect { radius_nm } => {
             let max_r = (w.min(h) / 2).max(0);
             let r = radius_nm.clamp(0, max_r);
@@ -1271,4 +1270,94 @@ fn export_outline(state: &BoardState) -> String {
     }
     let _ = writeln!(out, "M02*");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use tracera_core::{BoardOutline, DesignRules, PinType};
+
+    #[test]
+    fn test_t15_nonsquare_circle_pad_exports_as_obround_aperture() {
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_2l());
+        st.outline = Some(Arc::new(BoardOutline::rect(20_000_000, 20_000_000, 1_600_000, 1)));
+        let comp = Component {
+            refdes: "U1".into(),
+            footprint_name: "CUSTOM".into(),
+            value: String::new(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(10_000_000, 10_000_000),
+            rot_mdeg: 0,
+            locked: true,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::new(-2_000_000, -2_000_000, 2_000_000, 2_000_000),
+            body: RectNm::new(-2_000_000, -2_000_000, 2_000_000, 2_000_000),
+            pads: vec![
+                Pad {
+                    id: "1".into(),
+                    pos: Pt::new(-1_000_000, 0),
+                    size: (1_600_000, 800_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Circle,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: Vec::new(),
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+                Pad {
+                    id: "2".into(),
+                    pos: Pt::new(1_000_000, 0),
+                    size: (1_000_000, 1_000_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Circle,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: Vec::new(),
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                },
+            ],
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: Vec::new(),
+            courtyard_extra: Vec::new(),
+            thermal_vias: Vec::new(),
+        };
+        Arc::make_mut(&mut st.components).insert("U1".into(), comp);
+        let gtl = export_copper(&st, Layer::Top);
+        assert!(
+            gtl.contains("O,1.6000X0.8000*%"),
+            "non-square PadShape::Circle must export as obround O aperture:\n{gtl}"
+        );
+        assert!(
+            !gtl.contains("C,1.6000*%"),
+            "non-square PadShape::Circle must NOT export as oversized C aperture:\n{gtl}"
+        );
+        assert!(
+            gtl.contains("C,1.0000*%"),
+            "square PadShape::Circle must still export as C aperture:\n{gtl}"
+        );
+    }
 }

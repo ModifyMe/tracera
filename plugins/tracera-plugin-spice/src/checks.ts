@@ -176,7 +176,15 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
   // =========================================================================================
   {
     const f: Finding[] = [];
-    if (!nomOp.converged) f.push({ check: 1, status: "SKIP", code: "spice.convergence", message: "nominal operating point did not converge" });
+    if (!nomOp.converged) {
+      f.push({
+        check: 1,
+        status: "FAIL",
+        code: "spice.convergence",
+        message: `nominal operating point did not converge${nomOp.notes.length ? ` (${nomOp.notes.join("; ")})` : ""} — power stress checks could not be verified`,
+        hint: "check for conflicting voltage sources, shorted supply rails, or disconnected feedback networks",
+      });
+    }
     for (const p of [...circ.parts.values()].sort((a, b) => a.refdes.localeCompare(b.refdes, "en", { numeric: true }))) {
       if (!nomOp.converged) break;
       if (p.role === "resistor") {
@@ -275,7 +283,15 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
         continue;
       }
       if (!nomOp.converged) {
-        f.push({ check: 2, status: "SKIP", code: "spice.convergence", refdes: r.refdes, message: "nominal operating point did not converge" });
+        f.push({
+          check: 2,
+          status: "FAIL",
+          code: "spice.convergence",
+          refdes: r.refdes,
+          net: r.railNet,
+          message: `${r.refdes}: nominal operating point did not converge — rail regulation could not be verified`,
+          hint: "verify regulator feedback (FB/VSENSE) divider connectivity and input supply",
+        });
         continue;
       }
       const vout = nodeV(nomOp, r.railNet);
@@ -327,7 +343,13 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
       }
       const sr = reverse.find((r) => r.name === `reverse ${src.net}`)!;
       if (!sr.op.converged) {
-        f.push({ check: 3, status: "SKIP", code: "spice.convergence", net: src.net, message: `reverse-polarity operating point for ${src.net} did not converge` });
+        f.push({
+          check: 3,
+          status: "FAIL",
+          code: "spice.convergence",
+          net: src.net,
+          message: `reverse-polarity operating point for ${src.net} did not converge${sr.op.notes.length ? ` (${sr.op.notes.join("; ")})` : ""} — reverse-polarity protection could not be verified`,
+        });
         continue;
       }
       const up = upstreamOf(src.net);
@@ -369,14 +391,39 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
       }
       let worstVgs = 0;
       let where = "";
+      let evaluated = 0;
+      const failedScens: string[] = [];
       for (const sr of [nominal, ...reverse]) {
-        if (!sr.op.converged) continue;
+        if (!sr.op.converged) {
+          failedScens.push(sr.name);
+          continue;
+        }
+        evaluated++;
         const vgs = opOf(sr, p.elements[0])?.vgs ?? 0;
         if (Math.abs(vgs) > Math.abs(worstVgs)) (worstVgs = vgs), (where = sr.name);
       }
       const m = p.mos!;
-      if (Math.abs(worstVgs) > m.vgsMax) f.push({ check: 3, status: "FAIL", code: "spice.vgs_max", refdes: p.refdes, message: `${p.refdes} (${m.label}) |Vgs| = ${V(Math.abs(worstVgs))} in ${where} exceeds Vgs(max) ±${m.vgsMax} V`, hint: `clamp gate-source with a Zener below ${m.vgsMax} V (e.g. 12-15 V) and a gate resistor` });
-      else f.push({ check: 3, status: "PASS", code: "spice.vgs_max", refdes: p.refdes, message: `${p.refdes} max |Vgs| = ${V(Math.abs(worstVgs))}${where ? ` (${where})` : ""} <= ${m.vgsMax} V` });
+      if (evaluated === 0) {
+        f.push({
+          check: 3,
+          status: "FAIL",
+          code: "spice.convergence",
+          refdes: p.refdes,
+          message: `${p.refdes} Vgs(max) could not be verified: operating point did not converge (${failedScens.join(", ")})`,
+        });
+      } else if (Math.abs(worstVgs) > m.vgsMax) {
+        f.push({ check: 3, status: "FAIL", code: "spice.vgs_max", refdes: p.refdes, message: `${p.refdes} (${m.label}) |Vgs| = ${V(Math.abs(worstVgs))} in ${where} exceeds Vgs(max) ±${m.vgsMax} V`, hint: `clamp gate-source with a Zener below ${m.vgsMax} V (e.g. 12-15 V) and a gate resistor` });
+      } else if (failedScens.length > 0) {
+        f.push({
+          check: 3,
+          status: "FAIL",
+          code: "spice.convergence",
+          refdes: p.refdes,
+          message: `${p.refdes} Vgs(max) only partially verified (did not converge for: ${failedScens.join(", ")})`,
+        });
+      } else {
+        f.push({ check: 3, status: "PASS", code: "spice.vgs_max", refdes: p.refdes, message: `${p.refdes} max |Vgs| = ${V(Math.abs(worstVgs))}${where ? ` (${where})` : ""} <= ${m.vgsMax} V` });
+      }
     }
     if (circ.sources.length === 0) f.push({ check: 3, status: "SKIP", code: "spice.reverse_polarity", message: "no input supply detected (no connector / power_source() net with a voltage)" });
     checks.push({ id: 3, title: "Reverse polarity and Vgs(max)", status: worst(f), findings: f });
@@ -444,8 +491,17 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
     };
 
     // ---- EN / NRST
+    if (!nomOp.converged) {
+      f.push({
+        check: 4,
+        status: "FAIL",
+        code: "spice.convergence",
+        message: "nominal operating point did not converge — timing and gate-drive checks could not be verified",
+      });
+    }
     const enNets = new Map<string, string>();
     for (const c of board.components) {
+      if (!nomOp.converged) break;
       if (!loadRefs.has(c.refdes) && !/^(U|IC|MOD)\d/i.test(c.refdes)) continue;
       for (const [alias, pads] of Object.entries(c.pin_aliases ?? {})) {
         if (!EN_PIN.test(alias)) continue;
@@ -455,7 +511,9 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
         }
       }
     }
-    for (const n of board.nets ?? []) if (EN_PIN.test(n.name) && !enNets.has(n.name)) enNets.set(n.name, n.name);
+    if (nomOp.converged) {
+      for (const n of board.nets ?? []) if (EN_PIN.test(n.name) && !enNets.has(n.name)) enNets.set(n.name, n.name);
+    }
     for (const [net, pin] of [...enNets.entries()].sort()) {
       const node = circ.netToNode.get(net);
       if (!node) continue;
@@ -489,7 +547,8 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
       const wave = tr.v.get(node) ?? [];
       const t07 = tr.ok ? crossTime(tr.t, wave, 0.7 * vrail) : null;
       const desc = `${pin} (${net}): ${ups.map((u) => `${u.ref} ${fmtR(u.r)}`).join(" + ")} to ${circ.nodeToNet.get(rail)} (${V(vrail)}), C = ${eng(cTot, "F")}, τ = ${eng(tau, "s")}`;
-      if (t07 === null) f.push({ check: 4, status: "WARN", code: "spice.rc_timing", net, message: `${desc}: never reaches 0.7·V (${V(0.7 * vrail)}) — held in reset`, hint: "check for a pull-down fighting the pull-up" });
+      if (!tr.ok) f.push({ check: 4, status: "FAIL", code: "spice.convergence", net, message: `${desc}: transient simulation did not converge${tr.notes.length ? ` (${tr.notes.join("; ")})` : ""}` });
+      else if (t07 === null) f.push({ check: 4, status: "WARN", code: "spice.rc_timing", net, message: `${desc}: never reaches 0.7·V (${V(0.7 * vrail)}) — held in reset`, hint: "check for a pull-down fighting the pull-up" });
       else if (t07 < 100e-6) f.push({ check: 4, status: "WARN", code: "spice.rc_timing", net, message: `${desc}: t(0.7 V) = ${eng(t07, "s")} < 100 µs — released before the rail settles`, hint: "increase the EN capacitor (ESP32: 1 µF with 10 kΩ)" });
       else if (t07 > 1) f.push({ check: 4, status: "WARN", code: "spice.rc_timing", net, message: `${desc}: t(0.7 V) = ${eng(t07, "s")} > 1 s — very slow reset release` });
       else f.push({ check: 4, status: "PASS", code: "spice.rc_timing", net, message: `${desc}: t(0.7 V) = ${eng(t07, "s")} (.tran)` });
@@ -506,6 +565,7 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
       return { v: l ? nomOp.v.get(circ.netToNode.get(l.nets.vdd!)!) ?? 3.3 : 3.3, by: l?.refdes ?? "GPIO" };
     };
     for (const p of [...circ.parts.values()].filter((x) => x.role === "mosfet").sort((a, b) => a.refdes.localeCompare(b.refdes, "en", { numeric: true }))) {
+      if (!nomOp.converged) break;
       const m = p.mos as MosModel;
       const gNet = p.nets.g;
       const sNet = p.nets.s!;
@@ -553,7 +613,7 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
         const rise = t10 !== null && t90 !== null ? t90 - t10 : null;
         const rdsAt = final > m.vth ? 1 / (m.kp * (final - m.vth)) : Infinity;
         const desc = `${p.refdes} (${m.label}) driven by ${hi.by} ${drvNet} (${V(hi.v)} high${series ? ` via ${series.ref} ${fmtR(series.r)}` : ""}, 30 Ω GPIO assumed), Ciss ${eng(m.ciss, "F")}: final |Vgs| = ${V(final)}, 10-90 % rise ${rise === null ? "n/a" : eng(rise, "s")}`;
-        if (!tr.ok) f.push({ check: 4, status: "SKIP", code: "spice.convergence", refdes: p.refdes, message: `${p.refdes} gate .tran failed: ${tr.notes.join("; ")}` });
+        if (!tr.ok) f.push({ check: 4, status: "FAIL", code: "spice.convergence", refdes: p.refdes, net: gNet, message: `${p.refdes} gate .tran did not converge: ${tr.notes.join("; ")}` });
         else if (final < m.vth + 0.5) f.push({ check: 4, status: "FAIL", code: "spice.gate_drive", refdes: p.refdes, net: gNet, message: `${desc} — below Vth + 0.5 V (${V(m.vth + 0.5)}): FET will not turn on`, hint: "use a logic-level FET or a gate driver / level shifter" });
         else if (final < m.vgsRated - 1e-3) f.push({ check: 4, status: "WARN", code: "spice.gate_drive", refdes: p.refdes, net: gNet, message: `${desc} — below the ${m.vgsRated} V at which Rds(on) ${eng(m.rdsOn, "Ω")} is specified (est. ${eng(rdsAt, "Ω")})`, hint: "use a FET specified at <= 2.5 V gate drive (e.g. AO3400A) or a gate driver" });
         else if (rise !== null && rise > 1e-6) f.push({ check: 4, status: "WARN", code: "spice.gate_drive", refdes: p.refdes, net: gNet, message: `${desc} — slow edge (> 1 µs) increases switching loss`, hint: "reduce the gate resistor" });
@@ -571,15 +631,24 @@ export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): P
       const cTot = m.ciss + twoTerm(gNet).filter((e) => e.kind === "C").reduce((s, e) => s + (e as { c: number }).c, 0);
       const tau = thevenin(gNet, cTot);
       let ton = "";
+      let staticTranFailed: string | null = null;
       if (tau > 0) {
         const sub = localCircuit(gNet, [ciss], new Map());
         const tr = await transient(sub, Math.max(20 * tau, 1e-6), [gNode, sNode], backend);
         decks.push({ name: `${p.refdes} gate .tran`, deck: tr.deck });
         trans.push({ label: `${p.refdes} power-up gate`, refdes: p.refdes, net: gNet, result: tr });
-        const w = vgsWaveform(tr, gNode, sNode, m);
-        const fin = w[w.length - 1] ?? 0;
-        const ts = fin > m.vth ? settleTime(tr.t, w, fin, 0.1) : null;
-        if (ts !== null) ton = `, gate settles to ±10 % in ${eng(ts, "s")} after power-up (.tran)`;
+        if (!tr.ok) {
+          staticTranFailed = tr.notes.join("; ");
+        } else {
+          const w = vgsWaveform(tr, gNode, sNode, m);
+          const fin = w[w.length - 1] ?? 0;
+          const ts = fin > m.vth ? settleTime(tr.t, w, fin, 0.1) : null;
+          if (ts !== null) ton = `, gate settles to ±10 % in ${eng(ts, "s")} after power-up (.tran)`;
+        }
+      }
+      if (staticTranFailed !== null) {
+        f.push({ check: 4, status: "FAIL", code: "spice.convergence", refdes: p.refdes, net: gNet, message: `${p.refdes} power-up gate .tran did not converge${staticTranFailed ? `: ${staticTranFailed}` : ""}` });
+        continue;
       }
       const desc = `${p.refdes} (${m.label}) static gate ${gNet}: Vgs = ${V(o.vgs!)}, channel ${mA(ich)}, body diode ${mA(ibody)}${ton}`;
       if (ibody > 1e-3 && ibody > ich) f.push({ check: 4, status: "FAIL", code: "spice.gate_drive", refdes: p.refdes, net: gNet, message: `${desc} — FET not enhanced, load current flows through the body diode`, hint: "pull the gate below the source (P-FET) / above it (N-FET) by >= the rated Vgs" });

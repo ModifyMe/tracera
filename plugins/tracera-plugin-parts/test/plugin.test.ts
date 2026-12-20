@@ -336,6 +336,44 @@ describe("kicad_sym: streaming KiCad 6/7/8/9 .kicad_sym parser", () => {
     expect(spec.pin_aliases["CSB#"]).toEqual(["7"]);
     expect(spec.pads.find((p) => p.id === "3")?.pin_type).toBe("bidir");
   });
+
+  test("refuses to silently fabricate SOIC/SOT-23 for LGA, QFN, DFN, BGA, QFP, EPAD, or missing Footprint (T11)", () => {
+    const mkSym = (name: string, footprint: string | null, pinCount: number) => {
+      const pins = Array.from({ length: pinCount }, (_, i) =>
+        `          (pin bidirectional line (at 0 0 0) (name "P${i + 1}") (number "${i + 1}"))`
+      ).join("\n");
+      const fpLine = footprint === null ? "" : `        (property "Footprint" "${footprint}")`;
+      return `(kicad_symbol_lib
+        (version 20231120)
+        (symbol "${name}"
+          (property "Reference" "U")
+          (property "Value" "${name}")
+          ${fpLine}
+          (symbol "${name}_1_1"
+${pins}
+          )
+        )
+      )`;
+    };
+
+    const unsupported: [string, string | null, number][] = [
+      ["BMI270_LGA", "Package_LGA:Bosch_LGA-14_3x2.5mm_P0.5mm", 14],
+      ["MCU_QFN", "Package_DFN_QFN:QFN-24-1EP_4x4mm_P0.5mm_EP2.7x2.7mm", 25],
+      ["REG_DFN", "Package_DFN_QFN:DFN-8-1EP_2x2mm_P0.5mm", 9],
+      ["SOC_BGA", "Package_BGA:BGA-64_5x5mm_Layout8x8_P0.5mm", 64],
+      ["MCU_LQFP", "Package_QFP:LQFP-48_7x7mm_P0.5mm", 48],
+      ["TINY_DFN3", "Package_DFN_QFN:DFN-3_1x1mm", 3],
+      ["BUCK_EP", "Package_SO:SOIC-8-1EP_3.9x4.9mm_P1.27mm_EP2.5x3.5mm", 9],
+      ["NO_FP", null, 8],
+      ["EMPTY_FP", "", 3],
+    ];
+
+    for (const [name, fp, n] of unsupported) {
+      expect(() =>
+        resolvePartUri(`kicad_sym:${name}`, { src: mkSym(name, fp, n) })
+      ).toThrow(/refusing to fabricate/i);
+    }
+  });
 });
 
 describe("pkg: parametric IPC-7351B extended packages", () => {
@@ -381,12 +419,129 @@ describe("pkg: parametric IPC-7351B extended packages", () => {
     expect(esp.footprint_name).toBe("ESP32-S3-WROOM-1");
     expect(esp.pads.length).toBe(41);
     expect(esp.voltage_rating_mv).toBe(3_600);
+    expect(esp.lcsc).toBe("C2913201");
+    expect(esp.mpn).toBe("ESP32-S3-WROOM-1-N8R8");
     expect(esp.pin_aliases.GND).toEqual(["1", "40", "41"]);
     expect(esp.pin_aliases["3V3"]).toEqual(["2"]);
     expect(esp.pin_aliases.EN).toEqual(["3"]);
     expect(esp.pin_aliases.USB_DN).toEqual(["13"]);
     expect(esp.pin_aliases.USB_DP).toEqual(["14"]);
     expect(esp.pin_aliases.IO0).toEqual(["27"]);
+    expect(esp.pin_aliases.BOOT).toEqual(["27"]);
+  });
+
+  test("ESP32-S3-WROOM-1 geometry matches Espressif datasheet & bundled EasyEDA C2913201 fixture (T9)", () => {
+    const esp = resolvePackageUri("pkg:esp32_s3_wroom_1");
+    const padById = (id: string) => esp.pads.find((p) => p.id === id)!;
+
+    // 14 left (1..14), 12 bottom (15..26), 14 right (27..40), 1 off-center EPAD (41)
+    const left = esp.pads.filter((p) => p.pos[0] === -8_750_000);
+    const bottom = esp.pads.filter((p) => p.pos[1] === -12_500_000);
+    const right = esp.pads.filter((p) => p.pos[0] === 8_750_000);
+    const epad = padById("41");
+
+    expect(left.map((p) => p.id)).toEqual(Array.from({ length: 14 }, (_, i) => String(i + 1)));
+    expect(bottom.map((p) => p.id)).toEqual(Array.from({ length: 12 }, (_, i) => String(15 + i)));
+    expect(right.map((p) => p.id)).toEqual(Array.from({ length: 14 }, (_, i) => String(27 + i)));
+    expect(left.length + bottom.length + right.length + 1).toBe(41);
+
+    // Pin 27 (IO0 / BOOT) MUST be bottom-most on the right column, mirroring pin 14 on the left
+    const p1 = padById("1");
+    const p14 = padById("14");
+    const p15 = padById("15");
+    const p26 = padById("26");
+    const p27 = padById("27");
+    const p40 = padById("40");
+    expect(p1.pos).toEqual([-8_750_000, 5_250_000]);
+    expect(p14.pos).toEqual([-8_750_000, -11_260_000]);
+    expect(p15.pos).toEqual([-6_985_000, -12_500_000]);
+    expect(p26.pos).toEqual([6_985_000, -12_500_000]);
+    expect(p27.pos).toEqual([8_750_000, -11_260_000]);
+    expect(p40.pos).toEqual([8_750_000, 5_250_000]);
+    expect(epad.pos).toEqual([-1_500_000, -2_470_000]);
+    expect(epad.size).toEqual([3_700_000, 3_700_000]);
+    expect(epad.paste_apertures.length).toBe(9);
+
+    // LCSC <-> MPN consistency across N8R8 and N16R8 variants (and display-only value override)
+    const n8 = resolvePackageUri("pkg:esp32_s3_wroom_1_n8r8");
+    expect([n8.lcsc, n8.mpn, n8.value]).toEqual(["C2913201", "ESP32-S3-WROOM-1-N8R8", "ESP32-S3-WROOM-1-N8R8"]);
+    const n16 = resolvePackageUri("pkg:esp32_s3_wroom_1_n16r8");
+    expect([n16.lcsc, n16.mpn, n16.value]).toEqual(["C2913202", "ESP32-S3-WROOM-1-N16R8", "ESP32-S3-WROOM-1-N16R8"]);
+    const renamed = resolvePackageUri("pkg:esp32_s3_wroom_1", { value: "MCU_MAIN" });
+    expect([renamed.lcsc, renamed.mpn, renamed.value]).toEqual(["C2913201", "ESP32-S3-WROOM-1-N8R8", "MCU_MAIN"]);
+
+    // Cross-check every peripheral pad & EPAD against the bundled EasyEDA C2913201 fixture
+    const easyedaPath = resolve(PLUGIN_ROOT, "../tracera-mcp-datasheets/fixtures/easyeda/C2913201.json");
+    const lcscPath = resolve(PLUGIN_ROOT, "../tracera-mcp-datasheets/fixtures/lcsc/C2913201.json");
+    expect(existsSync(easyedaPath)).toBe(true);
+    expect(existsSync(lcscPath)).toBe(true);
+
+    const lcscFixture = JSON.parse(readFileSync(lcscPath, "utf8")) as {
+      result: { productCode: string; productModel: string };
+    };
+    expect(esp.lcsc).toBe(lcscFixture.result.productCode);
+    expect(esp.mpn).toBe(lcscFixture.result.productModel);
+
+    const easyeda = JSON.parse(readFileSync(easyedaPath, "utf8")) as {
+      result: { packageDetail: { dataStr: { shape: string[] } } };
+    };
+    const shapes = easyeda.result.packageDetail.dataStr.shape;
+    // Extract module body outline (layer 99) center in EasyEDA 10-mil units
+    const bodyRegion = shapes.find((s) => s.startsWith("SOLIDREGION~99~"))!;
+    const coords = [...bodyRegion.matchAll(/(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)/g)].map((m) => [
+      Number(m[1]),
+      Number(m[2]),
+    ]);
+    const cx = (Math.min(...coords.map((c) => c[0])) + Math.max(...coords.map((c) => c[0]))) / 2;
+    const cy = (Math.min(...coords.map((c) => c[1])) + Math.max(...coords.map((c) => c[1]))) / 2;
+
+    const fixturePads = new Map<string, [number, number][]>();
+    for (const s of shapes) {
+      if (!s.startsWith("PAD~")) continue;
+      const f = s.split("~");
+      const id = f[8];
+      const xNm = Math.round((Number(f[2]) - cx) * EASYEDA_UNIT_NM);
+      const yNm = Math.round((cy - Number(f[3])) * EASYEDA_UNIT_NM);
+      const list = fixturePads.get(id) ?? [];
+      list.push([xNm, yNm]);
+      fixturePads.set(id, list);
+    }
+
+    // All 40 peripheral pads must agree with the official EasyEDA land pattern within 0.05 mm (50_000 nm)
+    for (let i = 1; i <= 40; i++) {
+      const id = String(i);
+      const fx = fixturePads.get(id)!;
+      expect(fx.length).toBe(1);
+      const p = padById(id);
+      expect(Math.abs(p.pos[0] - fx[0][0])).toBeLessThanOrEqual(50_000);
+      expect(Math.abs(p.pos[1] - fx[0][1])).toBeLessThanOrEqual(50_000);
+    }
+
+    // EPAD (41) center must agree with the 3x3 thermal pad centroid in EasyEDA within 0.05 mm
+    const fxEp = fixturePads.get("41")!;
+    expect(fxEp.length).toBe(9);
+    const epCx = Math.round((Math.min(...fxEp.map((p) => p[0])) + Math.max(...fxEp.map((p) => p[0]))) / 2);
+    const epCy = Math.round((Math.min(...fxEp.map((p) => p[1])) + Math.max(...fxEp.map((p) => p[1]))) / 2);
+    expect(Math.abs(epad.pos[0] - epCx)).toBeLessThanOrEqual(50_000);
+    expect(Math.abs(epad.pos[1] - epCy)).toBeLessThanOrEqual(50_000);
+
+    // Zero pad overlaps: every pad pair maintains >= 0.127 mm copper clearance
+    for (let i = 0; i < esp.pads.length; i++) {
+      const a = esp.pads[i];
+      const ax0 = a.pos[0] - a.size[0] / 2;
+      const ay0 = a.pos[1] - a.size[1] / 2;
+      const ax1 = a.pos[0] + a.size[0] / 2;
+      const ay1 = a.pos[1] + a.size[1] / 2;
+      for (let j = i + 1; j < esp.pads.length; j++) {
+        const b = esp.pads[j];
+        const bx0 = b.pos[0] - b.size[0] / 2;
+        const by0 = b.pos[1] - b.size[1] / 2;
+        const bx1 = b.pos[0] + b.size[0] / 2;
+        const by1 = b.pos[1] + b.size[1] / 2;
+        const gap = Math.max(bx0 - ax1, ax0 - bx1, by0 - ay1, ay0 - by1);
+        expect(gap).toBeGreaterThanOrEqual(127_000);
+      }
+    }
   });
 });
 

@@ -46,8 +46,19 @@ export function violationsOf(a: SpiceAnalysis): PluginViolation[] {
       hint: "put the electrical value in value(...) (e.g. value(\"31.6k\")) and keep role labels in a comment, or set mpn",
     });
   }
-  const bad = [a.nominal, ...a.reverse].filter((s) => !s.op.converged);
-  if (bad.length) out.push({ severity: "warning", code: "spice:convergence", message: `operating point did not converge for: ${bad.map((s) => s.name).join(", ")}; dependent checks skipped` });
+  const badOp = [a.nominal, ...a.reverse].filter((s) => !s.op.converged);
+  const badTran = a.trans.filter((t) => !t.result.ok);
+  if ((badOp.length || badTran.length) && !out.some((v) => v.code === "spice:convergence" && v.severity === "error")) {
+    const parts: string[] = [];
+    if (badOp.length) parts.push(`operating point did not converge for: ${badOp.map((s) => s.name).join(", ")}`);
+    if (badTran.length) parts.push(`transient did not converge for: ${badTran.map((t) => t.label).join(", ")}`);
+    out.push({
+      severity: "error",
+      code: "spice:convergence",
+      message: `${parts.join("; ")}; dependent checks could not be verified`,
+      hint: "check for conflicting voltage sources, shorted supply rails, or disconnected feedback networks",
+    });
+  }
   return out;
 }
 

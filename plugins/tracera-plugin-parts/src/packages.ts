@@ -871,22 +871,29 @@ export function buildBarrelJackSpec(value = "DC-005_5.5x2.1mm"): ComponentSpec {
 }
 
 /**
- * Espressif ESP32-S3-WROOM-1 / N8R8 / N16R8 41-pad 18.0 x 25.5 mm castellated Wi-Fi/BLE module.
+ * Espressif ESP32-S3-WROOM-1 / N8R8 (LCSC C2913201) / N16R8 (LCSC C2913202) 41-pad 18.0 x 25.5 mm
+ * castellated Wi-Fi/BLE module (verified against Espressif datasheet & EasyEDA C2913201).
  * - Top 7.0 mm (+5.75..+12.75 mm) is the pad-free PCB antenna section (place near board edge!).
- * - Left column (1..14), bottom row (15..27), right column (28..40) at 1.27 mm pitch.
- * - Pad 41 = central 3.9 x 3.9 mm thermal ground EPAD; `GND` alias maps to `["1", "40", "41"]`.
+ * - Left column (1..14, top->bottom), bottom row (15..26, left->right), right column (27..40, bottom->top)
+ *   at 1.27 mm pitch; pin 27 (`IO0`/`BOOT`) is the bottom-most pad on the right column.
+ * - Pad 41 = off-center (-1.50, -2.47 mm) 3.7 x 3.7 mm thermal ground EPAD (3x3 0.9 mm paste grid @ 1.4 mm);
+ *   `GND` alias maps to `["1", "40", "41"]`.
  * - `voltage_rating_mv: 3_600` (3.6 V abs-max VDD) triggers circuit_lint if hooked to 5V/24V.
  */
-export function buildEsp32S3Wroom1Spec(value = "ESP32-S3-WROOM-1-N8R8"): ComponentSpec {
+export function buildEsp32S3Wroom1Spec(
+  value = "ESP32-S3-WROOM-1-N8R8",
+  lcsc = "C2913201",
+  mpn = "ESP32-S3-WROOM-1-N8R8"
+): ComponentSpec {
   const pitch = 1_270_000;
-  const sideX = 9_000_000; // inner pad edge at +/-8.30 mm -> 0.28 mm clear of bottom row outer pads
-  const sidePadW = 1_400_000;
-  const sidePadH = 800_000;
-  const yTopPin = 4_850_000; // 7.90 mm below top antenna edge (+12.75 mm)
+  const sideX = 8_750_000; // 1.50 mm pad extending 0.50 mm past +/-9.00 mm body edge (inner edge +/-8.00 mm)
+  const sidePadW = 1_500_000;
+  const sidePadH = 900_000;
+  const yTopPin = 5_250_000; // 7.50 mm below top antenna edge (+12.75 mm); pin 14/27 at -11.26 mm
 
-  const botY = -12_700_000;
-  const botPadW = 800_000;
-  const botPadH = 1_400_000;
+  const botY = -12_500_000; // 1.50 mm pad extending 0.50 mm past -12.75 mm bottom edge (inner edge -11.75 mm)
+  const botPadW = 900_000;
+  const botPadH = 1_500_000;
 
   const pads: PadSpec[] = [];
 
@@ -899,43 +906,44 @@ export function buildEsp32S3Wroom1Spec(value = "ESP32-S3-WROOM-1-N8R8"): Compone
     pads.push(smdPad(id, -sideX, y, sidePadW, sidePadH, { pin_type: pt }));
   }
 
-  // Bottom row: Pins 15..27 (left to right, 13 pins centered at x=0)
-  for (let i = 0; i < 13; i++) {
+  // Bottom row: Pins 15..26 (left to right, 12 pins centered at x=0: +/-6.985 mm)
+  for (let i = 0; i < 12; i++) {
     const id = String(15 + i);
-    const x = (i - 6) * pitch;
+    const x = Math.round((i - 5.5) * pitch);
     pads.push(smdPad(id, x, botY, botPadW, botPadH, { pin_type: "bidir" }));
   }
 
-  // Right column: Pins 28..40 (bottom to top)
-  for (let i = 0; i < 13; i++) {
-    const id = String(28 + i);
+  // Right column: Pins 27..40 (bottom to top, 14 pins mirroring 1..14; pin 27 = IO0/BOOT)
+  for (let i = 0; i < 14; i++) {
+    const id = String(27 + i);
     const y = yTopPin - (13 - i) * pitch;
     const pt: PinType = id === "40" ? "pwr_in" : "bidir";
     pads.push(smdPad(id, sideX, y, sidePadW, sidePadH, { pin_type: pt }));
   }
 
-  // Central exposed thermal ground pad 41 (3.9 x 3.9 mm)
+  // Off-center exposed thermal ground pad 41 (3.7 x 3.7 mm @ (-1.50, -2.47 mm), 3x3 0.9 mm paste grid)
+  const epadPaste: RectNm[] = [];
+  for (let r = -1; r <= 1; r++) {
+    for (let c = -1; c <= 1; c++) {
+      epadPaste.push(rectFromCenterSize(c * 1_400_000, r * 1_400_000, 900_000, 900_000));
+    }
+  }
   pads.push(
-    smdPad("41", 0, -2_500_000, 3_900_000, 3_900_000, {
+    smdPad("41", -1_500_000, -2_470_000, 3_700_000, 3_700_000, {
       shape: "rect",
       pin_type: "pwr_in",
       thermal_relief: false,
-      paste_apertures: [
-        [-1_700_000, -1_700_000, -200_000, -200_000],
-        [200_000, -1_700_000, 1_700_000, -200_000],
-        [-1_700_000, 200_000, -200_000, 1_700_000],
-        [200_000, 200_000, 1_700_000, 1_700_000],
-      ],
+      paste_apertures: epadPaste,
     })
   );
 
   const body: RectNm = [-9_000_000, -12_750_000, 9_000_000, 12_750_000];
-  // Top antenna boundary & side shield outline clear of all pad masks (>= 0.25 mm)
+  // Top antenna boundary & side shield outline clear of all pad masks (>= 0.25 mm; pad 1/40 top edge at +5.70 mm)
   const silk: SilkPrimitive[] = [
     { kind: "line", a: [-9_000_000, 12_750_000], b: [9_000_000, 12_750_000], width_nm: SILK_W_NM },
-    { kind: "line", a: [-9_000_000, 5_750_000], b: [-9_000_000, 12_750_000], width_nm: SILK_W_NM },
-    { kind: "line", a: [9_000_000, 5_750_000], b: [9_000_000, 12_750_000], width_nm: SILK_W_NM },
-    { kind: "line", a: [-7_500_000, 5_750_000], b: [7_500_000, 5_750_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-9_000_000, 6_250_000], b: [-9_000_000, 12_750_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [9_000_000, 6_250_000], b: [9_000_000, 12_750_000], width_nm: SILK_W_NM },
+    { kind: "line", a: [-7_500_000, 6_250_000], b: [7_500_000, 6_250_000], width_nm: SILK_W_NM },
     { kind: "circle", center: [-10_200_000, yTopPin], radius_nm: 250_000, width_nm: SILK_W_NM, filled: true },
   ];
 
@@ -992,8 +1000,8 @@ export function buildEsp32S3Wroom1Spec(value = "ESP32-S3-WROOM-1-N8R8"): Compone
   return makeComponentSpec({
     footprint_name: "ESP32-S3-WROOM-1",
     value,
-    lcsc: "C2913202",
-    mpn: value,
+    lcsc,
+    mpn,
     voltage_rating_mv: 3_600,
     height_nm: 3_200_000,
     mount_type: "smd",
@@ -1087,8 +1095,17 @@ export function resolvePackageUri(
     case "esp32_s3_wroom_1":
     case "esp32_s3_wroom":
     case "esp32_s3_wroom_1_n8r8":
+      return buildEsp32S3Wroom1Spec(
+        value ?? "ESP32-S3-WROOM-1-N8R8",
+        "C2913201",
+        "ESP32-S3-WROOM-1-N8R8"
+      );
     case "esp32_s3_wroom_1_n16r8":
-      return buildEsp32S3Wroom1Spec(value ?? "ESP32-S3-WROOM-1-N8R8");
+      return buildEsp32S3Wroom1Spec(
+        value ?? "ESP32-S3-WROOM-1-N16R8",
+        "C2913202",
+        "ESP32-S3-WROOM-1-N16R8"
+      );
     default: {
       const cat = resolveCatalogPackage(pkgName, value);
       if (cat) return cat;
