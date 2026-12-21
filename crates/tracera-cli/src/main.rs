@@ -422,7 +422,7 @@ fn eval_input(
 }
 
 fn print_usage() {
-    println!("tracera v2.6 — pure-Rust AI-native 2L-8L PCB & schematic engine, modular plugins, SPICE & KiCad oracle");
+    println!("tracera v2.7 — pure-Rust AI-native 2L-8L PCB & schematic engine, modular plugins, SPICE & KiCad oracle");
     println!("Usage:");
     println!("  tracera spec [--topic core|workflow|footprints|routing|assembly|rules|schematic|plugins] [--gbnf]");
     println!("  tracera eval [--strict] [--force-export] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");

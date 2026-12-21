@@ -1,9 +1,9 @@
 ---
 name: tracera
-description: Design, place, route, verify (ERC/DRC/SI/PI/SPICE), render schematics & PCBs, panelize, and export fab-ready 2L/4L/6L/8L PCBs, KiCad 8 schematics, SPICE physics reports, interactive 3D Layer Inspector HTML & iBOM, and glTF/STEP models in milliseconds using Tracera v2.6.0 (~2.63 MiB pure-Rust headless engine — CLI, 4-tool MCP server, 6 official plugins/MCPs, Bun/TS SDK, and WASM). Use whenever a task involves PCB layout, incremental routing of partially routed KiCad boards, on-demand schematics, Gerber X2, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6-10 import/export/decompile, behavioral SPICE verification, datasheet lookup, or zero-GPU rendering.
+description: Design, place, route, verify (ERC/DRC/SI/PI/SPICE), render schematics & PCBs, panelize, and export fab-ready 2L/4L/6L/8L PCBs, KiCad 8 schematics, SPICE physics reports, interactive 3D Layer Inspector HTML & iBOM, and glTF/STEP models in milliseconds using Tracera v2.7.0 (~2.84 MiB pure-Rust headless engine — CLI, 4-tool MCP server, 6 official plugins/MCPs, Bun/TS SDK, and WASM). Use whenever a task involves PCB layout, incremental routing of partially routed KiCad boards, universal KiCad .kicad_mod/.kicad_sym MCU import, on-demand schematics, Gerber X2, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6-10 import/export/decompile, behavioral SPICE verification, datasheet lookup, or zero-GPU rendering.
 ---
 
-# Tracera v2.6.0 — Headless 2L–8L PCB, Schematic, SPICE & 3D Skill
+# Tracera v2.7.0 — Headless 2L–8L PCB, Schematic, SPICE & 3D Skill
 
 Tracera is a single-binary pure-Rust **2L / 4L / 6L / 8L PCB + on-demand schematic engine** (`~2.63 MiB`, `< 3.0 MiB` budget, zero GPU, zero external runtime dependencies) paired with **6 official zero-core-bloat plugins & MCPs** (`plugins/`).
 

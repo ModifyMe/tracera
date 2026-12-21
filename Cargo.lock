@@ -73,7 +73,7 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "tracera-cli"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "pico-args",
  "tracera-core",
@@ -82,18 +82,18 @@ dependencies = [
 
 [[package]]
 name = "tracera-core"
-version = "2.6.0"
+version = "2.7.0"
 
 [[package]]
 name = "tracera-drc"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "tracera-core",
 ]
 
 [[package]]
 name = "tracera-export"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "miniz_oxide",
  "tracera-core",
@@ -102,14 +102,14 @@ dependencies = [
 
 [[package]]
 name = "tracera-fp"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "tracera-core",
 ]
 
 [[package]]
 name = "tracera-lang"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "tracera-core",
  "tracera-fp",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "tracera-mcp"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "tracera-core",
  "tracera-drc",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "tracera-render"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "miniz_oxide",
  "tracera-core",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "tracera-route"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "i_overlay",
  "tracera-core",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "tracera-wasm"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "tracera-core",
  "tracera-drc",
