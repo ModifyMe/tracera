@@ -820,12 +820,18 @@ fn parse_bounded_paste_ratio(expr: &SExpr, ctx: &str) -> Result<f64, CoreError> 
 }
 
 /// Strip `#` line comments outside double-quoted strings for KiCad `.kicad_dru` files
-/// (while leaving `;` comments for `parse_sexprs` and preserving `#` inside quoted names).
+/// (normalizing `\r\n` and bare `\r` to `\n`, leaving `;` comments for `parse_sexprs`,
+/// and preserving `#` inside quoted names).
 fn strip_dru_hash_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
+    let normalized: std::borrow::Cow<'_, str> = if src.contains('\r') {
+        std::borrow::Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(src)
+    };
+    let mut out = String::with_capacity(normalized.len());
     let mut in_str = false;
     let mut esc = false;
-    let mut chars = src.chars().peekable();
+    let mut chars = normalized.chars().peekable();
     while let Some(c) = chars.next() {
         if in_str {
             out.push(c);
@@ -863,10 +869,12 @@ fn strip_dru_hash_comments(src: &str) -> String {
 
 /// Parse a KiCad `.kicad_dru` length value with optional unit suffix (`mm`, `mil`, `in`, `um`, `th`).
 /// Accepts either a single token (`"0.2mm"`, `"8mil"`, `"0.01in"`, `"0.2"`) or a pair (`"0.2"`, `"mm"`).
-fn parse_dru_dim_nm(atom: &str, unit_atom: Option<&str>) -> Option<i64> {
+/// Returns `Err` when a numeric value with a recognized length unit is non-finite or overflows
+/// coordinate bounds (e.g. `1e308mm`, `NaN`, `inf`, `50000in`).
+fn parse_dru_dim_nm(atom: &str, unit_atom: Option<&str>) -> Result<Option<i64>, CoreError> {
     let s = atom.trim();
     if s.is_empty() {
-        return None;
+        return Ok(None);
     }
     let low = s.to_lowercase();
     let (num_s, unit_s): (&str, String) = if let Some(u) = unit_atom {
@@ -888,53 +896,78 @@ fn parse_dru_dim_nm(atom: &str, unit_atom: Option<&str>) -> Option<i64> {
     } else {
         (low.as_str(), "mm".to_string())
     };
-    let val: f64 = num_s.parse().ok()?;
-    if !val.is_finite() || val < 0.0 {
-        return None;
+    if !matches!(
+        unit_s.as_str(),
+        "mm" | "" | "mil" | "th" | "in" | "um" | "µm" | "μm"
+    ) {
+        return Ok(None);
+    }
+    let Ok(val) = num_s.parse::<f64>() else {
+        return Ok(None);
+    };
+    if !val.is_finite() {
+        return Err(CoreError::fmt(format_args!(
+            "kicad_dru: non-finite dimension '{}'",
+            atom
+        )));
     }
     let nm = match unit_s.as_str() {
-        "mm" | "" => mm_to_nm(val).ok()?,
+        "mm" | "" => mm_to_nm(val).map_err(|e| {
+            CoreError::fmt(format_args!(
+                "kicad_dru: dimension '{}' out of range ({})",
+                atom, e.msg
+            ))
+        })?,
         "mil" | "th" => {
             let n = (val * 25_400.0).round();
-            if n.abs() > MAX_COORD_NM as f64 {
-                return None;
+            if !n.is_finite() || n.abs() > MAX_COORD_NM as f64 {
+                return Err(CoreError::fmt(format_args!(
+                    "kicad_dru: dimension '{}' exceeds +/-1000 mm limit",
+                    atom
+                )));
             }
             n as i64
         }
         "in" => {
             let n = (val * 25_400_000.0).round();
-            if n.abs() > MAX_COORD_NM as f64 {
-                return None;
+            if !n.is_finite() || n.abs() > MAX_COORD_NM as f64 {
+                return Err(CoreError::fmt(format_args!(
+                    "kicad_dru: dimension '{}' exceeds +/-1000 mm limit",
+                    atom
+                )));
             }
             n as i64
         }
         "um" | "µm" | "μm" => {
             let n = (val * 1_000.0).round();
-            if n.abs() > MAX_COORD_NM as f64 {
-                return None;
+            if !n.is_finite() || n.abs() > MAX_COORD_NM as f64 {
+                return Err(CoreError::fmt(format_args!(
+                    "kicad_dru: dimension '{}' exceeds +/-1000 mm limit",
+                    atom
+                )));
             }
             n as i64
         }
-        _ => return None,
+        _ => return Ok(None),
     };
     if nm > MAX_COORD_NM {
-        return None;
+        return Err(CoreError::fmt(format_args!(
+            "kicad_dru: dimension '{}' exceeds +/-1000 mm limit",
+            atom
+        )));
     }
-    Some(nm)
+    if nm < 0 {
+        return Ok(None);
+    }
+    Ok(Some(nm))
 }
 
-/// Apply custom DRC rules from a KiCad `.kicad_dru` S-expression file onto `DesignRules`.
-///
-/// Supports `(version 1)`, unconditional `(rule "name" (constraint <type> (min <val>)) ...)`
-/// with `mm`, `mil`, `in`, and `um` unit suffixes for `clearance`, `track_width`, `via_diameter`,
-/// `via_drill`, `hole_clearance`, `edge_clearance`, `annular_width`, `silk_clearance`,
-/// `solder_mask_bridge` (plus `hole_to_hole`, `solder_mask_expansion`, `text_thickness`, `text_height`).
-/// Returns human-readable notes describing applied rules and any skipped conditional/unsupported rules.
-pub fn try_apply_kicad_dru_rules(
+fn apply_kicad_dru_rules_inner(
     dru_src: &str,
     rules: &mut DesignRules,
-) -> Result<Vec<String>, CoreError> {
+) -> Result<(Vec<String>, Option<CoreError>), CoreError> {
     let mut notes = Vec::new();
+    let mut first_err: Option<CoreError> = None;
     let dru_src = dru_src.strip_prefix('\u{FEFF}').unwrap_or(dru_src);
     let cleaned = strip_dru_hash_comments(dru_src);
     let exprs = parse_sexprs(&cleaned).map_err(|e| {
@@ -1046,11 +1079,28 @@ pub fn try_apply_kicad_dru_rules(
             let Some(ctype) = cnode.get(1).and_then(|e| e.as_atom()) else {
                 continue;
             };
-            let min_val = find_child(cnode, "min").and_then(|m| {
-                let first = m.get(1)?.as_atom()?;
-                let second = m.get(2).and_then(|e| e.as_atom());
-                parse_dru_dim_nm(first, second)
-            });
+            let min_val = match find_child(cnode, "min") {
+                Some(m) => match m.get(1).and_then(|e| e.as_atom()) {
+                    Some(first) => {
+                        let second = m.get(2).and_then(|e| e.as_atom());
+                        match parse_dru_dim_nm(first, second) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                notes.push(format!(
+                                    "dru: rule '{}' constraint '{}' invalid ({})",
+                                    rule_name, ctype, e.msg
+                                ));
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    None => None,
+                },
+                None => None,
+            };
             let Some(val_nm) = min_val else {
                 notes.push(format!(
                     "dru: rule '{}' constraint '{}' has no supported (min ...) value",
@@ -1119,14 +1169,34 @@ pub fn try_apply_kicad_dru_rules(
     }
 
     rules.min_via_od_nm = rules.min_via_od_nm.max(rules.min_via_drill_nm);
+    Ok((notes, first_err))
+}
+
+/// Apply custom DRC rules from a KiCad `.kicad_dru` S-expression file onto `DesignRules`.
+///
+/// Supports `(version 1)`, unconditional `(rule "name" (constraint <type> (min <val>)) ...)`
+/// with `mm`, `mil`, `in`, and `um` unit suffixes for `clearance`, `track_width`, `via_diameter`,
+/// `via_drill`, `hole_clearance`, `edge_clearance`, `annular_width`, `silk_clearance`,
+/// `solder_mask_bridge` (plus `hole_to_hole`, `solder_mask_expansion`, `text_thickness`, `text_height`).
+/// Returns human-readable notes describing applied rules and any skipped conditional/unsupported rules.
+pub fn try_apply_kicad_dru_rules(
+    dru_src: &str,
+    rules: &mut DesignRules,
+) -> Result<Vec<String>, CoreError> {
+    let mut candidate = rules.clone();
+    let (notes, first_err) = apply_kicad_dru_rules_inner(dru_src, &mut candidate)?;
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    *rules = candidate;
     Ok(notes)
 }
 
 /// Backwards-compatible wrapper around [`try_apply_kicad_dru_rules`] that surfaces parse errors
 /// as notes instead of `Err`.
 pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<String> {
-    match try_apply_kicad_dru_rules(dru_src, rules) {
-        Ok(notes) => notes,
+    match apply_kicad_dru_rules_inner(dru_src, rules) {
+        Ok((notes, _)) => notes,
         Err(e) => vec![format!("dru: {}", e.msg)],
     }
 }
@@ -4288,5 +4358,69 @@ mod tests {
         try_apply_kicad_dru_rules(dru_sev, &mut sev_rules).unwrap();
         assert_eq!(sev_rules.min_clearance_nm, 330_000);
         assert_eq!(sev_rules.min_trace_nm, DesignRules::jlcpcb_2l().min_trace_nm);
+    }
+
+    #[test]
+    fn r8_dru_cr_only_comments_and_overflow_min() {
+        // R8-A P0-3: CR-only `#` and `;` comments must not swallow subsequent `.kicad_dru` rules.
+        let mut r_hash = DesignRules::jlcpcb_2l();
+        let dru_hash_cr = "# header comment\r(version 1)\r\
+            (rule \"c1\" (constraint clearance (min 0.32mm)))\r\
+            # middle comment\r\
+            (rule \"c2\" (constraint track_width (min 0.25mm)))";
+        try_apply_kicad_dru_rules(dru_hash_cr, &mut r_hash).unwrap();
+        assert_eq!(r_hash.min_clearance_nm, 320_000);
+        assert_eq!(r_hash.min_trace_nm, 250_000);
+
+        let mut r_semi = DesignRules::jlcpcb_2l();
+        let dru_semi_cr = "; header \"comment\r(version 1)\r\
+            (rule \"s1\" (constraint clearance (min 0.35mm)))\r\
+            (rule \"s2\" (constraint via_diameter (min 0.75mm)))";
+        try_apply_kicad_dru_rules(dru_semi_cr, &mut r_semi).unwrap();
+        assert_eq!(r_semi.min_clearance_nm, 350_000);
+        assert_eq!(r_semi.min_via_od_nm, 750_000);
+
+        let mut r_crlf = DesignRules::jlcpcb_2l();
+        let dru_crlf = "# crlf header\r\n(version 1)\r\n\
+            (rule \"l1\" (constraint clearance (min 0.29mm)))\r\n\
+            ; crlf semi\r\n\
+            (rule \"l2\" (constraint edge_clearance (min 0.45mm)))";
+        try_apply_kicad_dru_rules(dru_crlf, &mut r_crlf).unwrap();
+        assert_eq!(r_crlf.min_clearance_nm, 290_000);
+        assert_eq!(r_crlf.min_copper_to_edge_nm, 450_000);
+
+        // R8-A P2-1: Overflowing or non-finite `(min ...)` values must return Err without
+        // partially mutating `rules`.
+        for bad in [
+            "1e308mm",
+            "1e308 mm",
+            "1e308in",
+            "1e308mil",
+            "1e308um",
+            "NaN",
+            "NaNmm",
+            "inf",
+            "infmm",
+            "-inf",
+            "-1e308mm",
+            "50000in",
+        ] {
+            let base = DesignRules::jlcpcb_2l();
+            let mut r = base.clone();
+            let dru = format!(
+                "(version 1)\n\
+                 (rule \"ok_first\" (constraint clearance (min 0.40mm)))\n\
+                 (rule \"bad\" (constraint via_diameter (min {})))",
+                bad
+            );
+            assert!(
+                try_apply_kicad_dru_rules(&dru, &mut r).is_err(),
+                "expected Err for overflowing/non-finite (min {bad})"
+            );
+            assert_eq!(
+                r.min_clearance_nm, base.min_clearance_nm,
+                "try_apply_kicad_dru_rules must not partially mutate rules on Err ({bad})"
+            );
+        }
     }
 }

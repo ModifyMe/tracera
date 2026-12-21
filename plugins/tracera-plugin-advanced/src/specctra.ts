@@ -1,8 +1,10 @@
 import {
   activeLayers,
+  assertNoControlChars,
   fmtMm,
   formatRouteCmd,
   formatViaCmd,
+  keepoutCoversLayer,
   layerPhysPos,
   layerToKicadName,
   netClearanceNm,
@@ -33,17 +35,20 @@ function nmToDsn(nm: number): number {
   return Math.round(nm / DSN_UNIT_NM);
 }
 
+function escapeDsnQuoted(s: string): string {
+  return s.replace(/[\r\n\0]/g, "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 function dsnIdent(s: string): string {
   const clean = s.replace(/[\r\n\0]/g, "");
   if (clean.length === 0 || /[^A-Za-z0-9_.\-:\[\]]/.test(clean)) {
-    return `"${clean.replace(/"/g, "'")}"`;
+    return `"${escapeDsnQuoted(clean)}"`;
   }
   return clean;
 }
 
 function dsnQuote(s: string): string {
-  const clean = s.replace(/[\r\n\0]/g, "").replace(/"/g, "'");
-  return `"${clean}"`;
+  return `"${escapeDsnQuoted(s)}"`;
 }
 
 function sanitizeExportFilename(raw: unknown): string {
@@ -81,19 +86,34 @@ interface PadstackDef {
   lines: string[];
 }
 
+function rotatedPolyCoords(pts: PtNm[], rad: number): string {
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rotated = pts.map(
+    ([x, y]) => [Math.round(x * cos - y * sin), Math.round(x * sin + y * cos)] as PtNm,
+  );
+  rotated.push(rotated[0]!);
+  return rotated.map(([x, y]) => `${x} ${y}`).join(" ");
+}
+
 function makePadPadstack(
   pad: PadIr,
   compSide: LayerName,
   layers: LayerName[],
 ): PadstackDef {
-  const wU = Math.max(1, nmToDsn(pad.size[0]));
-  const hU = Math.max(1, nmToDsn(pad.size[1]));
+  const rawW = Math.max(1, nmToDsn(pad.size[0]));
+  const rawH = Math.max(1, nmToDsn(pad.size[1]));
+  const normMdeg = ((Math.round(pad.rot_mdeg) % 360_000) + 360_000) % 360_000;
+  const isQuarterTurn = normMdeg === 90_000 || normMdeg === 270_000;
+  const isAxisAligned = normMdeg === 0 || normMdeg === 180_000 || isQuarterTurn;
+  const wU = isQuarterTurn ? rawH : rawW;
+  const hU = isQuarterTurn ? rawW : rawH;
   const shapeTag =
     pad.shape === "circle"
-      ? `C_${wU}`
+      ? `C_${rawW}`
       : pad.shape === "obround"
-        ? `O_${wU}x${hU}`
-        : `R_${wU}x${hU}`;
+        ? `O_${rawW}x${rawH}`
+        : `R_${rawW}x${rawH}`;
   const layerTag =
     pad.hole_type === "pth"
       ? "TH"
@@ -102,39 +122,87 @@ function makePadPadstack(
         : compSide === "bottom"
           ? "B"
           : "T";
-  const rotTag = pad.rot_mdeg !== 0 ? `_A${Math.round(pad.rot_mdeg / 1000)}` : "";
+  const rotTag =
+    normMdeg === 0
+      ? ""
+      : normMdeg % 1000 === 0
+        ? `_A${normMdeg / 1000}`
+        : `_A${normMdeg}m`;
   const id = `Pad_${shapeTag}_${layerTag}${rotTag}`;
 
-  const targetLayers: LayerName[] =
-    pad.hole_type === "pth"
-      ? layers
-      : pad.hole_type === "npth"
-        ? []
+  const shapeLines: string[] = [];
+  if (pad.hole_type === "npth") {
+    // Emit NPTH drill shape on every copper layer so external routers never route through the hole.
+    const d = Math.max(1, nmToDsn(pad.drill_nm || Math.min(pad.size[0], pad.size[1])));
+    for (const l of layers) {
+      shapeLines.push(`      (shape (circle ${layerToKicadName(l)} ${d}))`);
+    }
+  } else {
+    const targetLayers: LayerName[] =
+      pad.hole_type === "pth"
+        ? layers
         : [compSide === "bottom" ? "bottom" : "top"];
 
-  const shapeLines: string[] = [];
-  for (const l of targetLayers) {
-    const kl = layerToKicadName(l);
-    if (pad.shape === "circle" && wU === hU) {
-      shapeLines.push(`      (shape (circle ${kl} ${wU}))`);
-    } else if (pad.shape === "obround") {
-      if (wU >= hU) {
-        const halfSpan = Math.round((wU - hU) / 2);
-        shapeLines.push(`      (shape (path ${kl} ${hU} ${-halfSpan} 0 ${halfSpan} 0))`);
+    for (const l of targetLayers) {
+      const kl = layerToKicadName(l);
+      if (pad.shape === "circle" && rawW === rawH) {
+        shapeLines.push(`      (shape (circle ${kl} ${rawW}))`);
+      } else if (isAxisAligned) {
+        if (pad.shape === "obround") {
+          if (wU >= hU) {
+            const halfSpan = Math.round((wU - hU) / 2);
+            shapeLines.push(`      (shape (path ${kl} ${hU} ${-halfSpan} 0 ${halfSpan} 0))`);
+          } else {
+            const halfSpan = Math.round((hU - wU) / 2);
+            shapeLines.push(`      (shape (path ${kl} ${wU} 0 ${-halfSpan} 0 ${halfSpan}))`);
+          }
+        } else {
+          const hw = Math.round(wU / 2);
+          const hh = Math.round(hU / 2);
+          shapeLines.push(`      (shape (rect ${kl} ${-hw} ${-hh} ${hw} ${hh}))`);
+        }
       } else {
-        const halfSpan = Math.round((hU - wU) / 2);
-        shapeLines.push(`      (shape (path ${kl} ${wU} 0 ${-halfSpan} 0 ${halfSpan}))`);
+        const rad = (normMdeg * Math.PI) / 180_000;
+        const hw = rawW / 2;
+        const hh = rawH / 2;
+        let pts: PtNm[];
+        if (pad.shape === "obround" || pad.shape === "circle") {
+          pts = [];
+          const segs = 8;
+          if (rawW >= rawH) {
+            const r = hh;
+            const span = hw - r;
+            for (let i = 0; i <= segs; i++) {
+              const a = -Math.PI / 2 + (Math.PI * i) / segs;
+              pts.push([span + r * Math.cos(a), r * Math.sin(a)]);
+            }
+            for (let i = 0; i <= segs; i++) {
+              const a = Math.PI / 2 + (Math.PI * i) / segs;
+              pts.push([-span + r * Math.cos(a), r * Math.sin(a)]);
+            }
+          } else {
+            const r = hw;
+            const span = hh - r;
+            for (let i = 0; i <= segs; i++) {
+              const a = (Math.PI * i) / segs;
+              pts.push([r * Math.cos(a), span + r * Math.sin(a)]);
+            }
+            for (let i = 0; i <= segs; i++) {
+              const a = Math.PI + (Math.PI * i) / segs;
+              pts.push([r * Math.cos(a), -span + r * Math.sin(a)]);
+            }
+          }
+        } else {
+          pts = [
+            [-hw, -hh],
+            [hw, -hh],
+            [hw, hh],
+            [-hw, hh],
+          ];
+        }
+        shapeLines.push(`      (shape (polygon ${kl} 0 ${rotatedPolyCoords(pts, rad)}))`);
       }
-    } else {
-      const hw = Math.round(wU / 2);
-      const hh = Math.round(hU / 2);
-      shapeLines.push(`      (shape (rect ${kl} ${-hw} ${-hh} ${hw} ${hh}))`);
     }
-  }
-  if (shapeLines.length === 0) {
-    // NPTH placeholder outline shape so DSN padstack is non-empty
-    const d = Math.max(1, nmToDsn(pad.drill_nm || Math.min(pad.size[0], pad.size[1])));
-    shapeLines.push(`      (shape (circle F.Cu ${d}))`);
   }
 
   return {
@@ -319,18 +387,26 @@ export function generateSpecctraDsnText(
   // Board keepouts
   for (const ko of board.keepouts ?? []) {
     if (!ko.block_copper && !ko.block_vias) continue;
+    const maskedLayers = layers.filter((l) => keepoutCoversLayer(ko, l));
+    if (maskedLayers.length === 0) continue;
+    const koLayerTargets =
+      maskedLayers.length === layers.length
+        ? ["signal"]
+        : maskedLayers.map((l) => layerToKicadName(l));
     const koKind = ko.block_copper ? "keepout" : "via_keepout";
     out.push(`    (${koKind} ${dsnQuote(ko.label || "keepout")}`);
-    if (ko.shape.kind === "rect") {
-      const [x1, y1, x2, y2] = ko.shape.rect;
-      out.push(
-        `      (rect signal ${nmToDsn(x1)} ${nmToDsn(y1)} ${nmToDsn(x2)} ${nmToDsn(y2)})`,
-      );
-    } else {
-      const [cx, cy] = ko.shape.center;
-      out.push(
-        `      (circle signal ${nmToDsn(ko.shape.radius_nm * 2)} ${nmToDsn(cx)} ${nmToDsn(cy)})`,
-      );
+    for (const kl of koLayerTargets) {
+      if (ko.shape.kind === "rect") {
+        const [x1, y1, x2, y2] = ko.shape.rect;
+        out.push(
+          `      (rect ${kl} ${nmToDsn(x1)} ${nmToDsn(y1)} ${nmToDsn(x2)} ${nmToDsn(y2)})`,
+        );
+      } else {
+        const [cx, cy] = ko.shape.center;
+        out.push(
+          `      (circle ${kl} ${nmToDsn(ko.shape.radius_nm * 2)} ${nmToDsn(cx)} ${nmToDsn(cy)})`,
+        );
+      }
     }
     out.push("    )");
   }
@@ -418,7 +494,7 @@ export function generateSpecctraDsnText(
               ? 1
               : 0,
       )
-      .map((p) => `${dsnIdent(p.refdes)}-${dsnIdent(p.pad_id)}`);
+      .map((p) => dsnIdent(`${p.refdes}-${p.pad_id}`));
     out.push(`    (net ${dsnQuote(net.name)}`);
     if (pins.length > 0) {
       out.push(`      (pins ${pins.join(" ")})`);
@@ -528,7 +604,8 @@ function parseSExpressions(input: string): SExpr[] {
       const ch = input[pos]!;
       if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
         pos++;
-      } else if (ch === "#") {
+      } else if (ch === ";") {
+        // Specctra uses ';' (not '#') for line comments so unquoted nets like #RESET parse cleanly.
         while (pos < len && input[pos] !== "\n") pos++;
       } else {
         break;
@@ -545,10 +622,11 @@ function parseSExpressions(input: string): SExpr[] {
         const c = input[pos]!;
         if (c === "\\") {
           pos++;
-          if (pos < len) {
-            out += input[pos]!;
-            pos++;
+          if (pos >= len) {
+            throw new Error("Unterminated escape sequence in Specctra .ses");
           }
+          out += input[pos]!;
+          pos++;
           continue;
         }
         if (c === '"') {
@@ -569,7 +647,8 @@ function parseSExpressions(input: string): SExpr[] {
         c === "\r" ||
         c === "\n" ||
         c === "(" ||
-        c === ")"
+        c === ")" ||
+        c === ";"
       ) {
         break;
       }
@@ -668,6 +747,18 @@ function unitToNm(unitRaw: string): number {
 }
 
 const MAX_SES_COORD_NM = 10_000_000_000;
+const MIN_SES_VIA_OD_NM = 150_000;
+const MAX_SES_VIA_OD_NM = 50_000_000;
+const MAX_SES_SEGMENTS = 10_000;
+const MAX_SES_POINTS_PER_WIRE = 4_000;
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseStrictDecimal(raw: string): number {
+  if (!STRICT_DECIMAL_RE.test(raw)) {
+    return Number.NaN;
+  }
+  return Number(raw);
+}
 
 function checkedSesNm(rawNm: number, label: string, positiveOnly = false): number {
   const n = Math.round(rawNm);
@@ -689,7 +780,7 @@ function extractResolutionNmPerUnit(node: SExpr[]): number | null {
   const resNode = findSublist(node, "resolution");
   if (resNode && resNode.length >= 3 && typeof resNode[1] === "string" && typeof resNode[2] === "string") {
     const baseNm = unitToNm(resNode[1]);
-    const div = Number(resNode[2]);
+    const div = parseStrictDecimal(resNode[2]);
     if (!Number.isFinite(div) || div <= 0) {
       throw new Error(`Invalid Specctra .ses resolution divisor '${resNode[2]}'`);
     }
@@ -790,7 +881,7 @@ function parseLibraryOutPadstacks(
       if (gTag === "circle" && geom.length >= 3 && typeof geom[1] === "string" && typeof geom[2] === "string") {
         const l = normalizeLayerName(geom[1]);
         if (l && !layersFound.includes(l)) layersFound.push(l);
-        const dia = Number(geom[2]);
+        const dia = parseStrictDecimal(geom[2]);
         if (!Number.isFinite(dia) || dia <= 0) {
           throw new Error(`Invalid Specctra .ses padstack '${psName}' circle diameter '${geom[2]}'`);
         }
@@ -805,10 +896,10 @@ function parseLibraryOutPadstacks(
       ) {
         const l = normalizeLayerName(geom[1]);
         if (l && !layersFound.includes(l)) layersFound.push(l);
-        const x1 = Number(geom[2]);
-        const y1 = Number(geom[3]);
-        const x2 = Number(geom[4]);
-        const y2 = Number(geom[5]);
+        const x1 = typeof geom[2] === "string" ? parseStrictDecimal(geom[2]) : Number.NaN;
+        const y1 = typeof geom[3] === "string" ? parseStrictDecimal(geom[3]) : Number.NaN;
+        const x2 = typeof geom[4] === "string" ? parseStrictDecimal(geom[4]) : Number.NaN;
+        const y2 = typeof geom[5] === "string" ? parseStrictDecimal(geom[5]) : Number.NaN;
         if (![x1, y1, x2, y2].every(Number.isFinite)) {
           throw new Error(`Invalid Specctra .ses padstack '${psName}' rect coordinates`);
         }
@@ -842,7 +933,7 @@ function parseLibraryOutPadstacks(
     const odNm = maxDiaNm > 0 ? maxDiaNm : (fromName.odNm ?? rules.min_via_od_nm);
     let drillNm = fromName.drillNm ?? rules.min_via_drill_nm;
     if (drillNm >= odNm) {
-      drillNm = Math.max(100_000, Math.round(odNm * 0.5));
+      drillNm = Math.max(50_000, odNm - 50_000);
     }
     const kind = inferKindFromSpan(span, lc);
     map.set(psName, { odNm, drillNm, span, kind });
@@ -911,55 +1002,80 @@ export function applyFreeroutingImport(
   };
 
   let skippedUnknownLayers = 0;
+  let totalParsedSegments = 0;
 
   for (const netNode of netNodes) {
     if (netNode.length < 2 || typeof netNode[1] !== "string") continue;
     const netName = netNode[1];
+    if (netName.length === 0) {
+      throw new Error("Invalid Specctra .ses net name: must not be empty");
+    }
+    assertNoControlChars(netName, "Specctra .ses net name");
     const bucket = getNetBucket(netName);
 
     for (let i = 2; i < netNode.length; i++) {
       const child = netNode[i];
       const tag = listTag(child);
       if (tag === "wire" && isList(child)) {
-        const pathNode =
-          findSublist(child, "path") ?? findSublist(child, "polyline_path");
-        if (!pathNode || pathNode.length < 7) continue;
-        if (typeof pathNode[1] !== "string" || typeof pathNode[2] !== "string") continue;
-        const layer = normalizeLayerName(pathNode[1]);
-        if (!layer || !active.includes(layer)) {
-          skippedUnknownLayers++;
-          continue;
+        const pathNodes: SExpr[][] = [];
+        for (let p = 1; p < child.length; p++) {
+          const sub = child[p];
+          const pTag = listTag(sub);
+          if ((pTag === "path" || pTag === "polyline_path") && isList(sub)) {
+            pathNodes.push(sub);
+          }
         }
-        const widthRaw = Number(pathNode[2]);
-        if (!Number.isFinite(widthRaw) || widthRaw <= 0) {
-          throw new Error(`Invalid Specctra .ses wire width '${pathNode[2]}' on net '${netName}'`);
-        }
-        const rawWidthNm = checkedSesNm(widthRaw * nmPerUnit, `wire width on net '${netName}'`, true);
-        const widthNm = Math.max(rules.min_trace_nm, rawWidthNm);
-
-        const pts: PtNm[] = [];
-        for (let k = 3; k + 1 < pathNode.length; k += 2) {
-          const xs = pathNode[k];
-          const ys = pathNode[k + 1];
-          if (typeof xs !== "string" || typeof ys !== "string") continue;
-          const xNum = Number(xs);
-          const yNum = Number(ys);
-          if (!Number.isFinite(xNum) || !Number.isFinite(yNum)) {
+        for (const pathNode of pathNodes) {
+          if (pathNode.length < 7) continue;
+          if (typeof pathNode[1] !== "string" || typeof pathNode[2] !== "string") continue;
+          const rawPtCount = Math.floor((pathNode.length - 3) / 2);
+          if (rawPtCount > MAX_SES_POINTS_PER_WIRE) {
             throw new Error(
-              `Invalid Specctra .ses wire coordinate (${xs}, ${ys}) on net '${netName}'`,
+              `Specctra .ses wire on net '${netName}' exceeds maximum points per wire (${MAX_SES_POINTS_PER_WIRE})`,
             );
           }
-          const pt: PtNm = [
-            checkedSesNm(xNum * nmPerUnit, `wire X coordinate on net '${netName}'`),
-            checkedSesNm(yNum * nmPerUnit, `wire Y coordinate on net '${netName}'`),
-          ];
-          const prev = pts[pts.length - 1];
-          if (!prev || prev[0] !== pt[0] || prev[1] !== pt[1]) {
-            pts.push(pt);
+          const layer = normalizeLayerName(pathNode[1]);
+          if (!layer || !active.includes(layer)) {
+            skippedUnknownLayers++;
+            continue;
           }
-        }
-        if (pts.length >= 2) {
-          bucket.wires.push({ layer, widthNm, pts });
+          const widthRaw = parseStrictDecimal(pathNode[2]);
+          if (!Number.isFinite(widthRaw) || widthRaw <= 0) {
+            throw new Error(`Invalid Specctra .ses wire width '${pathNode[2]}' on net '${netName}'`);
+          }
+          const rawWidthNm = checkedSesNm(widthRaw * nmPerUnit, `wire width on net '${netName}'`, true);
+          const widthNm = Math.max(rules.min_trace_nm, rawWidthNm);
+
+          const pts: PtNm[] = [];
+          for (let k = 3; k + 1 < pathNode.length; k += 2) {
+            const xs = pathNode[k];
+            const ys = pathNode[k + 1];
+            if (typeof xs !== "string" || typeof ys !== "string") continue;
+            const xNum = parseStrictDecimal(xs);
+            const yNum = parseStrictDecimal(ys);
+            if (!Number.isFinite(xNum) || !Number.isFinite(yNum)) {
+              throw new Error(
+                `Invalid Specctra .ses wire coordinate (${xs}, ${ys}) on net '${netName}'`,
+              );
+            }
+            const pt: PtNm = [
+              checkedSesNm(xNum * nmPerUnit, `wire X coordinate on net '${netName}'`),
+              checkedSesNm(yNum * nmPerUnit, `wire Y coordinate on net '${netName}'`),
+            ];
+            const prev = pts[pts.length - 1];
+            if (!prev || prev[0] !== pt[0] || prev[1] !== pt[1]) {
+              pts.push(pt);
+            }
+          }
+          if (pts.length >= 2) {
+            totalParsedSegments += pts.length - 1;
+            if (totalParsedSegments > MAX_SES_SEGMENTS) {
+              throw new Error(
+                `Specctra .ses total segments exceeds maximum (${MAX_SES_SEGMENTS})`,
+              );
+            }
+            bucket.wires.push({ layer, widthNm, pts });
+          }
         }
       } else if (tag === "via" && isList(child)) {
         if (
@@ -971,8 +1087,8 @@ export function applyFreeroutingImport(
           continue;
         }
         const psName = child[1];
-        const xNum = Number(child[2]);
-        const yNum = Number(child[3]);
+        const xNum = parseStrictDecimal(child[2]);
+        const yNum = parseStrictDecimal(child[3]);
         if (!Number.isFinite(xNum) || !Number.isFinite(yNum)) {
           throw new Error(
             `Invalid Specctra .ses via coordinate (${child[2]}, ${child[3]}) on net '${netName}'`,
@@ -1002,14 +1118,17 @@ export function applyFreeroutingImport(
           );
           odNm = parsed.odNm ?? rules.min_via_od_nm;
           drillNm = parsed.drillNm ?? rules.min_via_drill_nm;
-          if (drillNm >= odNm) {
-            drillNm = Math.max(100_000, Math.round(odNm * 0.5));
-          }
           span = parsed.span ?? ["top", "bottom"];
           kind = inferKindFromSpan(span, lc);
         }
         odNm = checkedSesNm(odNm, `via outer diameter on net '${netName}'`, true);
+        if (odNm < MIN_SES_VIA_OD_NM || odNm > MAX_SES_VIA_OD_NM) {
+          throw new Error(
+            `Specctra .ses via outer diameter on net '${netName}' out of valid range (${MIN_SES_VIA_OD_NM}..${MAX_SES_VIA_OD_NM} nm): ${odNm}`,
+          );
+        }
         drillNm = checkedSesNm(drillNm, `via drill diameter on net '${netName}'`, true);
+        drillNm = Math.min(drillNm, Math.max(50_000, odNm - 50_000));
         bucket.vias.push({ pos, drillNm, odNm, span, kind });
       }
     }

@@ -341,7 +341,11 @@ export function regulatorSpecFor(comp: ComponentIr): LdoSpec | BuckSpec | null {
   if (/\bBUCK\b|STEP-?DOWN|DC-?DC/.test(t) && aliasPads(comp, "FB", "VSENSE").length > 0) {
     return { kind: "buck", vref: 0.8, dmax: 0.9, eff: 0.88, iq: 1e-3, uvlo: 4, vinMaxV: ratedV, fixedOut: null, label: "generic buck (Vref 0.8 V assumed)" };
   }
-  if (/\bLDO\b|REGULATOR/.test(t) && aliasPads(comp, "VIN", "IN").length > 0 && aliasPads(comp, "VOUT", "OUT").length > 0) {
+  const hasVin = aliasPads(comp, "VIN", "IN").length > 0;
+  const hasVout = aliasPads(comp, "VOUT", "OUT").length > 0;
+  const hasGnd = aliasPads(comp, "GND", "VSS", "PGND").length > 0;
+  const has3Pins = comp.pads.filter((p) => p.hole_type !== "npth").length >= 3;
+  if (hasVin && hasVout && (/\bLDO\b|REGULATOR|REG_/.test(t) || (hasGnd && has3Pins))) {
     return { kind: "ldo", vset: ldoFixedVoltage(t), vrefAdj: 1.25, vdrop: 0.4, iq: 1e-3, vinMaxV: ratedV, label: "generic LDO (Vdrop 0.4 V assumed)" };
   }
   return null;
@@ -1046,8 +1050,9 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
     return seen;
   };
   const downstream = reach(regOutNets);
+  const allComps = [...board.components].sort((a, b) => (a.refdes < b.refdes ? -1 : a.refdes > b.refdes ? 1 : 0));
   const connectorsOn = new Map<string, ComponentIr[]>();
-  for (const c of comps) {
+  for (const c of allComps) {
     if (!isConnector(c)) continue;
     for (const p of c.pads) if (p.net) connectorsOn.set(p.net, [...(connectorsOn.get(p.net) ?? []), c]);
   }
@@ -1094,7 +1099,12 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
     let score = 0;
     if (/^(VIN|V_IN|IN|INPUT|VEXT|DCIN|DC_IN|VBAT|V_BAT|VBATT|BATT|BAT|LIPO|VSUP|VSUPPLY|PWR_IN|VPWR|VCC_IN)|_(IN|INPUT|RAW|UNPROT)$/i.test(name)) score += 4;
     const isOutConn = (c: ComponentIr) => OUTPUT_CONN_RE.test(c.refdes) || /OUT/i.test(c.value ?? "") || OUTPUT_CONN_RE.test(c.value ?? "");
-    const conn = conns.find((c) => !isOutConn(c)) ?? conns[0] ?? null;
+    const conn =
+      conns.find((c) => !c.dnp && !isOutConn(c)) ??
+      conns.find((c) => !isOutConn(c)) ??
+      conns.find((c) => !c.dnp) ??
+      conns[0] ??
+      null;
     if (conns.length) score += 2;
     if (conn && /\bIN\b|INPUT|PWR|POWER|DC|BAT|BATT|LIPO|SUPPLY/i.test(`${conn.refdes} ${conn.value ?? ""}`)) score += 1;
     if (conns.length && conns.every(isOutConn)) score -= 3;

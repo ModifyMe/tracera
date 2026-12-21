@@ -85,8 +85,8 @@ fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                 i += 1;
             }
             b';' => {
-                // Line comment until newline or EOF
-                while i < len && bytes[i] != b'\n' {
+                // Line comment until LF, CR, or EOF
+                while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
                     i += 1;
                 }
             }
@@ -1023,5 +1023,20 @@ mod tests {
             "expected token count error, got: {}",
             err.msg
         );
+    }
+
+    #[test]
+    fn test_semicolon_comment_terminates_on_cr() {
+        let rules = DesignRules::jlcpcb_2l();
+        let fp_src = "; header \"unterminated\r(footprint \"CRMod\"\r  (attr smd)\r  (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\"))\r)";
+        let comp = parse_kicad_mod(fp_src, &rules).unwrap();
+        assert_eq!(comp.footprint_name, "CRMod");
+        assert_eq!(comp.pads.len(), 1);
+
+        let exprs = parse_sexprs(
+            "; comment with (parens\r(version 1)\r(rule \"r1\" (constraint clearance (min 0.3mm)))",
+        )
+        .unwrap();
+        assert_eq!(exprs.len(), 2);
     }
 }

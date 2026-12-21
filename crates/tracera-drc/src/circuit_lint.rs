@@ -741,7 +741,7 @@ fn bridge_resistance_ohms(comp: &Component) -> Option<f64> {
 }
 
 /// Solve exact effective resistance `R_eq(src, gnd)` in Ohms for a connected resistive network
-/// (`n_nodes <= 64`) using Gaussian elimination with partial pivoting on the grounded nodal
+/// (`n_nodes <= 128`) using Gaussian elimination with partial pivoting on the grounded nodal
 /// admittance matrix (`G * V = I`, `I[src] = 1.0`, `V[gnd] = 0`).
 #[inline(never)]
 fn solve_effective_resistance_ohms(
@@ -855,10 +855,13 @@ impl<'a> ZeroOhmGroups<'a> {
                 })
             })
             .collect();
+        const MAX_BRIDGE_PADS: usize = 32;
+        const STEP_C_LOW_R_OHMS: f64 = 2.0;
+        const STEP_C_MAX_NODES: usize = 128;
         let mut edges: Vec<(usize, usize, f64)> = Vec::new();
         for comp in state.components.values() {
             let cu_pads = comp.pads.iter().filter(|p| p.has_copper()).count();
-            let is_bridge = (2..=8).contains(&cu_pads)
+            let is_bridge = (2..=MAX_BRIDGE_PADS).contains(&cu_pads)
                 && (is_resistor(comp)
                     || is_inductor(comp)
                     || comp.refdes.starts_with('R')
@@ -873,29 +876,26 @@ impl<'a> ZeroOhmGroups<'a> {
             let Some(ohms) = bridge_resistance_ohms(comp) else {
                 continue;
             };
-            let mut nets: [&str; 8] = [""; 8];
-            let mut count = 0usize;
+            let mut nets: Vec<&str> = Vec::new();
             for pad in &comp.pads {
                 if pad.has_copper() {
                     if let Some(nn) = pad_net(pad_to_net, &comp.refdes, &pad.id) {
-                        if !nets[..count].contains(&nn) && count < 8 {
-                            nets[count] = nn;
-                            count += 1;
+                        if !nets.contains(&nn) && nets.len() < MAX_BRIDGE_PADS {
+                            nets.push(nn);
                         }
                     }
                 }
             }
-            if count < 2 {
+            if nets.len() < 2 {
                 continue;
             }
-            let mut idxs = [0usize; 8];
-            let mut icount = 0usize;
-            for &nn in &nets[..count] {
+            let mut idxs: Vec<usize> = Vec::with_capacity(nets.len());
+            for &nn in &nets {
                 if let Ok(idx) = g.names.binary_search(&nn) {
-                    idxs[icount] = idx;
-                    icount += 1;
+                    idxs.push(idx);
                 }
             }
+            let icount = idxs.len();
             if icount < 2 {
                 continue;
             }
@@ -1031,9 +1031,9 @@ impl<'a> ZeroOhmGroups<'a> {
                 break;
             }
         }
-        // Step C (exact nodal admittance): for any remaining resistive mesh whose connected
-        // component has <= 64 nodes and >= 2 power/GND rail roots, compute exact effective
-        // resistance R_eq(r_a, r_b) via Gaussian elimination with partial pivoting.
+        // Step C (exact nodal admittance): run FIRST on the low-resistance subgraph
+        // (r <= 2.0 Ohm, node cap 128) so unrelated 100 Ohm networks cannot push a low-R
+        // shorting mesh past the component cap, then on the full <= 100 Ohm graph (node cap 128).
         if !edges.is_empty() {
             let mut visited = vec![false; n];
             let mut local_idx = vec![usize::MAX; n];
@@ -1097,67 +1097,78 @@ impl<'a> ZeroOhmGroups<'a> {
                         root_is_rail[r] = true;
                     }
                 }
-                visited.fill(false);
                 let mut to_union: Vec<(usize, usize)> = Vec::new();
                 let mut stack: Vec<usize> = Vec::new();
                 let mut comp_nodes: Vec<usize> = Vec::new();
                 let mut rail_nodes: Vec<usize> = Vec::new();
                 let mut comp_edges: Vec<(usize, usize, f64)> = Vec::new();
-                for start in 0..n {
-                    if visited[start] || adj[start].is_empty() {
-                        continue;
-                    }
-                    comp_nodes.clear();
-                    rail_nodes.clear();
-                    stack.clear();
-                    visited[start] = true;
-                    stack.push(start);
-                    while let Some(u) = stack.pop() {
-                        comp_nodes.push(u);
-                        if root_is_rail[u] {
-                            rail_nodes.push(u);
+                for max_edge_r in [Some(STEP_C_LOW_R_OHMS), None] {
+                    visited.fill(false);
+                    for start in 0..n {
+                        if visited[start] || adj[start].is_empty() {
+                            continue;
                         }
-                        for &(v, _) in &adj[u] {
-                            if !visited[v] {
-                                visited[v] = true;
-                                stack.push(v);
+                        comp_nodes.clear();
+                        rail_nodes.clear();
+                        stack.clear();
+                        visited[start] = true;
+                        stack.push(start);
+                        while let Some(u) = stack.pop() {
+                            comp_nodes.push(u);
+                            if root_is_rail[u] {
+                                rail_nodes.push(u);
                             }
-                        }
-                    }
-                    if rail_nodes.len() < 2 || comp_nodes.len() > 64 {
-                        continue;
-                    }
-                    for (li, &node) in comp_nodes.iter().enumerate() {
-                        local_idx[node] = li;
-                    }
-                    comp_edges.clear();
-                    for &u in &comp_nodes {
-                        let lu = local_idx[u];
-                        for &(v, cond) in &adj[u] {
-                            if u < v {
-                                comp_edges.push((lu, local_idx[v], cond));
-                            }
-                        }
-                    }
-                    for ia in 0..rail_nodes.len() {
-                        let ra = rail_nodes[ia];
-                        let la = local_idx[ra];
-                        for &rb in &rail_nodes[(ia + 1)..] {
-                            let lb = local_idx[rb];
-                            if let Some(r_eq) = solve_effective_resistance_ohms(
-                                comp_nodes.len(),
-                                &comp_edges,
-                                la,
-                                lb,
-                            ) {
-                                if r_eq.is_finite() && (0.0..=0.1 + 1e-6).contains(&r_eq) {
-                                    to_union.push((ra, rb));
+                            for &(v, cond) in &adj[u] {
+                                if max_edge_r.is_some_and(|mr| 1.0 / cond > mr + 1e-9) {
+                                    continue;
+                                }
+                                if !visited[v] {
+                                    visited[v] = true;
+                                    stack.push(v);
                                 }
                             }
                         }
+                        if rail_nodes.len() < 2 || comp_nodes.len() > STEP_C_MAX_NODES {
+                            continue;
+                        }
+                        for (li, &node) in comp_nodes.iter().enumerate() {
+                            local_idx[node] = li;
+                        }
+                        comp_edges.clear();
+                        for &u in &comp_nodes {
+                            let lu = local_idx[u];
+                            for &(v, cond) in &adj[u] {
+                                if max_edge_r.is_some_and(|mr| 1.0 / cond > mr + 1e-9) {
+                                    continue;
+                                }
+                                if u < v {
+                                    comp_edges.push((lu, local_idx[v], cond));
+                                }
+                            }
+                        }
+                        for ia in 0..rail_nodes.len() {
+                            let ra = rail_nodes[ia];
+                            let la = local_idx[ra];
+                            for &rb in &rail_nodes[(ia + 1)..] {
+                                let lb = local_idx[rb];
+                                if let Some(r_eq) = solve_effective_resistance_ohms(
+                                    comp_nodes.len(),
+                                    &comp_edges,
+                                    la,
+                                    lb,
+                                ) {
+                                    if r_eq.is_finite() && (0.0..=0.1 + 1e-6).contains(&r_eq) {
+                                        to_union.push((ra, rb));
+                                    }
+                                }
+                            }
+                        }
+                        for &node in &comp_nodes {
+                            local_idx[node] = usize::MAX;
+                        }
                     }
-                    for &node in &comp_nodes {
-                        local_idx[node] = usize::MAX;
+                    if !to_union.is_empty() {
+                        break;
                     }
                 }
                 let mut any_merged = false;
@@ -4305,6 +4316,112 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
             "5-pad Kelvin 0.001R shunt must fail CircuitPowerDomainShort"
+        );
+    }
+
+    #[test]
+    fn r8_p0_2_low_r_subgraph_first_pass_and_p1_1_kelvin_9pad() {
+        // R8-A P0-2: Reproduce mesh_65nodes_100R.trc — a 0.0933 Ohm 5V-3V3 mesh attached via
+        // 100R edges to a 62-node 100R graph (67 nodes total).
+        let mut st = BoardState::new();
+        for i in 1..=9 {
+            add_comp(&mut st, comp(&format!("R{i}"), "RES_0603", "0.14R", &["1", "2"]));
+        }
+        for i in 1..=124 {
+            add_comp(&mut st, comp(&format!("RD{i}"), "RES_0603", "100R", &["1", "2"]));
+        }
+        add_comp(&mut st, comp("RT1", "RES_0603", "100R", &["1", "2"]));
+        add_comp(&mut st, comp("RT2", "RES_0603", "100R", &["1", "2"]));
+
+        add_net(&mut st, "5V", &[("R1", "1"), ("R2", "1"), ("R3", "1")], true, None);
+        add_net(&mut st, "3V3", &[("R4", "2"), ("R5", "2"), ("R6", "2")], true, None);
+        add_net(
+            &mut st,
+            "N1",
+            &[("R1", "2"), ("R4", "1"), ("R7", "1"), ("R9", "2"), ("RT1", "1")],
+            false,
+            None,
+        );
+        add_net(
+            &mut st,
+            "N2",
+            &[("R2", "2"), ("R5", "1"), ("R7", "2"), ("R8", "1"), ("RT2", "1")],
+            false,
+            None,
+        );
+        add_net(
+            &mut st,
+            "N3",
+            &[("R3", "2"), ("R6", "1"), ("R8", "2"), ("R9", "1")],
+            false,
+            None,
+        );
+
+        let mut d_pads: Vec<Vec<(String, String)>> = vec![Vec::new(); 62];
+        d_pads[0].push(("RT1".to_string(), "2".to_string()));
+        d_pads[1].push(("RT2".to_string(), "2".to_string()));
+        for k in 0..62usize {
+            let rd1 = format!("RD{}", 2 * k + 1);
+            let rd2 = format!("RD{}", 2 * k + 2);
+            d_pads[k].push((rd1.clone(), "1".to_string()));
+            d_pads[(k + 1) % 62].push((rd1, "2".to_string()));
+            d_pads[k].push((rd2.clone(), "1".to_string()));
+            d_pads[(k + 2) % 62].push((rd2, "2".to_string()));
+        }
+        for (idx, pads) in d_pads.iter().enumerate() {
+            let refs: Vec<(&str, &str)> =
+                pads.iter().map(|(r, p)| (r.as_str(), p.as_str())).collect();
+            add_net(&mut st, &format!("D{idx}"), &refs, false, None);
+        }
+
+        let t0 = std::time::Instant::now();
+        let rep = crate::verify_board(&st);
+        let elapsed = t0.elapsed();
+        assert!(
+            rep.erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "mesh_65nodes_100R (0.0933R mesh + 62-node 100R graph) must fire CircuitPowerDomainShort"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "mesh_65nodes_100R verification took {elapsed:?}, expected < 50ms"
+        );
+
+        // R8-A P1-1: 9-pad Kelvin shunt RES_KELVIN_9 0.001R
+        let mut st_k9 = BoardState::new();
+        add_comp(
+            &mut st_k9,
+            comp(
+                "R1",
+                "RES_KELVIN_9",
+                "0.001R",
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9"],
+            ),
+        );
+        add_net(&mut st_k9, "5V", &[("R1", "1")], true, None);
+        add_net(&mut st_k9, "3V3", &[("R1", "2")], true, None);
+        add_net(
+            &mut st_k9,
+            "S1",
+            &[
+                ("R1", "3"),
+                ("R1", "4"),
+                ("R1", "5"),
+                ("R1", "6"),
+                ("R1", "7"),
+                ("R1", "8"),
+                ("R1", "9"),
+            ],
+            false,
+            None,
+        );
+        assert!(
+            crate::verify_board(&st_k9)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "9-pad Kelvin 0.001R shunt must fail CircuitPowerDomainShort"
         );
     }
 }

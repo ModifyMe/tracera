@@ -89,6 +89,13 @@ function extractBoard(params: Record<string, unknown> | undefined): BoardIrV1 | 
   if (!candidate || typeof candidate !== "object") return null;
   const b = candidate as Partial<BoardIrV1>;
   if (!Array.isArray(b.components)) return null;
+  const components = assertObjectArray<BoardIrV1["components"][number]>(b.components, "board.components");
+  for (let i = 0; i < components.length; i++) {
+    const comp = components[i]!;
+    if (Array.isArray(comp.pads)) {
+      assertObjectArray(comp.pads, `board.components[${i}].pads`);
+    }
+  }
   return {
     ir_version: typeof b.ir_version === "number" ? b.ir_version : 1,
     outline: b.outline ?? null,
@@ -122,7 +129,7 @@ function extractBoard(params: Record<string, unknown> | undefined): BoardIrV1 | 
       allow_stacked_microvias: false,
     },
     panel: b.panel ?? null,
-    components: assertObjectArray<BoardIrV1["components"][number]>(b.components, "board.components"),
+    components,
     nets: assertObjectArray<BoardIrV1["nets"][number]>(b.nets, "board.nets"),
     diff_pairs: Array.isArray(b.diff_pairs) ? b.diff_pairs : [],
     plane_intents: Array.isArray(b.plane_intents) ? b.plane_intents : [],

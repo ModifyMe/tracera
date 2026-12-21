@@ -6,7 +6,7 @@ import { applyBusMatch, computeNetLengthStats } from "../src/bus_match.ts";
 import { distPt, fmtMm, NM_PER_MM, pointInPolygon, pointToRectDist, pointToSegmentDist } from "../src/geom.ts";
 import { assertSafeTrcDelta, handleRequest } from "../src/index.ts";
 import { applyRfViaFence } from "../src/rf_fence.ts";
-import { applyFreeroutingImport, exportSpecctraDsn } from "../src/specctra.ts";
+import { applyFreeroutingImport, exportSpecctraDsn, generateSpecctraDsnText } from "../src/specctra.ts";
 import type {
   BoardIrV1,
   ComponentIr,
@@ -1852,5 +1852,372 @@ describe("Round 7 adversarial hardening fixes (R7-D - advanced)", () => {
     const nanRes = applyBusMatch(nanBoard, { nets: ["CLK"], target_mm: 50 });
     expect(performance.now() - t2).toBeLessThan(20);
     expect(nanRes.trc_delta).toBe("");
+  });
+});
+
+describe("Round 8 adversarial hardening fixes (R8-Fixer C - advanced)", () => {
+  test("R8-B P0-1/P0-2: symmetric backslash and quote escaping round-trips QUOTE\"NET, QUOTE'NET, BS\\NET, BS\\\"NET without collisions", () => {
+    const board = makeBaseBoard(40, 30, 2, "2l");
+    const trickyNets = ['QUOTE"NET', "QUOTE'NET", "BS\\NET", 'BS\\"NET'];
+    for (const n of trickyNets) {
+      board.nets.push({
+        name: n,
+        power_source: false,
+        pads: [],
+        class: {
+          width_nm: null,
+          clearance_nm: null,
+          via_drill_nm: null,
+          via_od_nm: null,
+          priority: 0,
+          voltage_coated_warn_v: null,
+          voltage_mv: null,
+          current_ma: null,
+        },
+      });
+    }
+
+    const dsn = generateSpecctraDsnText(board, "escape.dsn");
+    // Must NOT rewrite double quotes to single quotes
+    expect(dsn).toContain('(net "QUOTE\\"NET"');
+    expect(dsn).toContain('(net "QUOTE\'NET"');
+    expect(dsn).toContain('(net "BS\\\\NET"');
+    expect(dsn).toContain('(net "BS\\\\\\"NET"');
+
+    // Round-trip through .ses import
+    const ses = `(session "escape.ses"
+  (routes
+    (resolution um 10)
+    (network_out
+      (net "QUOTE\\"NET" (wire (path F.Cu 1500 0 0 10000 0)))
+      (net "QUOTE'NET" (wire (path F.Cu 1500 0 1000 10000 1000)))
+      (net "BS\\\\NET" (wire (path F.Cu 1500 0 2000 10000 2000)))
+      (net "BS\\\\\\"NET" (wire (path F.Cu 1500 0 3000 10000 3000)))
+    )
+  )
+)`;
+    const resp = handleRequest({
+      jsonrpc: "2.0",
+      id: 801,
+      method: "transform/apply",
+      params: { board, op: "freerouting_import", params: { ses, replace: true } },
+    });
+    expect(resp.error).toBeUndefined();
+    const trc = (resp.result as { trc_delta: string }).trc_delta;
+    expect(trc).toContain('unroute("QUOTE\\"NET", include_locked=false)');
+    expect(trc).toContain('unroute("QUOTE\'NET", include_locked=false)');
+    expect(trc).toContain('unroute("BS\\\\NET", include_locked=false)');
+    expect(trc).toContain('unroute("BS\\\\\\"NET", include_locked=false)');
+    const unrouteLines = trc.split("\n").filter((l) => l.startsWith("unroute("));
+    expect(new Set(unrouteLines).size).toBe(4);
+
+    // Trailing backslash before EOF in .ses string is rejected cleanly
+    const badEsc = `(session "bad.ses" (routes (network_out (net "A\\`;
+    const badResp = handleRequest({
+      jsonrpc: "2.0",
+      id: 802,
+      method: "transform/apply",
+      params: { board, op: "freerouting_import", params: { ses: badEsc } },
+    });
+    expect(badResp.error?.code).toBe(-32602);
+  });
+
+  test("R8-B P0-3: .ses rejects empty or control-character net names with -32602", () => {
+    const board = makeBaseBoard(40, 30, 2, "2l");
+    const badNets = ["", "GND\nCLK", "GND\rCLK", "GND\x00CLK", "GND\x1fCLK", "GND\x7fCLK"];
+    for (const bad of badNets) {
+      const ses = `(session "bad.ses"
+  (routes
+    (resolution um 10)
+    (network_out
+      (net "${bad}" (wire (path F.Cu 1500 0 0 10000 0)))
+    )
+  )
+)`;
+      const resp = handleRequest({
+        jsonrpc: "2.0",
+        id: 803,
+        method: "transform/apply",
+        params: { board, op: "freerouting_import", params: { ses, replace: true } },
+      });
+      expect(resp.error?.code).toBe(-32602);
+      expect(resp.error?.message).toMatch(/empty|control characters/i);
+    }
+  });
+
+  test("R8-B P1-1/P1-2/P1-3/P1-4: pin quoting, rotated padstacks, NPTH on all copper layers, and layer-specific keepouts", () => {
+    const board = makeBaseBoard(40, 30, 4, "4l_7628");
+    const makePad = (
+      id: string,
+      shape: PadIr["shape"],
+      size: PtNm,
+      rot_mdeg: number,
+      hole_type: PadIr["hole_type"] = "none",
+      drill_nm = 0,
+      net: string | null = "SIG",
+    ): PadIr => ({
+      id,
+      pos: [0, 0],
+      world_pos: [10_000_000, 10_000_000],
+      size,
+      rot_mdeg,
+      world_rot_mdeg: rot_mdeg,
+      shape,
+      radius_nm: shape === "rounded_rect" ? 100_000 : 0,
+      hole_type,
+      drill_nm,
+      slot_nm: null,
+      mask_expansion_nm: 50_000,
+      paste_apertures: [],
+      pin_type: "passive",
+      thermal_relief: true,
+      fine_pitch: false,
+      net,
+    });
+    board.components.push({
+      refdes: "U1",
+      footprint_name: "MIXED_FP",
+      value: "TEST",
+      lcsc: null,
+      mpn: null,
+      voltage_rating_mv: null,
+      power_rating_mw: null,
+      sch_group: null,
+      mount_type: "smd",
+      dnp: false,
+      side: "top",
+      pos: [10_000_000, 10_000_000],
+      rot_mdeg: 0,
+      locked: false,
+      allow_edge_overhang: false,
+      edge_datum_local: [0, 0],
+      cpl_rot_offset_mdeg: 0,
+      cpl_xy_offset_nm: [0, 0],
+      height_nm: 1_000_000,
+      courtyard: [-2_000_000, -2_000_000, 2_000_000, 2_000_000],
+      body: [-1_500_000, -1_500_000, 1_500_000, 1_500_000],
+      pads: [
+        makePad("1 2", "rect", [2_000_000, 1_000_000], 90_000),
+        makePad("R45", "rect", [2_000_000, 1_000_000], 45_000),
+        makePad("RR30", "rounded_rect", [2_000_000, 1_000_000], 30_000),
+        makePad("O90", "obround", [2_000_000, 1_000_000], 90_000),
+        makePad("O45", "obround", [2_000_000, 1_000_000], 45_000),
+        makePad("MH1", "circle", [3_200_000, 3_200_000], 0, "npth", 3_200_000, null),
+      ],
+      pin_aliases: {},
+      nc_pads: [],
+      silk: [],
+      thermal_vias: [],
+    });
+    board.nets.push({
+      name: "SIG",
+      power_source: false,
+      pads: [
+        { refdes: "U1", pad_id: "1 2" },
+        { refdes: "U 2", pad_id: "A(1)" },
+        { refdes: "U3", pad_id: "1" },
+      ],
+      class: {
+        width_nm: null,
+        clearance_nm: null,
+        via_drill_nm: null,
+        via_od_nm: null,
+        priority: 0,
+        voltage_coated_warn_v: null,
+        voltage_mv: null,
+        current_ma: null,
+      },
+    });
+    board.keepouts!.push(
+      {
+        label: "TOP_ONLY",
+        shape: { kind: "rect", rect: [1_000_000, 1_000_000, 5_000_000, 5_000_000] },
+        layers: "top",
+        layer_mask: 1 << 0,
+        block_copper: true,
+        block_vias: false,
+        block_components: false,
+      },
+      {
+        label: "OUTER_PAIR",
+        shape: { kind: "circle", center: [8_000_000, 8_000_000], radius_nm: 1_500_000 },
+        layers: "both",
+        layer_mask: (1 << 0) | (1 << 1),
+        block_copper: false,
+        block_vias: true,
+        block_components: false,
+      },
+      {
+        label: "ALL_LAYERS",
+        shape: { kind: "rect", rect: [12_000_000, 12_000_000, 14_000_000, 14_000_000] },
+        layers: "all",
+        layer_mask: 0b1111,
+        block_copper: true,
+        block_vias: true,
+        block_components: false,
+      },
+      {
+        label: "ZERO_MASK",
+        shape: { kind: "rect", rect: [15_000_000, 15_000_000, 16_000_000, 16_000_000] },
+        layers: "none",
+        layer_mask: 0,
+        block_copper: true,
+        block_vias: true,
+        block_components: false,
+      },
+    );
+
+    const dsn = generateSpecctraDsnText(board, "r8.dsn");
+
+    // P1-1: Single quoted pin references (never mid-token U1-"1 2")
+    expect(dsn).toContain('(pins "U 2-A(1)" "U1-1 2" U3-1)');
+    expect(dsn).not.toContain('U1-"1 2"');
+
+    // P1-2: Rotated padstacks (90 deg swaps w/h; 30/45 deg emits rotated polygon)
+    expect(dsn).toContain('(shape (rect F.Cu -5000 -10000 5000 10000))');
+    expect(dsn).toContain('(shape (path F.Cu 10000 0 -5000 0 5000))');
+    expect(dsn).toContain('(padstack "Pad_R_20000x10000_T_A45"\n      (shape (polygon F.Cu 0 ');
+    expect(dsn).toContain('(padstack "Pad_R_20000x10000_T_A30"\n      (shape (polygon F.Cu 0 ');
+    expect(dsn).toContain('(padstack "Pad_O_20000x10000_T_A45"\n      (shape (polygon F.Cu 0 ');
+
+    // P1-3: NPTH padstack blocks ALL 4 copper layers
+    const npthIdx = dsn.indexOf('(padstack "Pad_C_32000_NPTH"');
+    expect(npthIdx).toBeGreaterThan(-1);
+    const npthBlock = dsn.slice(npthIdx, dsn.indexOf("    )", npthIdx));
+    for (const kl of ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]) {
+      expect(npthBlock).toContain(`(shape (circle ${kl} 32000))`);
+    }
+
+    // P1-4: Layer-specific keepouts (signal only when all layers are masked; zero mask skipped)
+    expect(dsn).toContain('(keepout "TOP_ONLY"\n      (rect F.Cu 10000 10000 50000 50000)\n    )');
+    expect(dsn).toContain(
+      '(via_keepout "OUTER_PAIR"\n      (circle F.Cu 30000 80000 80000)\n      (circle B.Cu 30000 80000 80000)\n    )',
+    );
+    expect(dsn).toContain(
+      '(keepout "ALL_LAYERS"\n      (rect signal 120000 120000 140000 140000)\n    )',
+    );
+    expect(dsn).not.toContain("ZERO_MASK");
+  });
+
+  test("R8-B P1-5/P1-6: unquoted #RESET net, ';' comments, via OD bounds [0.15..50mm], and drill < od clamping", () => {
+    const board = makeBaseBoard(40, 30, 2, "2l");
+    const ses = `; leading Specctra comment
+(session "r8.ses"
+  (routes
+    (resolution um 10)
+    (library_out
+      (padstack TinyClamp
+        (shape (circle F.Cu 1500))
+        (shape (circle B.Cu 1500))
+      )
+    )
+    (network_out
+      (net #RESET;inline comment
+        (wire (path F.Cu 1500 0 0 10000 0))
+        (via "Via[0-1]_150:200_um" 5000 0)
+        (via TinyClamp 8000 0)
+      )
+      (net #CS
+        (wire (path B.Cu 1500 0 1000 10000 1000))
+      )
+    )
+  )
+)`;
+    const res = applyFreeroutingImport(board, { ses });
+    assertSafeTrcDelta(res.trc_delta);
+    expect(res.trc_delta).toContain('route("#RESET"');
+    expect(res.trc_delta).toContain('route("#CS"');
+    const vias = parseEmittedVias(res.trc_delta);
+    expect(vias.length).toBe(2);
+    for (const v of vias) {
+      const drill = Number(/drill=([0-9.]+)/.exec(v.line)![1]);
+      const od = Number(/od=([0-9.]+)/.exec(v.line)![1]);
+      expect(od).toBeCloseTo(0.15, 6);
+      expect(drill).toBeLessThan(od);
+      expect(drill).toBeCloseTo(0.1, 6);
+    }
+
+    // Tiny OD < 150_000 nm and huge OD > 50_000_000 nm rejected with -32602
+    for (const badPs of ["Via[0-1]_100:50_um", "Via[0-1]_60000:300_um"]) {
+      const badSes = `(session "b.ses" (routes (resolution um 10) (network_out (net N1 (via "${badPs}" 1000 1000)))))`;
+      const resp = handleRequest({
+        jsonrpc: "2.0",
+        id: 804,
+        method: "transform/apply",
+        params: { board, op: "freerouting_import", params: { ses: badSes } },
+      });
+      expect(resp.error?.code).toBe(-32602);
+      expect(resp.error?.message).toMatch(/outer diameter/i);
+    }
+  });
+
+  test("R8-B P2-1: strict decimal parsing, multi-path wires, and segment/point DoS caps", () => {
+    const board = makeBaseBoard(40, 30, 2, "2l");
+
+    // Reject hex literals and empty strings
+    for (const badNum of ["0x1000", '""']) {
+      const badSes = `(session "h.ses" (routes (resolution um 10) (network_out (net N1 (wire (path F.Cu ${badNum} 0 0 1000 0))))))`;
+      const resp = handleRequest({
+        jsonrpc: "2.0",
+        id: 805,
+        method: "transform/apply",
+        params: { board, op: "freerouting_import", params: { ses: badSes } },
+      });
+      expect(resp.error?.code).toBe(-32602);
+    }
+    const badResHex = `(session "h.ses" (routes (resolution mm 0x10) (network_out (net N1 (wire (path F.Cu 1 0 0 10 0))))))`;
+    expect(
+      handleRequest({
+        jsonrpc: "2.0",
+        id: 806,
+        method: "transform/apply",
+        params: { board, op: "freerouting_import", params: { ses: badResHex } },
+      }).error?.code,
+    ).toBe(-32602);
+
+    // Multi-path inside a single (wire ...) imports ALL paths (path + polyline_path)
+    const multiPathSes = `(session "mp.ses"
+  (routes
+    (resolution um 10)
+    (network_out
+      (net SIG
+        (wire
+          (path F.Cu 1500 0 0 10000 0)
+          (path F.Cu 1500 10000 0 10000 10000)
+          (polyline_path B.Cu 2000 0 2000 20000 2000)
+        )
+      )
+    )
+  )
+)`;
+    const mpRes = applyFreeroutingImport(board, { ses: multiPathSes });
+    expect(parseEmittedRoutes(mpRes.trc_delta).length).toBe(3);
+
+    // DoS cap: wire with > 4_000 points rejected with -32602
+    const pts = Array.from({ length: 4_005 }, (_, i) => `${i * 10} 0`).join(" ");
+    const manyPtsSes = `(session "dos1.ses" (routes (resolution um 10) (network_out (net N1 (wire (path F.Cu 1500 ${pts}))))))`;
+    const rPts = handleRequest({
+      jsonrpc: "2.0",
+      id: 807,
+      method: "transform/apply",
+      params: { board, op: "freerouting_import", params: { ses: manyPtsSes } },
+    });
+    expect(rPts.error?.code).toBe(-32602);
+    expect(rPts.error?.message).toMatch(/maximum points per wire/i);
+
+    // DoS cap: > 10_000 total segments rejected with -32602
+    const wires = Array.from(
+      { length: 10_005 },
+      (_, i) => `(wire (path F.Cu 1500 0 ${i} 100 ${i}))`,
+    ).join("");
+    const manyWiresSes = `(session "dos2.ses" (routes (resolution um 10) (network_out (net N1 ${wires}))))`;
+    const rWires = handleRequest({
+      jsonrpc: "2.0",
+      id: 808,
+      method: "transform/apply",
+      params: { board, op: "freerouting_import", params: { ses: manyWiresSes } },
+    });
+    expect(rWires.error?.code).toBe(-32602);
+    expect(rWires.error?.message).toMatch(/maximum \(10000\)/i);
   });
 });

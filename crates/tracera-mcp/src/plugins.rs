@@ -33,66 +33,7 @@ pub const MAX_VIOLATIONS_PER_PLUGIN: usize = 256;
 pub const MAX_TRC_DELTA_BYTES: usize = 256 * 1024;
 pub const MAX_PART_CACHE_ENTRIES: usize = 512;
 
-const FORBIDDEN_SHELLS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "ash",
-    "ksh",
-    "csh",
-    "tcsh",
-    "fish",
-    "busybox",
-    "env",
-    "xargs",
-    "find",
-    "awk",
-    "gawk",
-    "mawk",
-    "nawk",
-    "setsid",
-    "nice",
-    "timeout",
-    "stdbuf",
-    "nohup",
-    "chroot",
-    "strace",
-    "ltrace",
-    "bunx",
-    "npx",
-    "git",
-    "perl",
-    "ruby",
-    "php",
-    "lua",
-    "tclsh",
-    "wish",
-    "cmd",
-    "cmd.exe",
-    "powershell",
-    "powershell.exe",
-    "pwsh",
-    "pwsh.exe",
-    "wscript",
-    "cscript",
-    "sed",
-    "taskset",
-    "prlimit",
-    "flock",
-    "unshare",
-    "ionice",
-    "chrt",
-    "deno",
-    "npm",
-    "pnpm",
-    "time",
-    "numactl",
-    "watch",
-    "parallel",
-    "uvx",
-    "pnpx",
-];
+const ALLOWED_RUNTIMES: &[&str] = &["bun", "node", "python", "python3"];
 
 /// Configuration for Tier-1 module directories and Tier-2 external stdio plugins.
 /// Default-deny: `allow_plugins` is empty and `trust_workspace_plugins` / `allow_plugin_net` are `false`.
@@ -324,17 +265,34 @@ fn extract_str_list(obj: &Json, key: &str, max_items: usize) -> Result<Vec<Strin
 }
 
 #[inline(never)]
-fn is_forbidden_shell_cmd(cmd0: &str) -> bool {
-    let base = cmd0.rsplit(['/', '\\']).next().unwrap_or(cmd0);
-    FORBIDDEN_SHELLS
-        .iter()
-        .any(|s| base.eq_ignore_ascii_case(s))
+fn cmd_base_stem(cmd: &str) -> &str {
+    let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    let bytes = base.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
+}
+
+#[inline(never)]
+fn is_allowed_runtime_name(cmd: &str) -> bool {
+    let stem = cmd_base_stem(cmd);
+    ALLOWED_RUNTIMES.iter().any(|r| stem.eq_ignore_ascii_case(r))
 }
 
 #[inline(never)]
 fn is_bun_cmd(cmd0: &str) -> bool {
-    let base = cmd0.rsplit(['/', '\\']).next().unwrap_or(cmd0);
-    base.eq_ignore_ascii_case("bun") || base.eq_ignore_ascii_case("bun.exe")
+    cmd_base_stem(cmd0).eq_ignore_ascii_case("bun")
+}
+
+#[inline(never)]
+fn is_path_like_cmd(cmd0: &str) -> bool {
+    let b = cmd0.as_bytes();
+    cmd0.contains('/')
+        || cmd0.contains('\\')
+        || cmd0.starts_with('.')
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
 #[inline(never)]
@@ -552,7 +510,6 @@ fn load_manifest_bounded(
     let mut command = Vec::with_capacity(cmd_arr.len());
     let mut expect_loader_val = false;
     let mut cmd0_is_bun = false;
-    let mut seen_bun_positional = false;
     for (idx, item) in cmd_arr.iter().enumerate() {
         let s = item
             .as_str()
@@ -561,39 +518,42 @@ fn load_manifest_bounded(
             return Err(CoreError::from_str("invalid manifest command argument"));
         }
         if idx == 0 {
-            if is_forbidden_shell_cmd(s) {
-                return Err(CoreError::fmt(format_args!(
-                    "manifest command[0] '{}' shell interpreter refused",
-                    s
-                )));
-            }
-            cmd0_is_bun = is_bun_cmd(s);
-            if s.contains('/') || s.contains('\\') || s.starts_with('.') {
-                let cand = canon_dir.join(s);
-                let canon_cmd = fs::canonicalize(&cand).map_err(|e| {
-                    CoreError::fmt(format_args!("cannot resolve plugin command '{}': {}", s, e))
-                })?;
-                if !canon_cmd.starts_with(&canon_dir) || has_git_component(&canon_cmd) {
-                    return Err(CoreError::new(
-                        "manifest command[0] escapes plugin directory",
-                    ));
-                }
-                let canon_str = canon_cmd.to_string_lossy();
-                if is_forbidden_shell_cmd(&canon_str) {
-                    return Err(CoreError::fmt(format_args!(
-                        "manifest command[0] '{}' resolves to refused interpreter",
+            if is_path_like_cmd(s) {
+                let canon_str = validate_arg_path_contained(s, &canon_dir)?.ok_or_else(|| {
+                    CoreError::fmt(format_args!(
+                        "manifest command[0] '{}' must resolve to a regular file inside plugin directory",
                         s
-                    )));
-                }
-                cmd0_is_bun = cmd0_is_bun || is_bun_cmd(&canon_str);
-                let meta = fs::metadata(&canon_cmd)
+                    ))
+                })?;
+                let meta = fs::metadata(&canon_str)
                     .map_err(|e| CoreError::fmt(format_args!("cannot stat command[0]: {}", e)))?;
                 if !meta.is_file() {
                     return Err(CoreError::from_str("manifest command[0] must be a regular file"));
                 }
-                command.push(canon_str.into_owned());
-            } else {
+                if is_allowed_runtime_name(s) && !is_allowed_runtime_name(&canon_str) {
+                    return Err(CoreError::fmt(format_args!(
+                        "manifest command[0] '{}' resolves to mismatched target",
+                        s
+                    )));
+                }
+                cmd0_is_bun = is_bun_cmd(s) || is_bun_cmd(&canon_str);
+                command.push(canon_str);
+            } else if is_allowed_runtime_name(s) {
+                cmd0_is_bun = is_bun_cmd(s);
                 command.push(s.to_string());
+            } else if let Some(canon_str) = validate_arg_path_contained(s, &canon_dir)? {
+                let meta = fs::metadata(&canon_str)
+                    .map_err(|e| CoreError::fmt(format_args!("cannot stat command[0]: {}", e)))?;
+                if !meta.is_file() {
+                    return Err(CoreError::from_str("manifest command[0] must be a regular file"));
+                }
+                cmd0_is_bun = is_bun_cmd(&canon_str);
+                command.push(canon_str);
+            } else {
+                return Err(CoreError::fmt(format_args!(
+                    "manifest command[0] '{}' refused: must be an allowed runtime or a regular file inside plugin directory",
+                    s
+                )));
             }
         } else {
             if expect_loader_val {
@@ -618,13 +578,19 @@ fn load_manifest_bounded(
                     "manifest command stdin execution '-' refused",
                 ));
             }
-            if cmd0_is_bun && !seen_bun_positional && !s.starts_with('-') {
-                seen_bun_positional = true;
-                if s.eq_ignore_ascii_case("x") || s.eq_ignore_ascii_case("eval") {
-                    return Err(CoreError::from_str(
-                        "manifest command 'bun x'/'bun eval' package runner refused",
-                    ));
+            if cmd0_is_bun
+                && (s.eq_ignore_ascii_case("x")
+                    || s.eq_ignore_ascii_case("eval")
+                    || s.eq_ignore_ascii_case("repl"))
+            {
+                if let Some(canon_str) = validate_arg_path_contained(s, &canon_dir)? {
+                    command.push(canon_str);
+                    continue;
                 }
+                return Err(CoreError::fmt(format_args!(
+                    "manifest command 'bun {}' subcommand refused",
+                    s
+                )));
             }
             if is_forbidden_exec_flag(s) || s.eq_ignore_ascii_case("eval") {
                 return Err(CoreError::fmt(format_args!(
@@ -3354,7 +3320,7 @@ sys.stdout.flush()
                 r#"["/usr/bin/bun","--smol","--silent","x","pkg"]"#,
                 "bun multiple flags x pkg",
             ),
-            // Expanded FORBIDDEN_SHELLS
+            // Expanded denylist binaries (now rejected by strict allowlist)
             (r#"["sed","-n","1p","src/index.ts"]"#, "sed"),
             (r#"["taskset","1","python3","src/index.ts"]"#, "taskset"),
             (r#"["prlimit","--nofile=64","python3","src/index.ts"]"#, "prlimit"),
@@ -3380,13 +3346,15 @@ sys.stdout.flush()
             (r#"["node","--inspect-brk=9229","src/index.ts"]"#, "node --inspect-brk=..."),
             (r#"["node","--inspect-wait","src/index.ts"]"#, "node --inspect-wait"),
             (r#"["node","--inspect-wait=9229","src/index.ts"]"#, "node --inspect-wait=..."),
+            // R8 strict bun subcommand guard: bare "x" is rejected unless it resolves to a file inside canon_dir
+            (r#"["bun","run","src/index.ts","x"]"#, "bun run with bare trailing arg x"),
         ] {
             check_err(cmd_json, label);
         }
 
         // Legitimate invocations remain allowed
         for (cmd_json, label) in [
-            (r#"["bun","run","src/index.ts","x"]"#, "bun run with trailing arg x"),
+            (r#"["bun","run","src/index.ts","--stdio"]"#, "bun run with --stdio"),
             (r#"["python3","-u","src/index.ts"]"#, "python3 -u"),
         ] {
             let m = format!(
@@ -3399,6 +3367,147 @@ sys.stdout.flush()
                 "manifest must allow {}",
                 label
             );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_r8_manifest_strict_command_allowlist() {
+        let root = mk_tmp("r8_cmd_allowlist");
+        let pdir = root.join("plug");
+        fs::create_dir_all(pdir.join("src")).unwrap();
+        fs::create_dir_all(pdir.join("bin")).unwrap();
+        fs::create_dir_all(pdir.join("sub")).unwrap();
+        fs::write(pdir.join("src/index.ts"), "// ok\n").unwrap();
+        fs::write(pdir.join("src/index.mjs"), "// ok\n").unwrap();
+        fs::write(pdir.join("src/main.py"), "# ok\n").unwrap();
+        fs::write(pdir.join("plugin_bin"), "#!/bin/sh\n").unwrap();
+        fs::write(pdir.join("bin/plugin"), "#!/bin/sh\n").unwrap();
+        fs::write(pdir.join("e.env"), "").unwrap();
+        fs::write(pdir.join("b.toml"), "").unwrap();
+
+        let check_err = |cmd_json: &str, label: &str| {
+            let m = format!(
+                r#"{{"schema_version":1,"name":"bad","command":{},"capabilities":["drc"]}}"#,
+                cmd_json
+            );
+            fs::write(pdir.join("tracera-plugin.json"), m).unwrap();
+            assert!(
+                load_manifest_from_dir(&pdir).is_err(),
+                "manifest must reject {}",
+                label
+            );
+        };
+        let check_ok = |cmd_json: &str, label: &str| -> PluginManifest {
+            let m = format!(
+                r#"{{"schema_version":1,"name":"good","command":{},"capabilities":["drc"]}}"#,
+                cmd_json
+            );
+            fs::write(pdir.join("tracera-plugin.json"), m).unwrap();
+            load_manifest_from_dir(&pdir)
+                .unwrap_or_else(|e| panic!("manifest must allow {}: {}", label, e))
+        };
+
+        // Non-allowlisted OS binaries / wrappers / package runners must ALL be rejected
+        for (cmd_json, label) in [
+            (r#"["script","-qec","id","/dev/null"]"#, "script"),
+            (r#"["ssh","localhost","id"]"#, "ssh"),
+            (r#"["tar","-cf","/dev/null","--checkpoint-action=exec=id","."]"#, "tar"),
+            (r#"["bwrap","--ro-bind","/","/","id"]"#, "bwrap"),
+            (r#"["nsenter","-t","1","id"]"#, "nsenter"),
+            (r#"["systemd-run","--user","id"]"#, "systemd-run"),
+            (r#"["toybox","sh"]"#, "toybox"),
+            (r#"["expect","-c","exec id"]"#, "expect"),
+            (r#"["gdb","-batch","-ex","!id"]"#, "gdb"),
+            (r#"["vim","-u","NONE","-c","!id"]"#, "vim"),
+            (r#"["dc","-e","!id"]"#, "dc"),
+            (r#"["tsx","src/index.ts"]"#, "tsx"),
+            (r#"["yarn","dlx","pkg"]"#, "yarn"),
+            (r#"["uv","run","src/main.py"]"#, "uv"),
+            (r#"["pipx","run","pkg"]"#, "pipx"),
+            // bun subcommand bypasses via flags before x / eval / repl
+            (r#"["bun","--cwd","sub","x","pkg"]"#, "bun --cwd sub x"),
+            (r#"["bun","--env-file","e.env","x","pkg"]"#, "bun --env-file e.env x"),
+            (r#"["bun","--config","b.toml","x","pkg"]"#, "bun --config b.toml x"),
+            (r#"["bun","repl"]"#, "bun repl"),
+            (r#"["bun","REPL"]"#, "bun REPL"),
+            (r#"["bun","--cwd","sub","eval","1+1"]"#, "bun --cwd sub eval"),
+            (r#"["bun","--cwd","sub","X","pkg"]"#, "bun --cwd sub X"),
+            // Directory as command[0] rejected
+            (r#"["./bin"]"#, "directory command[0]"),
+            // Absolute path outside plugin dir rejected even if named bun
+            (r#"["/usr/bin/script","-q","src/index.ts"]"#, "/usr/bin/script"),
+        ] {
+            check_err(cmd_json, label);
+        }
+
+        // Symlink named "bun" pointing outside plugin dir (e.g. /bin/sh) or to non-runtime target inside dir
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let _ = symlink("/bin/sh", pdir.join("bun"));
+            check_err(r#"["./bun","run","src/index.ts"]"#, "./bun symlink to /bin/sh");
+            check_err(
+                &format!(r#"["{}","run","src/index.ts"]"#, pdir.join("bun").display()),
+                "abs path bun symlink to /bin/sh",
+            );
+            let _ = fs::remove_file(pdir.join("bun"));
+            let _ = symlink(pdir.join("plugin_bin"), pdir.join("bun"));
+            check_err(r#"["./bun","run","src/index.ts"]"#, "./bun symlink to plugin_bin");
+            let _ = fs::remove_file(pdir.join("bun"));
+
+            // Fake binary named "bun" outside canon_dir must also be rejected
+            let ext_bun = root.join("bun");
+            fs::write(&ext_bun, "#!/bin/sh\n").unwrap();
+            check_err(
+                &format!(r#"["{}","run","src/index.ts"]"#, ext_bun.display()),
+                "external path named bun",
+            );
+        }
+
+        // Sanctioned runtimes and plugin-local regular files must be accepted
+        let m_bun = check_ok(r#"["bun","run","src/index.ts"]"#, "bun run src/index.ts");
+        assert_eq!(m_bun.command[0], "bun");
+        assert!(m_bun.command[2].ends_with("src/index.ts"));
+
+        let m_node = check_ok(r#"["node","src/index.mjs"]"#, "node src/index.mjs");
+        assert_eq!(m_node.command[0], "node");
+        assert!(m_node.command[1].ends_with("src/index.mjs"));
+
+        let m_py = check_ok(r#"["python","src/main.py"]"#, "python src/main.py");
+        assert_eq!(m_py.command[0], "python");
+
+        let m_py3 = check_ok(r#"["python3","src/main.py"]"#, "python3 src/main.py");
+        assert_eq!(m_py3.command[0], "python3");
+        assert!(m_py3.command[1].ends_with("src/main.py"));
+
+        let m_exe = check_ok(r#"["bun.exe","run","src/index.ts"]"#, "bun.exe");
+        assert_eq!(m_exe.command[0], "bun.exe");
+
+        let m_local = check_ok(r#"["./plugin_bin"]"#, "./plugin_bin");
+        assert!(m_local.command[0].ends_with("plugin_bin"));
+
+        let m_sub = check_ok(r#"["bin/plugin"]"#, "bin/plugin");
+        assert!(m_sub.command[0].ends_with("bin/plugin"));
+
+        let m_bare_local = check_ok(r#"["plugin_bin"]"#, "bare plugin_bin");
+        assert!(m_bare_local.command[0].ends_with("plugin_bin"));
+
+        // Contained regular file literally named "x", "eval", or "repl" resolves canonically and passes for bun
+        for fname in ["x", "eval", "repl"] {
+            fs::write(pdir.join(fname), "// local file\n").unwrap();
+            let m = check_ok(
+                &format!(r#"["bun","run","src/index.ts","{}"]"#, fname),
+                fname,
+            );
+            assert!(
+                Path::new(&m.command[3]).is_absolute() && m.command[3].ends_with(fname),
+                "expected canonical path for {}, got {}",
+                fname,
+                m.command[3]
+            );
+            let _ = fs::remove_file(pdir.join(fname));
         }
 
         let _ = fs::remove_dir_all(&root);

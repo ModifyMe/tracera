@@ -125,6 +125,7 @@ function checkMaskSliver(
   maskColor: MaskColor,
   out: PluginDrcViolation[],
 ): void {
+  if (!board.outline) return;
   const { errNm, warnNm } = maskColorThresholdsNm(maskColor);
   const defaultExp = board.rules?.mask_expansion_nm ?? 50_000;
   const allVias = getAllVias(board);

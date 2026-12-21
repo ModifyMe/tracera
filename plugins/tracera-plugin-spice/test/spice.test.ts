@@ -1479,3 +1479,92 @@ describe("Round 7 adversarial hardening fixes (R7-D - spice)", () => {
     }
   });
 });
+
+describe("Round 8 adversarial hardening fixes (R8-Fixer C - spice)", () => {
+  test("R8-C P2 #1: recognizes generic REG_* and 3-pin VIN+VOUT+GND regulators so internal 5V rail is not flagged as an external input", async () => {
+    const regDpak = comp(
+      "U_5V",
+      "TO-252-2_DPAK",
+      "REG_5V_DPAK",
+      [
+        ["1", "VMOT"],
+        ["2", "5V"],
+        ["3", "GND"],
+      ],
+      { VIN: ["1"], VOUT: ["2"], GND: ["3"] },
+    );
+    const spec = regulatorSpecFor(regDpak);
+    expect(spec?.kind).toBe("ldo");
+    expect(spec && spec.kind === "ldo" ? spec.vset : null).toBe(5);
+
+    // 3-pin non-passive with VIN + VOUT + GND aliases even without REG_/LDO keyword
+    const generic3Pin = comp(
+      "U2",
+      "SOT-223",
+      "CUSTOM_LIN_5V",
+      [
+        ["1", "VMOT"],
+        ["2", "5V"],
+        ["3", "GND"],
+      ],
+      { VIN: ["1"], VOUT: ["2"], GND: ["3"] },
+    );
+    const spec3 = regulatorSpecFor(generic3Pin);
+    expect(spec3?.kind).toBe("ldo");
+    expect(spec3 && spec3.kind === "ldo" ? spec3.vset : null).toBe(5);
+
+    // Full ex08-style chain: VMOT (24V, keyed JST) -> U_5V (REG_5V_DPAK) -> 5V -> U_3V3 (AMS1117-3.3) -> 3V3
+    const board: BoardIr = {
+      components: [
+        comp("J_IN", "JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical", "24V IN", [
+          ["1", "VMOT"],
+          ["2", "GND"],
+        ]),
+        regDpak,
+        comp("U_3V3", "SOT-223", "AMS1117-3.3", [
+          ["1", "GND"],
+          ["2", "3V3"],
+          ["3", "5V"],
+        ], { GND: ["1"], VOUT: ["2"], VIN: ["3"] }),
+        comp("R_L", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [
+        { name: "VMOT", power_source: true, class: { voltage_mv: 24_000 } },
+        { name: "5V", power_source: true },
+        { name: "3V3", power_source: true },
+        { name: "GND" },
+      ],
+    };
+    const circ = buildCircuit(board);
+    expect(circ.sources.map((s) => s.net)).toEqual(["VMOT"]);
+    expect(circ.regulators.map((r) => r.refdes).sort()).toEqual(["U_3V3", "U_5V"]);
+    const a = await analyzeBoard(board, MNA);
+    expect(a.nominal.op.converged).toBe(true);
+    expect(railV(a, "5V")).toBeCloseTo(5.0, 1);
+    expect(railV(a, "3V3")).toBeCloseTo(3.3, 1);
+    expect(violationsOf(a).some((v) => v.code === "spice:reverse_polarity" && v.net === "5V")).toBe(false);
+  });
+
+  test("R8-C P2 #2: DNP keyed THT connectors (jst_ph(2) | dnp()) are recognized as mechanically keyed", async () => {
+    const board: BoardIr = {
+      components: [
+        comp("J_PWR", "JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical", "5V IN", [
+          ["1", "5V"],
+          ["2", "GND"],
+        ], {}, { dnp: true }),
+        comp("U1", "SOT-23-5", "AP2112K-3.3TRG1", [
+          ["1", "5V", "pwr_in"],
+          ["2", "GND"],
+          ["3", "5V"],
+          ["5", "3V3", "pwr_out"],
+        ], { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }),
+        comp("R1", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "3V3" }, { name: "GND" }],
+    };
+    const circ = buildCircuit(board);
+    expect(circ.sources.map((s) => [s.net, s.keyed, s.connector])).toEqual([["5V", true, "J_PWR"]]);
+    const a = await analyzeBoard(board, MNA);
+    expect(violationsOf(a).some((v) => v.code === "spice:reverse_polarity" && v.severity === "error")).toBe(false);
+  });
+});

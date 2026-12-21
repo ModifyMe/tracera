@@ -1787,3 +1787,65 @@ describe("Round 7 adversarial hardening fixes (R7-D - manufacturing)", () => {
     }
   });
 });
+
+describe("Round 8 adversarial hardening fixes (R8-Fixer C - manufacturing)", () => {
+  test("R8-C P1: checkMaskSliver skips Phase-1 circuit-only schematics with outline: null", () => {
+    const components = [
+      makeComp({
+        refdes: "R1",
+        pads: [
+          makePad({
+            id: "1",
+            world_pos: [10_000_000, 10_000_000],
+            size: [600_000, 600_000],
+            mask_expansion_nm: 50_000,
+            net: "NET_A",
+          }),
+        ],
+      }),
+      makeComp({
+        refdes: "R2",
+        pads: [
+          makePad({
+            id: "1",
+            world_pos: [10_500_000, 10_000_000],
+            size: [600_000, 600_000],
+            mask_expansion_nm: 50_000,
+            net: "NET_B",
+          }),
+        ],
+      }),
+    ];
+    const noOutline = makeBaseBoard({ outline: null, components });
+    expect(runDfmChecks(noOutline, { mask_color: "green" }).filter((v) => v.code === "dfm.mask_sliver")).toEqual([]);
+
+    const withOutline = makeBaseBoard({ components });
+    expect(
+      runDfmChecks(withOutline, { mask_color: "green" }).filter((v) => v.code === "dfm.mask_sliver").length,
+    ).toBeGreaterThan(0);
+  });
+
+  test("R8-A P1-2: extractBoard rejects null/primitive/array elements inside comp.pads with -32602", () => {
+    const base = makeBaseBoard();
+    for (const badPads of [[null], [42], ["bad"], [[]]]) {
+      const badBoard = {
+        ...base,
+        components: [{ ...makeComp({ refdes: "R1" }), pads: badPads }],
+      };
+      const drcResp = handleRpcRequest({
+        jsonrpc: "2.0",
+        id: 811,
+        method: "drc/check",
+        params: { board: badBoard },
+      });
+      expect("error" in drcResp && drcResp.error.code).toBe(-32602);
+      const expResp = handleRpcRequest({
+        jsonrpc: "2.0",
+        id: 812,
+        method: "export/generate",
+        params: { board: badBoard, format: "ipc356" },
+      });
+      expect("error" in expResp && expResp.error.code).toBe(-32602);
+    }
+  });
+});
