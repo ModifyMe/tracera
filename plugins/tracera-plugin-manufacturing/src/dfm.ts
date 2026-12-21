@@ -767,19 +767,69 @@ function measurePadThermalLoad(
     }
   }
 
-  let trackWidthSumNm = 0;
+  // Deduplicate track width by exit octant (8 directions around the pad, taking max track width
+  // per octant) so collinear/internal sub-segments of a single trace never multiply its width.
+  const octantMax = new Int32Array(8);
   let maxTrackWidthNm = 0;
+  let internalMaxWidthNm = 0;
   if (padNet) {
+    const px = pad.world_pos[0];
+    const py = pad.world_pos[1];
     for (const tr of board.tracks) {
       if (tr.layer !== layer || tr.net !== padNet) continue;
       const touchR = tr.width_nm / 2 + 20_000;
       const da = orientedRoundRectCircleDist(padRect, tr.a[0], tr.a[1], touchR);
       const db = orientedRoundRectCircleDist(padRect, tr.b[0], tr.b[1], touchR);
-      if (da <= 0 || db <= 0) {
-        trackWidthSumNm += tr.width_nm;
-        if (tr.width_nm > maxTrackWidthNm) maxTrackWidthNm = tr.width_nm;
+      if (da > 0 && db > 0) continue;
+
+      if (tr.width_nm > maxTrackWidthNm) maxTrackWidthNm = tr.width_nm;
+
+      const aInside = orientedRoundRectCircleDist(padRect, tr.a[0], tr.a[1], 0) <= 0;
+      const bInside = orientedRoundRectCircleDist(padRect, tr.b[0], tr.b[1], 0) <= 0;
+      if (aInside && bInside) {
+        if (tr.width_nm > internalMaxWidthNm) internalMaxWidthNm = tr.width_nm;
+        continue;
+      }
+
+      let ex: number;
+      let ey: number;
+      if (aInside && !bInside) {
+        ex = tr.b[0];
+        ey = tr.b[1];
+      } else if (bInside && !aInside) {
+        ex = tr.a[0];
+        ey = tr.a[1];
+      } else {
+        const distA2 = (tr.a[0] - px) ** 2 + (tr.a[1] - py) ** 2;
+        const distB2 = (tr.b[0] - px) ** 2 + (tr.b[1] - py) ** 2;
+        if (distB2 >= distA2) {
+          ex = tr.b[0];
+          ey = tr.b[1];
+        } else {
+          ex = tr.a[0];
+          ey = tr.a[1];
+        }
+      }
+
+      const dx = ex - px;
+      const dy = ey - py;
+      if (dx === 0 && dy === 0) {
+        if (tr.width_nm > internalMaxWidthNm) internalMaxWidthNm = tr.width_nm;
+        continue;
+      }
+      const octant = ((Math.round((Math.atan2(dy, dx) * 4) / Math.PI) % 8) + 8) % 8;
+      if (tr.width_nm > octantMax[octant]!) {
+        octantMax[octant] = tr.width_nm;
       }
     }
+  }
+
+  let trackWidthSumNm = 0;
+  for (let i = 0; i < 8; i++) {
+    trackWidthSumNm += octantMax[i]!;
+  }
+  if (trackWidthSumNm === 0 && internalMaxWidthNm > 0) {
+    trackWidthSumNm = internalMaxWidthNm;
   }
 
   return { directPour, trackWidthSumNm, maxTrackWidthNm, spokeWidthSumNm };

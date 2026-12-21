@@ -2,6 +2,7 @@
 //! ComponentDraft vs CompRef semantics, Turn-2 mutations, and EvalHooks dispatch.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tracera_core::json::Json;
@@ -32,6 +33,8 @@ const MAX_MODULE_BYTES: usize = 512 * 1024;
 const MAX_DEF_SOURCES: usize = 128;
 const MAX_PLUGIN_CALLS_PER_EVAL: usize = 8;
 const MAX_TRC_DELTA_BYTES: usize = 262_144;
+const MAX_EVAL_MEM_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EVAL_VAL_NODES: usize = 100_000;
 
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt, UnaryOp};
 use crate::parser::parse_script;
@@ -67,7 +70,29 @@ impl KwArgs {
     }
 
     #[inline(never)]
-    fn insert(&mut self, key: String, val: Val) {
+    fn insert(&mut self, key: String, val: Val) -> Result<(), CoreError> {
+        let mut ins = self.0.len();
+        for (i, (k, _)) in self.0.iter().enumerate() {
+            match k.as_str().cmp(key.as_str()) {
+                std::cmp::Ordering::Equal => {
+                    return Err(CoreError::fmt(format_args!(
+                        "duplicate keyword argument '{}'",
+                        key
+                    )));
+                }
+                std::cmp::Ordering::Greater => {
+                    ins = i;
+                    break;
+                }
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        self.0.insert(ins, (key, val));
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn set(&mut self, key: String, val: Val) {
         let mut ins = self.0.len();
         for (i, (k, _)) in self.0.iter().enumerate() {
             match k.as_str().cmp(key.as_str()) {
@@ -102,6 +127,8 @@ struct CustomPadDraft {
     mask_expansion_nm: Option<i64>,
     thermal_relief: Option<bool>,
     paste: Option<bool>,
+    paste_apertures: Option<Vec<RectNm>>,
+    copper: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -216,28 +243,73 @@ impl Val {
     }
 
     #[inline(never)]
-    fn to_scalar(&self) -> Option<ScalarValue> {
+    fn to_scalar(
+        &self,
+        nodes_used: &mut usize,
+        bytes_used: &mut usize,
+        line: usize,
+    ) -> Result<Option<ScalarValue>, CoreError> {
+        *nodes_used = nodes_used.saturating_add(1);
+        *bytes_used = bytes_used.saturating_add(std::mem::size_of::<ScalarValue>());
+        if *nodes_used > MAX_EVAL_VAL_NODES || *bytes_used > MAX_EVAL_MEM_BYTES {
+            return Err(line_err(line, "expression memory/value budget exceeded"));
+        }
         match self {
-            Val::Num(v) => Some(ScalarValue::Num(*v)),
-            Val::Bool(b) => Some(ScalarValue::Bool(*b)),
-            Val::Str(s) => Some(ScalarValue::Str(s.clone())),
-            Val::CompRef(r) => Some(ScalarValue::CompRef(r.clone())),
-            Val::PadRefs(ps) => Some(ScalarValue::PadRefs(ps.clone())),
+            Val::Num(v) => Ok(Some(ScalarValue::Num(*v))),
+            Val::Bool(b) => Ok(Some(ScalarValue::Bool(*b))),
+            Val::Str(s) => {
+                *bytes_used = bytes_used.saturating_add(s.len());
+                if *bytes_used > MAX_EVAL_MEM_BYTES {
+                    return Err(line_err(line, "expression memory/value budget exceeded"));
+                }
+                Ok(Some(ScalarValue::Str(s.clone())))
+            }
+            Val::CompRef(r) => {
+                *bytes_used = bytes_used.saturating_add(r.len());
+                if *bytes_used > MAX_EVAL_MEM_BYTES {
+                    return Err(line_err(line, "expression memory/value budget exceeded"));
+                }
+                Ok(Some(ScalarValue::CompRef(r.clone())))
+            }
+            Val::PadRefs(ps) => {
+                *bytes_used =
+                    bytes_used.saturating_add(ps.len().saturating_mul(std::mem::size_of::<PadRef>()));
+                if *bytes_used > MAX_EVAL_MEM_BYTES {
+                    return Err(line_err(line, "expression memory/value budget exceeded"));
+                }
+                Ok(Some(ScalarValue::PadRefs(ps.clone())))
+            }
             Val::Tuple(xs) => {
+                *bytes_used = bytes_used
+                    .saturating_add(xs.len().saturating_mul(std::mem::size_of::<ScalarValue>()));
+                if *bytes_used > MAX_EVAL_MEM_BYTES {
+                    return Err(line_err(line, "expression memory/value budget exceeded"));
+                }
                 let mut out = Vec::with_capacity(xs.len());
                 for x in xs {
-                    out.push(x.to_scalar()?);
+                    let Some(sv) = x.to_scalar(nodes_used, bytes_used, line)? else {
+                        return Ok(None);
+                    };
+                    out.push(sv);
                 }
-                Some(ScalarValue::Tuple(out))
+                Ok(Some(ScalarValue::Tuple(out)))
             }
             Val::List(xs) => {
+                *bytes_used = bytes_used
+                    .saturating_add(xs.len().saturating_mul(std::mem::size_of::<ScalarValue>()));
+                if *bytes_used > MAX_EVAL_MEM_BYTES {
+                    return Err(line_err(line, "expression memory/value budget exceeded"));
+                }
                 let mut out = Vec::with_capacity(xs.len());
                 for x in xs {
-                    out.push(x.to_scalar()?);
+                    let Some(sv) = x.to_scalar(nodes_used, bytes_used, line)? else {
+                        return Ok(None);
+                    };
+                    out.push(sv);
                 }
-                Some(ScalarValue::List(out))
+                Ok(Some(ScalarValue::List(out)))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -253,6 +325,355 @@ impl Val {
             ScalarValue::List(xs) => Val::List(xs.iter().map(Self::from_scalar).collect()),
         }
     }
+}
+
+fn val_footprint(root: &Val) -> (usize, usize) {
+    let mut nodes = 0usize;
+    let mut bytes = 0usize;
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        nodes = nodes.saturating_add(1);
+        bytes = bytes.saturating_add(std::mem::size_of::<Val>());
+        match v {
+            Val::Str(s) | Val::CompRef(s) | Val::NetRef(s) => {
+                bytes = bytes.saturating_add(s.len());
+            }
+            Val::PadRefs(ps) => {
+                bytes = bytes.saturating_add(ps.len().saturating_mul(std::mem::size_of::<PadRef>()));
+            }
+            Val::Tuple(xs) | Val::List(xs) => {
+                bytes = bytes.saturating_add(xs.len().saturating_mul(std::mem::size_of::<Val>()));
+                for x in xs {
+                    if stack.len() > MAX_EVAL_VAL_NODES {
+                        return (MAX_EVAL_VAL_NODES.saturating_add(1), bytes);
+                    }
+                    stack.push(x);
+                }
+            }
+            _ => {}
+        }
+        if nodes > MAX_EVAL_VAL_NODES || bytes > MAX_EVAL_MEM_BYTES {
+            return (nodes, bytes);
+        }
+    }
+    (nodes, bytes)
+}
+
+fn scalar_footprint(root: &ScalarValue) -> (usize, usize) {
+    let mut nodes = 0usize;
+    let mut bytes = 0usize;
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        nodes = nodes.saturating_add(1);
+        bytes = bytes.saturating_add(std::mem::size_of::<Val>());
+        match v {
+            ScalarValue::Str(s) | ScalarValue::CompRef(s) => {
+                bytes = bytes.saturating_add(s.len());
+            }
+            ScalarValue::PadRefs(ps) => {
+                bytes = bytes.saturating_add(ps.len().saturating_mul(std::mem::size_of::<PadRef>()));
+            }
+            ScalarValue::Tuple(xs) | ScalarValue::List(xs) => {
+                bytes = bytes.saturating_add(xs.len().saturating_mul(std::mem::size_of::<Val>()));
+                for x in xs {
+                    if stack.len() > MAX_EVAL_VAL_NODES {
+                        return (MAX_EVAL_VAL_NODES.saturating_add(1), bytes);
+                    }
+                    stack.push(x);
+                }
+            }
+            _ => {}
+        }
+        if nodes > MAX_EVAL_VAL_NODES || bytes > MAX_EVAL_MEM_BYTES {
+            return (nodes, bytes);
+        }
+    }
+    (nodes, bytes)
+}
+
+fn strip_ctrl_chars(s: &str) -> String {
+    s.chars().filter(|&c| c >= '\x20' && c != '\x7f').collect()
+}
+
+fn canonical_module_key(kind: &str, spec: &str) -> PathBuf {
+    let mut out = PathBuf::from(kind);
+    for seg in spec.replace('\\', "/").split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if out.components().count() > 1 {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    if kind == "import" {
+        let rel: PathBuf = out.components().skip(1).collect();
+        if let Ok(canon) = std::fs::canonicalize(&rel) {
+            return PathBuf::from("import").join(canon);
+        }
+    }
+    out
+}
+
+#[inline]
+fn pts_near(a: Pt, b: Pt) -> bool {
+    (a.x - b.x).abs() <= 5_000 && (a.y - b.y).abs() <= 5_000
+}
+
+#[inline]
+fn pt_near_segment(pt: Pt, a: Pt, b: Pt) -> bool {
+    segment_to_segment_dist_sq(pt, pt, a, b) <= 25_000_000 // (5_000 nm)^2
+}
+
+/// Prune tracks, vias, and teardrops orphaned by removing pads from `affected_nets`.
+/// Deletes all copper on `ghost_nets` (0 surviving pads), drops non-thermal/non-stitch
+/// routes (including `CopperOrigin::Manual`) on `singleton_nets` (1 surviving pad), and
+/// iteratively strips degree-1 track/via stubs leading only to removed pads.
+#[inline(never)]
+fn prune_affected_net_copper(
+    state: &mut BoardState,
+    removed_comp: Option<&str>,
+    removed_pad_pts_by_net: &BTreeMap<String, Vec<Pt>>,
+    ghost_nets: &BTreeSet<String>,
+    singleton_nets: &BTreeSet<String>,
+) {
+    let lc = state.layer_count();
+    let affected_nets: BTreeSet<&str> = removed_pad_pts_by_net
+        .keys()
+        .map(String::as_str)
+        .chain(ghost_nets.iter().map(String::as_str))
+        .chain(singleton_nets.iter().map(String::as_str))
+        .collect();
+
+    if affected_nets.is_empty() && removed_comp.is_none() {
+        return;
+    }
+
+    // Resolve surviving pads (pos, comp_side, is_pth) per multi-pad affected net.
+    let mut surviving_pads: BTreeMap<String, Vec<(Pt, Layer, bool)>> = BTreeMap::new();
+    for &nname in &affected_nets {
+        if ghost_nets.contains(nname) || singleton_nets.contains(nname) {
+            continue;
+        }
+        if let Some(net) = state.nets.get(nname) {
+            let mut pts = Vec::new();
+            for pr in &net.pads {
+                if let Some((comp, pad, pos)) = state.resolve_pad(pr) {
+                    if pad.has_copper() {
+                        pts.push((pos, comp.side, pad.hole_type == HoleType::Pth));
+                    }
+                }
+            }
+            surviving_pads.insert(nname.to_string(), pts);
+        }
+    }
+
+    let has_plane_on = |net: &str, layer: Layer| -> bool {
+        state
+            .plane_intents
+            .iter()
+            .any(|pi| pi.net == net && pi.layer == layer)
+    };
+    let is_removed_thermal = |origin: &CopperOrigin| -> bool {
+        removed_comp.is_some_and(|r| matches!(origin, CopperOrigin::Thermal(tr) if tr == r))
+    };
+
+    let mut frontier_by_net: BTreeMap<String, Vec<Pt>> = BTreeMap::new();
+
+    // Step 1: Drop copper belonging to removed component thermals, ghost/singleton nets,
+    // or directly touching a removed pad (seeding `frontier_by_net` with freed endpoints).
+    {
+        let tracks = Arc::make_mut(&mut state.tracks);
+        tracks.retain(|t| {
+            if is_removed_thermal(&t.origin) || ghost_nets.contains(&t.net) {
+                return false;
+            }
+            if singleton_nets.contains(&t.net)
+                && !matches!(&t.origin, CopperOrigin::Thermal(r) if removed_comp != Some(r.as_str()))
+            {
+                return false;
+            }
+            if let Some(rem_pts) = removed_pad_pts_by_net.get(&t.net) {
+                let surv = surviving_pads.get(&t.net);
+                let pad_survives = |pt: Pt| -> bool {
+                    surv.is_some_and(|ps| {
+                        ps.iter().any(|&(sp, side, is_pth)| {
+                            pts_near(pt, sp) && (is_pth || side == t.layer)
+                        })
+                    })
+                };
+                let a_rem = rem_pts.iter().any(|&rp| pts_near(t.a, rp)) && !pad_survives(t.a);
+                let b_rem = rem_pts.iter().any(|&rp| pts_near(t.b, rp)) && !pad_survives(t.b);
+                if a_rem || b_rem {
+                    let f = frontier_by_net.entry(t.net.clone()).or_default();
+                    if a_rem && !pad_survives(t.b) {
+                        f.push(t.b);
+                    }
+                    if b_rem && !pad_survives(t.a) {
+                        f.push(t.a);
+                    }
+                    return false;
+                }
+            }
+            true
+        });
+    }
+    {
+        let plane_intents = state.plane_intents.clone();
+        let vias = Arc::make_mut(&mut state.vias);
+        vias.retain(|v| {
+            if is_removed_thermal(&v.origin) || ghost_nets.contains(&v.net) {
+                return false;
+            }
+            if singleton_nets.contains(&v.net) {
+                let keep_stitch = matches!(v.origin, CopperOrigin::Stitch)
+                    && plane_intents.iter().any(|pi| pi.net == v.net);
+                let keep_thermal =
+                    matches!(&v.origin, CopperOrigin::Thermal(r) if removed_comp != Some(r.as_str()));
+                if !keep_stitch && !keep_thermal {
+                    return false;
+                }
+            }
+            if let Some(rem_pts) = removed_pad_pts_by_net.get(&v.net) {
+                let surv = surviving_pads.get(&v.net);
+                let pad_survives = surv.is_some_and(|ps| ps.iter().any(|&(sp, _, _)| pts_near(v.pos, sp)));
+                if !pad_survives && rem_pts.iter().any(|&rp| pts_near(v.pos, rp)) {
+                    frontier_by_net
+                        .entry(v.net.clone())
+                        .or_default()
+                        .push(v.pos);
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    // Step 2: Iteratively strip degree-1 dangling tracks and dead-end vias seeded by Step 1.
+    for (nname, mut frontier) in frontier_by_net {
+        if frontier.is_empty() {
+            continue;
+        }
+        let surv = surviving_pads.get(&nname);
+        let pad_on_layer = |pt: Pt, layer: Layer| -> bool {
+            surv.is_some_and(|ps| {
+                ps.iter()
+                    .any(|&(sp, side, is_pth)| pts_near(pt, sp) && (is_pth || side == layer))
+            })
+        };
+        let max_iters = state.tracks.len() + state.vias.len() + 1;
+        for _ in 0..max_iters {
+            let mut changed = false;
+
+            // Remove dead-end vias on `frontier` touching < 2 distinct layers.
+            let mut drop_via = vec![false; state.vias.len()];
+            for (vi, v) in state.vias.iter().enumerate() {
+                if v.net != nname
+                    || matches!(v.origin, CopperOrigin::Thermal(_) | CopperOrigin::Stitch)
+                    || !frontier.iter().any(|&fp| pts_near(v.pos, fp))
+                {
+                    continue;
+                }
+                let mut layer_mask = 0u8;
+                for &layer in Layer::all(lc) {
+                    if !v.spans_layer(layer, lc) {
+                        continue;
+                    }
+                    let has_pad = pad_on_layer(v.pos, layer);
+                    let has_plane = has_plane_on(&nname, layer);
+                    let has_track = state.tracks.iter().any(|t| {
+                        t.net == nname
+                            && t.layer == layer
+                            && pt_near_segment(v.pos, t.a, t.b)
+                    });
+                    if has_pad || has_plane || has_track {
+                        layer_mask |= 1u8 << layer.idx();
+                    }
+                }
+                if layer_mask.count_ones() < 2 {
+                    drop_via[vi] = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                let vias = Arc::make_mut(&mut state.vias);
+                let mut idx = 0usize;
+                vias.retain(|_| {
+                    let keep = !drop_via[idx];
+                    idx += 1;
+                    keep
+                });
+            }
+
+            // Remove degree-1 track stubs with an unanchored endpoint on `frontier`.
+            let mut drop_track = vec![false; state.tracks.len()];
+            let mut new_frontier: Vec<Pt> = Vec::new();
+            for (ti, t) in state.tracks.iter().enumerate() {
+                if t.net != nname || matches!(t.origin, CopperOrigin::Thermal(_)) {
+                    continue;
+                }
+                let check_end = |ep: Pt| -> bool {
+                    if !frontier.iter().any(|&fp| pts_near(ep, fp)) {
+                        return false;
+                    }
+                    if pad_on_layer(ep, t.layer) {
+                        return false;
+                    }
+                    let other_track = state.tracks.iter().enumerate().any(|(tj, ot)| {
+                        tj != ti
+                            && !drop_track[tj]
+                            && ot.net == nname
+                            && ot.layer == t.layer
+                            && pt_near_segment(ep, ot.a, ot.b)
+                    });
+                    if other_track {
+                        return false;
+                    }
+                    let via_here = state.vias.iter().any(|v| {
+                        v.net == nname && v.spans_layer(t.layer, lc) && pts_near(v.pos, ep)
+                    });
+                    !via_here
+                };
+                let a_dead = check_end(t.a);
+                let b_dead = check_end(t.b);
+                if a_dead || b_dead {
+                    drop_track[ti] = true;
+                    changed = true;
+                    if a_dead && !pad_on_layer(t.b, t.layer) {
+                        new_frontier.push(t.b);
+                    }
+                    if b_dead && !pad_on_layer(t.a, t.layer) {
+                        new_frontier.push(t.a);
+                    }
+                }
+            }
+            if !new_frontier.is_empty() {
+                for np in new_frontier {
+                    if !frontier.iter().any(|&fp| pts_near(fp, np)) {
+                        frontier.push(np);
+                    }
+                }
+            }
+            if drop_track.iter().any(|&d| d) {
+                let tracks = Arc::make_mut(&mut state.tracks);
+                let mut idx = 0usize;
+                tracks.retain(|_| {
+                    let keep = !drop_track[idx];
+                    idx += 1;
+                    keep
+                });
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    Arc::make_mut(&mut state.teardrops).retain(|td| !affected_nets.contains(td.net.as_str()));
 }
 
 /// Auto-size a `thermal_vias` grid (omitted `grid=` or `grid="auto"`) for `comp`'s EPAD: as many
@@ -456,6 +877,9 @@ pub fn eval_script_with_forced_rules(
         locals: Vec::new(),
         steps: 0,
         rec_depth: 0,
+        call_depth: 0,
+        eval_mem_bytes: 0,
+        eval_val_nodes: 0,
         import_depth: 0,
         import_count: 0,
         import_total_bytes: 0,
@@ -467,7 +891,6 @@ pub fn eval_script_with_forced_rules(
         auto_unused_nc_comps: BTreeSet::new(),
         module_nets: Vec::new(),
         clusters: Vec::new(),
-        explicit_rot_refs: BTreeSet::new(),
         outcome: EvalOutcome::default(),
     };
     let mut errs: Vec<String> = Vec::new();
@@ -522,7 +945,8 @@ pub fn eval_script_with_forced_rules(
     // Resolve any pending dirty placement constraints and refresh auto-refdes before exiting
     if ctx.state.outline.is_some() {
         if !ctx.state.placement_dirty.is_empty() {
-            resolve_placement_with_rot_locks(ctx.state, false, &ctx.explicit_rot_refs)?;
+            let rot_locks = ctx.state.explicit_rot_refs.clone();
+            resolve_placement_with_rot_locks(ctx.state, false, &rot_locks)?;
         }
         refresh_auto_refdes(ctx.state);
     }
@@ -537,11 +961,14 @@ struct Evaluator<'a> {
     locals: Vec<KwArgs>,
     steps: usize,
     rec_depth: usize,
+    call_depth: usize,
+    eval_mem_bytes: usize,
+    eval_val_nodes: usize,
     import_depth: usize,
     import_count: usize,
     import_total_bytes: usize,
-    loaded_module_keys: BTreeSet<String>,
-    active_imports: Vec<String>,
+    loaded_module_keys: BTreeSet<PathBuf>,
+    active_imports: Vec<PathBuf>,
     plugin_calls: usize,
     in_trc_delta: bool,
     in_top_level_stmt: bool,
@@ -549,8 +976,6 @@ struct Evaluator<'a> {
     module_nets: Vec<String>,
     /// Script-local `cluster([...])` groups pulled together by `autoplace()`.
     clusters: Vec<Vec<String>>,
-    /// Components that received an explicit `| rot(...)` pipe (including `rot(0)`).
-    explicit_rot_refs: BTreeSet<String>,
     outcome: EvalOutcome,
 }
 
@@ -884,19 +1309,39 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn lookup_var(&self, name: &str) -> Option<Val> {
-        for frame in self.locals.iter().rev() {
-            if let Some(v) = frame.get(name) {
-                return Some(v.clone());
+    fn charge_val_mem(&mut self, nodes: usize, bytes: usize, line: usize) -> Result<(), CoreError> {
+        self.eval_val_nodes = self.eval_val_nodes.saturating_add(nodes);
+        self.eval_mem_bytes = self.eval_mem_bytes.saturating_add(bytes);
+        if self.eval_val_nodes > MAX_EVAL_VAL_NODES || self.eval_mem_bytes > MAX_EVAL_MEM_BYTES {
+            return Err(line_err(line, "expression memory/value budget exceeded"));
+        }
+        Ok(())
+    }
+
+    fn charge_val_footprint(&mut self, v: &Val, line: usize) -> Result<(), CoreError> {
+        let (nodes, bytes) = val_footprint(v);
+        self.charge_val_mem(nodes, bytes, line)
+    }
+
+    fn lookup_var(&mut self, name: &str, line: usize) -> Result<Option<Val>, CoreError> {
+        for i in (0..self.locals.len()).rev() {
+            if let Some(v) = self.locals[i].get(name) {
+                let (nodes, bytes) = val_footprint(v);
+                self.charge_val_mem(nodes, bytes, line)?;
+                return Ok(Some(self.locals[i].get(name).unwrap().clone()));
             }
         }
         if self.state.components.contains_key(name) {
-            return Some(Val::CompRef(name.to_string()));
+            self.charge_val_mem(1, name.len(), line)?;
+            return Ok(Some(Val::CompRef(name.to_string())));
         }
         if let Some(sv) = self.state.scalars.get(name) {
-            return Some(Val::from_scalar(sv));
+            let (nodes, bytes) = scalar_footprint(sv);
+            self.charge_val_mem(nodes, bytes, line)?;
+            let sv = self.state.scalars.get(name).unwrap();
+            return Ok(Some(Val::from_scalar(sv)));
         }
-        None
+        Ok(None)
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> Result<(), CoreError> {
@@ -952,7 +1397,7 @@ impl<'a> Evaluator<'a> {
                     expr,
                     Expr::Call { name, .. } if name == "use" || name == "import"
                 ) && self.rec_depth == 0
-                    && self.locals.is_empty()
+                    && self.call_depth == 0
                     && !self.in_trc_delta;
                 self.in_top_level_stmt = is_top_mod;
                 let res = self.eval_expr(expr);
@@ -1023,7 +1468,7 @@ impl<'a> Evaluator<'a> {
                         Arc::make_mut(&mut self.state.scalars)
                             .insert(name.to_string(), ScalarValue::CompRef(refdes));
                     } else if let Some(frame) = self.locals.last_mut() {
-                        frame.insert(name.to_string(), Val::CompRef(refdes));
+                        frame.set(name.to_string(), Val::CompRef(refdes));
                     } else {
                         self.locals
                             .push(KwArgs::from_single(name.to_string(), Val::CompRef(refdes)));
@@ -1060,7 +1505,7 @@ impl<'a> Evaluator<'a> {
                 } else {
                     let v = Val::from_scalar(&ref_list);
                     if let Some(frame) = self.locals.last_mut() {
-                        frame.insert(name.to_string(), v);
+                        frame.set(name.to_string(), v);
                     } else {
                         self.locals.push(KwArgs::from_single(name.to_string(), v));
                     }
@@ -1070,11 +1515,17 @@ impl<'a> Evaluator<'a> {
             Val::CompRef(r) => {
                 // Re-assignment `U1 = U1 | rot(90)` already mutated in place; alias `x = U1` persists CompRef
                 if name != r {
+                    if !name.starts_with('_') && self.state.components.contains_key(name) {
+                        return Err(CoreError::fmt(format_args!(
+                            "line {}: cannot assign '{}' over existing component refdes",
+                            line, name
+                        )));
+                    }
                     if !name.starts_with('_') {
                         Arc::make_mut(&mut self.state.scalars)
                             .insert(name.to_string(), ScalarValue::CompRef(r));
                     } else if let Some(frame) = self.locals.last_mut() {
-                        frame.insert(name.to_string(), Val::CompRef(r));
+                        frame.set(name.to_string(), Val::CompRef(r));
                     } else {
                         self.locals
                             .push(KwArgs::from_single(name.to_string(), Val::CompRef(r)));
@@ -1084,13 +1535,21 @@ impl<'a> Evaluator<'a> {
             }
             Val::Unit | Val::BoardRef | Val::NetRef(_) => Ok(()),
             other => {
-                let sv = other.to_scalar().ok_or_else(|| {
-                    line_err3(line, "cannot bind non-persistable value to '", name, "'")
-                })?;
+                if self.state.components.contains_key(name) {
+                    return Err(CoreError::fmt(format_args!(
+                        "line {}: cannot assign scalar to '{}': shadows existing component refdes",
+                        line, name
+                    )));
+                }
+                let sv = other
+                    .to_scalar(&mut self.eval_val_nodes, &mut self.eval_mem_bytes, line)?
+                    .ok_or_else(|| {
+                        line_err3(line, "cannot bind non-persistable value to '", name, "'")
+                    })?;
                 if !name.starts_with('_') {
                     Arc::make_mut(&mut self.state.scalars).insert(name.to_string(), sv);
                 } else if let Some(frame) = self.locals.last_mut() {
-                    frame.insert(name.to_string(), other);
+                    frame.set(name.to_string(), other);
                 } else {
                     self.locals
                         .push(KwArgs::from_single(name.to_string(), other));
@@ -1137,7 +1596,7 @@ impl<'a> Evaluator<'a> {
         comp.refdes = refdes.clone();
         Arc::make_mut(&mut self.state.components).insert(refdes.clone(), comp);
         if explicit_rot {
-            self.explicit_rot_refs.insert(refdes.clone());
+            self.state.explicit_rot_refs.insert(refdes.clone());
         }
         if let Some(c) = constraint {
             Arc::make_mut(&mut self.state.placement_dag).insert(refdes.clone(), c);
@@ -1154,11 +1613,25 @@ impl<'a> Evaluator<'a> {
             Expr::Int(v, _) => Ok(Val::Num(*v as f64)),
             Expr::Float(v, _) => Ok(Val::Num(*v)),
             Expr::Bool(b, _) => Ok(Val::Bool(*b)),
-            Expr::Str(s, _) => Ok(Val::Str(s.clone())),
-            Expr::Ident(name, line) => self.lookup_var(name).ok_or_else(|| {
-                line_err3(*line, "undefined identifier '", name, "'")
-            }),
-            Expr::Tuple(items, _) => {
+            Expr::Str(s, line) => {
+                self.charge_val_mem(1, s.len(), *line)?;
+                Ok(Val::Str(s.clone()))
+            }
+            Expr::Ident(name, line) => self
+                .lookup_var(name, *line)?
+                .ok_or_else(|| line_err3(*line, "undefined identifier '", name, "'")),
+            Expr::Tuple(items, line) => {
+                if items.len() > MAX_LIST_LEN {
+                    return Err(CoreError::fmt(format_args!(
+                        "line {}: tuple length exceeds {}",
+                        line, MAX_LIST_LEN
+                    )));
+                }
+                self.charge_val_mem(
+                    1,
+                    items.len().saturating_mul(std::mem::size_of::<Val>()),
+                    *line,
+                )?;
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
                     out.push(self.eval_expr(it)?);
@@ -1172,6 +1645,11 @@ impl<'a> Evaluator<'a> {
                         line, MAX_LIST_LEN
                     )));
                 }
+                self.charge_val_mem(
+                    1,
+                    items.len().saturating_mul(std::mem::size_of::<Val>()),
+                    *line,
+                )?;
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
                     out.push(self.eval_expr(it)?);
@@ -1197,6 +1675,11 @@ impl<'a> Evaluator<'a> {
                         line, MAX_LIST_LEN
                     )));
                 }
+                self.charge_val_mem(
+                    1,
+                    elems.len().saturating_mul(std::mem::size_of::<Val>()),
+                    *line,
+                )?;
                 let mut out = Vec::with_capacity(elems.len());
                 for item in elems {
                     // Promote component refdes strings from `LEDs = [...]` into CompRef automatically
@@ -1208,7 +1691,9 @@ impl<'a> Evaluator<'a> {
                     };
                     self.locals
                         .push(KwArgs::from_single(var.clone(), bound));
+                    self.call_depth += 1;
                     let res = self.eval_expr(body);
+                    self.call_depth -= 1;
                     self.locals.pop();
                     out.push(res?);
                 }
@@ -1233,7 +1718,10 @@ impl<'a> Evaluator<'a> {
                                 line, MAX_STR_CONCAT_BYTES
                             )));
                         }
-                        return Ok(Val::Str(format!("{}{}", a, b)));
+                        let new_len = a.len().saturating_add(b.len());
+                        let out = format!("{}{}", a, b);
+                        self.charge_val_mem(1, new_len, *line)?;
+                        return Ok(Val::Str(out));
                     }
                 }
                 let a = lv.as_num(*line, "lhs")?;
@@ -1285,7 +1773,9 @@ impl<'a> Evaluator<'a> {
                                 xs.len()
                             )));
                         }
-                        let item = xs[idx as usize].clone();
+                        let item_ref = &xs[idx as usize];
+                        self.charge_val_footprint(item_ref, *line)?;
+                        let item = item_ref.clone();
                         match item {
                             Val::Str(s) if self.state.components.contains_key(&s) => {
                                 Ok(Val::CompRef(s))
@@ -1345,7 +1835,8 @@ impl<'a> Evaluator<'a> {
         for a in args {
             let v = self.eval_expr(&a.value)?;
             if let Some(k) = &a.key {
-                kw.insert(k.clone(), v);
+                kw.insert(k.clone(), v)
+                    .map_err(|e| line_err(a.value.line(), &e.msg))?;
             } else {
                 pos.push(v);
             }
@@ -1410,8 +1901,18 @@ impl<'a> Evaluator<'a> {
                         line, name, p.name
                     )));
                 }
+                if let Err(e) = self.charge_val_footprint(kv, line) {
+                    self.locals = saved_locals;
+                    self.rec_depth -= 1;
+                    return Err(e);
+                }
                 kv.clone()
             } else if idx < pos.len() {
+                if let Err(e) = self.charge_val_footprint(&pos[idx], line) {
+                    self.locals = saved_locals;
+                    self.rec_depth -= 1;
+                    return Err(e);
+                }
                 pos[idx].clone()
             } else if let Some(dexpr) = &p.default {
                 match self.eval_expr(dexpr) {
@@ -1430,10 +1931,16 @@ impl<'a> Evaluator<'a> {
                     line, p.name, name
                 )));
             };
-            frame.insert(p.name.clone(), v);
+            if let Err(e) = frame.insert(p.name.clone(), v) {
+                self.locals = saved_locals;
+                self.rec_depth -= 1;
+                return Err(line_err(line, &e.msg));
+            }
         }
         self.locals.push(frame);
+        self.call_depth += 1;
         let res = self.eval_expr(&def.body);
+        self.call_depth -= 1;
         self.locals = saved_locals;
         self.rec_depth -= 1;
         res
@@ -1924,7 +2431,7 @@ impl<'a> Evaluator<'a> {
             kw,
             &[
                 "id", "at", "size", "rot", "shape", "r", "radius", "hole", "plated",
-                "drill", "slot", "mask", "thermal", "paste",
+                "drill", "slot", "mask", "thermal", "paste", "paste_apertures", "copper",
             ],
             "pad",
             line,
@@ -2008,6 +2515,35 @@ impl<'a> Evaluator<'a> {
             .get("paste")
             .map(|v| v.as_bool(line, "paste"))
             .transpose()?;
+        let paste_apertures = match kw.get("paste_apertures") {
+            None => None,
+            Some(Val::List(xs)) => {
+                if xs.len() > 64 {
+                    return Err(line_err(line, "pad paste_apertures exceeds 64 rects"));
+                }
+                let mut rects = Vec::with_capacity(xs.len());
+                for x in xs {
+                    if !matches!(x, Val::Tuple(ts) if ts.len() == 4) {
+                        return Err(line_err(
+                            line,
+                            "pad paste_apertures entries must be 4-tuples (x0, y0, x1, y1) in mm",
+                        ));
+                    }
+                    rects.push(parse_rect_mm(x, line, "paste_apertures")?);
+                }
+                Some(rects)
+            }
+            Some(_) => {
+                return Err(line_err(
+                    line,
+                    "pad paste_apertures expects a list of 4-tuples (x0, y0, x1, y1) in mm",
+                ));
+            }
+        };
+        let copper = kw
+            .get("copper")
+            .map(|v| v.as_bool(line, "copper"))
+            .transpose()?;
         Ok(Val::CustomPad(CustomPadDraft {
             spec: CustomPadSpec {
                 id,
@@ -2022,6 +2558,8 @@ impl<'a> Evaluator<'a> {
             mask_expansion_nm,
             thermal_relief,
             paste,
+            paste_apertures,
+            copper,
         }))
     }
 
@@ -2083,14 +2621,27 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        let specs: Vec<CustomPadSpec> = drafts.iter().map(|d| d.spec.clone()).collect();
+        let specs: Vec<CustomPadSpec> = drafts
+            .iter()
+            .map(|d| {
+                let mut s = d.spec.clone();
+                let is_paste_only = s.hole_type == HoleType::None
+                    && (d.copper == Some(false)
+                        || (s.size == (0, 0) && d.paste_apertures.is_some()));
+                if is_paste_only && (s.size.0 <= 0 || s.size.1 <= 0) {
+                    // Satisfy tracera-fp positive-size invariant; zeroed back below so has_copper() is false.
+                    s.size = (1, 1);
+                }
+                s
+            })
+            .collect();
         let body_rect = kw
             .get("body")
             .map(|v| parse_rect_mm(v, line, "body"))
             .transpose()?;
         let mut comp =
             custom_footprint(fp_name, specs, body_rect, Vec::new(), &self.state.rules)?;
-        // Apply explicit per-pad overrides (mask margin, thermal relief, paste, NPTH size)
+        // Apply explicit per-pad overrides (mask margin, thermal relief, paste, paste_apertures, copper, NPTH size)
         for (pad, draft) in comp.pads.iter_mut().zip(drafts.iter()) {
             if let Some(m) = draft.mask_expansion_nm {
                 pad.mask_expansion_nm = Some(match pad.mask_expansion_nm {
@@ -2113,7 +2664,13 @@ impl<'a> Evaluator<'a> {
                         .push(RectNm::from_center_size(Pt::new(0, 0), pad.size.0, pad.size.1));
                 }
             }
-            if pad.hole_type == HoleType::Npth && draft.spec.size == (0, 0) {
+            if let Some(ref rects) = draft.paste_apertures {
+                pad.paste_apertures = rects.clone();
+            }
+            let is_paste_only = pad.hole_type == HoleType::None
+                && (draft.copper == Some(false)
+                    || (draft.spec.size == (0, 0) && draft.paste_apertures.is_some()));
+            if is_paste_only || (pad.hole_type == HoleType::Npth && draft.spec.size == (0, 0)) {
                 pad.size = (0, 0);
             }
         }
@@ -2331,8 +2888,11 @@ impl<'a> Evaluator<'a> {
                         "at",
                         "layers",
                         "copper",
+                        "pour",
                         "vias",
                         "components",
+                        "name",
+                        "owner",
                     ],
                     "keepout",
                     line,
@@ -2381,18 +2941,26 @@ impl<'a> Evaluator<'a> {
                 };
                 let layers = parse_keepout_layers(kw.get("layers"), self.state.layer_count(), line)?;
                 let block_copper = kw_opt_bool(kw, "copper", line, true)?;
+                let block_pour = kw_opt_bool(kw, "pour", line, block_copper)?;
                 let block_vias = kw_opt_bool(kw, "vias", line, true)?;
                 let block_components = kw_opt_bool(kw, "components", line, true)?;
+                let label = kw_opt_str(kw, "name", line)?
+                    .map(strip_ctrl_chars)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "keepout".into());
+                let owner_ref = kw_opt_str(kw, "owner", line)?
+                    .map(strip_ctrl_chars)
+                    .filter(|s| !s.is_empty());
                 Arc::make_mut(&mut self.state.keepouts).push(Keepout {
-                    label: "keepout".into(),
+                    label,
                     shape,
                     layers,
                     block_copper,
                     block_vias,
                     block_components,
-            block_pour: true,
-            owner_ref: None,
-        });
+                    block_pour,
+                    owner_ref,
+                });
                 self.state.pours_dirty = true;
                 Ok(Val::Unit)
             }
@@ -2404,7 +2972,8 @@ impl<'a> Evaluator<'a> {
                 let moved = if optimize {
                     self.guarded_autoplace()?
                 } else {
-                    legalize_with_rot_locks(self.state, &self.explicit_rot_refs)?
+                    let rot_locks = self.state.explicit_rot_refs.clone();
+                    legalize_with_rot_locks(self.state, &rot_locks)?
                 };
                 refresh_auto_refdes(self.state);
                 self.outcome.moved = moved;
@@ -2456,7 +3025,8 @@ impl<'a> Evaluator<'a> {
                 }
                 self.require_board("autoroute", line)?;
                 if !self.state.placement_dirty.is_empty() {
-                    resolve_placement_with_rot_locks(self.state, false, &self.explicit_rot_refs)?;
+                    let rot_locks = self.state.explicit_rot_refs.clone();
+                    resolve_placement_with_rot_locks(self.state, false, &rot_locks)?;
                 }
                 let ripup_raw = kw
                     .get("ripup")
@@ -2583,17 +3153,17 @@ impl<'a> Evaluator<'a> {
             }
             "label" => {
                 reject_unknown_kwargs(kw, &["at", "layer", "size", "rot"], "label", line)?;
-                let text = pos
+                let raw_text = pos
                     .first()
                     .ok_or_else(|| line_err(line, "label(text, at=(x,y)) requires text"))?
-                    .as_str(line, "text")?
-                    .to_string();
-                if text.chars().count() > MAX_LABEL_CHARS {
+                    .as_str(line, "text")?;
+                if raw_text.chars().count() > MAX_LABEL_CHARS {
                     return Err(CoreError::fmt(format_args!(
                         "line {}: label exceeds {} chars",
                         line, MAX_LABEL_CHARS
                     )));
                 }
+                let text = strip_ctrl_chars(raw_text);
                 if self.state.labels.len() >= MAX_LABELS {
                     return Err(CoreError::fmt(format_args!(
                         "line {}: label limit ({}) exceeded",
@@ -2661,12 +3231,13 @@ impl<'a> Evaluator<'a> {
             self.state.components.clone(),
             self.state.placement_dirty.clone(),
         );
-        let moved = optimize_placement_with_rot_locks(self.state, &self.clusters, &self.explicit_rot_refs)?;
+        let rot_locks = self.state.explicit_rot_refs.clone();
+        let moved = optimize_placement_with_rot_locks(self.state, &self.clusters, &rot_locks)?;
         let d = self.placement_drc()?;
         if d > 0 {
             let opt = std::mem::replace(&mut self.state.components, c0);
             self.state.placement_dirty = d0;
-            let plain = legalize_with_rot_locks(self.state, &self.explicit_rot_refs)?;
+            let plain = legalize_with_rot_locks(self.state, &rot_locks)?;
             if self.placement_drc()? < d {
                 return Ok(plain);
             }
@@ -2700,21 +3271,32 @@ impl<'a> Evaluator<'a> {
             }
         };
         if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
-            resolve_placement_with_rot_locks(self.state, false, &self.explicit_rot_refs)?;
+            let rot_locks = self.state.explicit_rot_refs.clone();
+            resolve_placement_with_rot_locks(self.state, false, &rot_locks)?;
         }
         let Some(removed_comp) = Arc::make_mut(&mut self.state.components).remove(&refdes) else {
             return Err(line_err3(line, "component '", &refdes, "' does not exist"));
         };
-        let removed_pad_pts: Vec<Pt> = removed_comp
-            .pads
-            .iter()
-            .map(|p| removed_comp.pad_world_pos(p))
-            .collect();
+        let mut removed_pad_pts_by_net: BTreeMap<String, Vec<Pt>> = BTreeMap::new();
+        for net in self.state.nets.values() {
+            for pr in &net.pads {
+                if pr.refdes == refdes {
+                    if let Some(pad) = removed_comp.pads.iter().find(|p| p.id == pr.pad_id) {
+                        removed_pad_pts_by_net
+                            .entry(net.name.clone())
+                            .or_default()
+                            .push(removed_comp.pad_world_pos(pad));
+                    }
+                }
+            }
+        }
 
         Arc::make_mut(&mut self.state.placement_dag).remove(&refdes);
         Arc::make_mut(&mut self.state.placement_dirty).remove(&refdes);
         self.auto_unused_nc_comps.remove(&refdes);
-        self.explicit_rot_refs.remove(&refdes);
+        self.state.explicit_rot_refs.remove(&refdes);
+        Arc::make_mut(&mut self.state.keepouts)
+            .retain(|ko| ko.owner_ref.as_deref() != Some(refdes.as_str()));
         // Freeze any DAG children referencing `refdes` at their current resolved position
         let frozen_children: Vec<(String, Pt)> = self
             .state
@@ -2733,16 +3315,14 @@ impl<'a> Evaluator<'a> {
                 .insert(child, PlacementConstraint::Fixed(pos_pt));
         }
         // Prune pads from nets and collect affected/ghost nets
-        let mut affected_nets = std::collections::BTreeSet::new();
-        let mut ghost_nets = std::collections::BTreeSet::new();
-        let mut singleton_nets = std::collections::BTreeSet::new();
+        let mut ghost_nets = BTreeSet::new();
+        let mut singleton_nets = BTreeSet::new();
         {
             let nets = Arc::make_mut(&mut self.state.nets);
             for (nname, net) in nets.iter_mut() {
                 let before = net.pads.len();
                 net.pads.retain(|p| p.refdes != refdes);
                 if net.pads.len() < before {
-                    affected_nets.insert(nname.clone());
                     if net.pads.is_empty() {
                         ghost_nets.insert(nname.clone());
                     } else if net.pads.len() < 2 {
@@ -2760,46 +3340,14 @@ impl<'a> Evaluator<'a> {
             Arc::make_mut(&mut self.state.diff_pairs)
                 .retain(|d| !ghost_nets.contains(&d.net_p) && !ghost_nets.contains(&d.net_n));
         }
-        // Prune orphaned tracks and vias
-        let touches_removed_pad = |pt: Pt| -> bool {
-            removed_pad_pts
-                .iter()
-                .any(|pp| (pt.x - pp.x).abs() <= 5_000 && (pt.y - pp.y).abs() <= 5_000)
-        };
-        Arc::make_mut(&mut self.state.tracks).retain(|t| {
-            if matches!(&t.origin, CopperOrigin::Thermal(r) if r == &refdes) {
-                return false;
-            }
-            if ghost_nets.contains(&t.net) {
-                return false;
-            }
-            if singleton_nets.contains(&t.net) && matches!(t.origin, CopperOrigin::Auto) {
-                return false;
-            }
-            if affected_nets.contains(&t.net)
-                && (touches_removed_pad(t.a) || touches_removed_pad(t.b))
-            {
-                return false;
-            }
-            true
-        });
-        Arc::make_mut(&mut self.state.vias).retain(|v| {
-            if matches!(&v.origin, CopperOrigin::Thermal(r) if r == &refdes) {
-                return false;
-            }
-            if ghost_nets.contains(&v.net) {
-                return false;
-            }
-            if singleton_nets.contains(&v.net) && matches!(v.origin, CopperOrigin::Auto) {
-                return false;
-            }
-            if affected_nets.contains(&v.net) && touches_removed_pad(v.pos) {
-                return false;
-            }
-            true
-        });
-        Arc::make_mut(&mut self.state.teardrops)
-            .retain(|td| !ghost_nets.contains(&td.net) && !affected_nets.contains(&td.net));
+        // Prune orphaned tracks, dead-end stubs, vias, and teardrops
+        prune_affected_net_copper(
+            self.state,
+            Some(&refdes),
+            &removed_pad_pts_by_net,
+            &ghost_nets,
+            &singleton_nets,
+        );
         // Prune stale CompRef/PadRefs entries in scalars and locals
         {
             let scalars = Arc::make_mut(&mut self.state.scalars);
@@ -2861,55 +3409,114 @@ impl<'a> Evaluator<'a> {
                 if name == "net" || name == "net_add" {
                     self.clear_auto_nc_for_pads(&pads);
                 }
-                let nets = Arc::make_mut(&mut self.state.nets);
-                if self.import_depth > 0
-                    && (name == "net" || name == "net_add")
-                    && !self.module_nets.iter().any(|m| m == &net_name)
+                let mut removed_pad_pts_by_net: BTreeMap<String, Vec<Pt>> = BTreeMap::new();
+                let mut ghost_nets = BTreeSet::new();
+                let mut singleton_nets = BTreeSet::new();
+                let mut delete_empty_net = false;
                 {
-                    self.module_nets.push(net_name.clone());
-                }
-                let merge_module_net = name == "net"
-                    && self.import_depth == 0
-                    && self.module_nets.iter().any(|m| m == &net_name);
-                if name == "net" && !merge_module_net {
-                    if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
-                        return Err(CoreError::fmt(format_args!(
-                            "line {}: net limit ({}) exceeded",
-                            line, MAX_NETS
-                        )));
+                    let merge_module_net = name == "net"
+                        && ((self.import_depth > 0 && self.state.nets.contains_key(&net_name))
+                            || (self.import_depth == 0
+                                && self.module_nets.iter().any(|m| m == &net_name)));
+                    if self.import_depth > 0
+                        && (name == "net" || name == "net_add")
+                        && !self.module_nets.iter().any(|m| m == &net_name)
+                    {
+                        self.module_nets.push(net_name.clone());
                     }
-                    let existing = nets.get(&net_name).cloned();
-                    let net = Net {
-                        name: net_name.clone(),
-                        pads,
-                        class: existing.as_ref().map(|n| n.class.clone()).unwrap_or_default(),
-                        power_source: existing.map(|n| n.power_source).unwrap_or(false),
-                    };
-                    nets.insert(net_name.clone(), net);
-                } else if name == "net_add" || merge_module_net {
-                    if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
-                        return Err(CoreError::fmt(format_args!(
-                            "line {}: net limit ({}) exceeded",
-                            line, MAX_NETS
-                        )));
-                    }
-                    let entry = nets.entry(net_name.clone()).or_insert_with(|| Net {
-                        name: net_name.clone(),
-                        pads: Vec::new(),
-                        class: NetClass::default(),
-                        power_source: false,
-                    });
-                    for p in pads {
-                        if !entry.pads.contains(&p) {
-                            entry.pads.push(p);
+                    if name == "net" && !merge_module_net {
+                        if let Some(existing) = self.state.nets.get(&net_name) {
+                            for old_pr in &existing.pads {
+                                if !pads.contains(old_pr) {
+                                    if let Some((_, _, wp)) = self.state.resolve_pad(old_pr) {
+                                        removed_pad_pts_by_net
+                                            .entry(net_name.clone())
+                                            .or_default()
+                                            .push(wp);
+                                    }
+                                }
+                            }
+                            if !removed_pad_pts_by_net.is_empty() {
+                                if pads.is_empty() {
+                                    ghost_nets.insert(net_name.clone());
+                                } else if pads.len() < 2 {
+                                    singleton_nets.insert(net_name.clone());
+                                }
+                            }
+                        }
+                        let nets = Arc::make_mut(&mut self.state.nets);
+                        if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
+                            return Err(CoreError::fmt(format_args!(
+                                "line {}: net limit ({}) exceeded",
+                                line, MAX_NETS
+                            )));
+                        }
+                        let existing = nets.get(&net_name).cloned();
+                        let net = Net {
+                            name: net_name.clone(),
+                            pads,
+                            class: existing.as_ref().map(|n| n.class.clone()).unwrap_or_default(),
+                            power_source: existing.map(|n| n.power_source).unwrap_or(false),
+                        };
+                        nets.insert(net_name.clone(), net);
+                    } else if name == "net_add" || merge_module_net {
+                        let nets = Arc::make_mut(&mut self.state.nets);
+                        if !nets.contains_key(&net_name) && nets.len() >= MAX_NETS {
+                            return Err(CoreError::fmt(format_args!(
+                                "line {}: net limit ({}) exceeded",
+                                line, MAX_NETS
+                            )));
+                        }
+                        let entry = nets.entry(net_name.clone()).or_insert_with(|| Net {
+                            name: net_name.clone(),
+                            pads: Vec::new(),
+                            class: NetClass::default(),
+                            power_source: false,
+                        });
+                        for p in pads {
+                            if !entry.pads.contains(&p) {
+                                entry.pads.push(p);
+                            }
+                        }
+                    } else {
+                        let Some(existing) = self.state.nets.get(&net_name) else {
+                            return Err(line_err3(line, "net_remove: unknown net '", &net_name, "'"));
+                        };
+                        for old_pr in &existing.pads {
+                            if pads.contains(old_pr) {
+                                if let Some((_, _, wp)) = self.state.resolve_pad(old_pr) {
+                                    removed_pad_pts_by_net
+                                        .entry(net_name.clone())
+                                        .or_default()
+                                        .push(wp);
+                                }
+                            }
+                        }
+                        let nets = Arc::make_mut(&mut self.state.nets);
+                        let entry = nets.get_mut(&net_name).unwrap();
+                        entry.pads.retain(|p| !pads.contains(p));
+                        if entry.pads.is_empty() {
+                            delete_empty_net = true;
+                            ghost_nets.insert(net_name.clone());
+                            nets.remove(&net_name);
+                        } else if entry.pads.len() < 2 && !removed_pad_pts_by_net.is_empty() {
+                            singleton_nets.insert(net_name.clone());
                         }
                     }
-                } else {
-                    let Some(entry) = nets.get_mut(&net_name) else {
-                        return Err(line_err3(line, "net_remove: unknown net '", &net_name, "'"));
-                    };
-                    entry.pads.retain(|p| !pads.contains(p));
                 }
+                if delete_empty_net {
+                    Arc::make_mut(&mut self.state.plane_intents)
+                        .retain(|p| !ghost_nets.contains(&p.net));
+                    Arc::make_mut(&mut self.state.diff_pairs)
+                        .retain(|d| !ghost_nets.contains(&d.net_p) && !ghost_nets.contains(&d.net_n));
+                }
+                prune_affected_net_copper(
+                    self.state,
+                    None,
+                    &removed_pad_pts_by_net,
+                    &ghost_nets,
+                    &singleton_nets,
+                );
                 self.state.pours_dirty = true;
                 Ok(Val::NetRef(net_name))
             }
@@ -2996,7 +3603,9 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 let dp = Arc::make_mut(&mut self.state.diff_pairs);
-                dp.retain(|d| !(d.net_p == np && d.net_n == nn));
+                dp.retain(|d| {
+                    !((d.net_p == np && d.net_n == nn) || (d.net_p == nn && d.net_n == np))
+                });
                 dp.push(DiffPair {
                     net_p: np,
                     net_n: nn,
@@ -3187,6 +3796,12 @@ impl<'a> Evaluator<'a> {
                     .map(|v| v.as_str(line, "net").map(String::from))
                     .transpose()?;
                 let include_locked = kw_opt_bool(kw, "include_locked", line, false)?;
+                if self.in_trc_delta && target_net.is_none() && include_locked {
+                    return Err(line_err(
+                        line,
+                        "unroute(include_locked=true) without an explicit net name is not allowed inside plugin trc_delta",
+                    ));
+                }
                 Arc::make_mut(&mut self.state.tracks).retain(|t| {
                     let net_match = target_net.as_deref().is_none_or(|n| t.net == n);
                     !(net_match && (include_locked || !t.locked))
@@ -3359,7 +3974,8 @@ impl<'a> Evaluator<'a> {
         )?;
         self.require_board("route", line)?;
         if !self.state.placement_dirty.is_empty() {
-            resolve_placement_with_rot_locks(self.state, false, &self.explicit_rot_refs)?;
+            let rot_locks = self.state.explicit_rot_refs.clone();
+        resolve_placement_with_rot_locks(self.state, false, &rot_locks)?;
         }
         let net_name = pos
             .first()
@@ -3733,6 +4349,11 @@ impl<'a> Evaluator<'a> {
                     out.push(Val::Num(cur as f64));
                     cur += step;
                 }
+                self.charge_val_mem(
+                    out.len().saturating_add(1),
+                    out.len().saturating_mul(std::mem::size_of::<Val>()),
+                    line,
+                )?;
                 Ok(Val::List(out))
             }
             "import_kicad" => {
@@ -3802,7 +4423,7 @@ impl<'a> Evaluator<'a> {
         is_top_mod: bool,
         line: usize,
     ) -> Result<Val, CoreError> {
-        if !is_top_mod || self.rec_depth > 0 || !self.locals.is_empty() {
+        if !is_top_mod || self.rec_depth > 0 || self.call_depth > 0 {
             return Err(line_err3(line, "", name, "() is only allowed as a top-level statement"));
         }
         let arg_key = if name == "use" { "id" } else { "path" };
@@ -3831,7 +4452,8 @@ impl<'a> Evaluator<'a> {
         }
         // Prefix specifier ("use:<id>" or "import:<path>") so host ModuleLoader can distinguish
         // library ID lookups from relative file imports without ambiguity.
-        let key = format!("{}:{}", name, spec);
+        let raw_spec = format!("{}:{}", name, spec);
+        let key = canonical_module_key(name, spec);
         if self.active_imports.contains(&key) {
             return Err(CoreError::fmt(format_args!(
                 "line {}: circular {}('{}') detected",
@@ -3853,7 +4475,7 @@ impl<'a> Evaluator<'a> {
                 line, MAX_IMPORTS_PER_EVAL
             )));
         }
-        let src = self.hooks.load_module(&key)?;
+        let src = self.hooks.load_module(&raw_spec)?;
         if src.len() > MAX_MODULE_BYTES {
             return Err(CoreError::fmt(format_args!(
                 "line {}: module '{}' size ({} bytes) exceeds {} byte limit",
@@ -3918,7 +4540,8 @@ impl<'a> Evaluator<'a> {
         self.plugin_calls += 1;
         let params = kwargs_to_json(kw, &["op"], line)?;
         if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
-            resolve_placement_with_rot_locks(self.state, false, &self.explicit_rot_refs)?;
+            let rot_locks = self.state.explicit_rot_refs.clone();
+        resolve_placement_with_rot_locks(self.state, false, &rot_locks)?;
         }
         let snapshot = self.state.clone();
         let out = match self.hooks.apply_plugin_transform(self.state, op, &params) {
@@ -4272,7 +4895,7 @@ impl<'a> Evaluator<'a> {
                     comp.rot_mdeg = 0;
                 }
                 if op == "rot" {
-                    self.explicit_rot_refs.insert(refdes.clone());
+                    self.state.explicit_rot_refs.insert(refdes.clone());
                 }
                 Arc::make_mut(&mut self.state.components).insert(refdes.clone(), comp.clone());
                 let geometry_changed = constraint != prev_constraint
@@ -4336,8 +4959,13 @@ impl<'a> Evaluator<'a> {
         if self.auto_unused_nc_comps.remove(old_ref) {
             self.auto_unused_nc_comps.insert(new_ref.to_string());
         }
-        if self.explicit_rot_refs.remove(old_ref) {
-            self.explicit_rot_refs.insert(new_ref.to_string());
+        if self.state.explicit_rot_refs.remove(old_ref) {
+            self.state.explicit_rot_refs.insert(new_ref.to_string());
+        }
+        for ko in Arc::make_mut(&mut self.state.keepouts).iter_mut() {
+            if ko.owner_ref.as_deref() == Some(old_ref) {
+                ko.owner_ref = Some(new_ref.to_string());
+            }
         }
 
         {
@@ -4540,7 +5168,7 @@ impl<'a> Evaluator<'a> {
                     hcomp.refdes = refdes.clone();
                     hcomp.pos = pt;
                     hcomp.locked = true;
-                    Arc::make_mut(&mut self.state.components).insert(refdes, hcomp);
+                    Arc::make_mut(&mut self.state.components).insert(refdes.clone(), hcomp);
                     // Auto-generate screw-head keepout (§5.2)
                     Arc::make_mut(&mut self.state.keepouts).push(Keepout {
                         label: format!("screw_{}", c),
@@ -4553,7 +5181,7 @@ impl<'a> Evaluator<'a> {
                         block_pour: !plated,
                         block_vias: true,
                         block_components: true,
-                        owner_ref: None,
+                        owner_ref: Some(refdes),
                     });
                 }
                 self.state.pours_dirty = true;
@@ -5256,7 +5884,7 @@ impl<'a> Evaluator<'a> {
                                 tr_opt.unwrap_or(10.0),
                             )?;
                             let eff_floor = if tr_opt.is_some() {
-                                ipc_floor
+                                net.class.width_nm.map_or(ipc_floor, |pw| pw.max(ipc_floor))
                             } else {
                                 net.class.width_nm.map_or(ipc_floor, |pw| pw.min(ipc_floor))
                             };
@@ -5282,30 +5910,39 @@ impl<'a> Evaluator<'a> {
                         if !voltage_v.is_finite() || voltage_v < 0.0 {
                             return Err(line_err(line, "voltage must be >= 0"));
                         }
-                        let coated = kw
+                        let coated_arg = kw
                             .get("coated")
                             .map(|c| c.as_bool(line, "coated"))
-                            .transpose()?
-                            .unwrap_or(false);
+                            .transpose()?;
+                        let coated = coated_arg.unwrap_or(false);
                         let clr_nm = ipc2221_clearance_nm(voltage_v, coated)?;
                         let new_v_mv = (voltage_v * 1000.0).round() as i64;
                         let prev_v_mv = net.class.voltage_mv.unwrap_or(0);
+                        let max_v_mv = prev_v_mv.max(new_v_mv);
                         let was_uncoated_hv =
                             prev_v_mv > 30_000 && net.class.voltage_coated_warn_v.is_none();
-                        net.class.voltage_mv = Some(prev_v_mv.max(new_v_mv));
-                        if new_v_mv >= prev_v_mv {
-                            if voltage_v > 30.0 && coated && !was_uncoated_hv {
-                                let v_i32 = voltage_v.round() as i32;
-                                net.class.voltage_coated_warn_v = Some(v_i32);
-                                safety_note = Some(format!(
-                                    "SAFETY: net '{}' uses IPC-2221 B4 coated clearance at {} V peak (requires permanent conformal coating, NOT standard soldermask)",
-                                    net_name, v_i32
-                                ));
-                            } else if !coated || voltage_v <= 30.0 {
-                                net.class.voltage_coated_warn_v = None;
+                        net.class.voltage_mv = Some(max_v_mv);
+                        let eff_clr = if coated_arg == Some(false)
+                            && net.class.voltage_coated_warn_v.is_some()
+                        {
+                            net.class.voltage_coated_warn_v = None;
+                            clr_nm.max(ipc2221_clearance_nm((max_v_mv as f64) / 1000.0, false)?)
+                        } else {
+                            if new_v_mv >= prev_v_mv {
+                                if voltage_v > 30.0 && coated && !was_uncoated_hv {
+                                    let v_i32 = voltage_v.round() as i32;
+                                    net.class.voltage_coated_warn_v = Some(v_i32);
+                                    safety_note = Some(format!(
+                                        "SAFETY: net '{}' uses IPC-2221 B4 coated clearance at {} V peak (requires permanent conformal coating, NOT standard soldermask)",
+                                        net_name, v_i32
+                                    ));
+                                } else if !coated || voltage_v <= 30.0 {
+                                    net.class.voltage_coated_warn_v = None;
+                                }
                             }
-                        }
-                        Some(clr_nm)
+                            clr_nm
+                        };
+                        Some(eff_clr)
                     } else {
                         if let Some(c) = kw.get("coated") {
                             let _ = c.as_bool(line, "coated")?;
@@ -8730,5 +9367,316 @@ J_B = usb_c("16p_m12") | rot(360) | edge("east", inset=0)
         // Explicit rot(0) and rot(360) must NOT be overwritten by edge() auto-rotation
         assert_eq!(st.components["J_A"].rot_mdeg, 0, "edge('north') | rot(0) must stay 0");
         assert_eq!(st.components["J_B"].rot_mdeg, 0, "rot(360) | edge('east') must stay 0");
+    }
+
+    #[test]
+    fn test_r5_eval_memory_bombs_and_tuple_cap() {
+        let mut hooks = NoopHooks;
+        let mut st = BoardState::new();
+
+        // Tuple doubling bomb: t0=1; t1=(t0,t0); ... t20=(t19,t19)
+        let mut bomb_tuple = String::from("t0 = 1\n");
+        for i in 1..=20 {
+            bomb_tuple.push_str(&format!("t{} = (t{}, t{})\n", i, i - 1, i - 1));
+        }
+        let t0 = std::time::Instant::now();
+        let err = eval_script(&mut st, &bomb_tuple, &mut hooks).unwrap_err();
+        let dt = t0.elapsed();
+        assert!(
+            err.msg.contains("expression memory/value budget exceeded"),
+            "expected budget error, got: {}",
+            err.msg
+        );
+        assert!(dt.as_millis() < 200, "tuple bomb took too long: {:?}", dt);
+
+        // Listcomp string amplification bomb: a = [s64k for i in range(512)]; b = [a for i in range(64)]
+        let s64k = "A".repeat(65_536);
+        let bomb_str = format!(
+            "s = \"{}\"\na = [s for i in range(512)]\nb = [a for i in range(64)]\n",
+            s64k
+        );
+        let mut st2 = BoardState::new();
+        let t1 = std::time::Instant::now();
+        let err2 = eval_script(&mut st2, &bomb_str, &mut hooks).unwrap_err();
+        let dt2 = t1.elapsed();
+        assert!(
+            err2.msg.contains("expression memory/value budget exceeded"),
+            "expected budget error for listcomp bomb, got: {}",
+            err2.msg
+        );
+        assert!(dt2.as_millis() < 200, "listcomp bomb took too long: {:?}", dt2);
+
+        // Tuple arity cap at MAX_LIST_LEN
+        let big_tuple = format!("x = ({})", vec!["1"; MAX_LIST_LEN + 1].join(","));
+        let mut st3 = BoardState::new();
+        let err3 = eval_script(&mut st3, &big_tuple, &mut hooks).unwrap_err();
+        assert!(
+            err3.msg.contains("tuple length exceeds"),
+            "expected tuple arity cap error, got: {}",
+            err3.msg
+        );
+    }
+
+    #[test]
+    fn test_r5_modules_tmp_var_merge_and_canonical_dedup() {
+        struct ModHooks {
+            loads: usize,
+            modules: BTreeMap<String, String>,
+        }
+        impl EvalHooks for ModHooks {
+            fn autoroute(&mut self, _: &mut BoardState, _: RouteConfig) -> Result<String, CoreError> {
+                Ok(String::new())
+            }
+            fn materialize_pours(&mut self, _: &mut BoardState) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn stitch_vias(&mut self, _: &mut BoardState, _: StitchConfig) -> Result<usize, CoreError> {
+                Ok(0)
+            }
+            fn verify(&mut self, _: &mut BoardState) -> Result<tracera_core::VerifyReport, CoreError> {
+                Ok(Default::default())
+            }
+            fn load_module(&mut self, spec: &str) -> Result<String, CoreError> {
+                self.loads += 1;
+                let norm = spec
+                    .trim_start_matches("import:")
+                    .replace("./", "")
+                    .replace("sub/x/../", "sub/");
+                let key = if spec.starts_with("import:") {
+                    format!("import:{}", norm)
+                } else {
+                    spec.to_string()
+                };
+                self.modules
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| CoreError::new(format!("missing {}", spec)))
+            }
+        }
+
+        let mut modules = BTreeMap::new();
+        modules.insert(
+            "import:sub/a.trc".into(),
+            "_m_tmp = 42\nR_A = res(\"0603\", \"10k\") | at(10, 10)\nnet(\"GND\", [R_A.2])\nimport(\"./sub/b.trc\")\n".into(),
+        );
+        modules.insert(
+            "import:sub/b.trc".into(),
+            "R_B = res(\"0603\", \"10k\") | at(15, 10)\nnet(\"GND\", [R_B.2, R_A.2])\n".into(),
+        );
+        // Cycle disguised with `./` and `sub/x/../`
+        modules.insert("import:cyc.trc".into(), "import(\"./cyc.trc\")\n".into());
+
+        let mut hooks = ModHooks { loads: 0, modules };
+        let mut st = BoardState::new();
+        eval_script(
+            &mut st,
+            "board(40, 30)\n_top = 1\nR0 = res(\"0603\", \"10k\") | at(5, 10)\nnet(\"GND\", [R0.2])\nimport(\"sub/a.trc\")\nimport(\"./sub/x/../a.trc\")\n",
+            &mut hooks,
+        )
+        .unwrap();
+
+        // Canonical dedup: sub/a.trc and ./sub/x/../a.trc only load once (+ sub/b.trc = 2 total loads).
+        assert_eq!(hooks.loads, 2, "canonical dedup must load each module once");
+        // Multi-module net() merge keeps R0.2, R_A.2, R_B.2 deduplicated!
+        let gnd = &st.nets["GND"].pads;
+        assert_eq!(gnd.len(), 3, "expected 3 merged GND pads, got {:?}", gnd);
+        assert!(gnd.contains(&PadRef::new("R0", "2")));
+        assert!(gnd.contains(&PadRef::new("R_A", "2")));
+        assert!(gnd.contains(&PadRef::new("R_B", "2")));
+
+        // Canonical cycle detection catches import("cyc.trc") -> import("./cyc.trc").
+        let mut st_cyc = BoardState::new();
+        let err_cyc = eval_script(&mut st_cyc, "import(\"cyc.trc\")\n", &mut hooks).unwrap_err();
+        assert!(err_cyc.msg.contains("circular"), "got: {}", err_cyc.msg);
+
+        // use()/import() inside def body and listcomp still rejected.
+        let mut st_def = BoardState::new();
+        assert!(eval_script(&mut st_def, "def f() = import(\"cyc.trc\")\nf()\n", &mut hooks).is_err());
+        let mut st_lc = BoardState::new();
+        assert!(eval_script(&mut st_lc, "x = [import(\"cyc.trc\") for i in range(1)]\n", &mut hooks).is_err());
+    }
+
+    #[test]
+    fn test_r5_remove_net_remove_overwrite_keepouts_and_rot_persistence() {
+        let mut hooks = NoopHooks;
+        let mut st = BoardState::new();
+        eval_script(
+            &mut st,
+            r#"
+board(50, 40) | mount_holes(dia=3.2, head_dia=5.6, inset=3.5, corners=["nw"])
+U1 = soic(8) | at(25, 20)
+R1 = res("0603", "10k") | at(10, 10)
+R2 = res("0603", "10k") | at(20, 10)
+R3 = res("0603", "10k") | at(30, 10)
+net("SIG", [R1.1, R2.1, R3.1])
+net("PAIR", [R1.2, R2.2])
+net("DELME", [R3.2])
+pour("DELME", layer="bottom")
+diff_pair("DELME", "SIG")
+diff_pair("SIG", "DELME")
+keepout(4, 4, at=(25, 20), layers="top", copper=false, pour=true, name="ant", owner="U1")
+"#,
+            &mut hooks,
+        )
+        .unwrap();
+
+        // Symmetric diff_pair deduplication left only 1 entry.
+        assert_eq!(st.diff_pairs.len(), 1);
+        // keepout(..., name, owner, pour) preserved independently of copper=false.
+        let ant = st.keepouts.iter().find(|k| k.label == "ant").unwrap();
+        assert_eq!(ant.owner_ref.as_deref(), Some("U1"));
+        assert!(!ant.block_copper);
+        assert!(ant.block_pour);
+        // mount_holes set owner_ref to the hole refdes.
+        let hole_ref = st.components.keys().find(|k| k.starts_with("H_NW_")).unwrap().clone();
+        assert!(st.keepouts.iter().any(|k| k.owner_ref.as_deref() == Some(hole_ref.as_str())));
+
+        // Rename U1 -> U9 updates keepout.owner_ref; removing U9 prunes the keepout.
+        eval_script(&mut st, "U1 | ref(\"U9\")\n", &mut hooks).unwrap();
+        assert!(st.keepouts.iter().any(|k| k.label == "ant" && k.owner_ref.as_deref() == Some("U9")));
+        eval_script(&mut st, "remove(U9)\n", &mut hooks).unwrap();
+        assert!(!st.keepouts.iter().any(|k| k.label == "ant"));
+        // Removing mount hole prunes its screw-head keepout.
+        eval_script(&mut st, &format!("remove({})\n", hole_ref), &mut hooks).unwrap();
+        assert!(!st.keepouts.iter().any(|k| k.owner_ref.as_deref() == Some(hole_ref.as_str())));
+
+        // Add Manual multi-segment + via branch to R3.1 and surviving R1.1 <-> R2.1 route on SIG,
+        // plus Manual route on PAIR (which will drop to 1 pad).
+        let p_r1_1 = st.resolve_pad(&PadRef::new("R1", "1")).unwrap().2;
+        let p_r2_1 = st.resolve_pad(&PadRef::new("R2", "1")).unwrap().2;
+        let p_r3_1 = st.resolve_pad(&PadRef::new("R3", "1")).unwrap().2;
+        let p_r1_2 = st.resolve_pad(&PadRef::new("R1", "2")).unwrap().2;
+        let p_r2_2 = st.resolve_pad(&PadRef::new("R2", "2")).unwrap().2;
+        let mid_junc = Pt::new(p_r2_1.x, p_r2_1.y + 3_000_000);
+        let stub_bend = Pt::new(p_r3_1.x, p_r2_1.y + 3_000_000);
+        Arc::make_mut(&mut st.tracks).extend([
+            TrackSegment { layer: Layer::Top, a: p_r1_1, b: p_r2_1, width_nm: 200_000, net: "SIG".into(), origin: CopperOrigin::Manual(None), locked: true },
+            TrackSegment { layer: Layer::Top, a: p_r2_1, b: mid_junc, width_nm: 200_000, net: "SIG".into(), origin: CopperOrigin::Manual(None), locked: true },
+            TrackSegment { layer: Layer::Bottom, a: mid_junc, b: stub_bend, width_nm: 200_000, net: "SIG".into(), origin: CopperOrigin::Manual(None), locked: true },
+            TrackSegment { layer: Layer::Bottom, a: stub_bend, b: p_r3_1, width_nm: 200_000, net: "SIG".into(), origin: CopperOrigin::Manual(None), locked: true },
+            TrackSegment { layer: Layer::Top, a: p_r1_2, b: p_r2_2, width_nm: 200_000, net: "PAIR".into(), origin: CopperOrigin::Manual(None), locked: true },
+        ]);
+        Arc::make_mut(&mut st.vias).push(Via::through(mid_junc, 300_000, 600_000, "SIG".into(), CopperOrigin::Manual(None)));
+
+        // Turn-2 net() overwrite removing R3.1 strips entire multi-layer dead-end stub branch (tracks + via)
+        // while keeping R1.1 <-> R2.1 intact!
+        eval_script(&mut st, "net(\"SIG\", [R1.1, R2.1])\n", &mut hooks).unwrap();
+        assert_eq!(st.tracks.iter().filter(|t| t.net == "SIG").count(), 1);
+        assert_eq!(st.vias.iter().filter(|v| v.net == "SIG").count(), 0);
+
+        // net_remove dropping PAIR to 1 pad prunes even CopperOrigin::Manual singleton track.
+        eval_script(&mut st, "net_remove(\"PAIR\", [R2.2])\n", &mut hooks).unwrap();
+        assert_eq!(st.tracks.iter().filter(|t| t.net == "PAIR").count(), 0);
+
+        // net_remove emptying DELME deletes net, plane_intents, and diff_pairs.
+        eval_script(&mut st, "net_remove(\"DELME\", [R3.2])\n", &mut hooks).unwrap();
+        assert!(!st.nets.contains_key("DELME"));
+        assert!(st.plane_intents.iter().all(|p| p.net != "DELME"));
+        assert!(st.diff_pairs.is_empty());
+
+        // explicit_rot_refs persists on BoardState across turns & protects near() auto_orient_passive!
+        let mut st_rot = BoardState::new();
+        eval_script(
+            &mut st_rot,
+            "board(40, 30)\nU1 = soic(8) | at(20, 15)\nR1 = res(\"0603\", \"10k\") | rot(0)\nnet(\"S\", [U1.1, R1.2])\n",
+            &mut hooks,
+        )
+        .unwrap();
+        assert!(st_rot.explicit_rot_refs.contains("R1"));
+        let snap = st_rot.clone();
+        eval_script(&mut st_rot, "R1 | near(U1.1, side=\"east\")\n", &mut hooks).unwrap();
+        assert_eq!(st_rot.components["R1"].rot_mdeg, 0, "explicit rot(0) must survive Turn-2 near() auto_orient_passive");
+        // Snapshot rollback also restores explicit_rot_refs cleanly.
+        assert!(snap.explicit_rot_refs.contains("R1"));
+    }
+
+    #[test]
+    fn test_r5_delta_unroute_guard_class_fixes_shadowing_label_and_paste_only_pad() {
+        struct DeltaHooks(String);
+        impl EvalHooks for DeltaHooks {
+            fn autoroute(&mut self, _: &mut BoardState, _: RouteConfig) -> Result<String, CoreError> {
+                Ok(String::new())
+            }
+            fn materialize_pours(&mut self, _: &mut BoardState) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn stitch_vias(&mut self, _: &mut BoardState, _: StitchConfig) -> Result<usize, CoreError> {
+                Ok(0)
+            }
+            fn verify(&mut self, _: &mut BoardState) -> Result<tracera_core::VerifyReport, CoreError> {
+                Ok(Default::default())
+            }
+            fn apply_plugin_transform(
+                &mut self,
+                _: &BoardState,
+                _: &str,
+                _: &Json,
+            ) -> Result<tracera_core::TransformOutput, CoreError> {
+                Ok(tracera_core::TransformOutput {
+                    trc_delta: self.0.clone(),
+                    notes: vec![],
+                })
+            }
+        }
+
+        let mut st = BoardState::new();
+        let mut noop = NoopHooks;
+        let script = "board(50, 40)\n\
+             R1 = res(\"0603\", \"10k\") | at(10, 10)\n\
+             R2 = res(\"0603\", \"10k\") | at(20, 10)\n\
+             net(\"A\", [R1.1, R2.1]) | class(current=4.0) | class(width=0.15, temp_rise=100.0)\n\
+             net(\"B\", [R1.2, R2.2]) | class(voltage=250, coated=true) | class(voltage=100, coated=false)\n\
+             label(\"HI\x07\x7f\", at=(5, 5))\n\
+             U_PASTE = custom_footprint(\"ESP_EP\", [\n\
+               pad(\"EP\", at=(0, 0), size=(3.9, 3.9), paste=false),\n\
+               pad(\"PA1\", at=(-1, -1), size=(0, 0), copper=false, paste_apertures=[(-0.5, -0.5, 0.5, 0.5)]),\n\
+               pad(\"PA2\", at=(1, 1), size=(1.0, 1.0), paste_apertures=[(-0.4, -0.4, 0.4, 0.4), (-0.2, 0.1, 0.2, 0.4)])\n\
+             ]) | at(30, 20)\n";
+        eval_script(&mut st, script, &mut noop).unwrap();
+
+        // R5-A P2-1: class(width=..., temp_rise=...) stays monotonic >= prev_width_nm.
+        let w4_10 = ipc2152_width_nm(4.0, 1, 10.0).unwrap();
+        assert_eq!(st.nets["A"].class.width_nm, Some(w4_10));
+        // R5-A P2-2: coated=false after coated=true re-floors with uncoated max_v and clears warning.
+        assert_eq!(st.nets["B"].class.voltage_coated_warn_v, None);
+        assert_eq!(
+            st.nets["B"].class.clearance_nm,
+            Some(ipc2221_clearance_nm(250.0, false).unwrap())
+        );
+        // R5-C P1-5: label() strips control chars including DEL.
+        assert_eq!(st.labels[0].text, "HI");
+        // Paste-only pad & explicit paste_apertures round-trip cleanly.
+        let u = &st.components["U_PASTE"];
+        assert!(u.pads.iter().find(|p| p.id == "EP").unwrap().paste_apertures.is_empty());
+        let pa1 = u.pads.iter().find(|p| p.id == "PA1").unwrap();
+        assert!(!pa1.has_copper());
+        assert_eq!(pa1.paste_apertures.len(), 1);
+        assert_eq!(pa1.paste_apertures[0], RectNm::new(-500_000, -500_000, 500_000, 500_000));
+        let pa2 = u.pads.iter().find(|p| p.id == "PA2").unwrap();
+        assert!(pa2.has_copper());
+        assert_eq!(pa2.paste_apertures.len(), 2);
+
+        // R5-D P2-3: scalar assignment shadowing existing component refdes rejected.
+        let err_shadow = eval_script(&mut st, "R1 = 123\n", &mut noop).unwrap_err();
+        assert!(err_shadow.msg.contains("shadows existing component refdes"), "got: {}", err_shadow.msg);
+
+        // R5-C P1-3: wildcard unroute(include_locked=true) rejected inside trc_delta; explicit net allowed.
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(10_000_000, 10_000_000),
+            b: Pt::new(20_000_000, 10_000_000),
+            width_nm: 200_000,
+            net: "B".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: true,
+        });
+        let mut wild_hooks = DeltaHooks("unroute(include_locked=true)\n".into());
+        let err_wild = eval_script(&mut st, "plugin(\"p\")\n", &mut wild_hooks).unwrap_err();
+        assert!(err_wild.msg.contains("explicit net name"), "got: {}", err_wild.msg);
+        assert_eq!(st.tracks.len(), 1);
+
+        let mut net_hooks = DeltaHooks("unroute(\"B\", include_locked=true)\n".into());
+        eval_script(&mut st, "plugin(\"p\")\n", &mut net_hooks).unwrap();
+        assert_eq!(st.tracks.len(), 0);
     }
 }

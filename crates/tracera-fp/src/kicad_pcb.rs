@@ -17,7 +17,7 @@ use tracera_core::json::{parse_json_with_limit, Json};
 use tracera_core::{
     cross128, deg_to_mdeg, dist_sq128, fmt_nm_mm, isqrt128, mm_to_nm, norm_mdeg, point_in_polygon,
     polygon_area_2x, polygon_bbox, polygon_is_self_intersecting, rect_with_corner_radius_poly,
-    rotate_pt, validate_model3d_path,
+    rotate_pt, segment_to_segment_dist_sq, validate_model3d_path,
     BoardOutline, BoardState, Component, CopperOrigin, CopperPour, CoreError, DesignRules,
     HoleType, Keepout, KeepoutLayers, KeepoutShape, Layer, Model3dRef, MountType, Net, NetClass,
     Pad, PadRef, PadShape, PinType, PlacementConstraint, PlaneIntent, PourShape, Pt, RectNm,
@@ -345,8 +345,21 @@ pub fn parse_kicad_pcb_with_options(
         let outer = main_outer.clone();
         let mut cuts = Vec::new();
         for (_, cand) in converted_loops.iter().skip(1) {
-            if cand.first().is_some_and(|&p| point_in_polygon(p, &outer)) {
+            let strictly_inside = cand.iter().all(|&p| point_in_polygon(p, &outer))
+                && (0..cand.len()).all(|i| {
+                    let ca = cand[i];
+                    let cb = cand[(i + 1) % cand.len()];
+                    (0..outer.len()).all(|j| {
+                        segment_to_segment_dist_sq(ca, cb, outer[j], outer[(j + 1) % outer.len()])
+                            > 0
+                    })
+                });
+            if strictly_inside {
                 cuts.push(cand.clone());
+            } else {
+                return Err(CoreError::from_str(
+                    "kicad_pcb: invalid multi-outline or self-touching Edge.Cuts polygon",
+                ));
             }
         }
         (outer, cuts)
@@ -2922,7 +2935,7 @@ fn pts_bbox(pts: &[Pt]) -> Option<RectNm> {
 }
 
 /// Linearize a 3-point KiCad circular arc (`start`, `mid`, `end`) into adaptive chords
-/// bounded by `max_sagitta <= 0.01 mm` (clamped `8..=128`), including full-circle arcs where
+/// bounded by `max_sagitta <= 0.01 mm` (clamped `8..=512`), including full-circle arcs where
 /// `start == end` and `mid != start`.
 fn linearize_arc_3pt(
     s: (f64, f64),
@@ -2932,7 +2945,7 @@ fn linearize_arc_3pt(
 ) -> Vec<(f64, f64)> {
     const MAX_SAGITTA_MM: f64 = 0.01;
     const MIN_STEPS: usize = 8;
-    const MAX_STEPS: usize = 128;
+    const MAX_STEPS: usize = 512;
 
     let adaptive_steps = |r: f64, sweep_abs: f64| -> usize {
         let base = min_steps.max(MIN_STEPS);
@@ -3944,5 +3957,63 @@ mod tests {
         let zero_area_rect = r#"(kicad_pcb (version 20240108)
           (gr_rect (start 0 0) (end 20 0) (layer "Edge.Cuts")))"#;
         assert!(parse_kicad_pcb(zero_area_rect, &rules).is_err());
+    }
+
+    #[test]
+    fn r5_arc_max_steps_512_and_figure8_edge_cuts() {
+        let rules = DesignRules::jlcpcb_2l();
+
+        // 1. Full-circle R=490mm arc must achieve sagitta < 0.01 mm with MAX_STEPS=512.
+        let r = 490.0_f64;
+        let full = linearize_arc_3pt((0.0, 0.0), (2.0 * r, 0.0), (0.0, 0.0), 8);
+        assert!(
+            full.len() > 490 && full.len() <= 513,
+            "R=490mm full circle must subdivide adaptively up to MAX_STEPS=512: {}",
+            full.len()
+        );
+        let max_sag = full
+            .windows(2)
+            .map(|w| {
+                let mx = 0.5 * (w[0].0 + w[1].0) - r;
+                let my = 0.5 * (w[0].1 + w[1].1);
+                r - mx.hypot(my)
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(max_sag < 0.01, "R=490mm max sagitta {max_sag} mm must be < 0.01 mm");
+
+        // 2. Shared-vertex figure-8 made of 8 gr_line segments must be rejected.
+        let fig8 = r#"(kicad_pcb (version 20240108)
+          (gr_line (start 10 10) (end 0 10) (layer "Edge.Cuts"))
+          (gr_line (start 0 10) (end 0 0) (layer "Edge.Cuts"))
+          (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts"))
+          (gr_line (start 10 0) (end 10 10) (layer "Edge.Cuts"))
+          (gr_line (start 10 10) (end 20 10) (layer "Edge.Cuts"))
+          (gr_line (start 20 10) (end 20 20) (layer "Edge.Cuts"))
+          (gr_line (start 20 20) (end 10 20) (layer "Edge.Cuts"))
+          (gr_line (start 10 20) (end 10 10) (layer "Edge.Cuts")))"#;
+        let err = parse_kicad_pcb(fig8, &rules).unwrap_err();
+        assert!(
+            err.msg.contains("invalid multi-outline or self-touching Edge.Cuts polygon"),
+            "unexpected error for figure-8 Edge.Cuts: {}",
+            err.msg
+        );
+
+        // 3. Disjoint multi-outline gr_rect pair must be rejected.
+        let disjoint = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (gr_rect (start 30 0) (end 40 10) (layer "Edge.Cuts")))"#;
+        let err2 = parse_kicad_pcb(disjoint, &rules).unwrap_err();
+        assert!(
+            err2.msg.contains("invalid multi-outline or self-touching Edge.Cuts polygon"),
+            "unexpected error for disjoint Edge.Cuts: {}",
+            err2.msg
+        );
+
+        // 4. Outer outline with strictly nested cutout remains valid.
+        let nested = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
+          (gr_rect (start 10 10) (end 20 20) (layer "Edge.Cuts")))"#;
+        let st = parse_kicad_pcb(nested, &rules).unwrap();
+        assert_eq!(st.outline.as_ref().unwrap().cutouts.len(), 1);
     }
 }

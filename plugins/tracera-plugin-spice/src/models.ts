@@ -17,7 +17,7 @@
  *   `VBUS`) or `net.class.voltage_mv`; every ground-like net maps to node `0`.
  */
 
-import { aliasNet, aliasPads, BoardIr, ComponentIr, NetIr, padNet, partText } from "./ir.ts";
+import { aliasNet, aliasPads, BoardIr, ComponentIr, NetIr, normalizePanelBoard, padNet, PanelInfo, partText } from "./ir.ts";
 import {
   DEFAULT_BATTERY_VOLTS,
   explicitNetNameVoltage,
@@ -464,6 +464,8 @@ export interface Circuit {
   unknownValues: { refdes: string; value: string; role: string }[];
   notModeled: { refdes: string; reason: string }[];
   assumptions: string[];
+  /** Present when the input IR was an expanded panel and SPICE simulated its canonical single tile. */
+  panelInfo?: PanelInfo | null;
   /** Two-terminal "series power path" edges used to classify input groups. */
   seriesEdges: { a: string; b: string; refdes: string; protective: boolean; dir: "bi" | "fwd" }[];
 }
@@ -528,8 +530,29 @@ export interface BuildOptions {
   sourceVolts?: Record<string, number>;
 }
 
+function stripPrefixRecord(
+  m: Record<string, number> | undefined,
+  prefix: string,
+): Record<string, number> | undefined {
+  if (!m) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(m)) {
+    const stripped = k.startsWith(prefix) ? k.slice(prefix.length) : k;
+    if (!(stripped in out) || !k.startsWith(prefix)) out[stripped] = v;
+  }
+  return out;
+}
+
 /** Build the behavioral circuit from the board IR. Never throws for per-part issues. */
-export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
+export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Circuit {
+  const { board, panelInfo } = normalizePanelBoard(rawBoard);
+  const opts: BuildOptions = panelInfo
+    ? {
+        ...rawOpts,
+        loads: stripPrefixRecord(rawOpts.loads, panelInfo.canonicalPrefix),
+        sourceVolts: stripPrefixRecord(rawOpts.sourceVolts, panelInfo.canonicalPrefix),
+      }
+    : rawOpts;
   const nets = board.nets ?? [];
   const netByName = new Map<string, NetIr>();
   for (const n of nets) netByName.set(n.name, n);
@@ -647,6 +670,11 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
   const unknownValues: Circuit["unknownValues"] = [];
   const notModeled: Circuit["notModeled"] = [];
   const assumptions: string[] = [];
+  if (panelInfo) {
+    assumptions.push(
+      `Panelized board detected (${panelInfo.cols}x${panelInfo.rows} tiles); simulating canonical tile ${panelInfo.canonicalTile}`,
+    );
+  }
   const seriesEdges: Circuit["seriesEdges"] = [];
   const extraNodes: string[] = [];
   const nodeOf = (net: string | null): string | null => (net ? netToNode.get(net) ?? null : null);
@@ -1214,6 +1242,7 @@ export function buildCircuit(board: BoardIr, opts: BuildOptions = {}): Circuit {
     unknownValues,
     notModeled,
     assumptions,
+    panelInfo,
     seriesEdges,
   };
 }

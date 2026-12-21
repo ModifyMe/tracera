@@ -177,8 +177,19 @@ pub fn decompile_board_to_trc(state: &BoardState) -> String {
                 }
             };
             let mut extra = String::new();
+            if !ko.label.is_empty() && ko.label != "keepout" {
+                let _ = write!(extra, ", name=\"{}\"", escape_str(&ko.label));
+            }
+            if let Some(owner) = &ko.owner_ref {
+                if !owner.is_empty() {
+                    let _ = write!(extra, ", owner=\"{}\"", escape_str(owner));
+                }
+            }
             if !ko.block_copper {
                 extra.push_str(", copper=false");
+            }
+            if ko.block_pour != ko.block_copper {
+                let _ = write!(extra, ", pour={}", ko.block_pour);
             }
             if !ko.block_vias {
                 extra.push_str(", vias=false");
@@ -841,8 +852,31 @@ fn emit_custom_pad(p: &Pad) -> String {
     if !p.thermal_relief && p.hole_type != HoleType::Npth {
         args.push("thermal=false".to_string());
     }
-    if p.hole_type == HoleType::None && p.paste_apertures.is_empty() {
-        args.push("paste=false".to_string());
+    if p.hole_type == HoleType::None {
+        if p.paste_apertures.is_empty() {
+            args.push("paste=false".to_string());
+        } else {
+            let is_default_paste = p.paste_apertures.len() == 1
+                && p.paste_apertures[0].center() == Pt::new(0, 0)
+                && (p.paste_apertures[0].width() - p.size.0).abs() <= 2_000
+                && (p.paste_apertures[0].height() - p.size.1).abs() <= 2_000;
+            if !is_default_paste {
+                let aps: Vec<String> = p
+                    .paste_apertures
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "({}, {}, {}, {})",
+                            fmt_mm(r.min_x),
+                            fmt_mm(r.min_y),
+                            fmt_mm(r.max_x),
+                            fmt_mm(r.max_y),
+                        )
+                    })
+                    .collect();
+                args.push(format!("paste_apertures=[{}]", aps.join(", ")));
+            }
+        }
     }
     format!("pad({})", args.join(", "))
 }
@@ -1557,6 +1591,142 @@ mod tests {
         assert!(
             !trc.contains("SELF=\"SELF\""),
             "single-pad identity alias must still be omitted:\n{}",
+            trc
+        );
+    }
+
+    #[test]
+    fn test_r5_decompile_custom_paste_apertures_and_keepout_owner_name_pour() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            30 * NM_PER_MM,
+            30 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        Arc::make_mut(&mut st.keepouts).push(tracera_core::Keepout {
+            label: "rf_ant".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                2 * NM_PER_MM,
+                2 * NM_PER_MM,
+                10 * NM_PER_MM,
+                10 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Both,
+            block_copper: true,
+            block_pour: false,
+            block_vias: true,
+            block_components: true,
+            owner_ref: Some("U1".into()),
+        });
+        Arc::make_mut(&mut st.keepouts).push(tracera_core::Keepout {
+            label: "keepout".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                12 * NM_PER_MM,
+                2 * NM_PER_MM,
+                16 * NM_PER_MM,
+                6 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Top,
+            block_copper: true,
+            block_pour: true,
+            block_vias: true,
+            block_components: true,
+            owner_ref: None,
+        });
+
+        let mut epad_apertures = Vec::new();
+        for gx in [-1_400_000i64, 0, 1_400_000] {
+            for gy in [-1_400_000i64, 0, 1_400_000] {
+                epad_apertures.push(RectNm::from_center_size(Pt::new(gx, gy), 900_000, 900_000));
+            }
+        }
+        let mk_pad = |id: &str, x: i64, w: i64, h: i64, paste_apertures: Vec<RectNm>| Pad {
+            id: id.into(),
+            pos: Pt::new(x, 0),
+            size: (w, h),
+            rot_mdeg: 0,
+            shape: PadShape::Rect,
+            hole_type: HoleType::None,
+            drill_nm: 0,
+            slot_nm: None,
+            mask_expansion_nm: None,
+            paste_apertures,
+            pin_type: PinType::Passive,
+            thermal_relief: true,
+            fine_pitch: false,
+        };
+        let comp = Component {
+            refdes: "U1".into(),
+            footprint_name: "ESP32-S3-WROOM-1".into(),
+            value: "ESP32".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(15 * NM_PER_MM, 15 * NM_PER_MM),
+            rot_mdeg: 0,
+            locked: true,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::from_center_size(Pt::new(0, 0), 10 * NM_PER_MM, 10 * NM_PER_MM),
+            courtyard_extra: Vec::new(),
+            body: RectNm::from_center_size(Pt::new(0, 0), 8 * NM_PER_MM, 8 * NM_PER_MM),
+            pads: vec![
+                mk_pad("41", 0, 3_900_000, 3_900_000, epad_apertures),
+                mk_pad("1", -3_000_000, 900_000, 900_000, vec![]),
+                mk_pad(
+                    "2",
+                    3_000_000,
+                    900_000,
+                    900_000,
+                    vec![RectNm::from_center_size(Pt::new(0, 0), 900_000, 900_000)],
+                ),
+            ],
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: Vec::new(),
+            thermal_vias: Vec::new(),
+        };
+        Arc::make_mut(&mut st.components).insert("U1".into(), comp);
+
+        let trc = decompile_board_to_trc(&st);
+        assert!(
+            trc.contains("name=\"rf_ant\", owner=\"U1\""),
+            "keepout must preserve label and owner_ref:\n{}",
+            trc
+        );
+        assert!(
+            trc.contains("pour=false"),
+            "keepout must emit pour=false when block_pour != block_copper:\n{}",
+            trc
+        );
+        assert!(
+            trc.contains("keepout(4, 4, at=(14, 4), layers=\"top\")"),
+            "default keepout must omit redundant name/owner/pour:\n{}",
+            trc
+        );
+        assert!(
+            trc.contains("paste_apertures=[(-1.85, -1.85, -0.95, -0.95)"),
+            "EPAD 41 must emit all 9 custom paste apertures:\n{}",
+            trc
+        );
+        assert!(
+            trc.contains("pad(\"1\", at=(-3, 0), size=(0.9, 0.9), paste=false)"),
+            "empty paste_apertures must emit paste=false:\n{}",
+            trc
+        );
+        assert!(
+            trc.contains("pad(\"2\", at=(3, 0), size=(0.9, 0.9))"),
+            "default full-pad paste must omit paste and paste_apertures:\n{}",
             trc
         );
     }

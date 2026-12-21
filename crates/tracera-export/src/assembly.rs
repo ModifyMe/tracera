@@ -6,14 +6,31 @@ use tracera_core::{
     expand_panel, fmt_nm_mm, local_to_board, norm_mdeg, BoardState, CoreError, Layer, MountType,
 };
 
-fn csv_escape(s: &str) -> String {
-    let needs_quote = s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r');
-    if !needs_quote {
-        return s.to_string();
+fn needs_csv_formula_prefix(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some('=' | '+' | '@' | '\t' | '\r') => true,
+        Some('-') => !matches!(chars.next(), Some(c) if c.is_ascii_digit()),
+        _ => false,
     }
-    let mut out = String::with_capacity(s.len() + 2);
+}
+
+fn csv_escape(s: &str) -> String {
+    let prefixed;
+    let val = if needs_csv_formula_prefix(s) {
+        prefixed = format!("'{}", s);
+        prefixed.as_str()
+    } else {
+        s
+    };
+    let needs_quote =
+        val.contains(',') || val.contains('"') || val.contains('\n') || val.contains('\r');
+    if !needs_quote {
+        return val.to_string();
+    }
+    let mut out = String::with_capacity(val.len() + 2);
     out.push('"');
-    for c in s.chars() {
+    for c in val.chars() {
         if c == '"' {
             out.push('"');
         }
@@ -162,4 +179,26 @@ pub fn export_cpl_csv(state: &BoardState) -> Result<String, CoreError> {
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_r5_csv_escape_neutralizes_formula_injection() {
+        assert_eq!(csv_escape("=CMD|'/C calc'!A0"), "'=CMD|'/C calc'!A0");
+        assert_eq!(csv_escape("+1+1"), "'+1+1");
+        assert_eq!(csv_escape("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_escape("\t=1"), "'\t=1");
+        assert_eq!(csv_escape("\r=1"), "\"'=1\"");
+        assert_eq!(csv_escape("-foo"), "'-foo");
+        assert_eq!(csv_escape("-=1"), "'-=1");
+        assert_eq!(csv_escape("-"), "'-");
+        // Negative numbers and normal BOM text stay untouched.
+        assert_eq!(csv_escape("-5V"), "-5V");
+        assert_eq!(csv_escape("-3.3"), "-3.3");
+        assert_eq!(csv_escape("10k"), "10k");
+        assert_eq!(csv_escape("R1,R2"), "\"R1,R2\"");
+    }
 }

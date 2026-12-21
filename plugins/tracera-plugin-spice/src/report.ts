@@ -82,6 +82,9 @@ export function renderMarkdown(a: SpiceAnalysis, boardName = "board"): string {
   L.push(`- **Operating points:** ${conv.join(" · ")}`);
   L.push(`- **Transient analyses:** ${a.trans.length} (${[...new Set(a.trans.map((t) => t.result.backend))].join(", ") || "none"})`);
   L.push(`- **Circuit:** ${c.nodes.length} nodes, ${c.elements.length} elements; ngspice deck in \`spice_netlist.cir\``);
+  if (c.panelInfo) {
+    L.push(`- **Panel:** Panelized board detected (${c.panelInfo.cols}x${c.panelInfo.rows} tiles); simulating canonical tile ${c.panelInfo.canonicalTile}`);
+  }
   L.push("");
   L.push("## Summary");
   L.push("");
@@ -169,6 +172,7 @@ export function renderJson(a: SpiceAnalysis): string {
   const doc = {
     schema: "tracera.spice_report.v1",
     backend: { kind: a.backend.kind, reason: a.backend.reason },
+    ...(c.panelInfo ? { panel: c.panelInfo } : {}),
     summary: Object.fromEntries(a.checks.map((k) => [`check${k.id}`, k.status])),
     checks: a.checks.map((k) => ({ id: k.id, title: k.title, status: k.status, findings: k.findings })),
     sources: c.sources,

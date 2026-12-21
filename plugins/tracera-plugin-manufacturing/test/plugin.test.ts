@@ -1379,3 +1379,119 @@ describe("Round 2 adversarial hardening fixes (R2-D3 - manufacturing)", () => {
     expect(p2.slice(67, 71)).toBe("R000");
   });
 });
+
+describe("Round 5 adversarial hardening fixes (R5-D - manufacturing)", () => {
+  test("R5-B P2-2: dfm.tombstone deduplicates collinear/internal sub-segments per exit octant without masking true wide-vs-thin asymmetry", () => {
+    const board = makeBaseBoard({
+      components: [
+        // R_SEG (0402): pad 1 touched by 5 collinear/internal 0.15 mm sub-segments along -X;
+        // pad 2 touched by 1 x 0.15 mm trace along +X -> effective width 0.150 mm on both pads -> CLEAN!
+        makeComp({
+          refdes: "R_SEG",
+          footprint_name: "R_0402",
+          pos: [10_000_000, 10_000_000],
+          pads: [
+            makePad({
+              id: "1",
+              world_pos: [9_500_000, 10_000_000],
+              size: [500_000, 500_000],
+              net: "SIG_L",
+            }),
+            makePad({
+              id: "2",
+              world_pos: [10_500_000, 10_000_000],
+              size: [500_000, 500_000],
+              net: "SIG_R",
+            }),
+          ],
+        }),
+        // R_ASYM (0402): pad 1 on a real 0.60 mm trace, pad 2 on 0.15 mm trace -> WARNING!
+        makeComp({
+          refdes: "R_ASYM",
+          footprint_name: "R_0402",
+          pos: [25_000_000, 10_000_000],
+          pads: [
+            makePad({
+              id: "1",
+              world_pos: [24_500_000, 10_000_000],
+              size: [500_000, 500_000],
+              net: "PWR_WIDE",
+            }),
+            makePad({
+              id: "2",
+              world_pos: [25_500_000, 10_000_000],
+              size: [500_000, 500_000],
+              net: "SIG_THIN",
+            }),
+          ],
+        }),
+      ],
+      tracks: [
+        // 5 collinear/internal 0.15 mm sub-segments touching R_SEG pad 1 (9.5 mm, half-width 0.25 mm -> left edge 9.25 mm)
+        { layer: "top", a: [9_500_000, 10_000_000], b: [9_420_000, 10_000_000], width_nm: 150_000, net: "SIG_L", origin: "auto", locked: false },
+        { layer: "top", a: [9_420_000, 10_000_000], b: [9_340_000, 10_000_000], width_nm: 150_000, net: "SIG_L", origin: "auto", locked: false },
+        { layer: "top", a: [9_340_000, 10_000_000], b: [9_260_000, 10_000_000], width_nm: 150_000, net: "SIG_L", origin: "auto", locked: false },
+        { layer: "top", a: [9_260_000, 10_000_000], b: [9_200_000, 10_000_000], width_nm: 150_000, net: "SIG_L", origin: "auto", locked: false },
+        { layer: "top", a: [9_200_000, 10_000_000], b: [7_000_000, 10_000_000], width_nm: 150_000, net: "SIG_L", origin: "auto", locked: false },
+        // Single 0.15 mm trace on R_SEG pad 2
+        { layer: "top", a: [10_500_000, 10_000_000], b: [13_000_000, 10_000_000], width_nm: 150_000, net: "SIG_R", origin: "auto", locked: false },
+        // Genuine asymmetric tracks on R_ASYM
+        { layer: "top", a: [24_500_000, 10_000_000], b: [21_000_000, 10_000_000], width_nm: 600_000, net: "PWR_WIDE", origin: "auto", locked: false },
+        { layer: "top", a: [25_500_000, 10_000_000], b: [28_000_000, 10_000_000], width_nm: 150_000, net: "SIG_THIN", origin: "auto", locked: false },
+      ],
+    });
+
+    const ts = runDfmChecks(board).filter((v) => v.code === "dfm.tombstone");
+    expect(ts.map((v) => v.refdes)).toEqual(["R_ASYM"]);
+    expect(ts[0]!.message).toContain("0.600mm");
+    expect(ts[0]!.message).toContain("0.150mm");
+  });
+
+  test("R5-B P2-2: assembly_drawing.svg title block specifies IPC-A-610 CLASS 2 (matching Note 1) while fab_drawing.svg keeps IPC-6012 CLASS 2", () => {
+    const board = makeBaseBoard({
+      components: [
+        makeComp({ refdes: "R1", footprint_name: "R_0603", value: "10k", lcsc: "C25804" }),
+      ],
+    });
+    const asmSvg = generateAssemblyDrawingSvg(board);
+    const fabSvg = generateFabDrawingSvg(board);
+
+    const asmTitleBlock = asmSvg.slice(asmSvg.indexOf('<g id="title-block">'));
+    expect(asmTitleBlock).toContain("IPC-A-610 CLASS 2");
+    expect(asmSvg).not.toContain("IPC-6012 CLASS 2");
+
+    const fabTitleBlock = fabSvg.slice(fabSvg.indexOf('<g id="title-block">'));
+    expect(fabTitleBlock).toContain("IPC-6012 CLASS 2");
+  });
+
+  test("R5-B P2-3: ipc356 emits C WARNING comment for slotted NPTH holes just like slotted PTH holes", () => {
+    const board = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "H1",
+          mount_type: "mech",
+          pads: [
+            makePad({
+              id: "M1",
+              world_pos: [12_000_000, 14_000_000],
+              size: [800_000, 2_400_000],
+              shape: "obround",
+              hole_type: "npth",
+              drill_nm: 0,
+              slot_nm: [800_000, 2_400_000],
+              net: null,
+            }),
+          ],
+        }),
+      ],
+    });
+    const ipc = generateIpc356(board);
+    expect(ipc).toContain(
+      "C  WARNING: SLOTTED NPTH H1-M1 SLOT 0.800x2.400MM (367 RECORD REPORTS MINOR DRILL 0.800MM)",
+    );
+    const rec367 = ipc.split("\n").find((l) => l.startsWith("367"));
+    expect(rec367).toBeDefined();
+    expect(rec367!.length).toBe(80);
+    expect(rec367!).toContain("D0800U");
+  });
+});

@@ -10,7 +10,7 @@
  *      (.tran on the R·Ciss network: final Vgs vs Rds(on)-rated Vgs, 10-90 % rise <= 1 µs).
  */
 
-import { BoardIr } from "./ir.ts";
+import { BoardIr, normalizePanelBoard } from "./ir.ts";
 import {
   BuildOptions,
   buildCircuit,
@@ -103,8 +103,9 @@ const LDO_PKG_W: [RegExp, number][] = [
   [/SOIC|SO-?8/i, 0.8],
 ];
 
-export async function analyzeBoard(board: BoardIr, opts: AnalyzeOptions = {}): Promise<SpiceAnalysis> {
-  const circ = buildCircuit(board, opts);
+export async function analyzeBoard(rawBoard: BoardIr, opts: AnalyzeOptions = {}): Promise<SpiceAnalysis> {
+  const { board } = normalizePanelBoard(rawBoard);
+  const circ = buildCircuit(rawBoard, opts);
   const backend = chooseBackend(opts.backend, opts.env);
   const decks: SpiceAnalysis["decks"] = [];
   const compByRef = new Map(board.components.map((c) => [c.refdes, c]));

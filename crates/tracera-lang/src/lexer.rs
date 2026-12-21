@@ -195,9 +195,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
                         b'\'' => '\'',
                         b'\\' => '\\',
                         other => {
+                            let ch = src[i..].chars().next().unwrap_or(other as char);
                             return Err(CoreError::fmt(format_args!(
                                 "line {}: invalid escape '\\{}'",
-                                start_line, other as char
+                                start_line, ch
                             )))
                         }
                     };
@@ -371,6 +372,19 @@ mod tests {
             !bom_mid.contains("'ï'"),
             "mid-file BOM must not print raw 0xEF as Latin-1 'ï': {}",
             bom_mid
+        );
+
+        // Invalid non-ASCII string escape decodes full UTF-8 scalar instead of raw lead byte.
+        let esc_err = tokenize("x = \"\\§\"").unwrap_err().to_string();
+        assert!(
+            esc_err.contains("'\\§'"),
+            "expected decoded '\\§' in escape error, got: {}",
+            esc_err
+        );
+        assert!(
+            !esc_err.contains("'\\Â'"),
+            "must not print raw UTF-8 lead byte in escape error: {}",
+            esc_err
         );
     }
 }

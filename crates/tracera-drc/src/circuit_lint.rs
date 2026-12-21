@@ -304,6 +304,7 @@ pub(crate) fn parse_resistance_ohms(raw: &str) -> Option<f64> {
     // Check RKM or trailing multiplier letter
     let mult_for = |c: char| -> Option<f64> {
         match c {
+            'u' | 'µ' | 'μ' => Some(1e-6),
             'm' => Some(1e-3),
             'R' | 'r' => Some(1.0),
             'k' | 'K' => Some(1e3),
@@ -616,6 +617,59 @@ struct ZeroOhmGroups<'a> {
     has_merges: bool,
 }
 
+fn token_has_ohm_unit(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.ends_with(['Ω', 'ω', 'Ω']) {
+        return true;
+    }
+    for suf in ["ohms", "ohm"] {
+        if t.len() >= suf.len() && t[t.len() - suf.len()..].eq_ignore_ascii_case(suf) {
+            return true;
+        }
+    }
+    t.contains(['R', 'r'])
+}
+
+fn bridge_resistance_ohms(comp: &Component) -> Option<f64> {
+    let is_jp = comp.refdes.starts_with("JP") || comp.refdes.starts_with("SJ");
+    if is_jp {
+        let up = comp.value.trim().to_ascii_uppercase();
+        if matches!(
+            up.as_str(),
+            "JUMPER" | "SHUNT" | "SHORT" | "SOLDER_JUMPER" | "0R_BRIDGE"
+        ) || up.split([' ', ',', '/']).any(|tok| {
+            matches!(
+                tok.trim(),
+                "JUMPER" | "SHUNT" | "SHORT" | "SOLDER_JUMPER" | "0R_BRIDGE"
+            )
+        }) {
+            return Some(0.0);
+        }
+    }
+    if comp.refdes.starts_with("FB") || is_inductor(comp) {
+        let tokens: Vec<&str> = comp
+            .value
+            .split([' ', ',', '/', ';', '\t'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.len() <= 1 {
+            return parse_resistance_ohms(&comp.value);
+        }
+        let mut best: Option<f64> = None;
+        for tok in tokens {
+            if !token_has_ohm_unit(tok) {
+                continue;
+            }
+            if let Some(ohms) = parse_resistance_ohms(tok) {
+                best = Some(best.map_or(ohms, |b| b.min(ohms)));
+            }
+        }
+        return best;
+    }
+    parse_resistance_ohms(&comp.value)
+}
+
 impl<'a> ZeroOhmGroups<'a> {
     fn build(state: &'a BoardState, pad_to_net: &PadNetMap<'a>) -> Self {
         let names: Vec<&'a str> = state.nets.keys().map(String::as_str).collect();
@@ -625,47 +679,93 @@ impl<'a> ZeroOhmGroups<'a> {
             parent: (0..n).collect(),
             has_merges: false,
         };
+        let mut pair_g: Vec<((usize, usize), f64)> = Vec::new();
         for comp in state.components.values() {
             let cu_pads = comp.pads.iter().filter(|p| p.has_copper()).count();
-            let is_bridge = (2..=3).contains(&cu_pads)
+            let is_bridge = (2..=4).contains(&cu_pads)
                 && (is_resistor(comp)
                     || is_inductor(comp)
                     || comp.refdes.starts_with('R')
                     || comp.refdes.starts_with("FB")
-                    || comp.refdes.starts_with("JP"));
+                    || comp.refdes.starts_with("JP")
+                    || comp.refdes.starts_with("SJ"));
             if !is_bridge {
                 continue;
             }
-            if !parse_resistance_ohms(&comp.value).is_some_and(|ohms| ohms <= 0.1) {
+            let Some(ohms) = bridge_resistance_ohms(comp) else {
                 continue;
-            }
-            let mut nets: [&str; 3] = [""; 3];
+            };
+            let mut nets: [&str; 4] = [""; 4];
             let mut count = 0usize;
             for pad in &comp.pads {
                 if pad.has_copper() {
                     if let Some(nn) = pad_net(pad_to_net, &comp.refdes, &pad.id) {
-                        if !nets[..count].contains(&nn) && count < 3 {
+                        if !nets[..count].contains(&nn) && count < 4 {
                             nets[count] = nn;
                             count += 1;
                         }
                     }
                 }
             }
-            if count >= 2 {
-                if let Ok(a) = g.names.binary_search(&nets[0]) {
-                    for &other in &nets[1..count] {
-                        if let Ok(b) = g.names.binary_search(&other) {
-                            let ra = g.find(a);
-                            let rb = g.find(b);
-                            if ra != rb {
-                                if ra < rb {
-                                    g.parent[rb] = ra;
-                                } else {
-                                    g.parent[ra] = rb;
-                                }
-                                g.has_merges = true;
-                            }
+            if count < 2 {
+                continue;
+            }
+            let mut idxs = [0usize; 4];
+            let mut icount = 0usize;
+            for &nn in &nets[..count] {
+                if let Ok(idx) = g.names.binary_search(&nn) {
+                    idxs[icount] = idx;
+                    icount += 1;
+                }
+            }
+            if icount < 2 {
+                continue;
+            }
+            if ohms <= 0.1 {
+                let a = idxs[0];
+                for &b in &idxs[1..icount] {
+                    let ra = g.find(a);
+                    let rb = g.find(b);
+                    if ra != rb {
+                        if ra < rb {
+                            g.parent[rb] = ra;
+                        } else {
+                            g.parent[ra] = rb;
                         }
+                        g.has_merges = true;
+                    }
+                }
+            } else if ohms.is_finite() && ohms <= 100.0 {
+                let cond = 1.0 / ohms;
+                for i in 0..icount {
+                    for j in (i + 1)..icount {
+                        let a = idxs[i].min(idxs[j]);
+                        let b = idxs[i].max(idxs[j]);
+                        pair_g.push(((a, b), cond));
+                    }
+                }
+            }
+        }
+        if !pair_g.is_empty() {
+            tracera_core::compact_sort_by(&mut pair_g, |x, y| x.0.cmp(&y.0));
+            let mut i = 0usize;
+            while i < pair_g.len() {
+                let pair = pair_g[i].0;
+                let mut total_g = 0.0f64;
+                while i < pair_g.len() && pair_g[i].0 == pair {
+                    total_g += pair_g[i].1;
+                    i += 1;
+                }
+                if total_g > 0.0 && (1.0 / total_g) <= 0.1 + 1e-9 {
+                    let ra = g.find(pair.0);
+                    let rb = g.find(pair.1);
+                    if ra != rb {
+                        if ra < rb {
+                            g.parent[rb] = ra;
+                        } else {
+                            g.parent[ra] = rb;
+                        }
+                        g.has_merges = true;
                     }
                 }
             }
@@ -3393,6 +3493,99 @@ mod tests {
             !rep_dpak.lint_warnings.iter().any(|w| w.kind == ViolationKind::CircuitLedCurrentLimit),
             "DPAK low-side MOSFET with 330R sink resistor must not warn: {:?}",
             rep_dpak.lint_warnings
+        );
+    }
+
+    #[test]
+    fn r5_zero_ohm_micro_kelvin_parallel_jumpers_and_fb_tokens() {
+        // 1. Micro-ohm parsing (ASCII u, U+00B5 micro sign, U+03BC Greek mu) and non-resistance rejection.
+        assert!((parse_resistance_ohms("100uR").unwrap() - 1e-4).abs() < 1e-12);
+        assert!((parse_resistance_ohms("100\u{00B5}R").unwrap() - 1e-4).abs() < 1e-12);
+        assert!((parse_resistance_ohms("100\u{03BC}R").unwrap() - 1e-4).abs() < 1e-12);
+        assert!((parse_resistance_ohms("500uOhm").unwrap() - 5e-4).abs() < 1e-12);
+        assert_eq!(parse_resistance_ohms("100uF"), None);
+        assert_eq!(parse_resistance_ohms("10uH"), None);
+
+        // 2. Micro-ohm resistors, JP*/SJ* semantic jumpers, and multi-token FB*/L* DCRs.
+        for (refd, fp, val) in [
+            ("R1", "RES_0603", "100uR"),
+            ("R1", "RES_0603", "100\u{00B5}R"),
+            ("R1", "RES_0603", "100\u{03BC}R"),
+            ("R1", "RES_0603", "500uOhm"),
+            ("JP1", "JP_2P", "JUMPER"),
+            ("JP2", "JP_2P", "shunt"),
+            ("SJ1", "SJ_2P", "SHORT"),
+            ("SJ2", "SJ_2P", "Solder_Jumper"),
+            ("JP3", "JP_2P", "0R_BRIDGE"),
+            ("FB1", "IND_0603", "600R 0.05R"),
+            ("FB2", "IND_0603", "600R, 50m\u{03A9}"),
+            ("L1", "IND_0603", "10uH / 0.05Ohm"),
+        ] {
+            let mut st = BoardState::new();
+            add_comp(&mut st, comp(refd, fp, val, &["1", "2"]));
+            add_net(&mut st, "3V3", &[(refd, "1")], true, None);
+            add_net(&mut st, "5V", &[(refd, "2")], true, None);
+            let rep = crate::verify_board(&st);
+            assert!(
+                rep.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+                "{refd} ({fp}, {val:?}) must collapse and fail CircuitPowerDomainShort: {:?}",
+                rep.erc_errors
+            );
+        }
+
+        // Normal inductors / caps must NOT collapse rails.
+        for (refd, fp, val) in [
+            ("L1", "IND_0603", "10uH"),
+            ("FB1", "IND_0603", "600R 2A"),
+            ("C1", "CAP_0603", "100uF"),
+        ] {
+            let mut st = BoardState::new();
+            add_comp(&mut st, comp(refd, fp, val, &["1", "2"]));
+            add_net(&mut st, "3V3", &[(refd, "1")], true, None);
+            add_net(&mut st, "5V", &[(refd, "2")], true, None);
+            let rep = crate::verify_board(&st);
+            assert!(
+                !rep.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+                "{refd} ({fp}, {val:?}) must NOT false-fire CircuitPowerDomainShort: {:?}",
+                rep.erc_errors
+            );
+        }
+
+        // 3. 4-pad Kelvin 1mR current-sense shunt bridging 3V3 and 5V.
+        let mut st_k = BoardState::new();
+        add_comp(&mut st_k, comp("R1", "RES_2512_KELVIN", "1mR", &["1", "2", "3", "4"]));
+        add_net(&mut st_k, "3V3", &[("R1", "1"), ("R1", "3")], true, None);
+        add_net(&mut st_k, "5V", &[("R1", "2"), ("R1", "4")], true, None);
+        let rep_k = crate::verify_board(&st_k);
+        assert!(
+            rep_k.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "4-pad Kelvin 1mR shunt must fail CircuitPowerDomainShort: {:?}",
+            rep_k.erc_errors
+        );
+
+        // 4. Parallel equivalent resistance: 0.2R || 0.2R = 0.1R -> MUST collapse; 0.25R || 0.25R = 0.125R -> MUST NOT.
+        let mut st_par = BoardState::new();
+        add_comp(&mut st_par, comp("R1", "RES_0603", "0.2R", &["1", "2"]));
+        add_comp(&mut st_par, comp("R2", "RES_0603", "0.2R", &["1", "2"]));
+        add_net(&mut st_par, "3V3", &[("R1", "1"), ("R2", "1")], true, None);
+        add_net(&mut st_par, "5V", &[("R1", "2"), ("R2", "2")], true, None);
+        let rep_par = crate::verify_board(&st_par);
+        assert!(
+            rep_par.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "0.2R || 0.2R = 0.1R must collapse and fail CircuitPowerDomainShort: {:?}",
+            rep_par.erc_errors
+        );
+
+        let mut st_par_ok = BoardState::new();
+        add_comp(&mut st_par_ok, comp("R1", "RES_0603", "0.25R", &["1", "2"]));
+        add_comp(&mut st_par_ok, comp("R2", "RES_0603", "0.25R", &["1", "2"]));
+        add_net(&mut st_par_ok, "3V3", &[("R1", "1"), ("R2", "1")], true, None);
+        add_net(&mut st_par_ok, "5V", &[("R1", "2"), ("R2", "2")], true, None);
+        let rep_par_ok = crate::verify_board(&st_par_ok);
+        assert!(
+            !rep_par_ok.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "0.25R || 0.25R = 0.125R must NOT collapse: {:?}",
+            rep_par_ok.erc_errors
         );
     }
 }

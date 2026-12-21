@@ -8,12 +8,12 @@ use std::io::{self, BufRead, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
-use tracera_core::MAX_PAYLOAD_BYTES;
+use tracera_core::{MAX_EXPORT_PATHS_PER_CALL, MAX_PAYLOAD_BYTES};
 use tracera_render::RenderView;
 
 use crate::json::{parse_json, Json};
 use crate::plugins::PluginHostConfig;
-use crate::sandbox::validate_plugin_export_dir;
+use crate::sandbox::{resolve_safe_output_path, validate_plugin_export_dir};
 use crate::session::Session;
 
 const PLUGIN_EXPORT_FORMATS: &[&str] = &[
@@ -34,6 +34,13 @@ fn split_export_entries(
     raw: &[String],
     sandbox_root: Option<&Path>,
 ) -> Result<SplitExports, String> {
+    if raw.len() > MAX_EXPORT_PATHS_PER_CALL {
+        return Err(format!(
+            "export path count {} exceeds limit ({})",
+            raw.len(),
+            MAX_EXPORT_PATHS_PER_CALL
+        ));
+    }
     let mut files = Vec::new();
     let mut plugins = Vec::new();
     for entry in raw {
@@ -52,7 +59,55 @@ fn split_export_entries(
         }
         files.push(entry.clone());
     }
+    if files.len() + plugins.len() > MAX_EXPORT_PATHS_PER_CALL {
+        return Err(format!(
+            "export path count {} exceeds limit ({})",
+            files.len() + plugins.len(),
+            MAX_EXPORT_PATHS_PER_CALL
+        ));
+    }
     Ok((files, plugins))
+}
+
+fn collect_existing_files_rec(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_dir() {
+                collect_existing_files_rec(&p, out);
+            } else {
+                out.push(fs::canonicalize(&p).unwrap_or(p));
+            }
+        }
+    }
+}
+
+fn snapshot_plugin_dir_state(out_dir: &Path, sandbox_root: Option<&Path>) -> (bool, Vec<PathBuf>) {
+    let target = match sandbox_root {
+        Some(root) if !out_dir.is_absolute() => root.join(out_dir),
+        _ => out_dir.to_path_buf(),
+    };
+    let existed = fs::symlink_metadata(&target).is_ok();
+    let mut files = Vec::new();
+    if existed {
+        collect_existing_files_rec(&target, &mut files);
+    }
+    (existed, files)
+}
+
+fn cleanup_new_plugin_files(written: &[PathBuf], pre_existing: &[PathBuf], created_dirs: &[PathBuf]) {
+    for p in written {
+        let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if !pre_existing.iter().any(|old| old == &canon || old == p) {
+            let _ = fs::remove_file(p);
+        }
+    }
+    for d in created_dirs {
+        let _ = fs::remove_dir(d);
+    }
 }
 
 pub fn run_mcp_stdio(root: Option<PathBuf>) -> io::Result<()> {
@@ -375,30 +430,79 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                     Err(e) => return (format!("ERR_EVAL (rolled back) | {}", e), true),
                 };
             let gate_fab = strict && !force_export;
-            let backup = if plugin_outs.is_empty() {
-                None
+            if plugin_outs.is_empty() {
+                match session.eval(code, gate_fab, &file_outs, view) {
+                    Ok(res) => (session.format_eval_summary(&res, true), false),
+                    Err(e) => (format!("ERR_EVAL (rolled back) | {}", e.msg), true),
+                }
             } else {
-                Some(session.clone())
-            };
-            match session.eval(code, gate_fab, &file_outs, view) {
-                Ok(mut res) => {
-                    for (fmt, out_dir) in plugin_outs {
-                        match session.export_plugin_format(&fmt, &out_dir, gate_fab) {
-                            Ok(pe) => {
-                                res.exports.wrote.extend(pe.wrote);
-                                res.exports.refused.extend(pe.refused);
+                for fp in &file_outs {
+                    if let Err(e) = resolve_safe_output_path(fp, session.sandbox_root.as_deref()) {
+                        return (format!("ERR_EVAL (rolled back) | {}", e.msg), true);
+                    }
+                }
+                let backup = session.clone();
+                let mut res = match session.eval(code, gate_fab, &[], view) {
+                    Ok(r) => r,
+                    Err(e) => return (format!("ERR_EVAL (rolled back) | {}", e.msg), true),
+                };
+                let mut pre_existing = Vec::new();
+                let mut created_dirs = Vec::new();
+                for (_, out_dir) in &plugin_outs {
+                    let (existed, files) =
+                        snapshot_plugin_dir_state(out_dir, session.sandbox_root.as_deref());
+                    if !existed {
+                        let target = match session.sandbox_root.as_deref() {
+                            Some(root) if !out_dir.is_absolute() => root.join(out_dir),
+                            _ => out_dir.clone(),
+                        };
+                        created_dirs.push(target);
+                    }
+                    pre_existing.extend(files);
+                }
+                let mut new_plugin_paths = Vec::new();
+                for (fmt, out_dir) in plugin_outs {
+                    match session.export_plugin_format(&fmt, &out_dir, gate_fab) {
+                        Ok(pe) => {
+                            for w in &pe.wrote {
+                                new_plugin_paths.push(PathBuf::from(w));
                             }
-                            Err(e) => {
-                                if let Some(b) = backup {
-                                    *session = b;
-                                }
-                                return (format!("ERR_EVAL (rolled back) | {}", e.msg), true);
-                            }
+                            res.exports.wrote.extend(pe.wrote);
+                            res.exports.refused.extend(pe.refused);
+                        }
+                        Err(e) => {
+                            cleanup_new_plugin_files(
+                                &new_plugin_paths,
+                                &pre_existing,
+                                &created_dirs,
+                            );
+                            *session = backup;
+                            return (format!("ERR_EVAL (rolled back) | {}", e.msg), true);
                         }
                     }
-                    (session.format_eval_summary(&res, true), false)
                 }
-                Err(e) => (format!("ERR_EVAL (rolled back) | {}", e.msg), true),
+                if !file_outs.is_empty() {
+                    match session.export_paths(&file_outs, view, gate_fab, Some(&res.report)) {
+                        Ok(fe) => {
+                            let mut wrote = fe.wrote;
+                            wrote.extend(res.exports.wrote);
+                            res.exports.wrote = wrote;
+                            let mut refused = fe.refused;
+                            refused.extend(res.exports.refused);
+                            res.exports.refused = refused;
+                        }
+                        Err(e) => {
+                            cleanup_new_plugin_files(
+                                &new_plugin_paths,
+                                &pre_existing,
+                                &created_dirs,
+                            );
+                            *session = backup;
+                            return (format!("ERR_EVAL (rolled back) | {}", e.msg), true);
+                        }
+                    }
+                }
+                (session.format_eval_summary(&res, true), false)
             }
         }
         "inspect" => {
@@ -981,6 +1085,53 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
             fs::read_to_string(dir.join("out_exp/board_ibom.html")).unwrap(),
             "<html>ibom</html>"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r5_mcp_export_cap_dotdir_and_atomic_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_r5_mcp_sec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("regfile"), b"x").unwrap();
+
+        let mut session = Session::new(Some(dir.clone()));
+
+        // P0-3: combined file_outs + plugin_outs > MAX_EXPORT_PATHS_PER_CALL (16) rejected
+        let mut too_many = Vec::new();
+        for i in 0..10 {
+            too_many.push(format!("f{}.png", i));
+        }
+        for i in 0..7 {
+            too_many.push(format!("ibom:d{}", i));
+        }
+        assert!(split_export_entries(&too_many, Some(&dir)).is_err());
+
+        // P0-1: dot-dir, ':', '.', and regular-file ancestor rejected in split_export_entries
+        for bad in [
+            "ibom:.tracera/plugins/planted",
+            "ibom:.vscode",
+            "3d-html:a:b",
+            "ibom:.",
+            "ibom:regfile/sub",
+        ] {
+            let err = split_export_entries(&[bad.to_string()], Some(&dir));
+            assert!(err.is_err(), "expected split_export_entries rejection for '{}'", bad);
+        }
+
+        // P1-4: eval with valid file_out + failing plugin_out must NOT write file_out or create out_dir
+        let wire = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20,15)\",\"out\":[\"partial.kicad_pcb\",\"ibom:no_plugin_dir\"]}}}\n";
+        let mut out = Vec::new();
+        run_mcp_loop(&mut io::Cursor::new(wire.as_bytes()), &mut out, &mut session, None).unwrap();
+        let resp = parse_json(String::from_utf8(out).unwrap().trim()).unwrap();
+        assert_eq!(resp.get("result").unwrap().get("isError"), Some(&Json::Bool(true)));
+        assert!(session.state.outline.is_none(), "session must be rolled back");
+        assert!(!dir.join("partial.kicad_pcb").exists(), "file_out must not be written on plugin failure");
+        assert!(!dir.join("no_plugin_dir").exists(), "plugin out_dir must not be created on failure");
 
         let _ = fs::remove_dir_all(&dir);
     }

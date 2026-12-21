@@ -198,6 +198,7 @@ function renderTitleBlock(
   outline: BoardOutlineIr,
   rulesName: string,
   scaleRatio: number,
+  specification: string = "IPC-6012 CLASS 2",
 ): string {
   const parts: string[] = [];
   parts.push(`<g id="title-block">`);
@@ -223,7 +224,7 @@ function renderTitleBlock(
 
   // Row 1
   parts.push(`<text x="${x + 8}" y="${y + 40}" font-family="sans-serif" font-size="7.5" fill="#64748b">SPECIFICATION</text>`);
-  parts.push(`<text x="${x + 8}" y="${y + 54}" font-family="monospace" font-size="10" font-weight="bold" fill="#0f172a">IPC-6012 CLASS 2</text>`);
+  parts.push(`<text x="${x + 8}" y="${y + 54}" font-family="monospace" font-size="10" font-weight="bold" fill="#0f172a">${escapeXml(specification)}</text>`);
   parts.push(`<text x="${midX + 8}" y="${y + 40}" font-family="sans-serif" font-size="7.5" fill="#64748b">UNITS / PROJECTION</text>`);
   parts.push(`<text x="${midX + 8}" y="${y + 54}" font-family="monospace" font-size="10" fill="#0f172a">MM / THIRD ANGLE</text>`);
 
@@ -1380,6 +1381,7 @@ export function generateAssemblyDrawingSvg(board: BoardIrV1): string {
       outline,
       board.rules.name,
       mainScaleMm / 3.78,
+      "IPC-A-610 CLASS 2",
     ),
   );
 

@@ -19,7 +19,8 @@ use tracera_core::{
 };
 
 use crate::sandbox::{
-    has_git_component, read_bounded_utf8_file, resolve_plugin_export_path, write_atomic,
+    has_git_component, normalize_plugin_rel_path, read_bounded_utf8_file,
+    resolve_plugin_export_path, validate_plugin_export_path_no_create, write_atomic,
 };
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -281,22 +282,58 @@ fn is_forbidden_shell_cmd(cmd0: &str) -> bool {
 }
 
 #[inline(never)]
+fn is_forbidden_loader_val(val: &str) -> bool {
+    let lo = val.to_ascii_lowercase();
+    lo.contains("data:") || lo.contains("node:") || val.starts_with('-')
+}
+
+#[inline(never)]
+fn is_forbidden_loader_flag(arg: &str) -> bool {
+    let lo = arg.to_ascii_lowercase();
+    matches!(lo.as_str(), "--preload" | "--import" | "--require")
+}
+
+#[inline(never)]
 fn is_forbidden_exec_flag(arg: &str) -> bool {
     let lo = arg.to_ascii_lowercase();
-    matches!(
+    if matches!(
         lo.as_str(),
-        "-c" | "-e" | "--eval" | "--exec" | "-command" | "-encodedcommand"
+        "-c" | "-e"
+            | "-p"
+            | "-m"
+            | "--eval"
+            | "--exec"
+            | "--print"
+            | "--module"
+            | "-command"
+            | "-encodedcommand"
     ) || lo.starts_with("--eval=")
         || lo.starts_with("--exec=")
+        || lo.starts_with("--print=")
+        || lo.starts_with("--module=")
         || lo.starts_with("-c=")
         || lo.starts_with("-e=")
-        || (arg.starts_with('-')
-            && !arg.starts_with("--")
-            && arg.len() > 2
-            && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
-            && arg[1..]
-                .bytes()
-                .any(|b| b == b'c' || b == b'e' || b == b'E'))
+        || lo.starts_with("-p=")
+        || lo.starts_with("-m=")
+    {
+        return true;
+    }
+    if let Some(val) = lo
+        .strip_prefix("--preload=")
+        .or_else(|| lo.strip_prefix("--import="))
+        .or_else(|| lo.strip_prefix("--require="))
+    {
+        if is_forbidden_loader_val(val) {
+            return true;
+        }
+    }
+    arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg.len() > 2
+        && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
+        && arg[1..]
+            .bytes()
+            .any(|b| matches!(b, b'c' | b'e' | b'E' | b'p' | b'm'))
 }
 
 #[inline(never)]
@@ -418,6 +455,7 @@ fn load_manifest_bounded(
         return Err(CoreError::from_str("manifest 'command' must have 1..=16 args"));
     }
     let mut command = Vec::with_capacity(cmd_arr.len());
+    let mut expect_loader_val = false;
     for (idx, item) in cmd_arr.iter().enumerate() {
         let s = item
             .as_str()
@@ -452,11 +490,23 @@ fn load_manifest_bounded(
                 command.push(s.to_string());
             }
         } else {
-            if is_forbidden_exec_flag(s) || (idx == 1 && s.eq_ignore_ascii_case("eval")) {
+            if expect_loader_val {
+                if is_forbidden_loader_val(s) {
+                    return Err(CoreError::fmt(format_args!(
+                        "manifest command loader argument '{}' refused",
+                        s
+                    )));
+                }
+                expect_loader_val = false;
+            }
+            if is_forbidden_exec_flag(s) || s.eq_ignore_ascii_case("eval") {
                 return Err(CoreError::fmt(format_args!(
                     "manifest command argument '{}' inline execution refused",
                     s
                 )));
+            }
+            if is_forbidden_loader_flag(s) {
+                expect_loader_val = true;
             }
             if s.starts_with('-') {
                 if let Some((_, val)) = s.split_once('=') {
@@ -473,6 +523,9 @@ fn load_manifest_bounded(
                 command.push(s.to_string());
             }
         }
+    }
+    if expect_loader_val {
+        return Err(CoreError::from_str("manifest command loader flag missing value"));
     }
 
     let capabilities = extract_str_list(&doc, "capabilities", 16)?;
@@ -1376,12 +1429,21 @@ impl StdioPluginHost {
             }
         };
 
-        let out_bytes = out_rx
-            .recv_timeout(Duration::from_millis(500))
-            .map_err(|_| err_plug(pname, "stdout read error"))?;
-        let err_bytes = err_rx
-            .recv_timeout(Duration::from_millis(200))
-            .unwrap_or_default();
+        let out_bytes = match out_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(b) => b,
+            Err(_) => {
+                kill_process_tree(&mut child);
+                return Err(err_plug(pname, "stdout read error"));
+            }
+        };
+        let err_bytes = match err_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(b) => b,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kill_process_tree(&mut child);
+                Vec::new()
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        };
 
         if !status.success() {
             let snippet = sanitize_snippet(&String::from_utf8_lossy(&err_bytes), 200);
@@ -1600,16 +1662,19 @@ impl StdioPluginHost {
             )));
         }
 
-        let mut planned: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(files.len());
+        let mut planned: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len());
         let mut seen_lower: Vec<String> = Vec::with_capacity(files.len());
         let mut total_bytes = 0usize;
 
+        // Pass 1: validate ALL rel_paths, duplicates (after collapsing consecutive '/'), and sizes
+        // WITHOUT creating `out_dir` so a failing batch leaves zero stray directories on disk.
         for item in files {
             let rel_path = item
                 .get("rel_path")
                 .and_then(Json::as_str)
                 .ok_or_else(|| CoreError::from_str("plugin export file missing 'rel_path'"))?;
-            let lower = rel_path.to_ascii_lowercase();
+            let norm = normalize_plugin_rel_path(rel_path);
+            let lower = norm.to_ascii_lowercase();
             if seen_lower.iter().any(|s| s == &lower) {
                 return Err(CoreError::fmt(format_args!(
                     "duplicate plugin export rel_path '{}'",
@@ -1625,12 +1690,19 @@ impl StdioPluginHost {
                     "plugin export total decoded size exceeds 16 MiB limit",
                 ));
             }
-            let safe_path = resolve_plugin_export_path(out_dir, rel_path, sandbox_root)?;
-            planned.push((safe_path, bytes));
+            validate_plugin_export_path_no_create(out_dir, rel_path, sandbox_root)?;
+            planned.push((norm, bytes));
         }
 
-        let mut written = Vec::with_capacity(planned.len());
-        for (path, bytes) in planned {
+        // Pass 2: create `out_dir` and resolve canonical destinations only after full batch passes.
+        let mut resolved: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(planned.len());
+        for (norm, bytes) in planned {
+            let safe_path = resolve_plugin_export_path(out_dir, &norm, sandbox_root)?;
+            resolved.push((safe_path, bytes));
+        }
+
+        let mut written = Vec::with_capacity(resolved.len());
+        for (path, bytes) in resolved {
             write_atomic(&path, &bytes)?;
             written.push(path);
         }
@@ -2837,6 +2909,23 @@ for line in sys.stdin:
         check_err(r#"["node","--eval","1+1"]"#, "node --eval");
         check_err(r#"["node","--eval=1+1"]"#, "node --eval=");
         check_err(r#"["bun","eval","1+1"]"#, "bun eval");
+        check_err(r#"["bun","run","eval"]"#, "bun run eval");
+        check_err(r#"["bun","-p","1+1"]"#, "bun -p");
+        check_err(r#"["node","-p","1+1"]"#, "node -p");
+        check_err(r#"["node","--print","1+1"]"#, "node --print");
+        check_err(r#"["node","--print=1+1"]"#, "node --print=");
+        check_err(r#"["python3","-m","timeit"]"#, "python3 -m timeit");
+        check_err(r#"["python3","--module","timeit"]"#, "python3 --module");
+        check_err(r#"["python3","--module=timeit"]"#, "python3 --module=");
+        check_err(r#"["python3","-mp","timeit"]"#, "python3 -mp cluster");
+        check_err(r#"["node","-pm","1+1"]"#, "node -pm cluster");
+        check_err(r#"["node","--import=data:text/javascript,1"]"#, "node --import=data:");
+        check_err(r#"["node","--import","data:text/javascript,1"]"#, "node --import data:");
+        check_err(r#"["bun","--preload=data:text/javascript,1"]"#, "bun --preload=data:");
+        check_err(r#"["bun","--preload","node:fs"]"#, "bun --preload node:");
+        check_err(r#"["node","--require=node:child_process"]"#, "node --require=node:");
+        check_err(r#"["node","--require","-e"]"#, "node --require -e");
+        check_err(r#"["node","--import"]"#, "node --import missing value");
         // Path arguments resolving outside canon_dir
         check_err(
             &format!(r#"["python3","{}"]"#, outside_file.display()),
@@ -2868,5 +2957,126 @@ for line in sys.stdin:
         assert_eq!(ok.command[3], "--stdio");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r5_export_plugin_normalizes_dups_and_no_stray_outdir() {
+        let dir = mk_tmp("r5_exp_dup");
+        let pdir = dir.join("plugs/dupexp");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("run.py"),
+            r#"import sys, json, base64
+req = json.loads(sys.stdin.readline())
+b64 = base64.b64encode(b"ok").decode()
+mode = req.get("params", {}).get("format", "")
+if mode == "dup":
+    files = [{"rel_path": "sub/a.txt", "content_b64": b64}, {"rel_path": "sub//a.txt", "content_b64": b64}]
+else:
+    files = [{"rel_path": "a.txt", "content_b64": b64}, {"rel_path": "sub/b.txt/", "content_b64": b64}]
+print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"files": files}}))
+"#,
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"dupexp","command":["python3","run.py"],"capabilities":["export"],"export_formats":["dup","trail"]}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["dupexp".into()],
+            plugin_dirs: vec![dir.join("plugs")],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, Some(&dir));
+        let st = BoardState::default();
+
+        let out_dup = dir.join("out_dup");
+        let err_dup = host
+            .run_export_plugin(&st, "dup", &out_dup, Some(&dir))
+            .expect_err("sub/a.txt and sub//a.txt must be rejected as duplicates");
+        assert!(err_dup.msg.contains("duplicate"), "msg={}", err_dup.msg);
+        assert!(!out_dup.exists(), "failing dup batch must not create out_dir");
+
+        let out_trail = dir.join("out_trail");
+        assert!(
+            host.run_export_plugin(&st, "trail", &out_trail, Some(&dir))
+                .is_err(),
+            "trailing slash rel_path must be rejected"
+        );
+        assert!(
+            !out_trail.exists(),
+            "failing trailing-slash batch must not create out_dir"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r5_oneshot_kills_orphan_grandchild_holding_stdout() {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let dir = mk_tmp("r5_orphan_gc");
+        let pdir = dir.join("plugs/orphan");
+        let pid_file = dir.join("gc.pid");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("run.py"),
+            format!(
+                r#"import sys, subprocess, json
+_ = sys.stdin.readline()
+p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
+with open({:?}, "w") as f:
+    f.write(str(p.pid))
+sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":1,"result":{{"ok":True}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                pid_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("tracera-plugin.json"),
+            r#"{"schema_version":1,"name":"orphan","command":["python3","run.py"],"timeout_ms":1000,"capabilities":["drc"]}"#,
+        )
+        .unwrap();
+
+        let cfg = PluginHostConfig {
+            allow_plugins: vec!["orphan".into()],
+            plugin_dirs: vec![dir.join("plugs")],
+            ..Default::default()
+        };
+        let host = StdioPluginHost::new(cfg, Some(&dir));
+        let res = host.call_raw("orphan", "plugin/info", "{}");
+        assert!(res.is_err(), "stdout timeout from orphan grandchild must error");
+
+        let gc_pid: i32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file must exist")
+            .trim()
+            .parse()
+            .unwrap();
+        // Give the kernel a brief moment to reap the SIGKILLed grandchild.
+        let mut dead = false;
+        for _ in 0..40 {
+            let alive = unsafe { kill(gc_pid, 0) } == 0;
+            if !alive {
+                dead = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if !dead {
+            // Avoid leaking a sleep process if the assertion ever fails
+            unsafe {
+                let _ = kill(gc_pid, 9);
+            }
+        }
+        assert!(dead, "grandchild pid {} must be killed when stdout times out", gc_pid);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

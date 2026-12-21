@@ -232,11 +232,12 @@ export function applyBgaFanout(board: BoardIrV1, rawParams: Record<string, unkno
       Math.max(rules.min_microvia_od_nm, innerDrillNm + 2 * rules.min_microvia_annular_nm);
     const aspectPct = ((dielNm / innerDrillNm) * 100).toFixed(1);
     microAspectNote = `microvia span=(${side},${microviaEndLayer}) dielectric=${fmtMm(dielNm)}mm drill=${fmtMm(innerDrillNm)}mm od=${fmtMm(innerOdNm)}mm aspect=${aspectPct}% (max ${maxAspectPct}%)`;
-  } else if (resolvedMode === "vip") {
-    innerDrillNm = drillOverrideNm ?? 150_000;
-    innerOdNm = odOverrideNm ?? Math.max(300_000, innerDrillNm + 150_000);
   } else {
-    innerDrillNm = drillOverrideNm ?? rules.min_via_drill_nm;
+    // Through-hole vias (dogbone and vip): respect <= 10:1 board-thickness drill aspect ratio
+    // and minimum via OD / annular ring design rules.
+    const thicknessNm = outline.thickness_nm > 0 ? outline.thickness_nm : 1_600_000;
+    const maxAspectDrillNm = Math.ceil(thicknessNm / 10 / 50_000) * 50_000;
+    innerDrillNm = drillOverrideNm ?? Math.max(rules.min_via_drill_nm, maxAspectDrillNm);
     innerOdNm =
       odOverrideNm ?? Math.max(rules.min_via_od_nm, innerDrillNm + 2 * rules.min_via_annular_nm);
   }

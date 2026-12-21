@@ -202,7 +202,7 @@ export function generateIpc356(board: BoardIrV1): string {
   const bottomAccess = `A${String(layerCount).padStart(2, "0")}`;
 
   const rawRecords: RawRecord[] = [];
-  const slottedPthWarnings: string[] = [];
+  const slottedHoleWarnings: string[] = [];
   let maxDrillNm = 0;
   let maxPadXNm = 0;
   let maxPadYNm = 0;
@@ -224,7 +224,7 @@ export function generateIpc356(board: BoardIrV1): string {
         if (padXNm > maxPadXNm) maxPadXNm = padXNm;
         if (padYNm > maxPadYNm) maxPadYNm = padYNm;
         if (pad.slot_nm && pad.slot_nm[0] > 0 && pad.slot_nm[1] > 0 && pad.slot_nm[0] !== pad.slot_nm[1]) {
-          slottedPthWarnings.push(
+          slottedHoleWarnings.push(
             `C  WARNING: SLOTTED PTH ${cleanRef}-${cleanPin} SLOT ${fmtNmMm(pad.slot_nm[0], 3)}x${fmtNmMm(pad.slot_nm[1], 3)}MM (317 RECORD REPORTS MINOR DRILL ${fmtNmMm(drillNm, 3)}MM)`,
           );
         }
@@ -245,6 +245,11 @@ export function generateIpc356(board: BoardIrV1): string {
           maskCode: "S0",
         });
       } else if (pad.hole_type === "npth") {
+        if (pad.slot_nm && pad.slot_nm[0] > 0 && pad.slot_nm[1] > 0 && pad.slot_nm[0] !== pad.slot_nm[1]) {
+          slottedHoleWarnings.push(
+            `C  WARNING: SLOTTED NPTH ${cleanRef}-${cleanPin} SLOT ${fmtNmMm(pad.slot_nm[0], 3)}x${fmtNmMm(pad.slot_nm[1], 3)}MM (367 RECORD REPORTS MINOR DRILL ${fmtNmMm(drillNm, 3)}MM)`,
+          );
+        }
         rawRecords.push({
           opCode: "367",
           rawNet: "",
@@ -382,7 +387,7 @@ export function generateIpc356(board: BoardIrV1): string {
   if (!metric) {
     lines.push("C  UNITS FALLBACK: CUST 0 (INCHES) DUE TO DRILL OR PAD DIMENSION > 9.999MM");
   }
-  for (const w of slottedPthWarnings.sort(cmpAscii)) {
+  for (const w of slottedHoleWarnings.sort(cmpAscii)) {
     lines.push(w);
   }
   for (const [alias, orig] of refTable.entries) {

@@ -7,7 +7,7 @@ import { analyzeBoard } from "../src/checks.ts";
 import { handleRpcRequest, PLUGIN_INFO, processNdjsonLine } from "../src/index.ts";
 import type { BoardIr, ComponentIr } from "../src/ir.ts";
 import { buildCircuit, Circuit, diodeModelFor, emitDeck, isIsolatedGroundNet, ldoFixedVoltage, looksLikeGroundTypo, mosfetModelFor, regulatorSpecFor } from "../src/models.ts";
-import { renderJson, violationsOf } from "../src/report.ts";
+import { renderDecks, renderJson, renderMarkdown, violationsOf } from "../src/report.ts";
 import {
   chooseBackend,
   diodeCurrent,
@@ -1216,5 +1216,113 @@ describe("Round 4 adversarial hardening fixes (R4-D - spice)", () => {
       expect.objectContaining({ status: "PASS", code: "spice.rail_regulation", refdes: "U1" }),
     );
     expect(violationsOf(a)).toEqual([]);
+  });
+
+  test("R5-B P1-1: 2x1 panelized 6L board extracts canonical tile P1x1 and produces identical PASS results to unpanelized board", async () => {
+    const singleTile: BoardIr = {
+      ir_version: 1,
+      components: [
+        comp("J_HV", "TerminalBlock_2P_5.08mm", "48V HV", [["1", "HV_LINE"], ["2", "HV_GND"]]),
+        comp("R_HV", "R_0805", "100k", [["1", "HV_LINE"], ["2", "HV_GND"]]),
+        comp("J_USB", "USB_C_Receptacle_HRO_TYPE-C-31-M-12", "USB-C", [["A4B9", "VBUS"], ["A1B12", "GND"]]),
+        comp("U_LDO", "SOT-23-5", "AP2112K-3.3TRG1", [
+          ["1", "VBUS", "pwr_in"], ["2", "GND"], ["3", "VBUS", "in"], ["5", "3V3", "pwr_out"],
+        ], { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }),
+        comp("C_BGA1", "C_0402", "100nF", [["1", "3V3"], ["2", "GND"]]),
+        comp("R_3V3", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [
+        { name: "HV_LINE", power_source: true, class: { voltage_mv: 48_000 } },
+        { name: "HV_GND" },
+        { name: "VBUS", power_source: true },
+        { name: "3V3" },
+        { name: "GND" },
+      ],
+    };
+
+    const panelize = (b: BoardIr, cols: number, rows: number): BoardIr => {
+      const components: ComponentIr[] = [];
+      const nets: NonNullable<BoardIr["nets"]> = [];
+      for (let r = 1; r <= rows; r++) {
+        for (let c = 1; c <= cols; c++) {
+          const pfx = `P${c}x${r}_`;
+          for (const cp of b.components) {
+            components.push({
+              ...cp,
+              refdes: `${pfx}${cp.refdes}`,
+              pads: cp.pads.map((pd) => ({ ...pd, net: pd.net ? `${pfx}${pd.net}` : pd.net })),
+            });
+          }
+          for (const n of b.nets ?? []) {
+            nets.push({
+              ...n,
+              name: `${pfx}${n.name}`,
+              ...(n.pads ? { pads: n.pads.map((pr) => ({ ...pr, refdes: `${pfx}${pr.refdes}` })) } : {}),
+            });
+          }
+        }
+      }
+      // Breakaway rail mechanicals (fiducials, tooling holes, mousebites)
+      components.push(
+        comp("PANEL_FID1", "Fiducial_1mm", "FID", [["1", null]]),
+        comp("PANEL_TH1", "MountingHole_3.2mm", "TH", [["1", null]], {}, { mount_type: "mech" }),
+        comp("PANEL_MB_C1R1_S", "MouseBite_5x0.5mm", "MB", [["1", null]], {}, { mount_type: "mech" }),
+      );
+      return { ir_version: 1, components, nets };
+    };
+
+    const panel2x1 = panelize(singleTile, 2, 1);
+
+    const aSingle = await analyzeBoard(singleTile, MNA);
+    const aPanel = await analyzeBoard(panel2x1, MNA);
+
+    // Panel metadata and assumptions recorded cleanly
+    expect(aPanel.circuit.panelInfo).toEqual({
+      cols: 2,
+      rows: 1,
+      tileCount: 2,
+      canonicalTile: "P1x1",
+      canonicalPrefix: "P1x1_",
+    });
+    expect(aPanel.circuit.parts.get("C_BGA1")?.role).toBe("capacitor");
+    expect(aPanel.circuit.parts.get("U_LDO")?.role).toBe("ldo");
+    expect(aPanel.circuit.groundNets).toEqual(["GND"]);
+    expect(aPanel.circuit.intentionalIsolatedGrounds).toEqual(["HV_GND"]);
+    expect(aPanel.circuit.floatingGrounds).toEqual([]);
+
+    // 100% identical verification outcomes between pre-panel and post-panel boards
+    expect(violationsOf(aSingle)).toEqual([]);
+    expect(violationsOf(aPanel)).toEqual([]);
+    expect(aPanel.checks).toEqual(aSingle.checks);
+    expect(aPanel.rails).toEqual(aSingle.rails);
+    expect(renderDecks(aPanel)).toBe(renderDecks(aSingle));
+
+    // Report explicitly notes canonical tile simulation
+    const md = renderMarkdown(aPanel, "panel_6l");
+    expect(md).toContain("Panelized board detected (2x1 tiles); simulating canonical tile P1x1");
+    const jsonDoc = JSON.parse(renderJson(aPanel));
+    expect(jsonDoc.assumptions).toContain("Panelized board detected (2x1 tiles); simulating canonical tile P1x1");
+    expect(jsonDoc.violations).toEqual([]);
+
+    // RPC drc/check and export/generate both succeed identically on the panelized board
+    const drcRes = await handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 91,
+      method: "drc/check",
+      params: { board: panel2x1, options: { backend: "mna" } },
+    });
+    expect("result" in drcRes && (drcRes.result as { violations: unknown[] }).violations).toEqual([]);
+
+    const expRes = await handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 92,
+      method: "export/generate",
+      params: { board: panel2x1, format: "spice-report", options: { backend: "mna" } },
+    });
+    expect("result" in expRes).toBe(true);
+    const files = (expRes as { result: { files: { rel_path: string; content_b64: string }[] } }).result.files;
+    const mdOut = Buffer.from(files.find((f) => f.rel_path === "spice_report.md")!.content_b64, "base64").toString("utf8");
+    expect(mdOut).toContain("Panelized board detected (2x1 tiles); simulating canonical tile P1x1");
+    expect(mdOut).not.toContain("FAIL");
   });
 });

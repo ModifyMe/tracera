@@ -453,7 +453,15 @@ fn solve_single(
             });
 
             // Auto-orient 2-pin SMD passives to minimize airwire length to target pad
-            auto_orient_passive(refdes, target_ref, target_pad.as_deref(), t_anchor, chosen_side, comps, nets);
+            auto_orient_passive(
+                refdes,
+                target_ref,
+                target_pad.as_deref(),
+                chosen_side,
+                comps,
+                nets,
+                explicit_rot_refs,
+            );
 
             let self_comp = comps.get(refdes).unwrap();
             let self_box_at_origin = {
@@ -544,15 +552,19 @@ fn auto_orient_passive(
     refdes: &str,
     target_ref: &str,
     target_pad: Option<&str>,
-    t_anchor: Pt,
     side: CardinalDir,
     comps: &mut BTreeMap<String, Component>,
     nets: &BTreeMap<String, tracera_core::Net>,
+    explicit_rot_refs: &BTreeSet<String>,
 ) {
     let Some(comp) = comps.get(refdes) else {
         return;
     };
-    if comp.pads.len() != 2 || comp.locked || comp.rot_mdeg != 0 {
+    if comp.pads.len() != 2
+        || comp.locked
+        || comp.rot_mdeg != 0
+        || explicit_rot_refs.contains(refdes)
+    {
         return;
     }
     // Find which pad of `refdes` shares a net with `(target_ref, target_pad)`
@@ -599,7 +611,6 @@ fn auto_orient_passive(
         (CardinalDir::South, 1) => 90_000,
         _ => 0,
     };
-    let _ = t_anchor;
     if let Some(c) = comps.get_mut(refdes) {
         c.rot_mdeg = preferred_rot;
     }

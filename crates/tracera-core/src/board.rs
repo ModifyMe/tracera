@@ -1422,6 +1422,8 @@ pub struct BoardState {
     pub scalars: Arc<BTreeMap<String, ScalarValue>>,
     /// Persisted verbatim source strings for `def name(...) = ...` across Turn-2 evals (zero crate cycle).
     pub def_sources: Arc<BTreeMap<String, String>>,
+    /// Components with an explicit `| rot(...)` pipe (including `rot(0)`), persisted across turns & tx snapshots.
+    pub explicit_rot_refs: BTreeSet<String>,
     /// Optional multi-board panelization specification (`None` = single board, 100% unchanged).
     pub panel: Option<PanelConfig>,
 }
@@ -1453,6 +1455,7 @@ impl BoardState {
             labels: Arc::new(Vec::new()),
             scalars: Arc::new(BTreeMap::new()),
             def_sources: Arc::new(BTreeMap::new()),
+            explicit_rot_refs: BTreeSet::new(),
             panel: None,
         }
     }

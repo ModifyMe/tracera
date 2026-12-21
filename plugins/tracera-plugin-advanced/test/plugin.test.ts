@@ -392,7 +392,7 @@ describe("bga_fanout transform", () => {
     expect(quadrants.size).toBe(4);
   });
 
-  test("0.65 mm pitch 4x4 BGA on 6L auto-selects POFV via-in-pad (filled_capped=true, 0.15/0.30)", () => {
+  test("0.65 mm pitch 4x4 BGA on 6L auto-selects POFV via-in-pad (filled_capped=true, 0.20/0.40 on 1.6mm)", () => {
     const board = makeBaseBoard(40, 40, 6, "6l_3313");
     const { comp, nets } = makeBgaComponent("U1", 20, 20, 4, 4, 0.65, 0.32);
     board.components.push(comp);
@@ -408,13 +408,79 @@ describe("bga_fanout transform", () => {
     expect(vias.length).toBe(4); // inner ring POFV via-in-pad
 
     for (const v of vias) {
-      expect(v.line).toContain("drill=0.15");
-      expect(v.line).toContain("od=0.3");
+      expect(v.line).toContain("drill=0.2");
+      expect(v.line).toContain("od=0.4");
       expect(v.line).toContain("filled_capped=true");
       const padId = v.net.replace("SIG_", "");
       const pad = comp.pads.find((p) => p.id === padId)!;
       expect(v.x).toBe(pad.world_pos[0]);
       expect(v.y).toBe(pad.world_pos[1]);
+    }
+  });
+
+  test("R5-B P1-5: 1.6mm 6L jlcpcb_6l dogbone and vip through-vias obey <= 10:1 drill aspect and >= min_via_annular_nm (and <= 1.2mm allows 0.15/0.35)", () => {
+    // 1. dogbone on 1.6 mm 6L board (0.8 mm pitch -> auto dogbone)
+    const boardDogbone = makeBaseBoard(40, 40, 6, "6l_3313");
+    const bgaDog = makeBgaComponent("U1", 20, 20, 4, 4, 0.8, 0.4);
+    boardDogbone.components.push(bgaDog.comp);
+    boardDogbone.nets.push(...bgaDog.nets);
+
+    const resDog = applyBgaFanout(boardDogbone, { ref: "U1", mode: "dogbone" });
+    assertSafeTrcDelta(resDog.trc_delta);
+    const viasDog = parseEmittedVias(resDog.trc_delta);
+    expect(viasDog.length).toBe(4);
+    for (const v of viasDog) {
+      const mDrill = /drill=([0-9.]+)/.exec(v.line);
+      const mOd = /od=([0-9.]+)/.exec(v.line);
+      expect(mDrill).not.toBeNull();
+      expect(mOd).not.toBeNull();
+      const drillNm = Math.round(Number(mDrill![1]) * NM_PER_MM);
+      const odNm = Math.round(Number(mOd![1]) * NM_PER_MM);
+      expect(drillNm).toBe(200_000);
+      expect(odNm).toBe(400_000);
+      expect(boardDogbone.outline!.thickness_nm / drillNm).toBeLessThanOrEqual(10);
+      expect((odNm - drillNm) / 2).toBeGreaterThanOrEqual(boardDogbone.rules.min_via_annular_nm);
+      expect(odNm).toBeGreaterThanOrEqual(boardDogbone.rules.min_via_od_nm);
+    }
+
+    // 2. vip on 1.6 mm 6L board (0.65 mm pitch -> vip)
+    const boardVip = makeBaseBoard(40, 40, 6, "6l_3313");
+    const bgaVip = makeBgaComponent("U2", 20, 20, 4, 4, 0.65, 0.32);
+    boardVip.components.push(bgaVip.comp);
+    boardVip.nets.push(...bgaVip.nets);
+
+    const resVip = applyBgaFanout(boardVip, { ref: "U2", mode: "vip" });
+    assertSafeTrcDelta(resVip.trc_delta);
+    const viasVip = parseEmittedVias(resVip.trc_delta);
+    expect(viasVip.length).toBe(4);
+    for (const v of viasVip) {
+      const drillNm = Math.round(Number(/drill=([0-9.]+)/.exec(v.line)![1]) * NM_PER_MM);
+      const odNm = Math.round(Number(/od=([0-9.]+)/.exec(v.line)![1]) * NM_PER_MM);
+      expect(drillNm).toBe(200_000);
+      expect(odNm).toBe(400_000);
+      expect(boardVip.outline!.thickness_nm / drillNm).toBeLessThanOrEqual(10);
+      expect((odNm - drillNm) / 2).toBeGreaterThanOrEqual(boardVip.rules.min_via_annular_nm);
+      expect(odNm).toBeGreaterThanOrEqual(boardVip.rules.min_via_od_nm);
+    }
+
+    // 3. Thin 1.2 mm 6L board: 1.2 / 0.15 = 8:1 <= 10:1 -> drill stays 0.15 mm, od=0.35 mm (0.10 mm annular)
+    const boardThin = makeBaseBoard(40, 40, 6, "6l_3313");
+    boardThin.outline!.thickness_nm = 1_200_000;
+    const bgaThin = makeBgaComponent("U3", 20, 20, 4, 4, 0.65, 0.32);
+    boardThin.components.push(bgaThin.comp);
+    boardThin.nets.push(...bgaThin.nets);
+
+    const resThin = applyBgaFanout(boardThin, { ref: "U3", mode: "vip" });
+    assertSafeTrcDelta(resThin.trc_delta);
+    const viasThin = parseEmittedVias(resThin.trc_delta);
+    expect(viasThin.length).toBe(4);
+    for (const v of viasThin) {
+      const drillNm = Math.round(Number(/drill=([0-9.]+)/.exec(v.line)![1]) * NM_PER_MM);
+      const odNm = Math.round(Number(/od=([0-9.]+)/.exec(v.line)![1]) * NM_PER_MM);
+      expect(drillNm).toBe(150_000);
+      expect(odNm).toBe(350_000);
+      expect(boardThin.outline!.thickness_nm / drillNm).toBeLessThanOrEqual(10);
+      expect((odNm - drillNm) / 2).toBeGreaterThanOrEqual(boardThin.rules.min_via_annular_nm);
     }
   });
 

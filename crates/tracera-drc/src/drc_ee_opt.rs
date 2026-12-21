@@ -378,12 +378,206 @@ fn ray_channel_width_nm(sh: &PourShape, p: Pt) -> Option<i64> {
     }
 }
 
+/// Exact polygon-edge blocking test: returns true if segment `(p, q)` touches or crosses `e`.
+#[inline]
+fn seg_touches_edge(p: Pt, q: Pt, e: &PourEdge) -> bool {
+    if p.x.max(q.x) < e.min_x
+        || e.max_x < p.x.min(q.x)
+        || p.y.max(q.y) < e.min_y
+        || e.max_y < p.y.min(q.y)
+    {
+        return false;
+    }
+    segment_to_segment_dist_sq(p, q, e.a, e.b) == 0
+}
+
+struct PourEdge {
+    a: Pt,
+    b: Pt,
+    min_x: i64,
+    min_y: i64,
+    max_x: i64,
+    max_y: i64,
+}
+
+fn collect_pour_edges(sh: &PourShape) -> Vec<PourEdge> {
+    let mut cap = sh.outer.len();
+    for h in &sh.holes {
+        cap += h.len();
+    }
+    let mut edges = Vec::with_capacity(cap);
+    let mut push_ring = |ring: &[Pt]| {
+        let n = ring.len();
+        if n < 3 {
+            return;
+        }
+        for i in 0..n {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            if a == b {
+                continue;
+            }
+            edges.push(PourEdge {
+                a,
+                b,
+                min_x: a.x.min(b.x),
+                min_y: a.y.min(b.y),
+                max_x: a.x.max(b.x),
+                max_y: a.y.max(b.y),
+            });
+        }
+    };
+    push_ring(&sh.outer);
+    for h in &sh.holes {
+        push_ring(h);
+    }
+    edges
+}
+
+/// Spatial bucket index over polygon edges intersecting a raster window (CSR layout).
+struct EdgeGrid {
+    edge_ids: Vec<usize>,
+    min_x: i64,
+    min_y: i64,
+    cell_w: i64,
+    cell_h: i64,
+    gw: usize,
+    gh: usize,
+    offsets: Vec<usize>,
+    entries: Vec<u32>,
+}
+
+impl EdgeGrid {
+    fn build(edges: &[PourEdge], win: RectNm, pad: i64) -> Self {
+        let min_x = win.min_x.saturating_sub(pad);
+        let min_y = win.min_y.saturating_sub(pad);
+        let max_x = win.max_x.saturating_add(pad);
+        let max_y = win.max_y.saturating_add(pad);
+        let mut edge_ids = Vec::new();
+        for (i, e) in edges.iter().enumerate() {
+            if e.max_x >= min_x && e.min_x <= max_x && e.max_y >= min_y && e.min_y <= max_y {
+                edge_ids.push(i);
+            }
+        }
+        let span_x = (max_x - min_x).max(1);
+        let span_y = (max_y - min_y).max(1);
+        let gw = 32usize;
+        let gh = 32usize;
+        let cell_w = ((span_x + gw as i64 - 1) / gw as i64).max(1);
+        let cell_h = ((span_y + gh as i64 - 1) / gh as i64).max(1);
+        let nbuckets = gw * gh;
+        let mut counts = vec![0usize; nbuckets];
+        let edge_span = |e: &PourEdge| -> (usize, usize, usize, usize) {
+            let x0 = (((e.min_x - min_x).max(0)) / cell_w).clamp(0, (gw - 1) as i64) as usize;
+            let x1 = (((e.max_x - min_x).max(0)) / cell_w).clamp(0, (gw - 1) as i64) as usize;
+            let y0 = (((e.min_y - min_y).max(0)) / cell_h).clamp(0, (gh - 1) as i64) as usize;
+            let y1 = (((e.max_y - min_y).max(0)) / cell_h).clamp(0, (gh - 1) as i64) as usize;
+            (x0, x1, y0, y1)
+        };
+        for &ei in &edge_ids {
+            let (x0, x1, y0, y1) = edge_span(&edges[ei]);
+            for gy in y0..=y1 {
+                let row = gy * gw;
+                for gx in x0..=x1 {
+                    counts[row + gx] += 1;
+                }
+            }
+        }
+        let mut offsets = vec![0usize; nbuckets + 1];
+        for i in 0..nbuckets {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let mut cursor = offsets[..nbuckets].to_vec();
+        let mut entries = vec![0u32; offsets[nbuckets]];
+        for (local_i, &ei) in edge_ids.iter().enumerate() {
+            let (x0, x1, y0, y1) = edge_span(&edges[ei]);
+            for gy in y0..=y1 {
+                let row = gy * gw;
+                for gx in x0..=x1 {
+                    let b = row + gx;
+                    entries[cursor[b]] = local_i as u32;
+                    cursor[b] += 1;
+                }
+            }
+        }
+        Self {
+            edge_ids,
+            min_x,
+            min_y,
+            cell_w,
+            cell_h,
+            gw,
+            gh,
+            offsets,
+            entries,
+        }
+    }
+
+    /// Returns true if segment `(p, q)` touches or crosses any edge in `edges`.
+    /// When `blocked` is provided, marks every global edge index that blocked `(p, q)`.
+    fn seg_blocked(&self, edges: &[PourEdge], p: Pt, q: Pt, mut blocked: Option<&mut [bool]>) -> bool {
+        let smin_x = p.x.min(q.x);
+        let smax_x = p.x.max(q.x);
+        let smin_y = p.y.min(q.y);
+        let smax_y = p.y.max(q.y);
+        let x0 = (((smin_x - self.min_x).max(0)) / self.cell_w).clamp(0, (self.gw - 1) as i64) as usize;
+        let x1 = (((smax_x - self.min_x).max(0)) / self.cell_w).clamp(0, (self.gw - 1) as i64) as usize;
+        let y0 = (((smin_y - self.min_y).max(0)) / self.cell_h).clamp(0, (self.gh - 1) as i64) as usize;
+        let y1 = (((smax_y - self.min_y).max(0)) / self.cell_h).clamp(0, (self.gh - 1) as i64) as usize;
+        let mut hit = false;
+        for gy in y0..=y1 {
+            let row = gy * self.gw;
+            for gx in x0..=x1 {
+                let b = row + gx;
+                for &local_i in &self.entries[self.offsets[b]..self.offsets[b + 1]] {
+                    let ei = self.edge_ids[local_i as usize];
+                    let e = &edges[ei];
+                    if seg_touches_edge(p, q, e) {
+                        if let Some(ref mut flags) = blocked {
+                            flags[ei] = true;
+                            hit = true;
+                        } else {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        hit
+    }
+}
+
 /// Measure the narrowest channel width of a single `PourShape` between the nodes touching it
-/// using an adaptive <=128x128 2D raster Euclidean Distance Transform (Felzenszwalb-Huttenlocher),
-/// 8-connected widest-path (max-min bottleneck) Dijkstra, and exact normal-ray refinement at
-/// the bottleneck cells (zero axis bias, zero sqrt(2) diagonal inflation, ignores unused wings).
+/// using an adaptive <=128x128 2D raster Euclidean Distance Transform (Felzenszwalb-Huttenlocher)
+/// sharpened with exact boundary-edge distances, edge-blocked 8-connected widest-path (max-min
+/// bottleneck) Dijkstra (preventing thin-slit aliasing of any width), zoomed sub-cell refinement
+/// on disconnected rasters (failing closed at 25 um), and exact normal-ray refinement along the
+/// bottleneck path.
 #[inline(never)]
 fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option<i64> {
+    if nbr_pts.len() < 2 || sh.outer.len() < 3 {
+        return None;
+    }
+    let edges = collect_pour_edges(sh);
+    if edges.is_empty() {
+        return None;
+    }
+    pour_min_slice_width_inner(sh, &edges, bb, bb, nbr_pts, 0).map(|(w, _)| w)
+}
+
+/// Returns `Some((width_nm, connected_on_raster))`.
+#[inline(never)]
+fn pour_min_slice_width_inner(
+    sh: &PourShape,
+    edges: &[PourEdge],
+    full_bb: RectNm,
+    bb: RectNm,
+    nbr_pts: &[Pt],
+    depth: u8,
+) -> Option<(i64, bool)> {
+    const FAIL_CLOSED_NM: i64 = 25_000;
+    const MAX_ZOOM_DEPTH: u8 = 2;
+
     if nbr_pts.len() < 2 || sh.outer.len() < 3 {
         return None;
     }
@@ -393,7 +587,8 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
     if bw <= 0 || bh <= 0 || max_dim <= 0 {
         return None;
     }
-    let step = ((max_dim + 119) / 120).max(50_000);
+    let min_step = if depth == 0 { 50_000 } else { FAIL_CLOSED_NM };
+    let step = ((max_dim + 119) / 120).max(min_step);
     let nx = ((bw + step - 1) / step).clamp(1, 126) as usize;
     let ny = ((bh + step - 1) / step).clamp(1, 126) as usize;
     let w = nx + 2;
@@ -403,7 +598,7 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
     let cell_x = |ix: usize| bb.min_x + (ix as i64 - 1) * step + step / 2;
     let cell_y = |iy: usize| bb.min_y + (iy as i64 - 1) * step + step / 2;
 
-    // 1. Exact scanline parity rasterization with a 1-cell exterior border on all 4 sides.
+    // 1. Exact scanline parity rasterization with a 1-cell border on all 4 sides.
     let mut inside = vec![false; total];
     let mut outer_iv = Vec::new();
     let mut hole_iv = Vec::new();
@@ -458,6 +653,9 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
         }
     }
 
+    // Build spatial edge index for edge-blocked Dijkstra and exact boundary distance burn-in.
+    let edge_grid = EdgeGrid::build(edges, bb, 2 * step);
+
     // 2. Exact 2D squared Euclidean Distance Transform to nearest exterior cell center.
     let inf_d2 = (w * w + h * h) as i64 + 1;
     let mut f = vec![0i64; total];
@@ -486,9 +684,42 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
         edt_1d(&tmp[off..off + w], &mut edt_sq[off..off + w], &mut v, &mut z, w);
     }
 
-    // 3. Snap touching nodes onto interior cells (within 3 cells), then climb local end-wall
-    //    ramps via greedy steepest-ascent in `edt_sq` so a terminal near a pour edge does not
-    //    mask a genuine neckdown elsewhere on the pour.
+    // Convert coarse EDT to nanometers and burn exact distance to every nearby polygon edge
+    // (critical for thin slits / notches narrower than 2*step whose interior is not sampled).
+    let mut edt_nm = vec![0i64; total];
+    for (i, &ins) in inside.iter().enumerate() {
+        if ins {
+            let d = ((edt_sq[i] as f64).sqrt() * step as f64).round() as i64;
+            edt_nm[i] = d.max(1);
+        }
+    }
+    let burn_pad = 2 * step;
+    for &ei in &edge_grid.edge_ids {
+        let e = &edges[ei];
+        let x0 = (((e.min_x - burn_pad - bb.min_x) / step) + 1).clamp(1, nx as i64) as usize;
+        let x1 = (((e.max_x + burn_pad - bb.min_x) / step) + 1).clamp(1, nx as i64) as usize;
+        let y0 = (((e.min_y - burn_pad - bb.min_y) / step) + 1).clamp(1, ny as i64) as usize;
+        let y1 = (((e.max_y + burn_pad - bb.min_y) / step) + 1).clamp(1, ny as i64) as usize;
+        for iy in y0..=y1 {
+            let py = cell_y(iy);
+            let row = iy * w;
+            for ix in x0..=x1 {
+                let idx = row + ix;
+                if !inside[idx] {
+                    continue;
+                }
+                let pt = Pt::new(cell_x(ix), py);
+                let d_nm = isqrt128(point_to_segment_dist_sq(pt, e.a, e.b)).max(1);
+                if d_nm < edt_nm[idx] {
+                    edt_nm[idx] = d_nm;
+                }
+            }
+        }
+    }
+
+    // 3. Snap touching nodes onto interior cells (within 3 cells; never across a polygon edge
+    //    when the node itself lies inside the pour), then climb local end-wall ramps via greedy
+    //    steepest-ascent in `edt_nm` along unblocked edges.
     const DIRS: [(isize, isize); 8] = [
         (-1, 0),
         (1, 0),
@@ -501,11 +732,13 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
     ];
     let mut snapped: Vec<usize> = Vec::with_capacity(nbr_pts.len());
     for &p in nbr_pts {
+        let p_in = in_pour(p, sh);
         let gx = (((p.x - bb.min_x) / step) + 1).clamp(1, nx as i64) as usize;
         let gy = (((p.y - bb.min_y) / step) + 1).clamp(1, ny as i64) as usize;
         let mut best: Option<(i128, usize)> = None;
-        if inside[gy * w + gx] {
-            best = Some((0, gy * w + gx));
+        let gidx = gy * w + gx;
+        if inside[gidx] && (!p_in || !edge_grid.seg_blocked(edges, p, Pt::new(cell_x(gx), cell_y(gy)), None)) {
+            best = Some((0, gidx));
         } else {
             for rad in 1..=3isize {
                 for dy in -rad..=rad {
@@ -515,7 +748,11 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
                         if cx >= 1 && cx <= nx as isize && cy >= 1 && cy <= ny as isize {
                             let idx = cy as usize * w + cx as usize;
                             if inside[idx] {
-                                let d2 = dist_sq128(p, Pt::new(cell_x(cx as usize), cell_y(cy as usize)));
+                                let cpt = Pt::new(cell_x(cx as usize), cell_y(cy as usize));
+                                if p_in && edge_grid.seg_blocked(edges, p, cpt, None) {
+                                    continue;
+                                }
+                                let d2 = dist_sq128(p, cpt);
                                 if best.is_none_or(|(bd, _)| d2 < bd) {
                                     best = Some((d2, idx));
                                 }
@@ -535,7 +772,8 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
         loop {
             let cx = (cur % w) as isize;
             let cy = (cur / w) as isize;
-            let cur_d = edt_sq[cur];
+            let cpt = Pt::new(cell_x(cx as usize), cell_y(cy as usize));
+            let cur_d = edt_nm[cur];
             let mut next_best = cur;
             let mut next_d = cur_d;
             for &(dx, dy) in &DIRS {
@@ -543,9 +781,12 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
                 let iy = cy + dy;
                 if ix >= 1 && ix <= nx as isize && iy >= 1 && iy <= ny as isize {
                     let ni = iy as usize * w + ix as usize;
-                    if inside[ni] && edt_sq[ni] > next_d {
-                        next_d = edt_sq[ni];
-                        next_best = ni;
+                    if inside[ni] && edt_nm[ni] > next_d {
+                        let npt = Pt::new(cell_x(ix as usize), cell_y(iy as usize));
+                        if !edge_grid.seg_blocked(edges, cpt, npt, None) {
+                            next_d = edt_nm[ni];
+                            next_best = ni;
+                        }
                     }
                 }
             }
@@ -564,20 +805,20 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
     if snapped.len() == 1 {
         let idx = snapped[0];
         let pt = Pt::new(cell_x(idx % w), cell_y(idx / w));
-        let d_nm = (edt_sq[idx] as f64).sqrt() * step as f64;
+        let d_nm = edt_nm[idx] as f64;
         let upper = (2.0 * d_nm + step as f64).round() as i64;
         let est = ray_channel_width_nm(sh, pt)
             .map(|rw| rw.min(upper))
-            .unwrap_or_else(|| (2.0 * d_nm - 0.5 * step as f64).max(step as f64).round() as i64);
-        return Some(est.max(1));
+            .unwrap_or_else(|| (2.0 * d_nm).round() as i64);
+        return Some((est.max(1), true));
     }
 
-    // 4. 8-connected widest-path (max-min bottleneck) Dijkstra from snapped[0] to all others.
+    // 4. Edge-blocked 8-connected widest-path (max-min bottleneck) Dijkstra from snapped[0].
     let src = snapped[0];
     let mut bn = vec![0i64; total];
     let mut prev = vec![usize::MAX; total];
     let mut heap: BinaryHeap<(i64, usize)> = BinaryHeap::new();
-    bn[src] = edt_sq[src];
+    bn[src] = edt_nm[src];
     prev[src] = src;
     heap.push((bn[src], src));
     while let Some((cur_bn, u)) = heap.pop() {
@@ -586,6 +827,7 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
         }
         let ux = (u % w) as isize;
         let uy = (u / w) as isize;
+        let upt = Pt::new(cell_x(ux as usize), cell_y(uy as usize));
         for &(dx, dy) in &DIRS {
             let ix = ux + dx;
             let iy = uy + dy;
@@ -596,28 +838,43 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
             if !inside[nb] {
                 continue;
             }
-            let nbn = cur_bn.min(edt_sq[nb]);
-            if nbn > bn[nb] {
-                bn[nb] = nbn;
-                prev[nb] = u;
-                heap.push((nbn, nb));
+            let nbn = cur_bn.min(edt_nm[nb]);
+            if nbn <= bn[nb] {
+                continue;
             }
+            let npt = Pt::new(cell_x(ix as usize), cell_y(iy as usize));
+            if edge_grid.seg_blocked(edges, upt, npt, None) {
+                continue;
+            }
+            bn[nb] = nbn;
+            prev[nb] = u;
+            heap.push((nbn, nb));
         }
     }
 
     let mut min_width_nm = i64::MAX;
+    let mut all_connected = true;
     let mut bn_cells: Vec<usize> = Vec::new();
     for &tgt in &snapped[1..] {
         if bn[tgt] == 0 {
-            // Disconnected on the raster: connecting bridge is narrower than one cell step.
-            min_width_nm = min_width_nm.min(step);
+            all_connected = false;
+            // Sub-cell bridge or thin slit disconnected the raster: zoom in around the cut
+            // frontier (and exposed endpoints of blocking edges) up to MAX_ZOOM_DEPTH.
+            if depth >= MAX_ZOOM_DEPTH || step <= FAIL_CLOSED_NM {
+                min_width_nm = min_width_nm.min(FAIL_CLOSED_NM);
+                continue;
+            }
+            let zoom_w = zoom_disconnected_bridge(
+                sh, edges, full_bb, bb, w, h, nx, ny, step, &inside, &bn, &edge_grid, tgt, depth,
+            );
+            min_width_nm = min_width_nm.min(zoom_w.unwrap_or(FAIL_CLOSED_NM));
             continue;
         }
-        let bn_sq = bn[tgt];
+        let bn_d = bn[tgt];
         bn_cells.clear();
         let mut cur = tgt;
         while cur != usize::MAX {
-            if edt_sq[cur] == bn_sq {
+            if edt_nm[cur] == bn_d {
                 bn_cells.push(cur);
             }
             if cur == src {
@@ -625,10 +882,11 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
             }
             cur = prev[cur];
         }
-        let d_nm = (bn_sq as f64).sqrt() * step as f64;
+        let d_nm = bn_d as f64;
         let upper = (2.0 * d_nm + step as f64).round() as i64;
-        let fallback = (2.0 * d_nm - 0.5 * step as f64).max(step as f64).round() as i64;
+        let fallback = (2.0 * d_nm).max(1.0).round() as i64;
         let mut best_ray = i64::MAX;
+        let mut best_bn_cell = bn_cells.first().copied().unwrap_or(tgt);
         if !bn_cells.is_empty() {
             let sample_step = (bn_cells.len() / 16).max(1);
             let mut si = 0usize;
@@ -636,19 +894,301 @@ fn pour_min_slice_width_nm(sh: &PourShape, bb: RectNm, nbr_pts: &[Pt]) -> Option
                 let cidx = bn_cells[si];
                 let pt = Pt::new(cell_x(cidx % w), cell_y(cidx / w));
                 if let Some(rw) = ray_channel_width_nm(sh, pt) {
-                    best_ray = best_ray.min(rw.min(upper));
+                    let cand = rw.min(upper);
+                    if cand < best_ray {
+                        best_ray = cand;
+                        best_bn_cell = cidx;
+                    }
+                }
+                // Also probe midpoints along the bottleneck step to catch thin-slit tips.
+                let pr = prev[cidx];
+                if pr != usize::MAX && pr != cidx {
+                    let ppt = Pt::new(cell_x(pr % w), cell_y(pr / w));
+                    for num in [1i64, 2, 3] {
+                        let mp = Pt::new(
+                            ppt.x + (pt.x - ppt.x) * num / 4,
+                            ppt.y + (pt.y - ppt.y) * num / 4,
+                        );
+                        if let Some(rw) = ray_channel_width_nm(sh, mp) {
+                            let cand = rw.min(upper);
+                            if cand < best_ray {
+                                best_ray = cand;
+                                best_bn_cell = cidx;
+                            }
+                        }
+                    }
                 }
                 si += sample_step;
             }
         }
-        let w_nm = if best_ray < i64::MAX {
+        let mut w_nm = if best_ray < i64::MAX {
             best_ray
         } else {
             fallback
         };
+        // Refine narrow coarse bottlenecks (<= 2.5*step) via zoomed window so thin-slit tips
+        // barely grazed by a coarse row/col center resolve accurately.
+        if depth == 0 && step > 50_000 && (best_ray == i64::MAX || w_nm <= (step * 5) / 2) {
+            let bpt = Pt::new(cell_x(best_bn_cell % w), cell_y(best_bn_cell / w));
+            let half = 3 * step;
+            let win = RectNm::new(
+                (bpt.x - half).max(full_bb.min_x),
+                (bpt.y - half).max(full_bb.min_y),
+                (bpt.x + half).min(full_bb.max_x),
+                (bpt.y + half).min(full_bb.max_y),
+            );
+            let walk_far = |forward_prev: bool| -> Option<Pt> {
+                let mut cur = best_bn_cell;
+                let mut last = bpt;
+                for _ in 0..8 {
+                    let next = if forward_prev {
+                        prev[cur]
+                    } else {
+                        // Find child of `cur` along path toward `tgt`
+                        let mut found = usize::MAX;
+                        let mut tcur = tgt;
+                        while tcur != usize::MAX && tcur != src {
+                            if prev[tcur] == cur {
+                                found = tcur;
+                                break;
+                            }
+                            tcur = prev[tcur];
+                        }
+                        found
+                    };
+                    if next == usize::MAX || next == cur {
+                        break;
+                    }
+                    let npt = Pt::new(cell_x(next % w), cell_y(next / w));
+                    if npt.x <= win.min_x || npt.x >= win.max_x || npt.y <= win.min_y || npt.y >= win.max_y {
+                        break;
+                    }
+                    last = npt;
+                    cur = next;
+                    if dist_sq128(last, bpt) >= (2 * step) as i128 * (2 * step) as i128 {
+                        break;
+                    }
+                }
+                (last != bpt).then_some(last)
+            };
+            if let (Some(p0), Some(p1)) = (walk_far(true), walk_far(false)) {
+                if let Some((zw, true)) =
+                    pour_min_slice_width_inner(sh, edges, full_bb, win, &[p0, p1], depth + 1)
+                {
+                    w_nm = w_nm.min(zw);
+                }
+            }
+        }
         min_width_nm = min_width_nm.min(w_nm.max(1));
     }
-    (min_width_nm < i64::MAX).then_some(min_width_nm)
+    (min_width_nm < i64::MAX).then_some((min_width_nm, all_connected))
+}
+
+/// When the coarse raster disconnects `src_reach` (`bn[i] > 0`) from `tgt`, zoom into the
+/// closest frontier pair and exposed endpoints of polygon edges blocking `src_reach -> tgt_reach`.
+/// Returns `Some(resolved_width_nm)` only if at least one zoomed window connects across the gap.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn zoom_disconnected_bridge(
+    sh: &PourShape,
+    edges: &[PourEdge],
+    full_bb: RectNm,
+    bb: RectNm,
+    w: usize,
+    h: usize,
+    nx: usize,
+    ny: usize,
+    step: i64,
+    inside: &[bool],
+    bn: &[i64],
+    edge_grid: &EdgeGrid,
+    tgt: usize,
+    depth: u8,
+) -> Option<i64> {
+    const DIRS: [(isize, isize); 8] = [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (-1, 1),
+        (1, -1),
+        (1, 1),
+    ];
+    let cell_x = |ix: usize| bb.min_x + (ix as i64 - 1) * step + step / 2;
+    let cell_y = |iy: usize| bb.min_y + (iy as i64 - 1) * step + step / 2;
+    let total = w * h;
+
+    // 1. Flood `tgt_reach` from `tgt` using the exact same edge-blocked 8-connected graph.
+    let mut tgt_reach = vec![false; total];
+    let mut stack = vec![tgt];
+    tgt_reach[tgt] = true;
+    while let Some(u) = stack.pop() {
+        let ux = (u % w) as isize;
+        let uy = (u / w) as isize;
+        let upt = Pt::new(cell_x(ux as usize), cell_y(uy as usize));
+        for &(dx, dy) in &DIRS {
+            let ix = ux + dx;
+            let iy = uy + dy;
+            if ix < 1 || ix > nx as isize || iy < 1 || iy > ny as isize {
+                continue;
+            }
+            let nb = iy as usize * w + ix as usize;
+            if !inside[nb] || tgt_reach[nb] {
+                continue;
+            }
+            let npt = Pt::new(cell_x(ix as usize), cell_y(iy as usize));
+            if edge_grid.seg_blocked(edges, upt, npt, None) {
+                continue;
+            }
+            tgt_reach[nb] = true;
+            stack.push(nb);
+        }
+    }
+
+    // 2. Collect frontier cells of `src_reach` and `tgt_reach`, and mark polygon edges directly
+    //    blocking a step from `src_reach` to `tgt_reach`.
+    let mut src_front: Vec<usize> = Vec::new();
+    let mut tgt_front: Vec<usize> = Vec::new();
+    let mut blocking = vec![false; edges.len()];
+    for iy in 1..=ny {
+        for ix in 1..=nx {
+            let u = iy * w + ix;
+            if !inside[u] {
+                continue;
+            }
+            let is_src = bn[u] > 0;
+            let is_tgt = tgt_reach[u];
+            if !is_src && !is_tgt {
+                continue;
+            }
+            let upt = Pt::new(cell_x(ix), cell_y(iy));
+            let mut on_front = false;
+            for &(dx, dy) in &DIRS {
+                let nxp = ix as isize + dx;
+                let nyp = iy as isize + dy;
+                if nxp < 1 || nxp > nx as isize || nyp < 1 || nyp > ny as isize {
+                    continue;
+                }
+                let nb = nyp as usize * w + nxp as usize;
+                if !inside[nb] {
+                    on_front = true;
+                } else if is_src && tgt_reach[nb] {
+                    on_front = true;
+                    let npt = Pt::new(cell_x(nxp as usize), cell_y(nyp as usize));
+                    edge_grid.seg_blocked(edges, upt, npt, Some(&mut blocking));
+                } else if is_tgt && bn[nb] > 0 {
+                    on_front = true;
+                }
+            }
+            if on_front {
+                if is_src {
+                    src_front.push(u);
+                } else {
+                    tgt_front.push(u);
+                }
+            }
+        }
+    }
+    if src_front.is_empty() || tgt_front.is_empty() {
+        return None;
+    }
+
+    // 3. Candidate zoom windows:
+    //    (a) bbox of closest (src_front, tgt_front) pair padded by 3*step (handles sub-cell necks).
+    let mut best_pair = (i128::MAX, src_front[0], tgt_front[0]);
+    for &su in &src_front {
+        let sp = Pt::new(cell_x(su % w), cell_y(su / w));
+        for &tu in &tgt_front {
+            let tp = Pt::new(cell_x(tu % w), cell_y(tu / w));
+            let d2 = dist_sq128(sp, tp);
+            if d2 < best_pair.0 {
+                best_pair = (d2, su, tu);
+            }
+        }
+    }
+    let half = 3 * step;
+    let mut windows: Vec<RectNm> = Vec::new();
+    {
+        let sp = Pt::new(cell_x(best_pair.1 % w), cell_y(best_pair.1 / w));
+        let tp = Pt::new(cell_x(best_pair.2 % w), cell_y(best_pair.2 / w));
+        windows.push(RectNm::new(
+            (sp.x.min(tp.x) - half).max(full_bb.min_x),
+            (sp.y.min(tp.y) - half).max(full_bb.min_y),
+            (sp.x.max(tp.x) + half).min(full_bb.max_x),
+            (sp.y.max(tp.y) + half).min(full_bb.max_y),
+        ));
+    }
+
+    //    (b) exposed endpoints (degree 1 in the blocking-edge subgraph) of edges separating
+    //        `src_reach` from `tgt_reach` (handles thin slits with opening at a slit tip).
+    let mut ep_counts: Vec<(Pt, usize)> = Vec::new();
+    for (ei, &blk) in blocking.iter().enumerate() {
+        if !blk {
+            continue;
+        }
+        for ep in [edges[ei].a, edges[ei].b] {
+            if let Some(entry) = ep_counts.iter_mut().find(|(p, _)| *p == ep) {
+                entry.1 += 1;
+            } else {
+                ep_counts.push((ep, 1));
+            }
+        }
+    }
+    let mut dedup_pts: Vec<Pt> = Vec::new();
+    let min_sep2 = (2 * step) as i128 * (2 * step) as i128;
+    for (ep, cnt) in ep_counts {
+        if cnt != 1 {
+            continue;
+        }
+        if dedup_pts.iter().any(|&p| dist_sq128(p, ep) < min_sep2) {
+            continue;
+        }
+        dedup_pts.push(ep);
+        windows.push(RectNm::new(
+            (ep.x - half).max(full_bb.min_x),
+            (ep.y - half).max(full_bb.min_y),
+            (ep.x + half).min(full_bb.max_x),
+            (ep.y + half).min(full_bb.max_y),
+        ));
+        if windows.len() >= 9 {
+            break;
+        }
+    }
+
+    let mut best_connected: Option<i64> = None;
+    for win in windows {
+        let mut best_sp: Option<(i128, Pt)> = None;
+        let mut best_tp: Option<(i128, Pt)> = None;
+        let wc = win.center();
+        for &su in &src_front {
+            let sp = Pt::new(cell_x(su % w), cell_y(su / w));
+            if sp.x >= win.min_x && sp.x <= win.max_x && sp.y >= win.min_y && sp.y <= win.max_y {
+                let d2 = dist_sq128(sp, wc);
+                if best_sp.is_none_or(|(bd, _)| d2 < bd) {
+                    best_sp = Some((d2, sp));
+                }
+            }
+        }
+        for &tu in &tgt_front {
+            let tp = Pt::new(cell_x(tu % w), cell_y(tu / w));
+            if tp.x >= win.min_x && tp.x <= win.max_x && tp.y >= win.min_y && tp.y <= win.max_y {
+                let d2 = dist_sq128(tp, wc);
+                if best_tp.is_none_or(|(bd, _)| d2 < bd) {
+                    best_tp = Some((d2, tp));
+                }
+            }
+        }
+        let (Some((_, sp)), Some((_, tp))) = (best_sp, best_tp) else {
+            continue;
+        };
+        if let Some((zw, true)) =
+            pour_min_slice_width_inner(sh, edges, full_bb, win, &[sp, tp], depth + 1)
+        {
+            best_connected = Some(best_connected.map_or(zw, |b| b.max(zw)));
+        }
+    }
+    best_connected
 }
 
 fn in_pour(p: Pt, s: &PourShape) -> bool {
@@ -3332,5 +3872,101 @@ mod tests {
             drc_errs(&st_ok, ViolationKind::LintViaAmpacity).is_empty(),
             "single-layer-connected heavy PTH pad must not fail LintViaAmpacity"
         );
+    }
+
+    #[test]
+    fn r5_pour_edt_subcell_necks_and_thin_slits() {
+        let rect_pts = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]
+        };
+        let check_neck = |name: &str, w_mm: f64, h_mm: f64, neck_mm: f64, req_nm: i64| {
+            let cy = h_mm * 0.5;
+            let cx = w_mm * 0.5;
+            let nh = neck_mm * 0.5;
+            let sh = PourShape {
+                outer: rect_pts(0.0, 0.0, w_mm, h_mm),
+                holes: vec![
+                    rect_pts(cx - 2.0, 0.0, cx + 2.0, cy - nh),
+                    rect_pts(cx - 2.0, cy + nh, cx + 2.0, h_mm),
+                ],
+            };
+            let w_nm = pour_min_slice_width_nm(
+                &sh,
+                polygon_bbox(&sh.outer),
+                &[p(10.0, cy), p(w_mm - 10.0, cy)],
+            )
+            .unwrap();
+            assert!(
+                w_nm < req_nm,
+                "{name}: expected measured width < {req_nm} nm (neck {neck_mm} mm), got {w_nm} nm"
+            );
+        };
+
+        // 1. 100x100 mm 2 A (req 0.65 mm) with 0.30 mm neck
+        check_neck("100x100_0.30", 100.0, 100.0, 0.30, 650_000);
+        // 2. 200x200 mm 3 A (req 1.05 mm) with 0.40 mm neck
+        check_neck("200x200_0.40", 200.0, 200.0, 0.40, 1_050_000);
+        // 3. 300x300 mm 5 A (req 1.90 mm) with 0.30 mm neck
+        check_neck("300x300_0.30", 300.0, 300.0, 0.30, 1_900_000);
+
+        // 4. 200x200 mm 10 A (req 4.95 mm) with 0.50 mm slit leaving 0.60 mm neck at all 5 offsets
+        for off in [0.00_f64, 0.35, 0.70, 1.05, 1.40] {
+            let sx = 100.0 + off;
+            let sh = PourShape {
+                outer: rect_pts(0.0, 0.0, 200.0, 200.0),
+                holes: vec![rect_pts(sx, 0.0, sx + 0.50, 199.40)],
+            };
+            let w_nm = pour_min_slice_width_nm(
+                &sh,
+                polygon_bbox(&sh.outer),
+                &[p(20.0, 100.0), p(180.0, 100.0)],
+            )
+            .unwrap();
+            assert!(
+                w_nm <= 800_000,
+                "200x200 slit offset {off:.2} mm: expected <= 0.80 mm (neck 0.60 mm), got {w_nm} nm"
+            );
+        }
+
+        // 5. Same 0.50 mm slit entered as a notch in outer ring (not a hole)
+        for off in [0.00_f64, 0.35, 0.70, 1.05, 1.40] {
+            let sx = 100.0 + off;
+            let sh = PourShape {
+                outer: vec![
+                    p(0.0, 0.0),
+                    p(sx, 0.0),
+                    p(sx, 199.40),
+                    p(sx + 0.50, 199.40),
+                    p(sx + 0.50, 0.0),
+                    p(200.0, 0.0),
+                    p(200.0, 200.0),
+                    p(0.0, 200.0),
+                ],
+                holes: vec![],
+            };
+            let w_nm = pour_min_slice_width_nm(
+                &sh,
+                polygon_bbox(&sh.outer),
+                &[p(20.0, 100.0), p(180.0, 100.0)],
+            )
+            .unwrap();
+            assert!(
+                w_nm <= 800_000,
+                "200x200 notch offset {off:.2} mm: expected <= 0.80 mm (neck 0.60 mm), got {w_nm} nm"
+            );
+        }
+
+        // 6. Clean 100x10 mm pour remains >= 9.8 mm (zero false positives)
+        let clean_sh = PourShape {
+            outer: rect_pts(0.0, 0.0, 100.0, 10.0),
+            holes: vec![],
+        };
+        let w_clean = pour_min_slice_width_nm(
+            &clean_sh,
+            polygon_bbox(&clean_sh.outer),
+            &[p(2.0, 5.0), p(98.0, 5.0)],
+        )
+        .unwrap();
+        assert!(w_clean >= 9_800_000, "clean 10mm pour measured {w_clean} nm (< 9.8mm)");
     }
 }

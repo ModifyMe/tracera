@@ -3,6 +3,8 @@
 
 use tracera_core::{CoreError, MAX_AST_DEPTH};
 
+const MAX_CHAIN_LEN: usize = 128;
+
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt, UnaryOp};
 use crate::lexer::{tokenize, Token, TokenKind};
 
@@ -159,6 +161,12 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            if params.iter().any(|p: &Param| p.name == pname) {
+                return Err(CoreError::fmt(format_args!(
+                    "line {}: duplicate parameter name '{}' in def '{}'",
+                    def_tok.line, pname, name
+                )));
+            }
             params.push(Param {
                 name: pname,
                 default,
@@ -194,12 +202,21 @@ impl<'a> Parser<'a> {
         let line = self.peek().line;
         self.enter(line)?;
         let mut lhs = self.parse_add()?;
+        let mut chain_len = 0usize;
         loop {
             // Allow multi-line pipe continuation (`\n | op(...)`)
             let saved = self.pos;
             self.skip_ws_nl();
             if matches!(self.peek().kind, TokenKind::Pipe) {
                 let pipe_tok = self.advance();
+                chain_len += 1;
+                if chain_len > MAX_CHAIN_LEN {
+                    self.leave();
+                    return Err(CoreError::fmt(format_args!(
+                        "line {}: expression chain depth exceeds limit ({})",
+                        pipe_tok.line, MAX_CHAIN_LEN
+                    )));
+                }
                 self.skip_ws_nl();
                 let op_name = match self.advance().kind {
                     TokenKind::Ident(s) => s,
@@ -240,6 +257,7 @@ impl<'a> Parser<'a> {
 
     fn parse_add(&mut self) -> Result<Expr, CoreError> {
         let mut lhs = self.parse_mul()?;
+        let mut chain_len = 0usize;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Plus => BinOp::Add,
@@ -247,6 +265,13 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             let tok = self.advance();
+            chain_len += 1;
+            if chain_len > MAX_CHAIN_LEN {
+                return Err(CoreError::fmt(format_args!(
+                    "line {}: expression chain depth exceeds limit ({})",
+                    tok.line, MAX_CHAIN_LEN
+                )));
+            }
             let rhs = self.parse_mul()?;
             lhs = Expr::Binary {
                 op,
@@ -260,6 +285,7 @@ impl<'a> Parser<'a> {
 
     fn parse_mul(&mut self) -> Result<Expr, CoreError> {
         let mut lhs = self.parse_unary()?;
+        let mut chain_len = 0usize;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Star => BinOp::Mul,
@@ -268,6 +294,13 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             let tok = self.advance();
+            chain_len += 1;
+            if chain_len > MAX_CHAIN_LEN {
+                return Err(CoreError::fmt(format_args!(
+                    "line {}: expression chain depth exceeds limit ({})",
+                    tok.line, MAX_CHAIN_LEN
+                )));
+            }
             let rhs = self.parse_unary()?;
             lhs = Expr::Binary {
                 op,
@@ -332,10 +365,18 @@ impl<'a> Parser<'a> {
         }
 
         let mut base = self.parse_ref_atom()?;
+        let mut chain_len = 0usize;
         loop {
             match self.peek().kind {
                 TokenKind::Dot => {
                     let dot = self.advance();
+                    chain_len += 1;
+                    if chain_len > MAX_CHAIN_LEN {
+                        return Err(CoreError::fmt(format_args!(
+                            "line {}: expression chain depth exceeds limit ({})",
+                            dot.line, MAX_CHAIN_LEN
+                        )));
+                    }
                     let field = match self.advance().kind {
                         TokenKind::Ident(s) => s,
                         TokenKind::Int(n) => n.to_string(),
@@ -355,6 +396,13 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::LBracket => {
                     let lb = self.advance();
+                    chain_len += 1;
+                    if chain_len > MAX_CHAIN_LEN {
+                        return Err(CoreError::fmt(format_args!(
+                            "line {}: expression chain depth exceeds limit ({})",
+                            lb.line, MAX_CHAIN_LEN
+                        )));
+                    }
                     self.skip_ws_nl();
                     let index = self.parse_expr()?;
                     self.skip_ws_nl();
@@ -507,6 +555,15 @@ impl<'a> Parser<'a> {
                 _ => None,
             };
             let value = self.parse_expr()?;
+            if let Some(ref k) = key {
+                if args.iter().any(|a: &Arg| a.key.as_deref() == Some(k.as_str())) {
+                    return Err(CoreError::fmt(format_args!(
+                        "line {}: duplicate keyword argument '{}'",
+                        value.line(),
+                        k
+                    )));
+                }
+            }
             args.push(Arg { key, value });
             self.skip_ws_nl();
             if matches!(self.peek().kind, TokenKind::Comma) {
@@ -723,5 +780,33 @@ a = [d.K for d in LEDs]
         );
         // Shallow unary still parses cleanly
         assert!(parse_script("x = --+-1").is_ok());
+    }
+
+    #[test]
+    fn test_r5_parser_iterative_chain_limits_and_duplicate_checks() {
+        let chains = [
+            format!("x = {}", vec!["1"; 500].join("+")),
+            format!("x = {}", vec!["1"; 500].join("*")),
+            format!("x = U1{}", ".a".repeat(500)),
+            format!("x = U1{}", "[0]".repeat(500)),
+            format!("x = R1{}", " | rot(0)".repeat(500)),
+        ];
+        for src in &chains {
+            let err = parse_script(src).unwrap_err();
+            assert!(
+                err.msg.contains("expression chain depth exceeds limit (128)"),
+                "expected chain depth error, got: {}",
+                err.msg
+            );
+        }
+        // Chains within limit still parse cleanly.
+        assert!(parse_script(&format!("x = {}", vec!["1"; 128].join("+"))).is_ok());
+        assert!(parse_script(&format!("x = R1{}", " | rot(0)".repeat(128))).is_ok());
+
+        // Duplicate keyword argument & duplicate def parameter names rejected.
+        let dup_kw = parse_script("R1 = res(\"0603\", \"10k\", value=\"1k\", value=\"2k\")").unwrap_err();
+        assert!(dup_kw.msg.contains("duplicate keyword argument"), "got: {}", dup_kw.msg);
+        let dup_param = parse_script("def f(x, x) = x").unwrap_err();
+        assert!(dup_param.msg.contains("duplicate parameter name"), "got: {}", dup_param.msg);
     }
 }

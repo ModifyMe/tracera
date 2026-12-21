@@ -960,7 +960,7 @@ fn sanitize_plugin_text(s: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max_chars));
     let mut count = 0usize;
     for c in s.chars() {
-        if (c as u32) < 0x20 {
+        if (c as u32) < 0x20 || c == '\x7f' {
             continue;
         }
         if count >= max_chars {
@@ -977,17 +977,27 @@ fn sanitize_plugin_text(s: &str, max_chars: usize) -> String {
 pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
     let obj = req_obj(val, "component spec must be a JSON object")?;
 
-    let refdes = opt_str_field(obj, "refdes", MAX_SPEC_STR_CHARS)?.unwrap_or_default();
-    let footprint_name = opt_str_field(obj, "footprint_name", MAX_SPEC_STR_CHARS)?
+    let refdes = sanitize_plugin_text(
+        &opt_str_field(obj, "refdes", MAX_SPEC_STR_CHARS)?.unwrap_or_default(),
+        MAX_SPEC_STR_CHARS,
+    );
+    let raw_footprint_name = opt_str_field(obj, "footprint_name", MAX_SPEC_STR_CHARS)?
         .or(opt_str_field(obj, "footprint", MAX_SPEC_STR_CHARS)?)
         .ok_or_else(|| err_str("component spec missing 'footprint_name'"))?;
+    let footprint_name = sanitize_plugin_text(&raw_footprint_name, MAX_SPEC_STR_CHARS);
     if footprint_name.trim().is_empty() {
         return Err(err_str("component 'footprint_name' must be non-empty"));
     }
-    let value = opt_str_field(obj, "value", MAX_SPEC_STR_CHARS)?.unwrap_or_default();
-    let lcsc = opt_str_field(obj, "lcsc", MAX_SPEC_STR_CHARS)?;
-    let mpn = opt_str_field(obj, "mpn", MAX_SPEC_STR_CHARS)?;
-    let sch_group = opt_str_field(obj, "sch_group", MAX_SPEC_STR_CHARS)?;
+    let value = sanitize_plugin_text(
+        &opt_str_field(obj, "value", MAX_SPEC_STR_CHARS)?.unwrap_or_default(),
+        MAX_SPEC_STR_CHARS,
+    );
+    let lcsc = opt_str_field(obj, "lcsc", MAX_SPEC_STR_CHARS)?
+        .map(|s| sanitize_plugin_text(&s, MAX_SPEC_STR_CHARS));
+    let mpn = opt_str_field(obj, "mpn", MAX_SPEC_STR_CHARS)?
+        .map(|s| sanitize_plugin_text(&s, MAX_SPEC_STR_CHARS));
+    let sch_group = opt_str_field(obj, "sch_group", MAX_SPEC_STR_CHARS)?
+        .map(|s| sanitize_plugin_text(&s, MAX_SPEC_STR_CHARS));
 
     let voltage_rating_mv = match obj.get("voltage_rating_mv") {
         None | Some(Json::Null) => None,
@@ -1950,5 +1960,36 @@ mod tests {
         assert!(violation_from_plugin_json("mfg-dfm", &bad).is_err());
         let bad_pos = parse_json(r#"{"message":"boom","pos":[2000000000,0]}"#).unwrap();
         assert!(violation_from_plugin_json("mfg-dfm", &bad_pos).is_err());
+    }
+
+    #[test]
+    fn test_r5_component_from_spec_strips_control_and_del_chars() {
+        let mut obj = BTreeMap::new();
+        obj.insert("refdes".into(), Json::Str("U\x071\x7f".into()));
+        obj.insert("footprint_name".into(), Json::Str("QFN\x1b-16\n\x7f".into()));
+        obj.insert("value".into(), Json::Str("10\r\tk\x01\x7f".into()));
+        obj.insert("lcsc".into(), Json::Str("C12\x0034\x7f".into()));
+        obj.insert("mpn".into(), Json::Str("MPN\x08-1\x7f".into()));
+        obj.insert("sch_group".into(), Json::Str("PWR\x0c_A\x7f".into()));
+        obj.insert(
+            "pads".into(),
+            parse_json(r#"[{"id":"1","pos":[0,0],"size":[500000,500000]}]"#).unwrap(),
+        );
+        let c = component_from_spec_json(&Json::Obj(obj)).unwrap();
+        assert_eq!(c.refdes, "U1");
+        assert_eq!(c.footprint_name, "QFN-16");
+        assert_eq!(c.value, "10k");
+        assert_eq!(c.lcsc.as_deref(), Some("C1234"));
+        assert_eq!(c.mpn.as_deref(), Some("MPN-1"));
+        assert_eq!(c.sch_group.as_deref(), Some("PWR_A"));
+
+        // All-control footprint_name becomes empty and is rejected.
+        let mut bad = BTreeMap::new();
+        bad.insert("footprint_name".into(), Json::Str("\x01\x1b\x7f".into()));
+        bad.insert(
+            "pads".into(),
+            parse_json(r#"[{"id":"1","pos":[0,0],"size":[500000,500000]}]"#).unwrap(),
+        );
+        assert!(component_from_spec_json(&Json::Obj(bad)).is_err());
     }
 }
