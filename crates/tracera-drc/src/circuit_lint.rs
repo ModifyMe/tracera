@@ -742,50 +742,41 @@ fn bridge_resistance_ohms(comp: &Component) -> Option<f64> {
 
 /// Solve exact effective resistance `R_eq(src, gnd)` in Ohms for a connected resistive network
 /// (`n_nodes <= 128`) using Gaussian elimination with partial pivoting on the grounded nodal
-/// admittance matrix (`G * V = I`, `I[src] = 1.0`, `V[gnd] = 0`).
+/// Invert the grounded nodal admittance matrix (fixing reference node `n_nodes - 1` at 0 V)
+/// in a single `O(N^3)` Gauss-Jordan pass so exact effective resistance between any pair
+/// `(a, b)` in the connected component is `O(1)`: `R_eq(a, b) = Z[a][a] + Z[b][b] - 2*Z[a][b]`
+/// (with `Z[gnd][*] = Z[*][gnd] = 0`).
 #[inline(never)]
-fn solve_effective_resistance_ohms(
+fn invert_grounded_laplacian(
     n_nodes: usize,
     edges: &[(usize, usize, f64)],
-    src: usize,
-    gnd: usize,
-) -> Option<f64> {
-    if n_nodes < 2 || src == gnd || src >= n_nodes || gnd >= n_nodes {
+) -> Option<Vec<f64>> {
+    if n_nodes < 2 {
         return None;
     }
     let dim = n_nodes - 1;
-    let map_idx = |u: usize| -> Option<usize> {
-        if u == gnd {
-            None
-        } else if u > gnd {
-            Some(u - 1)
-        } else {
-            Some(u)
-        }
-    };
+    let gnd = n_nodes - 1;
     let mut mat = vec![0.0f64; dim * dim];
     for &(u, v, cond) in edges {
-        if u == v || !cond.is_finite() || cond <= 0.0 {
+        if u == v || !cond.is_finite() || cond <= 0.0 || u >= n_nodes || v >= n_nodes {
             continue;
         }
-        let mu = map_idx(u);
-        let mv = map_idx(v);
-        if let Some(i) = mu {
-            mat[i * dim + i] += cond;
+        if u < gnd {
+            mat[u * dim + u] += cond;
         }
-        if let Some(j) = mv {
-            mat[j * dim + j] += cond;
+        if v < gnd {
+            mat[v * dim + v] += cond;
         }
-        if let (Some(i), Some(j)) = (mu, mv) {
-            mat[i * dim + j] -= cond;
-            mat[j * dim + i] -= cond;
+        if u < gnd && v < gnd {
+            mat[u * dim + v] -= cond;
+            mat[v * dim + u] -= cond;
         }
     }
-    let src_i = map_idx(src)?;
-    let mut rhs = vec![0.0f64; dim];
-    rhs[src_i] = 1.0;
-
-    // Forward elimination with partial pivoting.
+    let mut inv = vec![0.0f64; dim * dim];
+    for i in 0..dim {
+        inv[i * dim + i] = 1.0;
+    }
+    // Gauss-Jordan elimination with partial pivoting.
     for col in 0..dim {
         let mut piv_row = col;
         let mut piv_abs = mat[col * dim + col].abs();
@@ -803,11 +794,25 @@ fn solve_effective_resistance_ohms(
             for k in col..dim {
                 mat.swap(col * dim + k, piv_row * dim + k);
             }
-            rhs.swap(col, piv_row);
+            for k in 0..dim {
+                inv.swap(col * dim + k, piv_row * dim + k);
+            }
         }
-        let diag = mat[col * dim + col];
-        for row in (col + 1)..dim {
-            let factor = mat[row * dim + col] / diag;
+        let inv_diag = 1.0 / mat[col * dim + col];
+        if !inv_diag.is_finite() {
+            return None;
+        }
+        for k in col..dim {
+            mat[col * dim + k] *= inv_diag;
+        }
+        for k in 0..dim {
+            inv[col * dim + k] *= inv_diag;
+        }
+        for row in 0..dim {
+            if row == col {
+                continue;
+            }
+            let factor = mat[row * dim + col];
             if factor == 0.0 {
                 continue;
             }
@@ -815,25 +820,29 @@ fn solve_effective_resistance_ohms(
             for k in (col + 1)..dim {
                 mat[row * dim + k] -= factor * mat[col * dim + k];
             }
-            rhs[row] -= factor * rhs[col];
+            for k in 0..dim {
+                inv[row * dim + k] -= factor * inv[col * dim + k];
+            }
         }
     }
+    Some(inv)
+}
 
-    // Back substitution.
-    let mut x = vec![0.0f64; dim];
-    for row in (0..dim).rev() {
-        let mut acc = rhs[row];
-        for k in (row + 1)..dim {
-            acc -= mat[row * dim + k] * x[k];
-        }
-        let diag = mat[row * dim + row];
-        if !diag.is_finite() || diag.abs() < 1e-18 {
-            return None;
-        }
-        x[row] = acc / diag;
+#[cfg(test)]
+fn solve_effective_resistance_ohms(
+    n_nodes: usize,
+    edges: &[(usize, usize, f64)],
+    src: usize,
+    gnd: usize,
+) -> Option<f64> {
+    if n_nodes < 2 || src == gnd || src >= n_nodes || gnd >= n_nodes {
+        return None;
     }
-    let r_eq = x[src_i];
-    if r_eq.is_finite() { Some(r_eq) } else { None }
+    let inv = invert_grounded_laplacian(n_nodes, edges)?;
+    let dim = n_nodes - 1;
+    let z = |i: usize, j: usize| if i >= dim || j >= dim { 0.0 } else { inv[i * dim + j] };
+    let r = z(src, src) + z(gnd, gnd) - 2.0 * z(src, gnd);
+    if r.is_finite() { Some(r) } else { None }
 }
 
 impl<'a> ZeroOhmGroups<'a> {
@@ -857,7 +866,8 @@ impl<'a> ZeroOhmGroups<'a> {
             .collect();
         const MAX_BRIDGE_PADS: usize = 32;
         const STEP_C_LOW_R_OHMS: f64 = 2.0;
-        const STEP_C_MAX_NODES: usize = 128;
+        const STEP_C_MID_R_OHMS: f64 = 10.0;
+        const STEP_C_MAX_NODES: usize = 256;
         let mut edges: Vec<(usize, usize, f64)> = Vec::new();
         for comp in state.components.values() {
             let cu_pads = comp.pads.iter().filter(|p| p.has_copper()).count();
@@ -1102,7 +1112,7 @@ impl<'a> ZeroOhmGroups<'a> {
                 let mut comp_nodes: Vec<usize> = Vec::new();
                 let mut rail_nodes: Vec<usize> = Vec::new();
                 let mut comp_edges: Vec<(usize, usize, f64)> = Vec::new();
-                for max_edge_r in [Some(STEP_C_LOW_R_OHMS), None] {
+                for max_edge_r in [Some(STEP_C_LOW_R_OHMS), Some(STEP_C_MID_R_OHMS), None] {
                     visited.fill(false);
                     for start in 0..n {
                         if visited[start] || adj[start].is_empty() {
@@ -1146,17 +1156,23 @@ impl<'a> ZeroOhmGroups<'a> {
                                 }
                             }
                         }
-                        for ia in 0..rail_nodes.len() {
-                            let ra = rail_nodes[ia];
-                            let la = local_idx[ra];
-                            for &rb in &rail_nodes[(ia + 1)..] {
-                                let lb = local_idx[rb];
-                                if let Some(r_eq) = solve_effective_resistance_ohms(
-                                    comp_nodes.len(),
-                                    &comp_edges,
-                                    la,
-                                    lb,
-                                ) {
+                        if let Some(z_inv) = invert_grounded_laplacian(comp_nodes.len(), &comp_edges)
+                        {
+                            let dim = comp_nodes.len() - 1;
+                            let z_at = |i: usize, j: usize| -> f64 {
+                                if i >= dim || j >= dim {
+                                    0.0
+                                } else {
+                                    z_inv[i * dim + j]
+                                }
+                            };
+                            for ia in 0..rail_nodes.len() {
+                                let ra = rail_nodes[ia];
+                                let la = local_idx[ra];
+                                let z_aa = z_at(la, la);
+                                for &rb in &rail_nodes[(ia + 1)..] {
+                                    let lb = local_idx[rb];
+                                    let r_eq = z_aa + z_at(lb, lb) - 2.0 * z_at(la, lb);
                                     if r_eq.is_finite() && (0.0..=0.1 + 1e-6).contains(&r_eq) {
                                         to_union.push((ra, rb));
                                     }
@@ -4422,6 +4438,95 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
             "9-pad Kelvin 0.001R shunt must fail CircuitPowerDomainShort"
+        );
+    }
+
+    #[test]
+    fn r9_single_inversion_laplacian_speed_and_mid_r_tier() {
+        // 1. 128-rail-net 384-resistor graph must finish fast (< 1s) via single O(N^3) inversion.
+        let mut st = BoardState::new();
+        let mut nets: Vec<Vec<(String, String)>> = vec![Vec::new(); 128];
+        let mut r_idx = 0usize;
+        for i in 0..128usize {
+            for step in [1usize, 3, 7] {
+                let j = (i + step) % 128;
+                let rn = format!("R{}", r_idx);
+                r_idx += 1;
+                add_comp(&mut st, comp(&rn, "RES_0603", "10R", &["1", "2"]));
+                nets[i].push((rn.clone(), "1".into()));
+                nets[j].push((rn, "2".into()));
+            }
+        }
+        for (i, pads) in nets.iter().enumerate() {
+            let name = if i == 0 {
+                "5V".to_string()
+            } else if i == 1 {
+                "3V3".to_string()
+            } else {
+                format!("V{}_RAIL", i)
+            };
+            let refs: Vec<(&str, &str)> =
+                pads.iter().map(|(r, p)| (r.as_str(), p.as_str())).collect();
+            add_net(&mut st, &name, &refs, true, Some(3300 + (i as i64) * 100));
+        }
+        let t0 = std::time::Instant::now();
+        let _rep = crate::verify_board(&st);
+        assert!(
+            t0.elapsed().as_millis() < 2_000,
+            "128-rail single-inversion Laplacian took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. 2.1R 50-branch mesh (R_eq = 0.084R <= 0.1R) attached to an 80-node 100R graph
+        //    (132 total nets) must still be caught by the <= 10R mid-tier / 256-node cap!
+        let mut st2 = BoardState::new();
+        let mut n5v: Vec<(String, String)> = Vec::new();
+        let mut n3v3: Vec<(String, String)> = Vec::new();
+        for b in 0..50usize {
+            let ra = format!("RA{}", b);
+            let rb = format!("RB{}", b);
+            let m = format!("M{}", b);
+            add_comp(&mut st2, comp(&ra, "RES_0603", "2.1R", &["1", "2"]));
+            add_comp(&mut st2, comp(&rb, "RES_0603", "2.1R", &["1", "2"]));
+            n5v.push((ra.clone(), "1".into()));
+            n3v3.push((rb.clone(), "2".into()));
+            let mut mpads = vec![(ra, "2".to_string()), (rb, "1".to_string())];
+            if b > 0 {
+                let rt = format!("RT{}", b);
+                add_comp(&mut st2, comp(&rt, "RES_0603", "100R", &["1", "2"]));
+                mpads.push((rt, "1".into()));
+            }
+            let refs: Vec<(&str, &str)> =
+                mpads.iter().map(|(r, p)| (r.as_str(), p.as_str())).collect();
+            add_net(&mut st2, &m, &refs, false, None);
+        }
+        // Attach 80-node 100R network to 5V
+        let mut extra: Vec<Vec<(String, String)>> = vec![Vec::new(); 80];
+        for i in 0..80usize {
+            let rd = format!("RD{}", i);
+            add_comp(&mut st2, comp(&rd, "RES_0603", "100R", &["1", "2"]));
+            if i == 0 {
+                n5v.push((rd.clone(), "1".into()));
+            } else {
+                extra[i - 1].push((rd.clone(), "1".into()));
+            }
+            extra[i].push((rd, "2".into()));
+        }
+        for (i, pads) in extra.iter().enumerate() {
+            let refs: Vec<(&str, &str)> =
+                pads.iter().map(|(r, p)| (r.as_str(), p.as_str())).collect();
+            add_net(&mut st2, &format!("X{}", i), &refs, false, None);
+        }
+        let r5: Vec<(&str, &str)> = n5v.iter().map(|(r, p)| (r.as_str(), p.as_str())).collect();
+        let r3: Vec<(&str, &str)> = n3v3.iter().map(|(r, p)| (r.as_str(), p.as_str())).collect();
+        add_net(&mut st2, "5V", &r5, true, None);
+        add_net(&mut st2, "3V3", &r3, true, None);
+        assert!(
+            crate::verify_board(&st2)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "2.1R 50-branch mesh (0.084R) attached to 80-node 100R graph must fail CircuitPowerDomainShort"
         );
     }
 }

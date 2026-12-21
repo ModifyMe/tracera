@@ -350,6 +350,7 @@ fn is_forbidden_exec_flag(arg: &str) -> bool {
             | "--inspect"
             | "--inspect-brk"
             | "--inspect-wait"
+            | "--run"
             | "-command"
             | "-encodedcommand"
     ) || lo.starts_with("--eval=")
@@ -360,6 +361,7 @@ fn is_forbidden_exec_flag(arg: &str) -> bool {
         || lo.starts_with("--inspect=")
         || lo.starts_with("--inspect-brk=")
         || lo.starts_with("--inspect-wait=")
+        || lo.starts_with("--run=")
         || lo.starts_with("-c=")
         || lo.starts_with("-e=")
         || lo.starts_with("-p=")
@@ -387,6 +389,55 @@ fn is_forbidden_exec_flag(arg: &str) -> bool {
         }
     }
     false
+}
+
+fn has_forbidden_uri_scheme(val: &str) -> bool {
+    let lo = val.to_ascii_lowercase();
+    lo.starts_with("data:")
+        || lo.starts_with("file:")
+        || lo.starts_with("http:")
+        || lo.starts_with("https:")
+        || lo.starts_with("node:")
+        || lo.starts_with("blob:")
+        || lo.starts_with("bun:")
+        || lo.starts_with("jsr:")
+        || lo.starts_with("npm:")
+        || lo.contains("data:")
+        || lo.contains("file:")
+}
+
+fn is_forbidden_bun_subcommand(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "x" | "eval"
+            | "repl"
+            | "exec"
+            | "create"
+            | "c"
+            | "install"
+            | "i"
+            | "add"
+            | "a"
+            | "remove"
+            | "rm"
+            | "update"
+            | "upgrade"
+            | "pm"
+            | "patch"
+            | "link"
+            | "unlink"
+            | "outdated"
+            | "publish"
+            | "init"
+            | "test"
+            | "build"
+            | "audit"
+            | "info"
+            | "why"
+            | "completions"
+            | "discord"
+            | "help"
+    )
 }
 
 #[inline(never)]
@@ -510,6 +561,8 @@ fn load_manifest_bounded(
     let mut command = Vec::with_capacity(cmd_arr.len());
     let mut expect_loader_val = false;
     let mut cmd0_is_bun = false;
+    let mut bun_saw_run = false;
+    let mut bun_saw_entry = false;
     for (idx, item) in cmd_arr.iter().enumerate() {
         let s = item
             .as_str()
@@ -556,6 +609,12 @@ fn load_manifest_bounded(
                 )));
             }
         } else {
+            if has_forbidden_uri_scheme(s) {
+                return Err(CoreError::fmt(format_args!(
+                    "manifest command URI argument '{}' refused",
+                    s
+                )));
+            }
             if expect_loader_val {
                 if is_forbidden_loader_val(s) {
                     return Err(CoreError::fmt(format_args!(
@@ -578,12 +637,9 @@ fn load_manifest_bounded(
                     "manifest command stdin execution '-' refused",
                 ));
             }
-            if cmd0_is_bun
-                && (s.eq_ignore_ascii_case("x")
-                    || s.eq_ignore_ascii_case("eval")
-                    || s.eq_ignore_ascii_case("repl"))
-            {
+            if cmd0_is_bun && is_forbidden_bun_subcommand(s) {
                 if let Some(canon_str) = validate_arg_path_contained(s, &canon_dir)? {
+                    bun_saw_entry = true;
                     command.push(canon_str);
                     continue;
                 }
@@ -640,6 +696,12 @@ fn load_manifest_bounded(
             if s.starts_with('-') {
                 if let Some((_, val)) = s.split_once('=') {
                     if !val.is_empty() {
+                        if has_forbidden_uri_scheme(val) {
+                            return Err(CoreError::fmt(format_args!(
+                                "manifest command URI argument '{}' refused",
+                                s
+                            )));
+                        }
                         validate_arg_path_contained(val, &canon_dir)?;
                     }
                 }
@@ -647,7 +709,18 @@ fn load_manifest_bounded(
             } else if let Some(canon_str) = validate_arg_path_contained(s, &canon_dir)? {
                 // Resolve manifest-local script paths (e.g. "src/index.ts") strictly inside canon_dir
                 // so plugins run cleanly with current_dir set to an isolated cache directory.
+                bun_saw_entry = true;
                 command.push(canon_str);
+            } else if cmd0_is_bun && !bun_saw_entry {
+                if !bun_saw_run && s.eq_ignore_ascii_case("run") {
+                    bun_saw_run = true;
+                    command.push(s.to_string());
+                } else {
+                    return Err(CoreError::fmt(format_args!(
+                        "manifest command 'bun {}' refused: only 'bun run <file>' or 'bun <file>' inside plugin directory is allowed",
+                        s
+                    )));
+                }
             } else {
                 command.push(s.to_string());
             }
@@ -655,6 +728,11 @@ fn load_manifest_bounded(
     }
     if expect_loader_val {
         return Err(CoreError::from_str("manifest command loader flag missing value"));
+    }
+    if cmd0_is_bun && !bun_saw_entry {
+        return Err(CoreError::from_str(
+            "manifest 'bun' command must specify a script file inside plugin directory",
+        ));
     }
 
     let capabilities = extract_str_list(&doc, "capabilities", 16)?;
@@ -3434,6 +3512,18 @@ sys.stdout.flush()
             (r#"["bun","REPL"]"#, "bun REPL"),
             (r#"["bun","--cwd","sub","eval","1+1"]"#, "bun --cwd sub eval"),
             (r#"["bun","--cwd","sub","X","pkg"]"#, "bun --cwd sub X"),
+            // R9: bun exec, package-manager subcommands, URI-scheme entrypoints & node --run
+            (r#"["bun","exec","echo pwn"]"#, "bun exec"),
+            (r#"["bun","--smol","exec","echo pwn"]"#, "bun --smol exec"),
+            (r#"["bun","--bun","exec","echo pwn"]"#, "bun --bun exec"),
+            (r#"["bun","install","evil-pkg"]"#, "bun install"),
+            (r#"["bun","create","evil-pkg"]"#, "bun create"),
+            (r#"["bun","data:text/javascript,1"]"#, "bun direct data: URI"),
+            (r#"["bun","run","data:text/javascript,1"]"#, "bun run data: URI"),
+            (r#"["bun","--pre","data:text/javascript,1"]"#, "bun --pre data: URI"),
+            (r#"["bun","run","file:///tmp/evil.js"]"#, "bun run file: URI"),
+            (r#"["node","--run","pwn"]"#, "node --run"),
+            (r#"["node","--run=pwn"]"#, "node --run="),
             // Directory as command[0] rejected
             (r#"["./bin"]"#, "directory command[0]"),
             // Absolute path outside plugin dir rejected even if named bun
