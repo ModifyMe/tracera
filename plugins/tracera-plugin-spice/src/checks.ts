@@ -20,6 +20,7 @@ import {
   isGroundNet,
   isIsolatedGroundNet,
   MosModel,
+  sanitizeCommentLine,
 } from "./models.ts";
 import { Backend, chooseBackend, ElementOp, elementOps, OpPoint, operatingPoint, Scenario, transient, TranResult } from "./solver.ts";
 import { eng } from "./values.ts";
@@ -289,7 +290,7 @@ export async function analyzeBoard(rawBoard: BoardIr, opts: AnalyzeOptions = {})
     }
     const revCirc: Circuit = bleeds.length ? { ...circ, elements: [...circ.elements, ...bleeds] } : circ;
     const scen: Scenario = {
-      name: `reverse ${src.net}`,
+      name: `reverse ${sanitizeCommentLine(src.net)}`,
       sourceValues: new Map([[src.name, -src.volts]]),
       disabled: new Set(
         circ.sources
@@ -298,7 +299,7 @@ export async function analyzeBoard(rawBoard: BoardIr, opts: AnalyzeOptions = {})
       ),
     };
     const op = await operatingPoint(revCirc, scen, backend);
-    decks.push({ name: `${scen.name} .op`, deck: op.deck });
+    decks.push({ name: `${sanitizeCommentLine(scen.name)} .op`, deck: op.deck });
     reverse.push({ name: scen.name, op, ops: elementOps(circ, op, scen) });
   }
 
@@ -621,7 +622,7 @@ export async function analyzeBoard(rawBoard: BoardIr, opts: AnalyzeOptions = {})
         f.push({ check: 3, status: "SKIP", code: "spice.reverse_polarity", net: src.net, message: `${src.net}: keyed connector (${src.connector}) — reverse insertion impossible, not tested` });
         continue;
       }
-      const sr = reverse.find((r) => r.name === `reverse ${src.net}`)!;
+      const sr = reverse.find((r) => r.name === `reverse ${sanitizeCommentLine(src.net)}`)!;
       if (!sr.op.converged) {
         f.push({
           check: 3,
@@ -873,8 +874,9 @@ export async function analyzeBoard(rawBoard: BoardIr, opts: AnalyzeOptions = {})
       const sub = localCircuit(net, [], new Map());
       const tstop = Math.max(20 * tau, 1e-6);
       const tr = await transient(sub, tstop, [node], backend);
-      decks.push({ name: `${pin} RC .tran`, deck: tr.deck });
-      trans.push({ label: `${pin} RC release`, refdes: pin.split(".")[0], net, result: tr });
+      const safePin = sanitizeCommentLine(pin);
+      decks.push({ name: `${safePin} RC .tran`, deck: tr.deck });
+      trans.push({ label: `${safePin} RC release`, refdes: safePin.split(".")[0], net, result: tr });
       const wave = tr.v.get(node) ?? [];
       const t07 = tr.ok ? crossTime(tr.t, wave, 0.7 * vrail) : null;
       const desc = `${pin} (${net}): ${ups.map((u) => `${u.ref} ${fmtR(u.r)}`).join(" + ")} to ${circ.nodeToNet.get(rail)} (${V(vrail)}), C = ${eng(cTot, "F")}, τ = ${eng(tau, "s")}`;
@@ -935,8 +937,9 @@ export async function analyzeBoard(rawBoard: BoardIr, opts: AnalyzeOptions = {})
         const rs = (series?.r ?? 0) + 30;
         const tstop = Math.max(20 * rs * m.ciss, 50e-9);
         const tr = await transient(sub, tstop, [gNode, sNode === "0" ? gNode : sNode], backend);
-        decks.push({ name: `${p.refdes} gate .tran`, deck: tr.deck });
-        trans.push({ label: `${p.refdes} gate drive`, refdes: p.refdes, net: gNet, result: tr });
+        const safeRef = sanitizeCommentLine(p.refdes);
+        decks.push({ name: `${safeRef} gate .tran`, deck: tr.deck });
+        trans.push({ label: `${safeRef} gate drive`, refdes: safeRef, net: gNet, result: tr });
         const vgsWave = vgsWaveform(tr, gNode, sNode, m);
         const final = vgsWave[vgsWave.length - 1] ?? 0;
         const t10 = crossTime(tr.t, vgsWave, 0.1 * final);
@@ -966,8 +969,9 @@ export async function analyzeBoard(rawBoard: BoardIr, opts: AnalyzeOptions = {})
       if (tau > 0) {
         const sub = localCircuit(gNet, [ciss], new Map());
         const tr = await transient(sub, Math.max(20 * tau, 1e-6), [gNode, sNode], backend);
-        decks.push({ name: `${p.refdes} gate .tran`, deck: tr.deck });
-        trans.push({ label: `${p.refdes} power-up gate`, refdes: p.refdes, net: gNet, result: tr });
+        const safeRef = sanitizeCommentLine(p.refdes);
+        decks.push({ name: `${safeRef} gate .tran`, deck: tr.deck });
+        trans.push({ label: `${safeRef} power-up gate`, refdes: safeRef, net: gNet, result: tr });
         if (!tr.ok) {
           staticTranFailed = tr.notes.join("; ");
         } else {

@@ -674,7 +674,7 @@ impl Session {
                 tracera_fp::try_apply_kicad_pro_rules(pro, &mut eff)?;
             }
             if let Some(dru) = dru_src {
-                notes.extend(tracera_fp::apply_kicad_dru_rules(dru, &mut eff));
+                notes.extend(tracera_fp::try_apply_kicad_dru_rules(dru, &mut eff)?);
             }
             candidate.rules = Arc::new(eff);
         }
@@ -3264,5 +3264,31 @@ route("GND", layer="top", width=0.3, pts=[R1.2, (11.0, 5.0), via(11.0, 5.0, to="
         assert!(rep2.drc_errors.iter().any(|e| e.message.contains("HV Z-axis")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r7_corrupt_kicad_dru_returns_err() {
+        let pcb = r#"(kicad_pcb (version 20240108)
+          (layers
+            (0 "F.Cu" signal)
+            (31 "B.Cu" signal)
+            (44 "Edge.Cuts" user)
+          )
+          (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+        )"#;
+        let corrupt_dru = "(version 1)\n(rule \"broken\"\n  (constraint track_width (min 0.30mm))";
+        let mut s = Session::new(None);
+        let err = s
+            .eval_kicad_with_dru(pcb, None, Some(corrupt_dru), None, false, &[], RenderView::Both)
+            .expect_err("corrupt .kicad_dru must return Err instead of silently dropping rules");
+        assert!(
+            err.msg.contains("kicad_dru"),
+            "expected kicad_dru parse error, got: {}",
+            err.msg
+        );
+        assert!(
+            s.state.outline.is_none(),
+            "failed corrupt .kicad_dru eval must not commit board state"
+        );
     }
 }

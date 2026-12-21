@@ -167,14 +167,16 @@ export function traceraPartsCacheDir(explicit?: string): string {
     }
     const realTarget = canonicalizeViaDeepestAncestor(target, true);
     let matchedRoot: string | null = null;
+    let matchedRealRoot: string | null = null;
     for (const root of roots) {
       const realRoot = canonicalizeViaDeepestAncestor(root, false);
       if (isWithinDir(realRoot, realTarget)) {
         matchedRoot = root;
+        matchedRealRoot = realRoot;
         break;
       }
     }
-    if (!matchedRoot) {
+    if (!matchedRoot || !matchedRealRoot) {
       throw new Error(`cache_dir '${target}' is outside allowed Tracera cache root (${roots.join(", ")})`);
     }
     // Reject symlinks on target or intermediate components inside the allowed root even if they point inside the root.
@@ -185,7 +187,11 @@ export function traceraPartsCacheDir(explicit?: string): string {
     } catch (err) {
       if (err instanceof Error && err.message.startsWith("refusing to write through symlink")) throw err;
     }
-    assertNoSymlinksInSubpath(matchedRoot, target);
+    const subpathTarget =
+      matchedRoot !== matchedRealRoot && !isWithinDir(matchedRealRoot, target) && isWithinDir(matchedRoot, target)
+        ? matchedRealRoot + target.slice(resolve(matchedRoot).length)
+        : target;
+    assertNoSymlinksInSubpath(matchedRealRoot, subpathTarget);
     return target;
   }
   const tc = process.env.TRACERA_CACHE_DIR;

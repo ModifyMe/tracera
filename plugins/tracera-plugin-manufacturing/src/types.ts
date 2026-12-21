@@ -359,11 +359,17 @@ export function compRectWorldPoly(comp: ComponentIr, rect: RectNm): [Pt, Pt, Pt,
   ];
 }
 
-/** Deterministic integer formatter of nanometers as mm (avoids "-0.000"). */
+/** Deterministic integer formatter of nanometers as mm (avoids "-0.000", guards non-finite/overflow). */
 export function fmtNmMm(nm: number, decimals = 3): string {
+  if (typeof nm !== "number" || !Number.isFinite(nm)) {
+    throw new RpcError(-32602, `Invalid nanometer value: ${String(nm)}`);
+  }
   const dec = Math.max(0, Math.min(6, Math.trunc(decimals)));
   const divisor = Math.pow(10, 6 - dec);
   const rounded = nm >= 0 ? Math.floor((nm + divisor / 2) / divisor) : -Math.floor((-nm + divisor / 2) / divisor);
+  if (!Number.isFinite(rounded) || Math.abs(rounded) > Number.MAX_SAFE_INTEGER) {
+    throw new RpcError(-32602, `Nanometer value out of safe range: ${nm}`);
+  }
   if (rounded === 0) {
     return dec === 0 ? "0" : `0.${"0".repeat(dec)}`;
   }

@@ -6,7 +6,7 @@ import { runDfmChecks } from "../src/dfm.ts";
 import { generateAssemblyDrawingSvg, generateFabDrawingSvg } from "../src/fab_drawing.ts";
 import { handleRpcRequest } from "../src/index.ts";
 import { generateIpc356 } from "../src/ipc356.ts";
-import { BoardIrV1, ComponentIr, PadIr, ViaIr } from "../src/types.ts";
+import { BoardIrV1, ComponentIr, PadIr, ViaIr, fmtNmMm } from "../src/types.ts";
 
 const PLUGIN_ROOT = join(import.meta.dir, "..");
 
@@ -1256,7 +1256,8 @@ describe("Round 1 adversarial hardening fixes (D3 - manufacturing)", () => {
       ],
     });
     const ipc = generateIpc356(board);
-    expect(ipc).toContain("C  WARNING: SLOTTED PTH J1-SH1 SLOT 0.600x1.800MM");
+    expect(ipc).toContain("C  WARN SLOTTED PTH J1-SH1 0.600x1.800MM (MIN DRILL 0.600MM)");
+    for (const line of ipc.trimEnd().split("\n")) expect(line.length).toBeLessThanOrEqual(80);
   });
 
   test("P1: ipc356 escapes literal 'N/C' net name so it never collides with unnetted 327N/C", () => {
@@ -1488,8 +1489,9 @@ describe("Round 5 adversarial hardening fixes (R5-D - manufacturing)", () => {
     });
     const ipc = generateIpc356(board);
     expect(ipc).toContain(
-      "C  WARNING: SLOTTED NPTH H1-M1 SLOT 0.800x2.400MM (367 RECORD REPORTS MINOR DRILL 0.800MM)",
+      "C  WARN SLOTTED NPTH H1-M1 0.800x2.400MM (MIN DRILL 0.800MM)",
     );
+    for (const line of ipc.trimEnd().split("\n")) expect(line.length).toBeLessThanOrEqual(80);
     const rec367 = ipc.split("\n").find((l) => l.startsWith("367"));
     expect(rec367).toBeDefined();
     expect(rec367!.length).toBe(80);
@@ -1646,6 +1648,142 @@ describe("Round 6 adversarial hardening fixes (R6-B/C/D - manufacturing)", () =>
         params: { board: partialBoard, format: fmt },
       });
       expect("result" in expResp).toBe(true);
+    }
+  });
+});
+
+describe("Round 7 adversarial hardening fixes (R7-D - manufacturing)", () => {
+  test("R7-D P1-1: ipc356 rejects non-finite and > 2e9 nm outline/pad/via values with -32602 (never NaN.NaN or 1e+302.16)", () => {
+    const badOutline = makeBaseBoard({
+      outline: {
+        ...makeBaseBoard().outline!,
+        width_nm: 1e308,
+      },
+    });
+    const badOutlineNaN = makeBaseBoard({
+      outline: {
+        ...makeBaseBoard().outline!,
+        height_nm: Number.NaN,
+      },
+    });
+    const badOutlineThick = makeBaseBoard({
+      outline: {
+        ...makeBaseBoard().outline!,
+        thickness_nm: 3_000_000_000,
+      },
+    });
+    const badPadCoord = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "R1",
+          pads: [makePad({ id: "1", world_pos: [1e308, 0] })],
+        }),
+      ],
+    });
+    const badVia = {
+      pos: [Number.POSITIVE_INFINITY, 0] as [number, number],
+      drill_nm: 300_000,
+      outer_dia_nm: 500_000,
+      net: "GND",
+      origin: "auto",
+      tented_top: false,
+      tented_bottom: false,
+      locked: false,
+      start_layer: "top" as const,
+      end_layer: "bottom" as const,
+      kind: "through" as const,
+      filled_capped: false,
+    };
+    const badViaCoord = makeBaseBoard({
+      vias: [badVia],
+      all_vias: undefined,
+    });
+    const badAllViaCoord = makeBaseBoard({
+      all_vias: [badVia],
+    });
+
+    for (const b of [badOutline, badOutlineNaN, badOutlineThick, badPadCoord, badViaCoord, badAllViaCoord]) {
+      const resp = handleRpcRequest({
+        jsonrpc: "2.0",
+        id: 711,
+        method: "export/generate",
+        params: { board: b, format: "ipc356" },
+      });
+      expect("error" in resp && resp.error.code).toBe(-32602);
+    }
+
+    expect(() => fmtNmMm(Number.NaN, 2)).toThrow(/Invalid nanometer value/i);
+    expect(() => fmtNmMm(1e308, 2)).toThrow(/out of safe range/i);
+  });
+
+  test("R7-D P1-2: extractBoard rejects null/non-object entries in components, nets, tracks, vias, all_vias with -32602", () => {
+    const base = makeBaseBoard();
+    const malformedBoards = [
+      { ...base, components: [null] },
+      { ...base, nets: [null] },
+      { ...base, tracks: [42] },
+      { ...base, vias: ["bad"] },
+      { ...base, all_vias: [null] },
+    ];
+    for (const b of malformedBoards) {
+      const drcResp = handleRpcRequest({
+        jsonrpc: "2.0",
+        id: 712,
+        method: "drc/check",
+        params: { board: b },
+      });
+      expect("error" in drcResp && drcResp.error.code).toBe(-32602);
+      const expResp = handleRpcRequest({
+        jsonrpc: "2.0",
+        id: 713,
+        method: "export/generate",
+        params: { board: b, format: "ipc356" },
+      });
+      expect("error" in expResp && expResp.error.code).toBe(-32602);
+    }
+  });
+
+  test("R7-C P2-2: slotted PTH and NPTH warning lines stay strictly <= 80 chars even with long refdes/pin names", () => {
+    const board = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "J_VERY_LONG_CONNECTOR_REFDES_123456",
+          pads: [
+            makePad({
+              id: "SHIELD_LONG_PIN_A",
+              world_pos: [10_000_000, 10_000_000],
+              size: [1_200_000, 3_000_000],
+              shape: "obround",
+              hole_type: "pth",
+              drill_nm: 600_000,
+              slot_nm: [600_000, 2_400_000],
+              net: "GND",
+            }),
+            makePad({
+              id: "MECH_LONG_PIN_B",
+              world_pos: [20_000_000, 10_000_000],
+              size: [1_200_000, 3_000_000],
+              shape: "obround",
+              hole_type: "npth",
+              drill_nm: 0,
+              slot_nm: [800_000, 2_600_000],
+              net: null,
+            }),
+          ],
+        }),
+      ],
+    });
+    const ipc = generateIpc356(board);
+    const lines = ipc.trimEnd().split("\n");
+    const warns = lines.filter((l) => l.startsWith("C  WARN SLOTTED "));
+    expect(warns.length).toBe(2);
+    for (const w of warns) {
+      expect(w.length).toBeLessThanOrEqual(80);
+    }
+    // Check all warning/data lines obey 80 columns (excluding REFMAP/PINMAP long alias map lines)
+    for (const l of lines) {
+      if (l.startsWith("C  REFMAP ") || l.startsWith("C  PINMAP ")) continue;
+      expect(l.length).toBeLessThanOrEqual(80);
     }
   });
 });

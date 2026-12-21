@@ -85,14 +85,105 @@ export interface Chunk {
   lines: string[];
 }
 
+const MAX_DOT_LEADER_LEN = 240;
+
+function isAsciiDigit(ch: string): boolean {
+  return ch >= "0" && ch <= "9";
+}
+
+function isWsChar(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f" || ch === "\v" || ch === "\u00a0";
+}
+
 /** Table-of-contents / list-of-figures line ("6.1 Absolute Maximum Ratings ...... 4", "4.1  绝对最大额定值  16"). */
 export function isDotLeader(l: string): boolean {
-  if (/\.{5,}\s*\d+\s*$/.test(l) || /(\.\s){5,}/.test(l)) return true;
+  if (l.length > MAX_DOT_LEADER_LEN) return false;
+  // Linear O(N) check for `\.{5,}\s*\d+\s*$`
+  {
+    let i = l.length - 1;
+    while (i >= 0 && isWsChar(l[i]!)) i--;
+    let digits = 0;
+    while (i >= 0 && isAsciiDigit(l[i]!)) {
+      digits++;
+      i--;
+    }
+    if (digits > 0) {
+      while (i >= 0 && isWsChar(l[i]!)) i--;
+      let dots = 0;
+      while (i >= 0 && l[i] === ".") {
+        dots++;
+        i--;
+      }
+      if (dots >= 5) return true;
+    }
+  }
+  // Linear O(N) check for `(\.\s){5,}`
+  {
+    let run = 0;
+    for (let i = 0; i + 1 < l.length; ) {
+      if (l[i] === "." && isWsChar(l[i + 1]!)) {
+        run++;
+        if (run >= 5) return true;
+        i += 2;
+      } else {
+        run = 0;
+        i++;
+      }
+    }
+  }
   const t = l.trim();
-  return (
-    /^(\d{1,2}(\.\d{1,2}){0,3}|表|图|Table|Figure)\s*\d*[:：]?\s+\S.{1,80}?\s{2,}\d{1,3}$/.test(t) &&
-    !/\s[–-]?\d+(\.\d+)?\s{2,}\d{1,3}$/.test(t)
-  );
+  if (t.length < 6) return false;
+  // Linear O(N) check for TOC/list-of-figures lines ending in `\s{2,}\d{1,3}`
+  // while rejecting trailing numeric table columns (`\s[–-]?\d+(?:\.\d+)?\s{2,}\d{1,3}$`).
+  let end = t.length - 1;
+  let pageDigits = 0;
+  while (end >= 0 && isAsciiDigit(t[end]!)) {
+    pageDigits++;
+    end--;
+  }
+  if (pageDigits < 1 || pageDigits > 3) return false;
+  let gap = 0;
+  while (end >= 0 && isWsChar(t[end]!)) {
+    gap++;
+    end--;
+  }
+  if (gap < 2) return false;
+  const bodyEnd = end + 1;
+  const preGap = t.slice(0, bodyEnd);
+  if (/\s[–-]?\d+(?:\.\d+)?$/.test(preGap)) return false;
+
+  const prefix = /^(?:表|图|Table|Figure|\d{1,2}(?:\.\d{1,2}){0,3})/.exec(preGap);
+  if (!prefix) return false;
+  let p = prefix[0].length;
+  let ws1 = 0;
+  while (p < bodyEnd && isWsChar(preGap[p]!)) {
+    ws1++;
+    p++;
+  }
+  const afterWs1 = p;
+  if (p < bodyEnd && isAsciiDigit(preGap[p]!)) {
+    while (p < bodyEnd && isAsciiDigit(preGap[p]!)) p++;
+    if (p < bodyEnd && (preGap[p] === ":" || preGap[p] === "：")) p++;
+    let ws2 = 0;
+    while (p < bodyEnd && isWsChar(preGap[p]!)) {
+      ws2++;
+      p++;
+    }
+    if (ws2 === 0) {
+      if (ws1 === 0) return false;
+      p = afterWs1;
+    }
+  } else {
+    if (p < bodyEnd && (preGap[p] === ":" || preGap[p] === "：")) p++;
+    let ws2 = 0;
+    while (p < bodyEnd && isWsChar(preGap[p]!)) {
+      ws2++;
+      p++;
+    }
+    if (ws1 === 0 && ws2 === 0) return false;
+  }
+  const bodyLen = bodyEnd - p;
+  return bodyLen >= 2 && bodyLen <= 81;
 }
 
 /** Collapse layout whitespace (keeps a 2-space column separator). */

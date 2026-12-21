@@ -797,6 +797,28 @@ pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
     let _ = try_apply_kicad_pro_rules(pro_src, rules);
 }
 
+fn parse_bounded_margin_nm(expr: &SExpr, ctx: &str) -> Result<i64, CoreError> {
+    let mm = parse_f64(expr, ctx)?;
+    if !mm.is_finite() || mm.abs() > 10.0 {
+        return Err(CoreError::fmt(format_args!(
+            "kicad_pcb: {} {} mm out of range [-10, 10]",
+            ctx, mm
+        )));
+    }
+    mm_to_nm(mm)
+}
+
+fn parse_bounded_paste_ratio(expr: &SExpr, ctx: &str) -> Result<f64, CoreError> {
+    let r = parse_f64(expr, ctx)?;
+    if !r.is_finite() || r.abs() > 2.0 {
+        return Err(CoreError::fmt(format_args!(
+            "kicad_pcb: {} {} out of range [-2, 2]",
+            ctx, r
+        )));
+    }
+    Ok(r)
+}
+
 /// Strip `#` line comments outside double-quoted strings for KiCad `.kicad_dru` files
 /// (while leaving `;` comments for `parse_sexprs` and preserving `#` inside quoted names).
 fn strip_dru_hash_comments(src: &str) -> String {
@@ -846,28 +868,31 @@ fn parse_dru_dim_nm(atom: &str, unit_atom: Option<&str>) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    let (num_s, unit_s) = if let Some(u) = unit_atom {
-        (s, u.trim())
-    } else if let Some(v) = s.strip_suffix("mm") {
-        (v.trim(), "mm")
-    } else if let Some(v) = s.strip_suffix("mil") {
-        (v.trim(), "mil")
-    } else if let Some(v) = s.strip_suffix("th") {
-        (v.trim(), "mil")
-    } else if let Some(v) = s.strip_suffix("in") {
-        (v.trim(), "in")
-    } else if let Some(v) = s.strip_suffix("um") {
-        (v.trim(), "um")
-    } else if let Some(v) = s.strip_suffix("µm") {
-        (v.trim(), "um")
+    let low = s.to_lowercase();
+    let (num_s, unit_s): (&str, String) = if let Some(u) = unit_atom {
+        (low.as_str(), u.trim().to_lowercase())
+    } else if let Some(v) = low.strip_suffix("mm") {
+        (v.trim(), "mm".to_string())
+    } else if let Some(v) = low.strip_suffix("mil") {
+        (v.trim(), "mil".to_string())
+    } else if let Some(v) = low.strip_suffix("th") {
+        (v.trim(), "mil".to_string())
+    } else if let Some(v) = low.strip_suffix("in") {
+        (v.trim(), "in".to_string())
+    } else if let Some(v) = low.strip_suffix("um") {
+        (v.trim(), "um".to_string())
+    } else if let Some(v) = low.strip_suffix("µm") {
+        (v.trim(), "um".to_string())
+    } else if let Some(v) = low.strip_suffix("μm") {
+        (v.trim(), "um".to_string())
     } else {
-        (s, "mm")
+        (low.as_str(), "mm".to_string())
     };
     let val: f64 = num_s.parse().ok()?;
     if !val.is_finite() || val < 0.0 {
         return None;
     }
-    let nm = match unit_s {
+    let nm = match unit_s.as_str() {
         "mm" | "" => mm_to_nm(val).ok()?,
         "mil" | "th" => {
             let n = (val * 25_400.0).round();
@@ -883,7 +908,7 @@ fn parse_dru_dim_nm(atom: &str, unit_atom: Option<&str>) -> Option<i64> {
             }
             n as i64
         }
-        "um" | "µm" => {
+        "um" | "µm" | "μm" => {
             let n = (val * 1_000.0).round();
             if n.abs() > MAX_COORD_NM as f64 {
                 return None;
@@ -905,20 +930,19 @@ fn parse_dru_dim_nm(atom: &str, unit_atom: Option<&str>) -> Option<i64> {
 /// `via_drill`, `hole_clearance`, `edge_clearance`, `annular_width`, `silk_clearance`,
 /// `solder_mask_bridge` (plus `hole_to_hole`, `solder_mask_expansion`, `text_thickness`, `text_height`).
 /// Returns human-readable notes describing applied rules and any skipped conditional/unsupported rules.
-pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<String> {
+pub fn try_apply_kicad_dru_rules(
+    dru_src: &str,
+    rules: &mut DesignRules,
+) -> Result<Vec<String>, CoreError> {
     let mut notes = Vec::new();
     let dru_src = dru_src.strip_prefix('\u{FEFF}').unwrap_or(dru_src);
     let cleaned = strip_dru_hash_comments(dru_src);
-    let exprs = match parse_sexprs(&cleaned) {
-        Ok(e) => e,
-        Err(e) => {
-            notes.push(format!(
-                "dru: parse error ({})",
-                e.msg.replacen("kicad_mod:", "kicad_dru:", 1)
-            ));
-            return notes;
-        }
-    };
+    let exprs = parse_sexprs(&cleaned).map_err(|e| {
+        CoreError::fmt(format_args!(
+            "kicad_dru: parse error ({})",
+            e.msg.replacen("kicad_mod:", "kicad_dru:", 1)
+        ))
+    })?;
 
     // Collect rules with (priority, source_order, node_slice) so higher-priority rules apply last.
     let mut parsed_rules: Vec<(i64, usize, &[SExpr])> = Vec::new();
@@ -957,7 +981,13 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
             .and_then(|e| e.as_atom())
             .unwrap_or("unnamed");
 
-        if let Some(sev) = find_child(rule_node, "severity")
+        if let Some(sev) = rule_node
+            .get(2..)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+            .filter_map(|e| e.as_list())
+            .find(|sub| sub.first().and_then(|s| s.as_atom()) == Some("severity"))
             .and_then(|s| s.get(1))
             .and_then(|e| e.as_atom())
         {
@@ -1089,7 +1119,16 @@ pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<Stri
     }
 
     rules.min_via_od_nm = rules.min_via_od_nm.max(rules.min_via_drill_nm);
-    notes
+    Ok(notes)
+}
+
+/// Backwards-compatible wrapper around [`try_apply_kicad_dru_rules`] that surfaces parse errors
+/// as notes instead of `Err`.
+pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<String> {
+    match try_apply_kicad_dru_rules(dru_src, rules) {
+        Ok(notes) => notes,
+        Err(e) => vec![format!("dru: {}", e.msg)],
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1158,21 +1197,16 @@ fn parse_pcb_footprint(
         };
         match tag {
             "solder_mask_margin" if node.len() >= 2 => {
-                if let Ok(m) = parse_mm(&node[1], "footprint solder_mask_margin") {
-                    fp_mask_margin = Some(m);
-                }
+                fp_mask_margin = Some(parse_bounded_margin_nm(&node[1], "footprint solder_mask_margin")?);
             }
             "solder_paste_margin" if node.len() >= 2 => {
-                if let Ok(m) = parse_mm(&node[1], "footprint solder_paste_margin") {
-                    fp_paste_margin = Some(m);
-                }
+                fp_paste_margin = Some(parse_bounded_margin_nm(&node[1], "footprint solder_paste_margin")?);
             }
             "solder_paste_margin_ratio" if node.len() >= 2 => {
-                if let Ok(r) = parse_f64(&node[1], "footprint solder_paste_margin_ratio") {
-                    if r.is_finite() {
-                        fp_paste_ratio = Some(r);
-                    }
-                }
+                fp_paste_ratio = Some(parse_bounded_paste_ratio(
+                    &node[1],
+                    "footprint solder_paste_margin_ratio",
+                )?);
             }
             "property" if node.len() >= 3 => {
                 let key = node[1].as_atom().unwrap_or("");
@@ -1265,6 +1299,18 @@ fn parse_pcb_footprint(
     let mut pin_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut nc_pads: BTreeSet<String> = BTreeSet::new();
     let mut used_pad_ids: BTreeSet<String> = BTreeSet::new();
+    let mut explicit_pad_ids: BTreeSet<&str> = BTreeSet::new();
+    for item in fp_body {
+        if let Some(node) = item.as_list() {
+            if node.first().and_then(|e| e.as_atom()) == Some("pad") && node.len() >= 4 {
+                if let Some(raw) = node[1].as_atom() {
+                    if !raw.is_empty() {
+                        explicit_pad_ids.insert(raw);
+                    }
+                }
+            }
+        }
+    }
     let mut npth_seq = 1usize;
 
     let mut silk: Vec<SilkPrimitive> = Vec::new();
@@ -1398,6 +1444,12 @@ fn parse_pcb_footprint(
                         sh += dx_nm;
                     }
                 }
+                if hole_type == HoleType::None && has_cu_layer && (sw <= 0 || sh <= 0) {
+                    return Err(CoreError::fmt(format_args!(
+                        "kicad_pcb: copper SMD pad '{}' on '{}' has non-positive effective size ({}x{} nm)",
+                        raw_id, refdes, sw, sh
+                    )));
+                }
 
                 let mut drill_nm = 0i64;
                 let mut slot_nm = None;
@@ -1441,6 +1493,12 @@ fn parse_pcb_footprint(
                         }
                     }
                 }
+                if hole_type == HoleType::Pth && drill_nm <= 0 {
+                    return Err(CoreError::fmt(format_args!(
+                        "kicad_pcb: thru_hole pad '{}' on '{}' missing or non-positive drill size",
+                        raw_id, refdes
+                    )));
+                }
 
                 let shape = match pshape {
                     "circle" => PadShape::Circle,
@@ -1458,10 +1516,14 @@ fn parse_pcb_footprint(
                     _ => PadShape::Rect,
                 };
 
-                let mask_expansion_nm = find_child(node, "solder_mask_margin")
-                    .and_then(|v| v.get(1))
-                    .and_then(|e| parse_mm(e, "solder_mask_margin").ok())
-                    .or(fp_mask_margin);
+                let mask_expansion_nm = if let Some(v) = find_child(node, "solder_mask_margin") {
+                    let e = v.get(1).ok_or_else(|| {
+                        CoreError::from_str("kicad_pcb: missing pad solder_mask_margin value")
+                    })?;
+                    Some(parse_bounded_margin_nm(e, "pad solder_mask_margin")?)
+                } else {
+                    fp_mask_margin
+                };
 
                 let thermal_relief = find_child(node, "zone_connect")
                     .and_then(|v| v.get(1))
@@ -1469,19 +1531,26 @@ fn parse_pcb_footprint(
                     .map(|s| s != "2")
                     .unwrap_or(hole_type != HoleType::Npth);
 
-                let paste_margin = find_child(node, "solder_paste_margin")
-                    .and_then(|v| v.get(1))
-                    .and_then(|e| parse_mm(e, "solder_paste_margin").ok())
-                    .or(fp_paste_margin)
-                    .unwrap_or(0);
-                let paste_ratio = find_child(node, "solder_paste_margin_ratio")
-                    .and_then(|v| v.get(1))
-                    .and_then(|e| parse_f64(e, "solder_paste_margin_ratio").ok())
-                    .filter(|v| v.is_finite())
-                    .or(fp_paste_ratio)
-                    .unwrap_or(0.0);
-                let pw = sw + 2 * (paste_margin + (sw as f64 * paste_ratio).round() as i64);
-                let ph = sh + 2 * (paste_margin + (sh as f64 * paste_ratio).round() as i64);
+                let paste_margin = if let Some(v) = find_child(node, "solder_paste_margin") {
+                    let e = v.get(1).ok_or_else(|| {
+                        CoreError::from_str("kicad_pcb: missing pad solder_paste_margin value")
+                    })?;
+                    parse_bounded_margin_nm(e, "pad solder_paste_margin")?
+                } else {
+                    fp_paste_margin.unwrap_or(0)
+                };
+                let paste_ratio = if let Some(v) = find_child(node, "solder_paste_margin_ratio") {
+                    let e = v.get(1).ok_or_else(|| {
+                        CoreError::from_str("kicad_pcb: missing pad solder_paste_margin_ratio value")
+                    })?;
+                    parse_bounded_paste_ratio(e, "pad solder_paste_margin_ratio")?
+                } else {
+                    fp_paste_ratio.unwrap_or(0.0)
+                };
+                let pad_dw = (sw as f64 * paste_ratio).round() as i64;
+                let pad_dh = (sh as f64 * paste_ratio).round() as i64;
+                let pw = sw.saturating_add(2i64.saturating_mul(paste_margin.saturating_add(pad_dw)));
+                let ph = sh.saturating_add(2i64.saturating_mul(paste_margin.saturating_add(pad_dh)));
                 let paste_apertures = if hole_type == HoleType::None && has_paste && sw > 0 && sh > 0
                 {
                     if pw <= 0 || ph <= 0 {
@@ -1494,8 +1563,12 @@ fn parse_pcb_footprint(
                 };
 
                 let pad_id = if raw_id.is_empty() {
-                    let id = format!("NP{}", npth_seq);
+                    let mut id = format!("NP{}", npth_seq);
                     npth_seq += 1;
+                    while used_pad_ids.contains(&id) || explicit_pad_ids.contains(id.as_str()) {
+                        id = format!("NP{}", npth_seq);
+                        npth_seq += 1;
+                    }
                     if hole_type == HoleType::Npth {
                         nc_pads.insert(id.clone());
                     }
@@ -2093,20 +2166,40 @@ fn parse_pcb_zone(
         }
     }
 
-    let clearance_nm = find_child(sub, "connect_pads")
+    let clearance_nm = if let Some(c) = find_child(sub, "connect_pads")
         .and_then(|cp| find_child(cp, "clearance"))
         .and_then(|c| c.get(1))
-        .and_then(|e| parse_mm(e, "zone clearance").ok())
-        .unwrap_or(BoardState::DEFAULT_POUR_CLEARANCE_NM.max(rules.min_clearance_nm));
-    let thermal = find_child(sub, "connect_pads")
+    {
+        let v = parse_mm(c, "zone clearance")?;
+        if v < 0 {
+            return Err(CoreError::fmt(format_args!(
+                "kicad_pcb: negative zone clearance ({} nm)",
+                v
+            )));
+        }
+        v
+    } else {
+        BoardState::DEFAULT_POUR_CLEARANCE_NM.max(rules.min_clearance_nm)
+    };
+    let connect_mode = find_child(sub, "connect_pads")
         .and_then(|cp| cp.get(1))
-        .and_then(|e| e.as_atom())
-        != Some("yes");
-    let spoke_w = find_child(sub, "fill")
+        .and_then(|e| e.as_atom());
+    let thermal = !matches!(connect_mode, Some("yes") | Some("no"));
+    let spoke_w = if let Some(w) = find_child(sub, "fill")
         .and_then(|f| find_child(f, "thermal_bridge_width"))
         .and_then(|w| w.get(1))
-        .and_then(|e| parse_mm(e, "thermal_bridge_width").ok())
-        .unwrap_or(BoardState::DEFAULT_SPOKE_WIDTH_NM);
+    {
+        let v = parse_mm(w, "thermal_bridge_width")?;
+        if v < 0 {
+            return Err(CoreError::fmt(format_args!(
+                "kicad_pcb: negative zone thermal_bridge_width ({} nm)",
+                v
+            )));
+        }
+        v
+    } else {
+        BoardState::DEFAULT_SPOKE_WIDTH_NM
+    };
 
     // Group `(filled_polygon ...)` contours by copper layer
     let default_layer = zone_layers[0];
@@ -4063,5 +4156,137 @@ mod tests {
             "BOM-prefixed .kicad_dru must not error: {notes:?}"
         );
         assert_eq!(dru_rules.min_clearance_nm, 280_000);
+    }
+
+    #[test]
+    fn r7_b_margins_custom_pad_np_collision_connect_no_pth_drill_zone_and_dru() {
+        let rules = DesignRules::jlcpcb_2l();
+
+        // 1. P0-3 & P1-2: Reject out-of-range or non-finite mask/paste margins at both fp & pad levels.
+        let bad_margins = [
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+                 (footprint "R_0603" (layer "F.Cu") (at 10 10 0) (solder_mask_margin 11.0)
+                   (pad "1" smd rect (at 0 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask"))))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+                 (footprint "R_0603" (layer "F.Cu") (at 10 10 0) (solder_paste_margin -10.5)
+                   (pad "1" smd rect (at 0 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Paste"))))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+                 (footprint "R_0603" (layer "F.Cu") (at 10 10 0) (solder_paste_margin_ratio 2.5)
+                   (pad "1" smd rect (at 0 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Paste"))))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+                 (footprint "R_0603" (layer "F.Cu") (at 10 10 0) (solder_paste_margin_ratio NaN)
+                   (pad "1" smd rect (at 0 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Paste"))))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+                 (footprint "R_0603" (layer "F.Cu") (at 10 10 0)
+                   (pad "1" smd rect (at 0 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (solder_mask_margin -12.0))))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+                 (footprint "R_0603" (layer "F.Cu") (at 10 10 0)
+                   (pad "1" smd rect (at 0 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Paste") (solder_paste_margin 15.0))))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+                 (footprint "R_0603" (layer "F.Cu") (at 10 10 0)
+                   (pad "1" smd rect (at 0 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Paste") (solder_paste_margin_ratio inf))))"#,
+            r#"(kicad_pcb (version 20240108) (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+                 (footprint "R_0603" (layer "F.Cu") (at 10 10 0)
+                   (pad "1" smd rect (at 0 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Paste") (solder_paste_margin_ratio -2.1))))"#,
+        ];
+        for (idx, pcb) in bad_margins.iter().enumerate() {
+            assert!(
+                parse_kicad_pcb(pcb, &rules).is_err(),
+                "bad margin case #{idx} must return Err"
+            );
+        }
+
+        // 2. P0-4: Zero-size custom copper SMD pad must return Err.
+        let zero_custom = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "CUSTOM" (layer "F.Cu") (at 10 10 0)
+            (property "Reference" "U1" (at 0 0))
+            (pad "1" smd custom (at 0 0 0) (size 0 0) (layers "F.Cu" "F.Mask") (primitives))))"#;
+        assert!(parse_kicad_pcb(zero_custom, &rules).is_err());
+
+        // 3. P0-5: Unnamed pad "" skips explicit "NP1" (whether "NP1" comes before or after "").
+        let np_collide = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "CONN" (layer "F.Cu") (at 10 10 0)
+            (property "Reference" "J1" (at 0 0))
+            (pad "" np_thru_hole circle (at 0 0) (size 1.0 1.0) (drill 1.0) (layers "*.Cu"))
+            (pad "NP1" thru_hole circle (at 3 0) (size 1.8 1.8) (drill 1.0) (layers "*.Cu"))))"#;
+        let st_np = parse_kicad_pcb(np_collide, &rules).unwrap();
+        let ids: Vec<&str> = st_np.components["J1"].pads.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["NP2", "NP1"], "unnamed pad must skip explicit NP1: {ids:?}");
+
+        // 4. P0-6: (connect_pads no ...) sets thermal = false and decompile does not emit thermal=true.
+        let zone_no = r#"(kicad_pcb (version 20240108)
+          (net 1 "GND")
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (zone (net 1) (net_name "GND") (layer "B.Cu")
+            (connect_pads no (clearance 0.25))
+            (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19)))))"#;
+        let st_no = parse_kicad_pcb(zone_no, &rules).unwrap();
+        assert_eq!(st_no.plane_intents.len(), 1);
+        assert!(!st_no.plane_intents[0].thermal, "connect_pads no must set thermal=false");
+        let dec = crate::decompile::decompile_board_to_trc(&st_no);
+        assert!(
+            !dec.contains("thermal=true"),
+            "decompile must not emit thermal=true for (connect_pads no): {dec}"
+        );
+
+        // 5. P0-7: thru_hole pad with missing (drill ...) or non-positive drill must return Err.
+        let pth_missing = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "CONN" (layer "F.Cu") (at 10 10 0)
+            (property "Reference" "J1" (at 0 0))
+            (pad "1" thru_hole circle (at 0 0) (size 1.8 1.8) (layers "*.Cu"))))"#;
+        assert!(parse_kicad_pcb(pth_missing, &rules).is_err());
+
+        let pth_zero = r#"(kicad_pcb (version 20240108)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "CONN" (layer "F.Cu") (at 10 10 0)
+            (property "Reference" "J1" (at 0 0))
+            (pad "1" thru_hole circle (at 0 0) (size 1.8 1.8) (drill 0) (layers "*.Cu"))))"#;
+        assert!(parse_kicad_pcb(pth_zero, &rules).is_err());
+
+        // 6. P1-3: Negative zone clearance or thermal_bridge_width must return Err.
+        let neg_zclr = r#"(kicad_pcb (version 20240108)
+          (net 1 "GND")
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (zone (net 1) (net_name "GND") (layer "B.Cu")
+            (connect_pads (clearance -0.1))
+            (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19)))))"#;
+        assert!(parse_kicad_pcb(neg_zclr, &rules).is_err());
+
+        let neg_spoke = r#"(kicad_pcb (version 20240108)
+          (net 1 "GND")
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (zone (net 1) (net_name "GND") (layer "B.Cu")
+            (fill (thermal_bridge_width -0.2))
+            (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19)))))"#;
+        assert!(parse_kicad_pcb(neg_spoke, &rules).is_err());
+
+        // 7. P1-4: Case-insensitive .kicad_dru unit suffixes (MM, MIL, IN, UM, µM, ΜM).
+        let mut dru_rules = DesignRules::jlcpcb_2l();
+        let dru_units = "(version 1)\n\
+            (rule \"u1\" (constraint clearance (min 0.30MM)))\n\
+            (rule \"u2\" (constraint track_width (min 12MIL)))\n\
+            (rule \"u3\" (constraint via_diameter (min 0.03IN)))\n\
+            (rule \"u4\" (constraint via_drill (min 350UM)))\n\
+            (rule \"u5\" (constraint hole_clearance (min 400µM)))\n\
+            (rule \"u6\" (constraint edge_clearance (min 500\u{039C}M)))";
+        try_apply_kicad_dru_rules(dru_units, &mut dru_rules).unwrap();
+        assert_eq!(dru_rules.min_clearance_nm, 300_000);
+        assert_eq!(dru_rules.min_trace_nm, 304_800);
+        assert_eq!(dru_rules.min_via_od_nm, 762_000);
+        assert_eq!(dru_rules.min_via_drill_nm, 350_000);
+        assert_eq!(dru_rules.min_pth_to_copper_nm, 400_000);
+        assert_eq!(dru_rules.min_copper_to_edge_nm, 500_000);
+
+        // 8. P2-1: Honor LAST (severity ...) child in a .kicad_dru rule.
+        let mut sev_rules = DesignRules::jlcpcb_2l();
+        let dru_sev = "(version 1)\n\
+            (rule \"re_enabled\" (severity ignore) (severity error) (constraint clearance (min 0.33mm)))\n\
+            (rule \"silenced\" (severity error) (severity ignore) (constraint track_width (min 0.99mm)))";
+        try_apply_kicad_dru_rules(dru_sev, &mut sev_rules).unwrap();
+        assert_eq!(sev_rules.min_clearance_nm, 330_000);
+        assert_eq!(sev_rules.min_trace_nm, DesignRules::jlcpcb_2l().min_trace_nm);
     }
 }

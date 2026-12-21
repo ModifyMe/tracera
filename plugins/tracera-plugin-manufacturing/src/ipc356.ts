@@ -14,6 +14,7 @@
 import {
   BoardIrV1,
   PadIr,
+  RpcError,
   ViaIr,
   cmpAscii,
   fmtNmMm,
@@ -22,6 +23,29 @@ import {
 } from "./types.ts";
 
 const MAX_METRIC_DRILL_NM = 9_999_000; // 9.999 mm (4-digit D9999 in CUST 1)
+const MAX_COORD_NM = 2_000_000_000; // +/- 2 m sanity limit matching fab_drawing.ts
+
+function assertIpcRange(val: unknown, field: string, nonNegative = false): number {
+  if (typeof val !== "number" || !Number.isFinite(val) || Math.abs(val) > MAX_COORD_NM) {
+    throw new RpcError(-32602, `Invalid coordinate or size for ${field}: must be finite within +/-${MAX_COORD_NM} nm`);
+  }
+  if (nonNegative && val < 0) {
+    throw new RpcError(-32602, `Invalid size for ${field}: must be >= 0`);
+  }
+  return val;
+}
+
+function formatSlottedWarning(
+  kind: "PTH" | "NPTH",
+  ref: string,
+  pin: string,
+  slotW: number,
+  slotH: number,
+  drillNm: number,
+): string {
+  const line = `C  WARN SLOTTED ${kind} ${ref}-${pin} ${fmtNmMm(slotW, 3)}x${fmtNmMm(slotH, 3)}MM (MIN DRILL ${fmtNmMm(drillNm, 3)}MM)`;
+  return line.slice(0, 80);
+}
 
 interface RawRecord {
   opCode: "317" | "327" | "367";
@@ -214,6 +238,11 @@ function formatDataRecord80(
 
 export function generateIpc356(board: BoardIrV1): string {
   const outline = board.outline;
+  if (outline) {
+    assertIpcRange(outline.width_nm, "outline.width_nm", true);
+    assertIpcRange(outline.height_nm, "outline.height_nm", true);
+    assertIpcRange(outline.thickness_nm, "outline.thickness_nm", true);
+  }
   const layerCount = Math.max(2, Math.min(99, outline?.layer_count ?? 2));
   const bottomAccess = `A${String(layerCount).padStart(2, "0")}`;
 
@@ -224,9 +253,28 @@ export function generateIpc356(board: BoardIrV1): string {
   let maxPadYNm = 0;
 
   // 1. Component pads (PTH -> 317, SMD -> 327, NPTH -> 367)
-  for (const comp of board.components) {
+  for (let ci = 0; ci < board.components.length; ci++) {
+    const comp = board.components[ci]!;
     const cleanRef = sanitizeToken(comp.refdes ?? "") || "COMP";
-    for (const pad of comp.pads ?? []) {
+    const pads = comp.pads ?? [];
+    for (let pi = 0; pi < pads.length; pi++) {
+      const pad = pads[pi]!;
+      const padLabel = `${cleanRef}.pads[${pi}]`;
+      if (pad.size !== undefined) {
+        if (!Array.isArray(pad.size)) {
+          throw new RpcError(-32602, `Invalid size for ${padLabel}.size: expected [w, h]`);
+        }
+        if (pad.size[0] !== undefined) assertIpcRange(pad.size[0], `${padLabel}.size[0]`, true);
+        if (pad.size[1] !== undefined) assertIpcRange(pad.size[1], `${padLabel}.size[1]`, true);
+      }
+      if (pad.drill_nm !== undefined) assertIpcRange(pad.drill_nm, `${padLabel}.drill_nm`, true);
+      if (pad.slot_nm !== null && pad.slot_nm !== undefined) {
+        if (!Array.isArray(pad.slot_nm) || pad.slot_nm.length < 2) {
+          throw new RpcError(-32602, `Invalid slot for ${padLabel}.slot_nm: expected [w, h]`);
+        }
+        assertIpcRange(pad.slot_nm[0], `${padLabel}.slot_nm[0]`, true);
+        assertIpcRange(pad.slot_nm[1], `${padLabel}.slot_nm[1]`, true);
+      }
       const padW = Array.isArray(pad.size) ? (pad.size[0] ?? 0) : 0;
       const padH = Array.isArray(pad.size) ? (pad.size[1] ?? 0) : 0;
       const drillNm = effectivePadDrillNm(pad);
@@ -242,6 +290,11 @@ export function generateIpc356(board: BoardIrV1): string {
         continue;
       }
       const wp = Array.isArray(pad.world_pos) ? pad.world_pos : Array.isArray(pad.pos) ? pad.pos : [0, 0];
+      assertIpcRange(wp[0] ?? 0, `${padLabel}.pos[0]`);
+      assertIpcRange(wp[1] ?? 0, `${padLabel}.pos[1]`);
+      if (pad.world_rot_mdeg !== undefined && (typeof pad.world_rot_mdeg !== "number" || !Number.isFinite(pad.world_rot_mdeg))) {
+        throw new RpcError(-32602, `Invalid rotation for ${padLabel}.world_rot_mdeg`);
+      }
       const cleanPin = sanitizeToken(pad.id ?? "") || "1";
       // Preserve exact original non-empty net name so non-ASCII/space nets route through P  NNAME
       // aliasing instead of colliding with stripped ASCII names or becoming empty N/C.
@@ -257,7 +310,7 @@ export function generateIpc356(board: BoardIrV1): string {
         if (padYNm > maxPadYNm) maxPadYNm = padYNm;
         if (pad.slot_nm && pad.slot_nm[0] > 0 && pad.slot_nm[1] > 0 && pad.slot_nm[0] !== pad.slot_nm[1]) {
           slottedHoleWarnings.push(
-            `C  WARNING: SLOTTED PTH ${cleanRef}-${cleanPin} SLOT ${fmtNmMm(pad.slot_nm[0], 3)}x${fmtNmMm(pad.slot_nm[1], 3)}MM (317 RECORD REPORTS MINOR DRILL ${fmtNmMm(drillNm, 3)}MM)`,
+            formatSlottedWarning("PTH", cleanRef, cleanPin, pad.slot_nm[0], pad.slot_nm[1], drillNm),
           );
         }
         rawRecords.push({
@@ -279,7 +332,7 @@ export function generateIpc356(board: BoardIrV1): string {
       } else if (pad.hole_type === "npth") {
         if (pad.slot_nm && pad.slot_nm[0] > 0 && pad.slot_nm[1] > 0 && pad.slot_nm[0] !== pad.slot_nm[1]) {
           slottedHoleWarnings.push(
-            `C  WARNING: SLOTTED NPTH ${cleanRef}-${cleanPin} SLOT ${fmtNmMm(pad.slot_nm[0], 3)}x${fmtNmMm(pad.slot_nm[1], 3)}MM (367 RECORD REPORTS MINOR DRILL ${fmtNmMm(drillNm, 3)}MM)`,
+            formatSlottedWarning("NPTH", cleanRef, cleanPin, pad.slot_nm[0], pad.slot_nm[1], drillNm),
           );
         }
         rawRecords.push({
@@ -325,8 +378,13 @@ export function generateIpc356(board: BoardIrV1): string {
 
   // 2. Vias from `all_vias` (through & outer-accessible blind/micro -> 317; skip buried!)
   const allVias = getAllVias(board);
-  for (const via of allVias) {
+  for (let vi = 0; vi < allVias.length; vi++) {
+    const via = allVias[vi]!;
     if (!Array.isArray(via.pos)) continue;
+    assertIpcRange(via.pos[0] ?? 0, `vias[${vi}].pos[0]`);
+    assertIpcRange(via.pos[1] ?? 0, `vias[${vi}].pos[1]`);
+    if (via.drill_nm !== undefined) assertIpcRange(via.drill_nm, `vias[${vi}].drill_nm`, true);
+    if (via.outer_dia_nm !== undefined) assertIpcRange(via.outer_dia_nm, `vias[${vi}].outer_dia_nm`, true);
     const touchesTop =
       via.kind === "through" || (via.start_layer ?? "top") === "top" || (via.end_layer ?? "bottom") === "top";
     const touchesBottom =

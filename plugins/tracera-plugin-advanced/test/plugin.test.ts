@@ -1786,3 +1786,71 @@ describe("Round 6 adversarial hardening fixes (R6-D - advanced)", () => {
     expect(() => assertSafeTrcDelta("# safe\x00evil")).toThrow(/CR|NUL/i);
   });
 });
+
+describe("Round 7 adversarial hardening fixes (R7-D - advanced)", () => {
+  test("R7-A P0-4: bus_match rejects/caps 10 m and 100 m synthetic tracks in < 20 ms without unbounded cursor loop", () => {
+    for (const lenNm of [10_000_000_000, 100_000_000_000]) {
+      const board = makeBaseBoard(100, 50, 4, "4l_7628");
+      board.tracks.push(
+        {
+          layer: "top",
+          a: [0, 10_000_000],
+          b: [lenNm, 10_000_000],
+          width_nm: 150_000,
+          net: "CLK",
+          origin: "manual",
+          locked: false,
+        },
+        {
+          layer: "top",
+          a: [0, 20_000_000],
+          b: [20_000_000, 20_000_000],
+          width_nm: 150_000,
+          net: "DATA",
+          origin: "manual",
+          locked: false,
+        },
+      );
+      const t0 = performance.now();
+      const res = applyBusMatch(board, { nets: ["CLK", "DATA"], target_mm: lenNm / 1_000_000 + 50 });
+      const elapsedMs = performance.now() - t0;
+      expect(elapsedMs).toBeLessThan(20);
+      expect(res.trc_delta).not.toContain('"CLK"');
+      expect(res.notes.some((n) => n.includes("'CLK'") && /no obstacle-free straight span/i.test(n))).toBe(true);
+    }
+
+    // Even with a giant outline matching the track, > 2 m tracks are skipped in < 20 ms
+    const giantBoard = makeBaseBoard(100, 50, 4, "4l_7628");
+    giantBoard.outline!.width_nm = 100_000_000_000;
+    giantBoard.outline!.outer = [];
+    giantBoard.tracks.push({
+      layer: "top",
+      a: [0, 10_000_000],
+      b: [10_000_000_000, 10_000_000],
+      width_nm: 150_000,
+      net: "CLK",
+      origin: "manual",
+      locked: false,
+    });
+    const t1 = performance.now();
+    const giantRes = applyBusMatch(giantBoard, { nets: ["CLK"], target_mm: 15_000 });
+    expect(performance.now() - t1).toBeLessThan(20);
+    expect(giantRes.trc_delta).toBe("");
+
+    // Non-finite coords are also skipped cleanly in < 20 ms
+    const nanBoard = makeBaseBoard(100, 50, 4, "4l_7628");
+    nanBoard.tracks.push({
+      layer: "top",
+      a: [Number.NaN, 10_000_000],
+      b: [Number.POSITIVE_INFINITY, 10_000_000],
+      width_nm: 150_000,
+      net: "CLK",
+      origin: "manual",
+      locked: false,
+    });
+    const t2 = performance.now();
+    const nanRes = applyBusMatch(nanBoard, { nets: ["CLK"], target_mm: 50 });
+    expect(performance.now() - t2).toBeLessThan(20);
+    expect(nanRes.trc_delta).toBe("");
+  });
+});

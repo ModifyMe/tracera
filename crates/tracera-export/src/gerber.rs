@@ -582,8 +582,17 @@ fn export_paste(state: &BoardState, layer: Layer) -> String {
                 continue;
             }
             let pad_world_rot = comp.pad_world_rot(pad);
-            let is_circ_paste = pad.shape == PadShape::Circle && pad.paste_apertures.len() == 1;
+            let is_circ_paste = pad.shape == PadShape::Circle
+                && pad
+                    .paste_apertures
+                    .iter()
+                    .filter(|pa| pa.width() > 0 && pa.height() > 0)
+                    .count()
+                    == 1;
             for pa in &pad.paste_apertures {
+                if pa.width() <= 0 || pa.height() <= 0 {
+                    continue;
+                }
                 let local_c = pad.pos.add(rotate_pt(pa.center(), pad.rot_mdeg));
                 let world_c = local_to_board(local_c, comp.pos, comp.rot_mdeg, comp.is_bottom());
                 let shape = if is_circ_paste && pa.width() == pa.height() {
@@ -1377,6 +1386,146 @@ mod tests {
         assert!(
             gtl.contains("C,1.0000*%"),
             "square PadShape::Circle must still export as C aperture:\n{gtl}"
+        );
+    }
+
+    #[test]
+    fn test_r7_paste_sealed_zero_size_apertures_omitted() {
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_2l());
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            20_000_000, 20_000_000, 1_600_000, 1,
+        )));
+
+        let mk_pad = |id: &str, x: i64, shape: PadShape, paste_apertures: Vec<RectNm>| Pad {
+            id: id.into(),
+            pos: Pt::new(x, 0),
+            size: (1_000_000, 800_000),
+            rot_mdeg: 0,
+            shape,
+            hole_type: HoleType::None,
+            drill_nm: 0,
+            slot_nm: None,
+            mask_expansion_nm: None,
+            paste_apertures,
+            pin_type: PinType::Passive,
+            thermal_relief: true,
+            fine_pitch: false,
+        };
+
+        let mk_comp = |refdes: &str, side: Layer, pos: Pt, pads: Vec<Pad>| Component {
+            refdes: refdes.into(),
+            footprint_name: "CUSTOM".into(),
+            value: String::new(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side,
+            pos,
+            rot_mdeg: 0,
+            locked: true,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::new(0, 0),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::new(0, 0),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::new(-2_000_000, -2_000_000, 2_000_000, 2_000_000),
+            body: RectNm::new(-2_000_000, -2_000_000, 2_000_000, 2_000_000),
+            pads,
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            silk: Vec::new(),
+            courtyard_extra: Vec::new(),
+            thermal_vias: Vec::new(),
+        };
+
+        // Top component: pad 1 sealed (0x0 sentinel), pad 2 degenerate (0 width / 0 height), pad 3 normal
+        let top_comp = mk_comp(
+            "U1",
+            Layer::Top,
+            Pt::new(10_000_000, 10_000_000),
+            vec![
+                mk_pad("1", -2_000_000, PadShape::Rect, vec![RectNm::new(0, 0, 0, 0)]),
+                mk_pad(
+                    "2",
+                    0,
+                    PadShape::Circle,
+                    vec![
+                        RectNm::new(0, -100_000, 0, 100_000),
+                        RectNm::new(-100_000, 0, 100_000, 0),
+                    ],
+                ),
+                mk_pad(
+                    "3",
+                    2_000_000,
+                    PadShape::Rect,
+                    vec![RectNm::from_center_size(Pt::new(0, 0), 900_000, 700_000)],
+                ),
+            ],
+        );
+        // Bottom component: ONLY sealed pad (0x0 sentinel) -> .GBP must emit zero %ADD and zero D03*
+        let bot_comp = mk_comp(
+            "U2",
+            Layer::Bottom,
+            Pt::new(10_000_000, 10_000_000),
+            vec![mk_pad(
+                "1",
+                -1_000_000,
+                PadShape::Rect,
+                vec![RectNm::new(0, 0, 0, 0)],
+            )],
+        );
+
+        let comps = Arc::make_mut(&mut st.components);
+        comps.insert("U1".into(), top_comp);
+        comps.insert("U2".into(), bot_comp);
+
+        let files = export_gerber_set(&st, "board").expect("export_gerber_set");
+        let gtp = &files
+            .iter()
+            .find(|(name, _)| name == "board.GTP")
+            .expect("missing .GTP")
+            .1;
+        let gbp = &files
+            .iter()
+            .find(|(name, _)| name == "board.GBP")
+            .expect("missing .GBP")
+            .1;
+
+        assert!(
+            !gtp.contains("0.0000"),
+            "sealed/degenerate paste aperture must NOT emit 0.0000 aperture in .GTP:\n{gtp}"
+        );
+        assert!(
+            gtp.contains("%ADD10R,0.9000X0.7000*%"),
+            "normal pad must still emit its paste aperture in .GTP:\n{gtp}"
+        );
+        assert_eq!(
+            gtp.matches("D03*").count(),
+            1,
+            "only the normal pad should flash in .GTP:\n{gtp}"
+        );
+        assert!(
+            gtp.contains("X12000000Y10000000D03*"),
+            "normal pad flash coordinate missing in .GTP:\n{gtp}"
+        );
+
+        assert!(
+            !gbp.contains("%ADD"),
+            "sealed-only bottom pads must emit zero aperture definitions in .GBP:\n{gbp}"
+        );
+        assert!(
+            !gbp.contains("D03*"),
+            "sealed-only bottom pads must emit zero flashes in .GBP:\n{gbp}"
+        );
+        assert!(
+            !gbp.contains("0.0000"),
+            "sealed-only bottom pads must NOT emit 0.0000 aperture in .GBP:\n{gbp}"
         );
     }
 }

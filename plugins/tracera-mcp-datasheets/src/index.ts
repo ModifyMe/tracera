@@ -44,8 +44,8 @@ export function sniffId(head: string): string | number | null {
   }
 }
 
-function rejectOversized(frame: string): void {
-  log(`dropping oversized frame (${frame.length} chars)`);
+function rejectOversized(frame: string, byteLen = Buffer.byteLength(frame, "utf8")): void {
+  log(`dropping oversized frame (${byteLen} bytes)`);
   void send({ jsonrpc: "2.0", id: sniffId(frame), error: { code: -32600, message: `frame too large (> ${MAX_LINE_BYTES} bytes)` } });
 }
 
@@ -81,17 +81,23 @@ export async function runStdio(): Promise<void> {
     while ((nl = buf.indexOf("\n")) !== -1) {
       const line = buf.slice(0, nl);
       buf = buf.slice(nl + 1);
-      if (line.length > MAX_LINE_BYTES) rejectOversized(line);
+      const lineBytes = Buffer.byteLength(line, "utf8");
+      if (lineBytes > MAX_LINE_BYTES) rejectOversized(line, lineBytes);
       else dispatch(line);
     }
-    if (buf.length > MAX_LINE_BYTES) {
-      rejectOversized(buf);
+    const bufBytes = Buffer.byteLength(buf, "utf8");
+    if (bufBytes > MAX_LINE_BYTES) {
+      rejectOversized(buf, bufBytes);
       buf = "";
       skipping = true;
     }
   }
   buf += decoder.decode();
-  if (buf.trim()) dispatch(buf);
+  if (!skipping && buf.trim()) {
+    const tailBytes = Buffer.byteLength(buf, "utf8");
+    if (tailBytes > MAX_LINE_BYTES) rejectOversized(buf, tailBytes);
+    else dispatch(buf);
+  }
   // Stdin EOF: flush in-flight tool calls before exiting.
   while (pending.size > 0) await Promise.allSettled(Array.from(pending));
   await writeChain;

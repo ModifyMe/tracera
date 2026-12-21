@@ -476,7 +476,9 @@ const ISOLATED_GROUND_RE =
 const GROUND_PIN_ALIAS_RE = /^(GND|AGND|DGND|PGND|SGND|GNDA|GNDD|GNDPWR|VSS|AVSS|DVSS|EPAD|GND_EP|GROUND)$/i;
 const CONNECTOR_REF = /^(J|P|CN|CON|X|BT|BAT|USB|PWR)\d|^J_[A-Z0-9]/i;
 const CONNECTOR_FP = /TERMINAL|BARREL|JACK|CONN|USB|HEADER|PINHEADER|JST|SCREW|BATTERY|BATT|LIPO|XT30|XT60|MOLEX|PHOENIX|DC_?JACK/i;
-const UNKEYED_FP = /TERMINAL|BLOCK|SCREW|PINHEADER|PIN_HEADER|HEADER|BARREL|DC_?JACK|TESTPOINT|PAD|WIRE|SOLDER|JST|(?:^|[^A-Z0-9])2P(?:IN)?(?:[^A-Z0-9]|$)|1X0?2\b/i;
+const UNKEYED_FP = /TERMINAL|BLOCK|SCREW|PINHEADER|PIN_HEADER|HEADER|BARREL|DC_?JACK|TESTPOINT|PAD|WIRE|SOLDER|(?:^|[^A-Z0-9])2P(?:IN)?(?:[^A-Z0-9]|$)|1X0?2\b/i;
+const UNKEYED_HW_FP = /TERMINAL|BLOCK|SCREW|PINHEADER|PIN_HEADER|HEADER|BARREL|DC_?JACK|TESTPOINT|PAD|WIRE|SOLDER/i;
+const JST_KEYED_FP = /(?:^|[^A-Z0-9])JST(?:[-_](?:PH|SH|XH|GH|ZH|EH|PA|VH|ZR))?(?:[^A-Z0-9]|$)/i;
 const KEYED_FP = /USB[23]?[-_]?(?:C|A|B|MICRO|MINI|OTG|RECEPTACLE|PLUG)|(?:MICRO|MINI|TYPE)[-_]?USB|TYPE[-_]?C|XT30|XT60|XT90|HDMI|RJ45|RJ11/i;
 
 export function isGroundNet(name: string): boolean {
@@ -510,6 +512,11 @@ export function sanitizeSpiceName(raw: string): string {
   return s.length > 0 ? s : "_";
 }
 
+/** Single-line header/comment sanitizer: replaces CR/LF and all ASCII control chars (`< 0x20`, `0x7f`) with spaces. */
+export function sanitizeCommentLine(raw: string): string {
+  return raw.replace(/[\x00-\x1f\x7f]+/g, " ");
+}
+
 function footprintPackage(fp: string): string | null {
   const m = /(?:^|[^0-9])(0201|0402|0603|0805|1206|1210|1812|2010|2512)(?![0-9])/.exec(fp);
   return m ? m[1] : null;
@@ -525,6 +532,7 @@ function isConnector(c: ComponentIr): boolean {
 
 function connectorKeyed(c: ComponentIr): boolean {
   const fp = c.footprint_name;
+  if (JST_KEYED_FP.test(fp) && !UNKEYED_HW_FP.test(fp)) return true;
   if (UNKEYED_FP.test(fp)) return false;
   return KEYED_FP.test(fp);
 }
@@ -1265,7 +1273,7 @@ export function fmtR(r: number): string {
 // ngspice deck emission (same element list the MNA solver uses)
 // ---------------------------------------------------------------------------------------------
 
-const ascii = (t: string) => t.replace(/[\r\n]+/g, " ").replace(/Ω/g, "ohm").replace(/µ/g, "u").replace(/[^\x20-\x7e]/g, "?");
+const ascii = (t: string) => sanitizeCommentLine(t).replace(/Ω/g, "ohm").replace(/µ/g, "u").replace(/[^\x20-\x7e]/g, "?");
 const num = (v: number) => (Number.isInteger(v) ? String(v) : v.toPrecision(8).replace(/\.?0+(e|$)/, "$1"));
 
 export interface DeckOptions {

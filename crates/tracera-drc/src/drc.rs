@@ -766,10 +766,20 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                     .find(|(_, ids)| ids.iter().any(|id| id == &pad.id))
                     .map(|(a, _)| a.as_str());
                 let is_two_pin = comp.pads.len() == 2;
+                let is_pwr_or_gnd = matches!(pad.pin_type, PinType::PwrIn | PinType::PwrOut)
+                    || is_power_or_ground_pin_name(&pad.id)
+                    || comp.pin_aliases.iter().any(|(a, ids)| {
+                        ids.iter().any(|id| id == &pad.id) && is_power_or_ground_pin_name(a)
+                    });
                 let hint = if is_two_pin {
                     format!(
                         "wire {}.{} via net_add(\"<NET>\", [{}.{}])",
                         comp.refdes, pad.id, comp.refdes, pad.id
+                    )
+                } else if is_pwr_or_gnd {
+                    format!(
+                        "connect {}.{} to a net or add `| nc(\"{}\")`",
+                        comp.refdes, pad.id, pad.id
                     )
                 } else {
                     format!(
@@ -795,6 +805,26 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                         format_args!(
                             "unconnected pin {}.{}{} (wire via net_add(...) to connect)",
                             comp.refdes, pad.id, msg_alias
+                        ),
+                        Some(&hint),
+                        Some(&comp.refdes),
+                        Some(&pad.id),
+                        None,
+                    );
+                } else if is_pwr_or_gnd {
+                    push_viol_target(
+                        &mut rep.erc_errors,
+                        Severity::Error,
+                        ViolationKind::ErcUnconnectedPin,
+                        if has_outline { Some(comp.side) } else { None },
+                        if has_outline {
+                            Some(comp.pad_world_pos(pad))
+                        } else {
+                            None
+                        },
+                        format_args!(
+                            "unconnected pin {}.{}{} (add | nc(\"{}\"))",
+                            comp.refdes, pad.id, msg_alias, pad.id
                         ),
                         Some(&hint),
                         Some(&comp.refdes),
@@ -853,6 +883,21 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             };
 
             let mut drill_idx = None;
+            if pad.hole_type == HoleType::Pth && pad.drill_nm <= 0 {
+                push_viol(
+                    &mut rep.drc_errors,
+                    Severity::Error,
+                    ViolationKind::DrcDrillSize,
+                    None,
+                    Some(pos),
+                    format_args!(
+                        "PTH pad {} has non-positive drill {}mm",
+                        label,
+                        NmMm(pad.drill_nm, 3)
+                    ),
+                    Some("set a positive drill diameter on thru_hole pad"),
+                );
+            }
             if let Some((p0, p1, dia)) = comp.pad_slot_capsule(pad) {
                 if let Some((sx, sy)) = pad.slot_nm {
                     let minor = sx.min(sy);
@@ -1998,7 +2043,8 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
     }
 
     // 6c. Copper, pour & via keepouts
-    for k in state.keepouts.iter() {
+    let mut seen_via_keepouts: BTreeSet<(usize, usize, u8)> = BTreeSet::new();
+    for (ki, k) in state.keepouts.iter().enumerate() {
         let kbb = k.shape.bbox();
         if k.block_copper {
             for it in &items {
@@ -2009,6 +2055,13 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                     continue;
                 }
                 if keepout_to_geom_dist_nm(&k.shape, &it.geom) == 0 {
+                    if !it.is_pad {
+                        if let Some(drill_idx) = it.owner_drill_idx {
+                            if !seen_via_keepouts.insert((drill_idx, ki, 0)) {
+                                continue;
+                            }
+                        }
+                    }
                     push_viol(
                         &mut rep.drc_errors,
                         Severity::Error,
@@ -2634,6 +2687,144 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
             }
         }
     }
+}
+
+fn is_power_or_ground_atom(up: &str) -> bool {
+    if up.is_empty() {
+        return false;
+    }
+    let s = up.trim_start_matches('+');
+    let no_sign = s.trim_start_matches('-');
+    if matches!(
+        s,
+        "V+" | "V-"
+            | "VM"
+            | "VMOT"
+            | "BAT"
+            | "BAT+"
+            | "BAT-"
+            | "BATT"
+            | "BATT+"
+            | "BATT-"
+            | "SW"
+            | "VSW"
+            | "VSYS"
+            | "VREG"
+            | "VREF"
+            | "VEE"
+            | "VPP"
+            | "VPWR"
+            | "PWR"
+            | "COM"
+            | "RTN"
+            | "RET"
+            | "EARTH"
+            | "CHASSIS"
+            | "PE"
+            | "IOVDD"
+            | "DOVDD"
+            | "PVDD"
+            | "AVDD"
+            | "DVDD"
+            | "VDDA"
+            | "VDDD"
+            | "VDDIO"
+            | "VCORE"
+            | "VDRV"
+            | "AVCC"
+            | "DVCC"
+            | "PVCC"
+            | "VCCIO"
+            | "VCCA"
+            | "PVIN"
+            | "AVIN"
+            | "SVIN"
+            | "VSSA"
+            | "VSSB"
+            | "AVSS"
+            | "DVSS"
+            | "GNDA"
+            | "GNDD"
+            | "GNDP"
+            | "GNDPWR"
+            | "PGND"
+            | "AGND"
+            | "DGND"
+            | "SGND"
+            | "GND"
+            | "VSS"
+            | "VDD"
+            | "VCC"
+            | "VIN"
+            | "VOUT"
+            | "VBUS"
+            | "VBAT"
+            | "VBATT"
+            | "V_BAT"
+            | "V_IN"
+            | "V_OUT"
+            | "V_DD"
+            | "V_SS"
+            | "V_3V3"
+            | "V_5V"
+            | "EPAD"
+            | "EP"
+            | "3V3"
+            | "3.3V"
+            | "V3V3"
+            | "5V"
+            | "5V0"
+            | "1V8"
+            | "2V8"
+            | "2V5"
+            | "1V2"
+            | "1V5"
+            | "12V"
+            | "24V"
+    ) || matches!(
+        no_sign,
+        "3V3" | "3.3V" | "5V" | "5V0" | "1V8" | "2V8" | "2V5" | "1V2" | "1V5" | "12V" | "24V"
+            | "VEE" | "VDD" | "VCC" | "VSS" | "VREF"
+    ) {
+        return true;
+    }
+    const BROAD_PFX: &[&str] = &[
+        "GND", "VSS", "VDD", "VCC", "AVDD", "DVDD", "PVDD", "IOVDD", "DOVDD", "AVCC", "DVCC",
+        "PVCC", "AVSS", "DVSS", "AGND", "DGND", "PGND", "SGND", "EPAD", "VBUS", "VBAT", "BATT",
+        "VIN", "VOUT", "V_IN", "V_OUT", "V_DD", "V_SS", "V_3V3", "V_5V", "VSYS", "VMOT", "VREF",
+        "VREG", "VDDA", "VDDD", "VDDIO", "VCORE", "VDRV", "VSW", "VEE", "VPP", "VPWR", "PVIN",
+        "AVIN", "SVIN", "V3V3", "3V3", "5V", "1V8", "2V8", "2V5", "1V2", "1V5", "12V", "24V",
+    ];
+    for pfx in BROAD_PFX {
+        if no_sign.starts_with(pfx) {
+            return true;
+        }
+    }
+    for pfx in ["VM", "BAT", "SW", "EP", "PWR"] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_power_or_ground_pin_name(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    if is_power_or_ground_atom(&up) {
+        return true;
+    }
+    if up
+        .split(|c: char| matches!(c, '.' | ':' | '/') || c.is_ascii_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .any(is_power_or_ground_atom)
+    {
+        return true;
+    }
+    up.split(|c: char| matches!(c, '_' | '-' | '/' | '.' | ':') || c.is_ascii_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .any(is_power_or_ground_atom)
 }
 
 pub(crate) fn is_power_rail_net(net: &Net) -> bool {
@@ -7881,6 +8072,116 @@ mod tests {
             !rep_tp.lint_warnings.iter().any(|w| w.kind == ViolationKind::DrcSilkscreen),
             "concentric hollow silkscreen ring clear of mask must not warn: {:?}",
             rep_tp.lint_warnings
+        );
+    }
+
+    #[test]
+    fn r7_pth_zero_drill_vref_hint_and_dedup_via_keepout() {
+        // 1. P0-7: HoleType::Pth pad with drill_nm <= 0 emits DrcDrillSize Error.
+        let mut st_pth = base_board(30, 20);
+        let mut bad_pad = make_smd_pad("1", Pt::new(0, 0), 1_600_000, 1_600_000);
+        bad_pad.hole_type = HoleType::Pth;
+        bad_pad.drill_nm = 0;
+        let j1 = make_comp("J1", Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM), vec![bad_pad]);
+        Arc::make_mut(&mut st_pth.components).insert("J1".into(), j1);
+        let rep_pth = verify_board(&st_pth);
+        assert!(
+            rep_pth.drc_errors.iter().any(|e| e.kind == ViolationKind::DrcDrillSize),
+            "PTH pad with drill_nm=0 must emit DrcDrillSize: {:?}",
+            rep_pth.drc_errors
+        );
+
+        // 2. P1-3: Unconnected VREF/power/GND pins omit `| unused_nc() or`; signal pins keep it.
+        let mut st_nc = base_board(30, 20);
+        let mut u1 = make_comp(
+            "U1",
+            Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, 0), 400_000, 400_000),
+                make_smd_pad("5", Pt::new(1_000_000, 0), 400_000, 400_000),
+                make_smd_pad("6", Pt::new(2_000_000, 0), 400_000, 400_000),
+                make_smd_pad("7", Pt::new(3_000_000, 0), 400_000, 400_000),
+                make_smd_pad("8", Pt::new(4_000_000, 0), 400_000, 400_000),
+            ],
+        );
+        u1.pin_aliases.insert("GPIO1".into(), vec!["1".into()]);
+        u1.pin_aliases.insert("VREF".into(), vec!["5".into()]);
+        u1.pin_aliases.insert("GND".into(), vec!["6".into()]);
+        u1.pin_aliases.insert("AVDD".into(), vec!["7".into()]);
+        u1.pin_aliases.insert("EPAD".into(), vec!["8".into()]);
+        Arc::make_mut(&mut st_nc.components).insert("U1".into(), u1);
+        let rep_nc = verify_board(&st_nc);
+        for pid in ["5", "6", "7", "8"] {
+            let e = rep_nc
+                .erc_errors
+                .iter()
+                .find(|v| v.pad_id.as_deref() == Some(pid))
+                .expect("expected ERC error");
+            assert!(
+                !e.message.contains("unused_nc()"),
+                "power/VREF pin {pid} must not suggest unused_nc(): {}",
+                e.message
+            );
+            assert!(
+                e.message.contains(&format!("(add | nc(\"{pid}\"))")),
+                "power/VREF pin {pid} should suggest nc() only: {}",
+                e.message
+            );
+            assert!(
+                !e.hint.as_deref().unwrap_or("").contains("unused_nc()"),
+                "hint for {pid} must omit unused_nc(): {:?}",
+                e.hint
+            );
+        }
+        let gpio_e = rep_nc
+            .erc_errors
+            .iter()
+            .find(|v| v.pad_id.as_deref() == Some("1"))
+            .expect("expected GPIO1 ERC error");
+        assert!(gpio_e.message.contains("unused_nc()"));
+
+        // 3. P2-3: Single through-via inside a KeepoutLayers::Both copper keepout emits 1 error (not 2).
+        let mut st_ko = base_board(30, 20);
+        Arc::make_mut(&mut st_ko.keepouts).push(Keepout {
+            label: "KO_CU_BOTH".into(),
+            shape: KeepoutShape::Rect(RectNm::new(
+                10 * NM_PER_MM,
+                5 * NM_PER_MM,
+                20 * NM_PER_MM,
+                15 * NM_PER_MM,
+            )),
+            layers: KeepoutLayers::Both,
+            block_copper: true,
+            block_pour: false,
+            block_vias: false,
+            block_components: false,
+            owner_ref: None,
+        });
+        Arc::make_mut(&mut st_ko.vias).push(Via {
+            pos: Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+            drill_nm: 300_000,
+            outer_dia_nm: 600_000,
+            net: "SIG".into(),
+            origin: CopperOrigin::Manual(None),
+            tented_top: true,
+            tented_bottom: true,
+            locked: false,
+            start_layer: Layer::Top,
+            end_layer: Layer::Bottom,
+            kind: ViaKind::Through,
+            filled_capped: false,
+        });
+        let rep_ko = verify_board(&st_ko);
+        let hits: Vec<_> = rep_ko
+            .drc_errors
+            .iter()
+            .filter(|e| e.message.contains("intrudes into copper keepout 'KO_CU_BOTH'"))
+            .collect();
+        assert_eq!(
+            hits.len(),
+            1,
+            "single via must emit exactly 1 copper keepout violation, got: {:?}",
+            hits
         );
     }
 }

@@ -3,6 +3,7 @@
  */
 
 import { CheckSummary, Finding, SpiceAnalysis, Status } from "./checks.ts";
+import { sanitizeCommentLine } from "./models.ts";
 import { eng } from "./values.ts";
 
 export interface PluginViolation {
@@ -63,7 +64,7 @@ export function violationsOf(a: SpiceAnalysis): PluginViolation[] {
 }
 
 function mdEscape(s: string): string {
-  return s.replace(/\|/g, "\\|").replace(/\n/g, " ");
+  return sanitizeCommentLine(s).replace(/\|/g, "\\|");
 }
 
 function findingRows(fs: Finding[]): string[] {
@@ -75,15 +76,15 @@ function findingRows(fs: Finding[]): string[] {
 export function renderMarkdown(a: SpiceAnalysis, boardName = "board"): string {
   const L: string[] = [];
   const c = a.circuit;
-  L.push(`# SPICE physics verification — ${boardName}`);
+  L.push(`# SPICE physics verification — ${sanitizeCommentLine(boardName)}`);
   L.push("");
-  L.push(`- **Backend:** ${a.backend.reason}`);
-  const conv = [a.nominal, ...a.reverse].map((s) => `${s.name}: ${s.op.converged ? `converged (${s.op.backend}${s.op.iterations ? `, ${s.op.iterations} Newton iterations` : ""}${s.op.notes.length ? `, ${s.op.notes.join("; ")}` : ""})` : `**did not converge** (${s.op.notes.join("; ")})`}`);
+  L.push(`- **Backend:** ${sanitizeCommentLine(a.backend.reason)}`);
+  const conv = [a.nominal, ...a.reverse].map((s) => `${sanitizeCommentLine(s.name)}: ${s.op.converged ? `converged (${sanitizeCommentLine(s.op.backend)}${s.op.iterations ? `, ${s.op.iterations} Newton iterations` : ""}${s.op.notes.length ? `, ${sanitizeCommentLine(s.op.notes.join("; "))}` : ""})` : `**did not converge** (${sanitizeCommentLine(s.op.notes.join("; "))})`}`);
   L.push(`- **Operating points:** ${conv.join(" · ")}`);
-  L.push(`- **Transient analyses:** ${a.trans.length} (${[...new Set(a.trans.map((t) => t.result.backend))].join(", ") || "none"})`);
+  L.push(`- **Transient analyses:** ${a.trans.length} (${sanitizeCommentLine([...new Set(a.trans.map((t) => t.result.backend))].join(", ") || "none")})`);
   L.push(`- **Circuit:** ${c.nodes.length} nodes, ${c.elements.length} elements; ngspice deck in \`spice_netlist.cir\``);
   if (c.panelInfo) {
-    L.push(`- **Panel:** Panelized board detected (${c.panelInfo.cols}x${c.panelInfo.rows} tiles); simulating canonical tile ${c.panelInfo.canonicalTile}`);
+    L.push(`- **Panel:** Panelized board detected (${c.panelInfo.cols}x${c.panelInfo.rows} tiles); simulating canonical tile ${sanitizeCommentLine(c.panelInfo.canonicalTile)}`);
   }
   L.push("");
   L.push("## Summary");
@@ -93,16 +94,16 @@ export function renderMarkdown(a: SpiceAnalysis, boardName = "board"): string {
   for (const k of a.checks) {
     const e = k.findings.filter((f) => f.status === "FAIL").length;
     const w = k.findings.filter((f) => f.status === "WARN").length;
-    L.push(`| ${k.id} | ${k.title} | **${k.status}** | ${e} | ${w} |`);
+    L.push(`| ${k.id} | ${mdEscape(k.title)} | **${k.status}** | ${e} | ${w} |`);
   }
   L.push("");
   L.push("## Model assumptions");
   L.push("");
-  for (const s of c.assumptions) L.push(`- ${s}`);
+  for (const s of c.assumptions) L.push(`- ${sanitizeCommentLine(s)}`);
   if (c.unknownValues.length) {
-    L.push(`- **Unknown values (left open):** ${c.unknownValues.map((u) => `${u.refdes} '${u.value}' (${u.role})`).join(", ")}. Checks that depend on them are SKIPPED, not guessed.`);
+    L.push(`- **Unknown values (left open):** ${c.unknownValues.map((u) => sanitizeCommentLine(`${u.refdes} '${u.value}' (${u.role})`)).join(", ")}. Checks that depend on them are SKIPPED, not guessed.`);
   }
-  if (c.notModeled.length) L.push(`- **Not modeled:** ${c.notModeled.map((n) => `${n.refdes} (${n.reason})`).join(", ")}`);
+  if (c.notModeled.length) L.push(`- **Not modeled:** ${c.notModeled.map((n) => sanitizeCommentLine(`${n.refdes} (${n.reason})`)).join(", ")}`);
   L.push("- Connectors, switches, crystals and ICs without a behavioral model are open circuits; capacitors are open at DC.");
   L.push("");
   L.push("### Device models");
@@ -111,22 +112,22 @@ export function renderMarkdown(a: SpiceAnalysis, boardName = "board"): string {
   L.push("|---|---|---|");
   for (const p of [...c.parts.values()].sort((x, y) => x.refdes.localeCompare(y.refdes, "en", { numeric: true }))) {
     if (p.role === "capacitor") continue;
-    L.push(`| ${p.refdes} | ${p.role} | ${mdEscape(p.label)} |`);
+    L.push(`| ${mdEscape(p.refdes)} | ${mdEscape(p.role)} | ${mdEscape(p.label)} |`);
   }
   L.push("");
   L.push("## Operating point (nominal)");
   L.push("");
-  const revHdr = a.reverse.map((r) => ` ${r.name} |`).join("");
+  const revHdr = a.reverse.map((r) => ` ${mdEscape(r.name)} |`).join("");
   L.push(`| Net | Nominal |${revHdr} Role |`);
   L.push(`|---|---|${a.reverse.map(() => "---|").join("")}---|`);
   for (const r of a.rails) {
     const node = c.netToNode.get(r.net) ?? "";
     const rev = a.reverse.map((s) => ` ${(s.op.v.get(node) ?? 0).toFixed(3)} V |`).join("");
-    L.push(`| ${r.net} | ${r.volts.toFixed(3)} V |${rev} ${r.role} |`);
+    L.push(`| ${mdEscape(r.net)} | ${r.volts.toFixed(3)} V |${rev} ${mdEscape(r.role)} |`);
   }
   for (const s of c.sources) {
     const o = a.nominal.ops.get(s.name);
-    if (o) L.push(`\nInput ${s.net}: ${s.volts} V, ${eng(o.i, "A")} (${eng(o.p, "W")}).`);
+    if (o) L.push(`\nInput ${sanitizeCommentLine(s.net)}: ${s.volts} V, ${eng(o.i, "A")} (${eng(o.p, "W")}).`);
   }
   L.push("");
   for (const k of a.checks) L.push(...renderCheck(k));
@@ -138,7 +139,7 @@ export function renderMarkdown(a: SpiceAnalysis, boardName = "board"): string {
     for (const t of a.trans) {
       const node = c.netToNode.get(t.net) ?? "";
       const w = t.result.v.get(node) ?? [];
-      L.push(`| ${t.label} | ${t.net} | ${t.result.backend}${t.result.ok ? "" : " (failed)"} | ${eng(t.result.t[t.result.t.length - 1] ?? 0, "s")} | ${(w[w.length - 1] ?? 0).toFixed(3)} V |`);
+      L.push(`| ${mdEscape(t.label)} | ${mdEscape(t.net)} | ${mdEscape(t.result.backend)}${t.result.ok ? "" : " (failed)"} | ${eng(t.result.t[t.result.t.length - 1] ?? 0, "s")} | ${(w[w.length - 1] ?? 0).toFixed(3)} V |`);
     }
     L.push("");
   }
@@ -148,7 +149,7 @@ export function renderMarkdown(a: SpiceAnalysis, boardName = "board"): string {
 }
 
 function renderCheck(k: CheckSummary): string[] {
-  const L = [`## Check ${k.id}: ${k.title} — ${k.status}`, ""];
+  const L = [`## Check ${k.id}: ${sanitizeCommentLine(k.title)} — ${k.status}`, ""];
   if (k.findings.length === 0) L.push("_Nothing to check._");
   else L.push(...findingRows(k.findings));
   L.push("");
@@ -193,5 +194,5 @@ function round(v: number): number {
 }
 
 export function renderDecks(a: SpiceAnalysis): string {
-  return a.decks.map((d) => `* ==== ${d.name} ====\n${d.deck}`).join("\n");
+  return a.decks.map((d) => `* ==== ${sanitizeCommentLine(d.name)} ====\n${d.deck}`).join("\n");
 }

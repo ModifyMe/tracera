@@ -670,9 +670,13 @@ fn is_plain_unsigned_number(tok: &str) -> bool {
     seen_digit
 }
 
+const VALUE_DELIMS: &[char] = &[
+    ' ', '\t', '\u{00a0}', '_', ',', '/', ';', '=', '(', ')', '[', ']',
+];
+
 fn split_and_coalesce_value_tokens(raw: &str) -> Vec<String> {
     let parts: Vec<&str> = raw
-        .split([' ', '\t', ',', '/', ';', '=', '(', ')', '[', ']'])
+        .split(VALUE_DELIMS)
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .collect();
@@ -704,7 +708,7 @@ fn bridge_resistance_ohms(comp: &Component) -> Option<f64> {
             up.as_str(),
             "JUMPER" | "SHUNT" | "SHORT" | "SOLDER_JUMPER" | "0R_BRIDGE"
         ) || up
-            .split([' ', '\t', ',', '/', ';', '=', '(', ')', '[', ']'])
+            .split([' ', '\t', '\u{00a0}', ',', '/', ';', '=', '(', ')', '[', ']'])
             .any(|tok| {
                 matches!(
                     tok.trim(),
@@ -716,28 +720,120 @@ fn bridge_resistance_ohms(comp: &Component) -> Option<f64> {
         }
     }
     let tokens = split_and_coalesce_value_tokens(&comp.value);
-    if comp.refdes.starts_with("FB") || is_inductor(comp) {
-        if tokens.len() <= 1 {
-            return tokens
-                .first()
-                .and_then(|t| parse_resistance_ohms(t))
-                .or_else(|| parse_resistance_ohms(&comp.value));
+    if tokens.len() <= 1 {
+        return tokens
+            .first()
+            .and_then(|t| parse_resistance_ohms(t))
+            .or_else(|| parse_resistance_ohms(&comp.value));
+    }
+    // Multi-token values: require an explicit ohm unit so package codes like "0603" in
+    // "0603_0R" are never misparsed as 603 Ohms.
+    let mut best: Option<f64> = None;
+    for tok in &tokens {
+        if !token_has_ohm_unit(tok) {
+            continue;
         }
-        let mut best: Option<f64> = None;
-        for tok in &tokens {
-            if !token_has_ohm_unit(tok) {
+        if let Some(ohms) = parse_resistance_ohms(tok) {
+            best = Some(best.map_or(ohms, |b| b.min(ohms)));
+        }
+    }
+    best
+}
+
+/// Solve exact effective resistance `R_eq(src, gnd)` in Ohms for a connected resistive network
+/// (`n_nodes <= 64`) using Gaussian elimination with partial pivoting on the grounded nodal
+/// admittance matrix (`G * V = I`, `I[src] = 1.0`, `V[gnd] = 0`).
+#[inline(never)]
+fn solve_effective_resistance_ohms(
+    n_nodes: usize,
+    edges: &[(usize, usize, f64)],
+    src: usize,
+    gnd: usize,
+) -> Option<f64> {
+    if n_nodes < 2 || src == gnd || src >= n_nodes || gnd >= n_nodes {
+        return None;
+    }
+    let dim = n_nodes - 1;
+    let map_idx = |u: usize| -> Option<usize> {
+        if u == gnd {
+            None
+        } else if u > gnd {
+            Some(u - 1)
+        } else {
+            Some(u)
+        }
+    };
+    let mut mat = vec![0.0f64; dim * dim];
+    for &(u, v, cond) in edges {
+        if u == v || !cond.is_finite() || cond <= 0.0 {
+            continue;
+        }
+        let mu = map_idx(u);
+        let mv = map_idx(v);
+        if let Some(i) = mu {
+            mat[i * dim + i] += cond;
+        }
+        if let Some(j) = mv {
+            mat[j * dim + j] += cond;
+        }
+        if let (Some(i), Some(j)) = (mu, mv) {
+            mat[i * dim + j] -= cond;
+            mat[j * dim + i] -= cond;
+        }
+    }
+    let src_i = map_idx(src)?;
+    let mut rhs = vec![0.0f64; dim];
+    rhs[src_i] = 1.0;
+
+    // Forward elimination with partial pivoting.
+    for col in 0..dim {
+        let mut piv_row = col;
+        let mut piv_abs = mat[col * dim + col].abs();
+        for row in (col + 1)..dim {
+            let v = mat[row * dim + col].abs();
+            if v > piv_abs {
+                piv_abs = v;
+                piv_row = row;
+            }
+        }
+        if !piv_abs.is_finite() || piv_abs < 1e-18 {
+            return None;
+        }
+        if piv_row != col {
+            for k in col..dim {
+                mat.swap(col * dim + k, piv_row * dim + k);
+            }
+            rhs.swap(col, piv_row);
+        }
+        let diag = mat[col * dim + col];
+        for row in (col + 1)..dim {
+            let factor = mat[row * dim + col] / diag;
+            if factor == 0.0 {
                 continue;
             }
-            if let Some(ohms) = parse_resistance_ohms(tok) {
-                best = Some(best.map_or(ohms, |b| b.min(ohms)));
+            mat[row * dim + col] = 0.0;
+            for k in (col + 1)..dim {
+                mat[row * dim + k] -= factor * mat[col * dim + k];
             }
+            rhs[row] -= factor * rhs[col];
         }
-        return best;
     }
-    tokens
-        .first()
-        .and_then(|t| parse_resistance_ohms(t))
-        .or_else(|| parse_resistance_ohms(&comp.value))
+
+    // Back substitution.
+    let mut x = vec![0.0f64; dim];
+    for row in (0..dim).rev() {
+        let mut acc = rhs[row];
+        for k in (row + 1)..dim {
+            acc -= mat[row * dim + k] * x[k];
+        }
+        let diag = mat[row * dim + row];
+        if !diag.is_finite() || diag.abs() < 1e-18 {
+            return None;
+        }
+        x[row] = acc / diag;
+    }
+    let r_eq = x[src_i];
+    if r_eq.is_finite() { Some(r_eq) } else { None }
 }
 
 impl<'a> ZeroOhmGroups<'a> {
@@ -762,25 +858,27 @@ impl<'a> ZeroOhmGroups<'a> {
         let mut edges: Vec<(usize, usize, f64)> = Vec::new();
         for comp in state.components.values() {
             let cu_pads = comp.pads.iter().filter(|p| p.has_copper()).count();
-            let is_bridge = (2..=4).contains(&cu_pads)
+            let is_bridge = (2..=8).contains(&cu_pads)
                 && (is_resistor(comp)
                     || is_inductor(comp)
                     || comp.refdes.starts_with('R')
                     || comp.refdes.starts_with("FB")
                     || comp.refdes.starts_with("JP")
-                    || comp.refdes.starts_with("SJ"));
+                    || comp.refdes.starts_with("SJ")
+                    || comp.refdes.starts_with('F')
+                    || comp.refdes.starts_with("NT"));
             if !is_bridge {
                 continue;
             }
             let Some(ohms) = bridge_resistance_ohms(comp) else {
                 continue;
             };
-            let mut nets: [&str; 4] = [""; 4];
+            let mut nets: [&str; 8] = [""; 8];
             let mut count = 0usize;
             for pad in &comp.pads {
                 if pad.has_copper() {
                     if let Some(nn) = pad_net(pad_to_net, &comp.refdes, &pad.id) {
-                        if !nets[..count].contains(&nn) && count < 4 {
+                        if !nets[..count].contains(&nn) && count < 8 {
                             nets[count] = nn;
                             count += 1;
                         }
@@ -790,7 +888,7 @@ impl<'a> ZeroOhmGroups<'a> {
             if count < 2 {
                 continue;
             }
-            let mut idxs = [0usize; 4];
+            let mut idxs = [0usize; 8];
             let mut icount = 0usize;
             for &nn in &nets[..count] {
                 if let Ok(idx) = g.names.binary_search(&nn) {
@@ -931,6 +1029,154 @@ impl<'a> ZeroOhmGroups<'a> {
             edges = collapsed.into_iter().flatten().collect();
             if !reduced {
                 break;
+            }
+        }
+        // Step C (exact nodal admittance): for any remaining resistive mesh whose connected
+        // component has <= 64 nodes and >= 2 power/GND rail roots, compute exact effective
+        // resistance R_eq(r_a, r_b) via Gaussian elimination with partial pivoting.
+        if !edges.is_empty() {
+            let mut visited = vec![false; n];
+            let mut local_idx = vec![usize::MAX; n];
+            let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+            for _round in 0..32 {
+                if edges.is_empty() {
+                    break;
+                }
+                let mut remapped: Vec<((usize, usize), f64)> = Vec::with_capacity(edges.len());
+                for &(u, v, r) in &edges {
+                    let ru = g.find(u);
+                    let rv = g.find(v);
+                    if ru == rv || !r.is_finite() || r <= 0.0 {
+                        continue;
+                    }
+                    remapped.push(((ru.min(rv), ru.max(rv)), 1.0 / r));
+                }
+                tracera_core::compact_sort_by(&mut remapped, |x, y| x.0.cmp(&y.0));
+                for list in &mut adj {
+                    list.clear();
+                }
+                let mut collapsed: Vec<(usize, usize, f64)> = Vec::with_capacity(remapped.len());
+                let mut direct_merged = false;
+                let mut i = 0usize;
+                while i < remapped.len() {
+                    let pair = remapped[i].0;
+                    let mut g_sum = 0.0f64;
+                    while i < remapped.len() && remapped[i].0 == pair {
+                        g_sum += remapped[i].1;
+                        i += 1;
+                    }
+                    if g_sum > 0.0 && g_sum.is_finite() {
+                        let r_eq = 1.0 / g_sum;
+                        if r_eq <= 0.1 + 1e-6 {
+                            let ra = g.find(pair.0);
+                            let rb = g.find(pair.1);
+                            if ra != rb {
+                                if ra < rb {
+                                    g.parent[rb] = ra;
+                                } else {
+                                    g.parent[ra] = rb;
+                                }
+                                g.has_merges = true;
+                                direct_merged = true;
+                            }
+                        } else {
+                            collapsed.push((pair.0, pair.1, r_eq));
+                            adj[pair.0].push((pair.1, g_sum));
+                            adj[pair.1].push((pair.0, g_sum));
+                        }
+                    }
+                }
+                edges = collapsed;
+                if direct_merged {
+                    continue;
+                }
+                root_is_rail.fill(false);
+                for (idx, &is_r) in is_rail_or_gnd.iter().enumerate() {
+                    if is_r {
+                        let r = g.find(idx);
+                        root_is_rail[r] = true;
+                    }
+                }
+                visited.fill(false);
+                let mut to_union: Vec<(usize, usize)> = Vec::new();
+                let mut stack: Vec<usize> = Vec::new();
+                let mut comp_nodes: Vec<usize> = Vec::new();
+                let mut rail_nodes: Vec<usize> = Vec::new();
+                let mut comp_edges: Vec<(usize, usize, f64)> = Vec::new();
+                for start in 0..n {
+                    if visited[start] || adj[start].is_empty() {
+                        continue;
+                    }
+                    comp_nodes.clear();
+                    rail_nodes.clear();
+                    stack.clear();
+                    visited[start] = true;
+                    stack.push(start);
+                    while let Some(u) = stack.pop() {
+                        comp_nodes.push(u);
+                        if root_is_rail[u] {
+                            rail_nodes.push(u);
+                        }
+                        for &(v, _) in &adj[u] {
+                            if !visited[v] {
+                                visited[v] = true;
+                                stack.push(v);
+                            }
+                        }
+                    }
+                    if rail_nodes.len() < 2 || comp_nodes.len() > 64 {
+                        continue;
+                    }
+                    for (li, &node) in comp_nodes.iter().enumerate() {
+                        local_idx[node] = li;
+                    }
+                    comp_edges.clear();
+                    for &u in &comp_nodes {
+                        let lu = local_idx[u];
+                        for &(v, cond) in &adj[u] {
+                            if u < v {
+                                comp_edges.push((lu, local_idx[v], cond));
+                            }
+                        }
+                    }
+                    for ia in 0..rail_nodes.len() {
+                        let ra = rail_nodes[ia];
+                        let la = local_idx[ra];
+                        for &rb in &rail_nodes[(ia + 1)..] {
+                            let lb = local_idx[rb];
+                            if let Some(r_eq) = solve_effective_resistance_ohms(
+                                comp_nodes.len(),
+                                &comp_edges,
+                                la,
+                                lb,
+                            ) {
+                                if r_eq.is_finite() && (0.0..=0.1 + 1e-6).contains(&r_eq) {
+                                    to_union.push((ra, rb));
+                                }
+                            }
+                        }
+                    }
+                    for &node in &comp_nodes {
+                        local_idx[node] = usize::MAX;
+                    }
+                }
+                let mut any_merged = false;
+                for (a, b) in to_union {
+                    let ra = g.find(a);
+                    let rb = g.find(b);
+                    if ra != rb {
+                        if ra < rb {
+                            g.parent[rb] = ra;
+                        } else {
+                            g.parent[ra] = rb;
+                        }
+                        g.has_merges = true;
+                        any_merged = true;
+                    }
+                }
+                if !any_merged {
+                    break;
+                }
             }
         }
         g
@@ -3880,5 +4126,185 @@ mod tests {
                 "{refd} ({val:?}) must NOT false-fire CircuitPowerDomainShort"
             );
         }
+    }
+
+    #[test]
+    fn r7_a_exact_laplacian_mesh_and_token_component_blind_spots() {
+        // 1. mesh_3node_0p14: triangle of 0.14R -> R_eq = 0.14 || 0.28 = 0.0933R <= 0.1R
+        let mut st_tri = BoardState::new();
+        add_comp(&mut st_tri, comp("R1", "RES_0603", "0.14R", &["1", "2"]));
+        add_comp(&mut st_tri, comp("R2", "RES_0603", "0.14R", &["1", "2"]));
+        add_comp(&mut st_tri, comp("R3", "RES_0603", "0.14R", &["1", "2"]));
+        add_net(&mut st_tri, "3V3", &[("R1", "1"), ("R2", "1")], true, None);
+        add_net(&mut st_tri, "M", &[("R2", "2"), ("R3", "1")], false, None);
+        add_net(&mut st_tri, "5V", &[("R1", "2"), ("R3", "2")], true, None);
+        let req_tri = solve_effective_resistance_ohms(
+            3,
+            &[(0, 1, 1.0 / 0.14), (0, 2, 1.0 / 0.14), (1, 2, 1.0 / 0.14)],
+            0,
+            1,
+        )
+        .unwrap();
+        assert!((req_tri - 0.14 * 2.0 / 3.0).abs() < 1e-9, "got {req_tri}");
+        assert!(
+            crate::verify_board(&st_tri)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "mesh_3node_0p14 must fail CircuitPowerDomainShort"
+        );
+
+        // 2. wheatstone_2x_par_0p15: non-series-parallel 4-node Wheatstone bridge where each outer
+        //    arm has 2x parallel 0.15R (= 0.075R) and a cross-bridge resistor 0.15R -> R_eq = 0.075R.
+        let mut st_ws = BoardState::new();
+        for refd in ["R1a", "R1b", "R2a", "R2b", "R3a", "R3b", "R4a", "R4b", "Rb"] {
+            add_comp(&mut st_ws, comp(refd, "RES_0603", "0.15R", &["1", "2"]));
+        }
+        add_net(
+            &mut st_ws,
+            "3V3",
+            &[("R1a", "1"), ("R1b", "1"), ("R2a", "1"), ("R2b", "1")],
+            true,
+            None,
+        );
+        add_net(
+            &mut st_ws,
+            "M1",
+            &[("R1a", "2"), ("R1b", "2"), ("R3a", "1"), ("R3b", "1"), ("Rb", "1")],
+            false,
+            None,
+        );
+        add_net(
+            &mut st_ws,
+            "M2",
+            &[("R2a", "2"), ("R2b", "2"), ("R4a", "1"), ("R4b", "1"), ("Rb", "2")],
+            false,
+            None,
+        );
+        add_net(
+            &mut st_ws,
+            "5V",
+            &[("R3a", "2"), ("R3b", "2"), ("R4a", "2"), ("R4b", "2")],
+            true,
+            None,
+        );
+        assert!(
+            crate::verify_board(&st_ws)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "wheatstone_2x_par_0p15 (R_eq=0.075R) must fail CircuitPowerDomainShort"
+        );
+
+        // 3. deg3_tie_0p14: intermediate nodes M1 & M2 both have degree 3 so series reduction stops,
+        //    leaving an irreducible mesh with R_eq(3V3, 5V) = 0.0933R <= 0.1R.
+        let mut st_d3 = BoardState::new();
+        for refd in ["R1", "R2", "R3", "R4", "R5", "R6"] {
+            add_comp(&mut st_d3, comp(refd, "RES_0603", "0.14R", &["1", "2"]));
+        }
+        add_net(&mut st_d3, "3V3", &[("R1", "1"), ("R2", "1"), ("R6", "1")], true, None);
+        add_net(&mut st_d3, "M1", &[("R1", "2"), ("R3", "1"), ("R5", "1")], false, None);
+        add_net(&mut st_d3, "M2", &[("R2", "2"), ("R4", "1"), ("R5", "2")], false, None);
+        add_net(&mut st_d3, "5V", &[("R3", "2"), ("R4", "2"), ("R6", "2")], true, None);
+        // R_eq(3V3, 5V) = 0.14 || 0.14 = 0.07R (since M1-M2 bridge cancels by symmetry)
+        assert!(
+            crate::verify_board(&st_d3)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "deg3_tie_0p14 irreducible mesh must fail CircuitPowerDomainShort"
+        );
+
+        // Also test exact asymmetric irreducible deg-3 mesh with R_eq = 0.0933R (0.14R in || with two 0.14R legs + high-R cross tie 10R).
+        let mut st_d3_exact = BoardState::new();
+        for (refd, val) in [
+            ("R1", "0.14R"),
+            ("R2", "0.14R"),
+            ("R3", "0.14R"),
+            ("R4", "10R"),
+            ("R5", "10R"),
+            ("R6", "10R"),
+        ] {
+            add_comp(&mut st_d3_exact, comp(refd, "RES_0603", val, &["1", "2"]));
+        }
+        add_net(&mut st_d3_exact, "3V3", &[("R1", "1"), ("R2", "1"), ("R4", "1")], true, None);
+        add_net(&mut st_d3_exact, "M1", &[("R1", "2"), ("R3", "1"), ("R6", "1")], false, None);
+        add_net(&mut st_d3_exact, "M2", &[("R4", "2"), ("R5", "1"), ("R6", "2")], false, None);
+        add_net(&mut st_d3_exact, "5V", &[("R2", "2"), ("R3", "2"), ("R5", "2")], true, None);
+        assert!(
+            crate::verify_board(&st_d3_exact)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "deg3_tie_0p14 (R_eq~0.093R) must fail CircuitPowerDomainShort"
+        );
+
+        // 4. Negative controls: higher-resistance meshes (R_eq > 0.15R) must stay clean.
+        let mut st_hi = BoardState::new();
+        for refd in ["R1", "R2", "R3", "R4", "R5"] {
+            add_comp(&mut st_hi, comp(refd, "RES_0603", "0.2R", &["1", "2"]));
+        }
+        add_net(&mut st_hi, "3V3", &[("R1", "1"), ("R2", "1")], true, None);
+        add_net(&mut st_hi, "M1", &[("R1", "2"), ("R3", "1"), ("R5", "1")], false, None);
+        add_net(&mut st_hi, "M2", &[("R2", "2"), ("R4", "1"), ("R5", "2")], false, None);
+        add_net(&mut st_hi, "5V", &[("R3", "2"), ("R4", "2")], true, None);
+        assert!(
+            !crate::verify_board(&st_hi)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "0.2R Wheatstone bridge (R_eq=0.2R) must NOT trigger CircuitPowerDomainShort"
+        );
+
+        // 5. P1-1 token blind spots and F*/NT*/5-pad Kelvin bridge components.
+        for (refd, fp, val) in [
+            ("R1", "RES_0603", "DCR=0R"),
+            ("R1", "RES_0603", "0603_0R"),
+            ("R1", "RES_0603", "SHUNT 0R"),
+            ("R1", "RES_0603", "1% 0R"),
+            ("R1", "RES_0603", "0\u{00a0}Ω"),
+            ("F1", "FUSE_1206", "0.01R"),
+            ("NT1", "NetTie_2", "0R"),
+        ] {
+            let mut st = BoardState::new();
+            add_comp(&mut st, comp(refd, fp, val, &["1", "2"]));
+            add_net(&mut st, "3V3", &[(refd, "1")], true, None);
+            add_net(&mut st, "5V", &[(refd, "2")], true, None);
+            let rep = crate::verify_board(&st);
+            assert!(
+                rep.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+                "{refd} ({fp}, {val:?}) must trigger CircuitPowerDomainShort: {:?}",
+                rep.erc_errors
+            );
+        }
+
+        // Package code "0603" in multi-token value must not be misparsed as 603R (or block/trigger wrongly).
+        for val in ["0603 0.05", "0603 0.2R"] {
+            let mut st = BoardState::new();
+            add_comp(&mut st, comp("R1", "RES_0603", val, &["1", "2"]));
+            add_net(&mut st, "3V3", &[("R1", "1")], true, None);
+            add_net(&mut st, "5V", &[("R1", "2")], true, None);
+            assert!(
+                !crate::verify_board(&st)
+                    .erc_errors
+                    .iter()
+                    .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+                "R1 ({val:?}) must NOT trigger CircuitPowerDomainShort"
+            );
+        }
+        assert_eq!(bridge_resistance_ohms(&comp("R1", "RES_0603", "0603 0.05", &["1", "2"])), None);
+
+        // 5-pad Kelvin shunt RES_KELVIN_5 0.001R
+        let mut st_k5 = BoardState::new();
+        add_comp(&mut st_k5, comp("R1", "RES_KELVIN_5", "0.001R", &["1", "2", "3", "4", "5"]));
+        add_net(&mut st_k5, "3V3", &[("R1", "1"), ("R1", "3"), ("R1", "5")], true, None);
+        add_net(&mut st_k5, "5V", &[("R1", "2"), ("R1", "4")], true, None);
+        assert!(
+            crate::verify_board(&st_k5)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "5-pad Kelvin 0.001R shunt must fail CircuitPowerDomainShort"
+        );
     }
 }

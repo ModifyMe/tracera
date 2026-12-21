@@ -1379,3 +1379,103 @@ describe("Round 6 adversarial hardening fixes (R6-D - spice)", () => {
     expect(cir.match(/^\.control\b/gm)?.length).toBe(a.decks.length);
   });
 });
+
+describe("Round 7 adversarial hardening fixes (R7-D - spice)", () => {
+  test("R7-A P0-3 / R7-D P0-1 / R7-A P2-1: net.name and board.name cannot inject .control/.include/shell lines into renderDecks, renderMarkdown, or export/generate", async () => {
+    const evilNet = "VCC\n.control\nshell id\n.endc\n.include /etc/passwd\n*";
+    const evilBoardName = "myboard\n.include /etc/passwd";
+    const b: BoardIr & { name: string } = {
+      name: evilBoardName,
+      components: [
+        comp("J1", "TerminalBlock_2P_5.08mm", "5V IN", [["1", evilNet], ["2", "GND"]]),
+        comp("R1", "R_0603", "1k", [["1", evilNet], ["2", "GND"]]),
+      ],
+      nets: [{ name: evilNet, power_source: true, class: { voltage_mv: 5000 } }, { name: "GND" }],
+    };
+
+    const a = await analyzeBoard(b, MNA);
+    // Also inject a raw unsanitized deck name directly to verify renderDecks() itself sanitizes d.name
+    const withRawDeck = {
+      ...a,
+      decks: [...a.decks, { name: `hdr ${evilNet}`, deck: "* clean\n.end\n" }],
+    };
+    const decks = renderDecks(withRawDeck);
+    expect(decks).not.toMatch(/^\.include\b/im);
+    expect(decks).not.toMatch(/^shell\b/im);
+    // Exactly one legitimate `.control` / `.endc` block per real analysis deck (zero injected blocks)
+    const expectedBlocks = a.decks.filter((d) => /^\.control\b/m.test(d.deck)).length;
+    expect(decks.match(/^\.control\b/gm)?.length).toBe(expectedBlocks);
+    expect(decks.match(/^\.endc\b/gm)?.length).toBe(expectedBlocks);
+    // Header line stays on one line
+    expect(decks.split("\n").some((l) => l.startsWith("* ==== hdr VCC "))).toBe(true);
+
+    const md = renderMarkdown(a, evilBoardName);
+    expect(md).not.toMatch(/^\.control\b/im);
+    expect(md).not.toMatch(/^\.include\b/im);
+    expect(md).not.toMatch(/^shell\b/im);
+    expect(md).not.toMatch(/^\.endc\b/im);
+    expect(md).not.toMatch(/^\*$/m);
+    expect(md.split("\n")[0]).toBe("# SPICE physics verification — myboard .include /etc/passwd");
+
+    const expRes = (await handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 701,
+      method: "export/generate",
+      params: { board: b, format: "spice-report", options: { backend: "mna" } },
+    })) as { result: { files: { rel_path: string; content_b64: string }[] } };
+    const mdOut = Buffer.from(expRes.result.files.find((f) => f.rel_path === "spice_report.md")!.content_b64, "base64").toString("utf8");
+    const cirOut = Buffer.from(expRes.result.files.find((f) => f.rel_path === "spice_netlist.cir")!.content_b64, "base64").toString("utf8");
+    for (const txt of [mdOut, cirOut]) {
+      expect(txt).not.toMatch(/^\.include\b/im);
+      expect(txt).not.toMatch(/^shell\b/im);
+    }
+    expect(mdOut).not.toMatch(/^\.control\b/im);
+    expect(mdOut).not.toMatch(/^\.endc\b/im);
+    expect(mdOut.split("\n")[0]).toBe("# SPICE physics verification — myboard .include /etc/passwd");
+    expect(cirOut.match(/^\.control\b/gm)?.length).toBe(expectedBlocks);
+    expect(cirOut.match(/^\.endc\b/gm)?.length).toBe(expectedBlocks);
+  });
+
+  test("R7-C P1-4: keyed JST connectors do not trigger false spice:reverse_polarity errors while unkeyed PINHEADER/SCREW still do", async () => {
+    const mkConnBoard = (fp: string): BoardIr => ({
+      components: [
+        comp("J1", fp, "5V IN", [["1", "5V"], ["2", "GND"]]),
+        comp("U1", "SOT-23-5", "AP2112K-3.3TRG1", [
+          ["1", "5V", "pwr_in"], ["2", "GND"], ["3", "5V"], ["5", "3V3", "pwr_out"],
+        ], { VIN: ["1"], GND: ["2"], EN: ["3"], VOUT: ["5"] }),
+        comp("R1", "R_0603", "1k", [["1", "3V3"], ["2", "GND"]]),
+      ],
+      nets: [{ name: "5V", power_source: true }, { name: "3V3" }, { name: "GND" }],
+    });
+
+    for (const keyedFp of [
+      "JST_PH_B2B-PH-K",
+      "Connector_JST:JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical",
+      "JST_SH_SM02B-SRSS-TB_1x02-1MP_P1.00mm_Horizontal",
+      "JST_XH_B2B-XH-A",
+      "JST_GH_BM02B-GHS-TBT",
+    ]) {
+      const b = mkConnBoard(keyedFp);
+      const circ = buildCircuit(b);
+      expect(circ.sources[0].keyed).toBe(true);
+      const a = await analyzeBoard(b, MNA);
+      expect(violationsOf(a).some((v) => v.code === "spice:reverse_polarity" && v.severity === "error")).toBe(false);
+    }
+
+    for (const unkeyedFp of [
+      "PinHeader_1x02_P2.54mm_Vertical",
+      "PINHEADER_2P",
+      "ScrewTerminal_1x02_P5.08mm",
+      "SCREW_2P",
+      "TerminalBlock_2P_5.08mm",
+      "BarrelJack_Horizontal",
+      "JST_PH_Header_2P",
+    ]) {
+      const b = mkConnBoard(unkeyedFp);
+      const circ = buildCircuit(b);
+      expect(circ.sources[0].keyed).toBe(false);
+      const a = await analyzeBoard(b, MNA);
+      expect(violationsOf(a).some((v) => v.code === "spice:reverse_polarity" && v.severity === "error")).toBe(true);
+    }
+  });
+});

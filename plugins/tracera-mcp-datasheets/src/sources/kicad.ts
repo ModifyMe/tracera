@@ -100,7 +100,7 @@ export function loadKicadIndex(): KicadIndexEntry[] {
   const entries: KicadIndexEntry[] = [];
   for (const f of files) {
     const lib = basename(f, ".kicad_sym");
-    if (!SAFE_KEY_RE.test(lib)) continue;
+    if (!SAFE_KEY_RE.test(lib) || lib.includes("..") || `${lib}.kicad_sym`.length > 128) continue;
     try {
       const st = statSync(f);
       if (!st.isFile() || st.size > MAX_SYM_FILE_BYTES) continue;

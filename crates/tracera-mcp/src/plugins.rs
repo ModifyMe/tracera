@@ -76,6 +76,22 @@ const FORBIDDEN_SHELLS: &[&str] = &[
     "pwsh.exe",
     "wscript",
     "cscript",
+    "sed",
+    "taskset",
+    "prlimit",
+    "flock",
+    "unshare",
+    "ionice",
+    "chrt",
+    "deno",
+    "npm",
+    "pnpm",
+    "time",
+    "numactl",
+    "watch",
+    "parallel",
+    "uvx",
+    "pnpx",
 ];
 
 /// Configuration for Tier-1 module directories and Tier-2 external stdio plugins.
@@ -372,12 +388,20 @@ fn is_forbidden_exec_flag(arg: &str) -> bool {
             | "--exec"
             | "--print"
             | "--module"
+            | "--input-type"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--inspect-wait"
             | "-command"
             | "-encodedcommand"
     ) || lo.starts_with("--eval=")
         || lo.starts_with("--exec=")
         || lo.starts_with("--print=")
         || lo.starts_with("--module=")
+        || lo.starts_with("--input-type=")
+        || lo.starts_with("--inspect=")
+        || lo.starts_with("--inspect-brk=")
+        || lo.starts_with("--inspect-wait=")
         || lo.starts_with("-c=")
         || lo.starts_with("-e=")
         || lo.starts_with("-p=")
@@ -390,13 +414,21 @@ fn is_forbidden_exec_flag(arg: &str) -> bool {
             return true;
         }
     }
-    arg.starts_with('-')
-        && !arg.starts_with("--")
-        && arg.len() > 2
-        && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
-        && arg[1..]
-            .bytes()
-            .any(|b| matches!(b, b'c' | b'e' | b'E' | b'p' | b'm'))
+    if arg.starts_with('-') && !arg.starts_with("--") && arg.len() >= 2 {
+        let rest = &arg.as_bytes()[1..];
+        if matches!(rest[0], b'c' | b'e' | b'E' | b'p' | b'm') {
+            return true;
+        }
+        for &b in rest {
+            if !b.is_ascii_alphabetic() {
+                break;
+            }
+            if matches!(b, b'c' | b'e' | b'E' | b'p' | b'm') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[inline(never)]
@@ -520,6 +552,7 @@ fn load_manifest_bounded(
     let mut command = Vec::with_capacity(cmd_arr.len());
     let mut expect_loader_val = false;
     let mut cmd0_is_bun = false;
+    let mut seen_bun_positional = false;
     for (idx, item) in cmd_arr.iter().enumerate() {
         let s = item
             .as_str()
@@ -585,10 +618,13 @@ fn load_manifest_bounded(
                     "manifest command stdin execution '-' refused",
                 ));
             }
-            if idx == 1 && cmd0_is_bun && s.eq_ignore_ascii_case("x") {
-                return Err(CoreError::from_str(
-                    "manifest command 'bun x' package runner refused",
-                ));
+            if cmd0_is_bun && !seen_bun_positional && !s.starts_with('-') {
+                seen_bun_positional = true;
+                if s.eq_ignore_ascii_case("x") || s.eq_ignore_ascii_case("eval") {
+                    return Err(CoreError::from_str(
+                        "manifest command 'bun x'/'bun eval' package runner refused",
+                    ));
+                }
             }
             if is_forbidden_exec_flag(s) || s.eq_ignore_ascii_case("eval") {
                 return Err(CoreError::fmt(format_args!(
@@ -3280,5 +3316,91 @@ sys.stdout.flush()
         assert!(dead, "grandchild pid {} must be killed when stdout times out", gc_pid);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r7_manifest_exec_guard_bypasses_rejected() {
+        let root = mk_tmp("r7_exec_guard");
+        let pdir = root.join("plug");
+        fs::create_dir_all(pdir.join("src")).unwrap();
+        fs::write(pdir.join("src/index.ts"), "// ok\n").unwrap();
+
+        let check_err = |cmd_json: &str, label: &str| {
+            let m = format!(
+                r#"{{"schema_version":1,"name":"bad","command":{},"capabilities":["drc"]}}"#,
+                cmd_json
+            );
+            fs::write(pdir.join("tracera-plugin.json"), m).unwrap();
+            assert!(
+                load_manifest_from_dir(&pdir).is_err(),
+                "manifest must reject {}",
+                label
+            );
+        };
+
+        for (cmd_json, label) in [
+            // Attached non-alpha short flags
+            (r#"["python3","-c(import os)"]"#, "python3 -c(...)"),
+            (r#"["bun","-e(process.exit(1))"]"#, "bun -e(...)"),
+            (r#"["node","-pe(1+1)"]"#, "node -pe(...)"),
+            (r#"["python3","-mhttp.server"]"#, "python3 -mhttp.server"),
+            (r#"["node","-ue'1+1'"]"#, "node -ue'...'"),
+            (r#"["python3","-E(1)"]"#, "python3 -E(...)"),
+            // bun <flag> x / eval bypass
+            (r#"["bun","--silent","x","pkg"]"#, "bun --silent x pkg"),
+            (r#"["bun","--silent","X","pkg"]"#, "bun --silent X pkg"),
+            (r#"["bun","--silent","eval","1+1"]"#, "bun --silent eval"),
+            (
+                r#"["/usr/bin/bun","--smol","--silent","x","pkg"]"#,
+                "bun multiple flags x pkg",
+            ),
+            // Expanded FORBIDDEN_SHELLS
+            (r#"["sed","-n","1p","src/index.ts"]"#, "sed"),
+            (r#"["taskset","1","python3","src/index.ts"]"#, "taskset"),
+            (r#"["prlimit","--nofile=64","python3","src/index.ts"]"#, "prlimit"),
+            (r#"["flock","/tmp/l","python3","src/index.ts"]"#, "flock"),
+            (r#"["unshare","-r","python3","src/index.ts"]"#, "unshare"),
+            (r#"["ionice","-c3","python3","src/index.ts"]"#, "ionice"),
+            (r#"["chrt","-o","0","python3","src/index.ts"]"#, "chrt"),
+            (r#"["deno","run","src/index.ts"]"#, "deno"),
+            (r#"["npm","exec","pkg"]"#, "npm"),
+            (r#"["pnpm","dlx","pkg"]"#, "pnpm"),
+            (r#"["time","python3","src/index.ts"]"#, "time"),
+            (r#"["numactl","--localalloc","python3","src/index.ts"]"#, "numactl"),
+            (r#"["watch","ls"]"#, "watch"),
+            (r#"["parallel","echo"]"#, "parallel"),
+            (r#"["uvx","pkg"]"#, "uvx"),
+            (r#"["pnpx","pkg"]"#, "pnpx"),
+            // Node execution/debugger flags
+            (r#"["node","--input-type","module"]"#, "node --input-type"),
+            (r#"["node","--input-type=module"]"#, "node --input-type=module"),
+            (r#"["node","--inspect","src/index.ts"]"#, "node --inspect"),
+            (r#"["node","--inspect=0.0.0.0:9229","src/index.ts"]"#, "node --inspect=..."),
+            (r#"["node","--inspect-brk","src/index.ts"]"#, "node --inspect-brk"),
+            (r#"["node","--inspect-brk=9229","src/index.ts"]"#, "node --inspect-brk=..."),
+            (r#"["node","--inspect-wait","src/index.ts"]"#, "node --inspect-wait"),
+            (r#"["node","--inspect-wait=9229","src/index.ts"]"#, "node --inspect-wait=..."),
+        ] {
+            check_err(cmd_json, label);
+        }
+
+        // Legitimate invocations remain allowed
+        for (cmd_json, label) in [
+            (r#"["bun","run","src/index.ts","x"]"#, "bun run with trailing arg x"),
+            (r#"["python3","-u","src/index.ts"]"#, "python3 -u"),
+        ] {
+            let m = format!(
+                r#"{{"schema_version":1,"name":"good","command":{},"capabilities":["drc"]}}"#,
+                cmd_json
+            );
+            fs::write(pdir.join("tracera-plugin.json"), m).unwrap();
+            assert!(
+                load_manifest_from_dir(&pdir).is_ok(),
+                "manifest must allow {}",
+                label
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

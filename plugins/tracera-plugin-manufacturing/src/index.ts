@@ -69,6 +69,20 @@ function encodeUtf8Base64(text: string): string {
   return Buffer.from(text, "utf8").toString("base64");
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function assertObjectArray<T>(arr: unknown, field: string): T[] {
+  if (!Array.isArray(arr)) return [];
+  for (let i = 0; i < arr.length; i++) {
+    if (!isPlainObject(arr[i])) {
+      throw new RpcError(-32602, `Invalid ${field}[${i}]: expected non-null object`);
+    }
+  }
+  return arr as T[];
+}
+
 function extractBoard(params: Record<string, unknown> | undefined): BoardIrV1 | null {
   if (!params || typeof params !== "object") return null;
   const candidate = (params.board ?? params.state) as unknown;
@@ -108,13 +122,15 @@ function extractBoard(params: Record<string, unknown> | undefined): BoardIrV1 | 
       allow_stacked_microvias: false,
     },
     panel: b.panel ?? null,
-    components: b.components,
-    nets: Array.isArray(b.nets) ? b.nets : [],
+    components: assertObjectArray<BoardIrV1["components"][number]>(b.components, "board.components"),
+    nets: assertObjectArray<BoardIrV1["nets"][number]>(b.nets, "board.nets"),
     diff_pairs: Array.isArray(b.diff_pairs) ? b.diff_pairs : [],
     plane_intents: Array.isArray(b.plane_intents) ? b.plane_intents : [],
-    tracks: Array.isArray(b.tracks) ? b.tracks : [],
-    vias: Array.isArray(b.vias) ? b.vias : [],
-    all_vias: Array.isArray(b.all_vias) ? b.all_vias : undefined,
+    tracks: assertObjectArray<BoardIrV1["tracks"][number]>(b.tracks, "board.tracks"),
+    vias: assertObjectArray<BoardIrV1["vias"][number]>(b.vias, "board.vias"),
+    all_vias: Array.isArray(b.all_vias)
+      ? assertObjectArray<BoardIrV1["vias"][number]>(b.all_vias, "board.all_vias")
+      : undefined,
     pours: Array.isArray(b.pours) ? b.pours : [],
     teardrops: Array.isArray(b.teardrops) ? b.teardrops : [],
     keepouts: Array.isArray(b.keepouts) ? b.keepouts : [],

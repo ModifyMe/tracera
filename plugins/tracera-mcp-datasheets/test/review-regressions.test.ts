@@ -9,7 +9,7 @@ import { deflateSync } from "node:zlib";
 
 import { resolveLcscUri } from "../../tracera-plugin-parts/src/resolver.ts";
 import { writeJson } from "../src/cache.ts";
-import { FIXTURES_DIR, hostPluginCacheRoot, traceraHostPartsCacheDir } from "../src/config.ts";
+import { FIXTURES_DIR, hostPluginCacheRoot, traceraHostPartsCacheDir, traceraPartsCacheDir } from "../src/config.ts";
 import { sniffId } from "../src/index.ts";
 import { assertSafeUrl, isPrivateAddress, setNetworkHooks } from "../src/net.ts";
 import { MAX_PAGES, capPages, datasheetKey, extractTextFromContentStream, getDatasheetPages, jsFallbackExtract } from "../src/pdf.ts";
@@ -17,6 +17,7 @@ import { type CardPin, classifyPin, traceraSnippet } from "../src/pins.ts";
 import { estimateTokens } from "../src/retrieval.ts";
 import { handleMessage } from "../src/server.ts";
 import { extractPartInfo } from "../src/sources/easyeda.ts";
+import { loadKicadIndex, resetKicadMemo } from "../src/sources/kicad.ts";
 import { cacheForTracera, queryDatasheet } from "../src/tools.ts";
 import { PUBLIC_LOOKUP, type Sandbox, forbidNetwork, jsonResponse, sandbox, textOf } from "./helpers.ts";
 
@@ -399,4 +400,87 @@ describe("suspected items: Windows cache path, SIIT, DNS timeout", () => {
     setNetworkHooks({ lookup: () => new Promise(() => {}), dnsTimeoutMs: 50 });
     await expect(assertSafeUrl("https://slow-dns.example.com/x")).rejects.toThrow(/DNS lookup failed .*timeout after 50 ms/);
   });
+});
+
+describe("Round 7 adversarial hardening fixes (R7-D - mcp-datasheets)", () => {
+  test("R7-D P2-1: symlinked TRACERA_CACHE_DIR still rejects intermediate symlinks inside the allowed root", () => {
+    sb = sandbox();
+    const realRoot = join(sb.root, "real-cache");
+    const symRoot = join(sb.root, "sym-cache");
+    const otherDir = join(realRoot, "other");
+    const subDir = join(realRoot, "sub");
+    mkdirSync(otherDir, { recursive: true });
+    mkdirSync(subDir, { recursive: true });
+    symlinkSync(realRoot, symRoot);
+    symlinkSync(otherDir, join(subDir, "link"));
+
+    const prevCache = process.env.TRACERA_CACHE_DIR;
+    const prevAllowed = process.env.TRACERA_ALLOWED_CACHE_ROOT;
+    process.env.TRACERA_CACHE_DIR = symRoot;
+    delete process.env.TRACERA_ALLOWED_CACHE_ROOT;
+    try {
+      // Canonical path inside real root with intermediate symlink
+      expect(() => traceraPartsCacheDir(join(realRoot, "sub", "link", "leaf"))).toThrow(/refusing to write through symlink/);
+      // Path via symlinked root with intermediate symlink
+      expect(() => traceraPartsCacheDir(join(symRoot, "sub", "link", "leaf"))).toThrow(/refusing to write through symlink/);
+      // Clean non-symlink subdir inside canonical real root is still allowed
+      expect(traceraPartsCacheDir(join(realRoot, "sub", "clean"))).toBe(join(realRoot, "sub", "clean"));
+    } finally {
+      if (prevCache === undefined) delete process.env.TRACERA_CACHE_DIR;
+      else process.env.TRACERA_CACHE_DIR = prevCache;
+      if (prevAllowed === undefined) delete process.env.TRACERA_ALLOWED_CACHE_ROOT;
+      else process.env.TRACERA_ALLOWED_CACHE_ROOT = prevAllowed;
+    }
+  });
+
+  test("R7-D P2-2: loadKicadIndex skips stems containing '..' or whose '<lib>.kicad_sym' exceeds 128 chars", () => {
+    sb = sandbox();
+    const symDir = join(sb.root, "kicad-syms");
+    mkdirSync(symDir, { recursive: true });
+    const minimalLib = (name: string) =>
+      `(kicad_symbol_lib (version 20220914) (generator kicad_symbol_editor)\n  (symbol "${name}" (pin_names (offset 1.016)))\n)\n`;
+    writeFileSync(join(symDir, "ValidLib.kicad_sym"), minimalLib("GoodPart"));
+    writeFileSync(join(symDir, "Bad..Lib.kicad_sym"), minimalLib("DotDotPart"));
+    const longStem = "A".repeat(120); // 120 + ".kicad_sym".length (10) = 130 > 128
+    writeFileSync(join(symDir, `${longStem}.kicad_sym`), minimalLib("TooLongPart"));
+
+    const prevDir = process.env.KICAD_SYMBOL_DIR;
+    const prevNoSys = process.env.TRACERA_NO_SYSTEM_KICAD;
+    process.env.KICAD_SYMBOL_DIR = symDir;
+    process.env.TRACERA_NO_SYSTEM_KICAD = "1";
+    resetKicadMemo();
+    try {
+      const idx = loadKicadIndex();
+      expect(idx.map((e) => e.lib)).toEqual(["ValidLib"]);
+      expect(idx.map((e) => e.name)).toEqual(["GoodPart"]);
+    } finally {
+      resetKicadMemo();
+      if (prevDir === undefined) delete process.env.KICAD_SYMBOL_DIR;
+      else process.env.KICAD_SYMBOL_DIR = prevDir;
+      if (prevNoSys === undefined) delete process.env.TRACERA_NO_SYSTEM_KICAD;
+      else process.env.TRACERA_NO_SYSTEM_KICAD = prevNoSys;
+    }
+  });
+
+  test("R7-D P2-3: runStdio enforces MAX_LINE_BYTES using UTF-8 byte length (rejects multi-byte frame < 4M chars but > 4 MiB)", async () => {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+    const proc = Bun.spawn(["bun", "run", join(import.meta.dir, "..", "src", "index.ts")], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    // 1.5M CJK chars = 1.5M UTF-16 code units (< 4 Mi), 4.5M UTF-8 bytes (> 4 MiB)
+    const payload = "中".repeat(1_500_000);
+    expect(payload.length).toBeLessThan(4 * 1024 * 1024);
+    expect(Buffer.byteLength(payload, "utf8")).toBeGreaterThan(4 * 1024 * 1024);
+    const frame = `{"jsonrpc":"2.0","id":9,"method":"ping","params":{"x":"${payload}"}}\n`;
+    const buf = Buffer.from(frame, "utf8");
+    for (let i = 0; i < buf.length; i += 256 * 1024) proc.stdin.write(buf.subarray(i, i + 256 * 1024));
+    proc.stdin.write('{"jsonrpc":"2.0","id":10,"method":"ping"}\n');
+    await proc.stdin.end();
+    const [out, , code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code).toBe(0);
+    const msgs = out.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(msgs).toEqual([
+      { jsonrpc: "2.0", id: 9, error: { code: -32600, message: "frame too large (> 4194304 bytes)" } },
+      { jsonrpc: "2.0", id: 10, result: {} },
+    ]);
+  }, 30_000);
 });

@@ -47,6 +47,67 @@ export interface NetLengthStats {
 
 const MEANDER_MARGIN_NM = 15_000;
 const TOUCH_TOL_NM = 5_000;
+const MAX_COORD_NM = 2_000_000_000;
+const MAX_MEANDER_STEPS = 4_000;
+
+function isTrackInValidRange(seg: TrackSegmentIr, outline: BoardIrV1["outline"]): boolean {
+  const [ax, ay] = seg.a;
+  const [bx, by] = seg.b;
+  if (
+    !Number.isFinite(ax) ||
+    !Number.isFinite(ay) ||
+    !Number.isFinite(bx) ||
+    !Number.isFinite(by) ||
+    !Number.isFinite(seg.width_nm) ||
+    seg.width_nm <= 0
+  ) {
+    return false;
+  }
+  if (
+    Math.abs(ax) > MAX_COORD_NM ||
+    Math.abs(ay) > MAX_COORD_NM ||
+    Math.abs(bx) > MAX_COORD_NM ||
+    Math.abs(by) > MAX_COORD_NM
+  ) {
+    return false;
+  }
+  const dx = Math.abs(bx - ax);
+  const dy = Math.abs(by - ay);
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.hypot(dx, dy) > MAX_COORD_NM) {
+    return false;
+  }
+  if (outline) {
+    const margin = 50_000_000;
+    if (outline.outer.length >= 3) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const [ox, oy] of outline.outer) {
+        if (ox < minX) minX = ox;
+        if (oy < minY) minY = oy;
+        if (ox > maxX) maxX = ox;
+        if (oy > maxY) maxY = oy;
+      }
+      if (
+        ax < minX - margin || ax > maxX + margin ||
+        ay < minY - margin || ay > maxY + margin ||
+        bx < minX - margin || bx > maxX + margin ||
+        by < minY - margin || by > maxY + margin
+      ) {
+        return false;
+      }
+    } else if (
+      ax < -margin || ax > outline.width_nm + margin ||
+      ay < -margin || ay > outline.height_nm + margin ||
+      bx < -margin || bx > outline.width_nm + margin ||
+      by < -margin || by > outline.height_nm + margin
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * Compute exact Euclidean track length, Manhattan track length, and via Z-barrel length
@@ -62,6 +123,7 @@ export function computeNetLengthStats(board: BoardIrV1, netName: string): NetLen
   for (const t of tracks) {
     const dx = Math.abs(t.b[0] - t.a[0]);
     const dy = Math.abs(t.b[1] - t.a[1]);
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) continue;
     euclideanSum += Math.hypot(dx, dy);
     manhattanSum += dx + dy;
   }
@@ -357,6 +419,7 @@ function tryMeanderSegment(
   extraTracks: TrackObstacleCandidate[],
   ignoredTrackIndices: Set<number>,
 ): { pts: PtNm[]; addedNm: number } | null {
+  if (!isTrackInValidRange(orig, board.outline)) return null;
   const isH = orig.a[1] === orig.b[1];
   const isV = orig.a[0] === orig.b[0];
   if (!isH && !isV) return null;
@@ -396,9 +459,11 @@ function tryMeanderSegment(
   let addedTotal = 0;
   let nextSign: 1 | -1 = 1;
 
+  let steps = 0;
   for (const [ivStart, ivEnd] of intervals) {
     let cursor = ivStart;
-    while (deficitNm - addedTotal > tolNm * 0.25 && cursor < ivEnd) {
+    while (deficitNm - addedTotal > tolNm * 0.25 && cursor < ivEnd && steps < MAX_MEANDER_STEPS) {
+      steps++;
       const rem = deficitNm - addedTotal;
       if (rem <= 0) break;
 
@@ -466,7 +531,7 @@ function tryMeanderSegment(
         cursor += Math.max(chamfer * 2, 500_000);
       }
     }
-    if (deficitNm - addedTotal <= tolNm * 0.25) break;
+    if (steps >= MAX_MEANDER_STEPS || deficitNm - addedTotal <= tolNm * 0.25) break;
   }
 
   if (acceptedBumps.length === 0) return null;
@@ -586,6 +651,7 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
       for (let i = 0; i < board.tracks.length; i++) {
         const seg = board.tracks[i]!;
         if (seg.net !== st.net) continue;
+        if (!isTrackInValidRange(seg, outline)) continue;
         if (seg.locked) {
           if (!allowLocked) continue;
           if (manualOnlyLocked && seg.origin !== "manual") continue;

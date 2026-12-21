@@ -44,8 +44,21 @@ describe("chunker", () => {
   test("TOC lines are recognized (dot leaders and CN style)", () => {
     expect(isDotLeader("6.1    Absolute Maximum Ratings ............ 3")).toBe(true);
     expect(isDotLeader("4.1  绝对最大额定值  16")).toBe(true);
+    expect(isDotLeader("Table 1: Pin Descriptions  4")).toBe(true);
+    expect(isDotLeader("Figure 2  Typical Application  12")).toBe(true);
+    expect(isDotLeader("6.1 Title . . . . . 3")).toBe(true);
     expect(isDotLeader("ENA  –0.3  7")).toBe(false);
+    expect(isDotLeader("6.1  VIN  –0.3  40")).toBe(false);
     expect(isDotLeader("VDD33  电源管脚电压  –0.3  3.6  V")).toBe(false);
+  });
+
+  test("R7-D P0-2: isDotLeader is linear-time (no quadratic ReDoS on pathological inputs)", () => {
+    const cases = [".".repeat(100_000) + "a", "1 " + " ".repeat(100_000) + "a"];
+    for (const s of cases) {
+      const t0 = performance.now();
+      expect(isDotLeader(s)).toBe(false);
+      expect(performance.now() - t0).toBeLessThan(2);
+    }
   });
 
   test("chunks carry 1-based page numbers and drop repeated footers", () => {

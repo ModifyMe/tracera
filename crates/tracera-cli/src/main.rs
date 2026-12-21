@@ -68,6 +68,14 @@ fn strip_bom(mut s: String) -> String {
     s
 }
 
+fn read_optional_companion(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(strip_bom(s))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("failed to read companion {}: {}", path.display(), e)),
+    }
+}
+
 #[inline(never)]
 fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
     if let Some(p) = path.filter(|s| s != "-") {
@@ -81,12 +89,8 @@ fn read_input_source(path: Option<String>) -> Result<InputSource, String> {
         let (pro_src, dru_src) = if kind == InputKind::KicadPcb {
             let pb = PathBuf::from(&p);
             (
-                fs::read_to_string(pb.with_extension("kicad_pro"))
-                    .ok()
-                    .map(strip_bom),
-                fs::read_to_string(pb.with_extension("kicad_dru"))
-                    .ok()
-                    .map(strip_bom),
+                read_optional_companion(&pb.with_extension("kicad_pro"))?,
+                read_optional_companion(&pb.with_extension("kicad_dru"))?,
             )
         } else {
             (None, None)
@@ -1242,6 +1246,55 @@ route("B", layer="top", width=0.25, pts=[R1.2, (10, 7.5), R2.2])
 
         // 6. Conflicting positional file with inspect --topic rejected
         assert!(run_with_args(os_args(&["inspect", "--topic", "rules", trc_s])).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r7_invalid_utf8_companion_kicad_pro_and_dru_returns_err() {
+        let dir = std::env::temp_dir().join(format!("tracera_cli_r7_utf8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pcb = dir.join("board.kicad_pcb");
+        let pro = dir.join("board.kicad_pro");
+        let dru = dir.join("board.kicad_dru");
+        fs::write(
+            &pcb,
+            r#"(kicad_pcb (version 20240108)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (gr_rect (start 100 100) (end 120 120) (layer "Edge.Cuts"))
+)"#,
+        )
+        .unwrap();
+        let pcb_s = pcb.to_str().unwrap();
+
+        // Missing companion files remain valid
+        assert_eq!(
+            run_with_args(os_args(&["lint", pcb_s])).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        // Invalid UTF-8 in companion .kicad_pro must fail hard
+        fs::write(&pro, [0xffu8, 0xfe, 0xfd]).unwrap();
+        let err_pro = run_with_args(os_args(&["lint", pcb_s]))
+            .expect_err("invalid UTF-8 .kicad_pro must return Err");
+        assert!(
+            err_pro.contains("failed to read companion") && err_pro.contains("kicad_pro"),
+            "unexpected error for .kicad_pro: {}",
+            err_pro
+        );
+        let _ = fs::remove_file(&pro);
+
+        // Invalid UTF-8 in companion .kicad_dru must fail hard
+        fs::write(&dru, [0xffu8, 0xfe, 0xfd]).unwrap();
+        let err_dru = run_with_args(os_args(&["lint", pcb_s]))
+            .expect_err("invalid UTF-8 .kicad_dru must return Err");
+        assert!(
+            err_dru.contains("failed to read companion") && err_dru.contains("kicad_dru"),
+            "unexpected error for .kicad_dru: {}",
+            err_dru
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
