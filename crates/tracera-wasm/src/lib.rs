@@ -127,7 +127,7 @@ unsafe fn read_opt_utf8_arg<'a>(ptr: *const u8, len: usize) -> Result<Option<&'a
         return Ok(None);
     }
     let s = read_utf8_arg(ptr, len)?;
-    if s.trim().is_empty() {
+    if s.strip_prefix('\u{FEFF}').unwrap_or(s).trim().is_empty() {
         Ok(None)
     } else {
         Ok(Some(s))
@@ -1410,5 +1410,55 @@ panelize(cols=2, rows=2, style="mousebite", rail=5.0, gap=2.0)
             kpcb.contains("P1x1_R1") && kpcb.contains("P2x2_R1"),
             "expected expanded panel refdeses in KiCad PCB"
         );
+    }
+
+    #[test]
+    fn test_r6_bom_and_strict_kicad_pro_json() {
+        let kpcb = export_kicad_pcb_string(SIMPLE_TRC).expect("export kicad_pcb");
+        let ksch = export_kicad_sch_string(SIMPLE_TRC).expect("export kicad_sch");
+
+        // 1. UTF-8 BOM-prefixed .kicad_pcb and .kicad_sch parse cleanly via eval_json / lint_kicad_sch_json
+        let bom_pcb = format!("\u{FEFF}{}", kpcb);
+        let ej_pcb = eval_json(&bom_pcb);
+        let vj_pcb = parse_json(&ej_pcb).expect("valid JSON for BOM kicad_pcb");
+        assert_eq!(vj_pcb.get("status").and_then(Json::as_str), Some("ok"), "{}", ej_pcb);
+        assert_eq!(vj_pcb.get("clean").and_then(Json::as_bool), Some(true), "{}", ej_pcb);
+
+        let bom_sch = format!("\u{FEFF}{}", ksch);
+        let ej_sch = eval_json(&bom_sch);
+        let vj_sch = parse_json(&ej_sch).expect("valid JSON for BOM kicad_sch");
+        assert_eq!(vj_sch.get("status").and_then(Json::as_str), Some("ok"), "{}", ej_sch);
+        let lj_sch = lint_kicad_sch_json(&bom_sch);
+        let vl_sch = parse_json(&lj_sch).expect("valid lint JSON for BOM kicad_sch");
+        assert_eq!(vl_sch.get("status").and_then(Json::as_str), Some("ok"), "{}", lj_sch);
+
+        // 2. BOM + tight .kicad_pro enforces tighter rules (trips DRC on SIMPLE_TRC board)
+        let tight_pro = "\u{FEFF}{\"board\":{\"design_settings\":{\"rules\":{\"min_track_width\":1.0,\"min_clearance\":1.0}}}}";
+        let lj_tight = lint_kicad_json(&bom_pcb, Some(tight_pro));
+        let vl_tight = parse_json(&lj_tight).expect("valid lint JSON for BOM+tight pro");
+        assert_eq!(vl_tight.get("status").and_then(Json::as_str), Some("fail_verify"), "{}", lj_tight);
+        assert_eq!(vl_tight.get("clean").and_then(Json::as_bool), Some(false), "{}", lj_tight);
+        assert!(
+            vl_tight.get("drc_count").and_then(Json::as_i64).unwrap_or(0) > 0,
+            "expected tight .kicad_pro to trigger DRC errors: {}",
+            lj_tight
+        );
+
+        // 3. Malformed .kicad_pro JSON (with and without BOM) returns status="error", clean=false
+        for bad_pro in ["{not valid json", "\u{FEFF}{not valid json"] {
+            let lj_bad = lint_kicad_json(&kpcb, Some(bad_pro));
+            let vl_bad = parse_json(&lj_bad).expect("valid error JSON for bad pro");
+            assert_eq!(vl_bad.get("status").and_then(Json::as_str), Some("error"), "{}", lj_bad);
+            assert_eq!(vl_bad.get("clean").and_then(Json::as_bool), Some(false), "{}", lj_bad);
+            assert!(
+                vl_bad
+                    .get("error")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .contains("kicad_pro"),
+                "expected kicad_pro error message: {}",
+                lj_bad
+            );
+        }
     }
 }

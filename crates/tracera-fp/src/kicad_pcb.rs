@@ -53,6 +53,7 @@ pub fn parse_kicad_pcb_with_options(
     rules: &DesignRules,
     auto_select_rules: bool,
 ) -> Result<(BoardState, Vec<String>), CoreError> {
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
     let root = parse_sexpr(src).map_err(|e| {
         CoreError::new(e.msg.replacen("kicad_mod:", "kicad_pcb:", 1))
     })?;
@@ -734,19 +735,26 @@ pub fn parse_kicad_pcb_with_options(
     Ok((state, notes))
 }
 
-/// Optional helper: apply design rule limits from a companion KiCad 8/9 `.kicad_pro` JSON file.
-/// Parses JSON strictly and reads ONLY `root["board"]["design_settings"]["rules"]`.
+/// Apply design rule limits from a companion KiCad 8/9 `.kicad_pro` JSON file.
+/// Strips a leading UTF-8 BOM, parses JSON strictly (returning an error on malformed JSON),
+/// and reads ONLY `root["board"]["design_settings"]["rules"]`.
 /// Tighten-only: never weakens the selected fab preset below its safety floor.
-pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
-    let Ok(root) = parse_json_with_limit(pro_src, MAX_PAYLOAD_BYTES) else {
-        return;
-    };
+pub fn try_apply_kicad_pro_rules(
+    pro_src: &str,
+    rules: &mut DesignRules,
+) -> Result<(), CoreError> {
+    let trimmed = pro_src.strip_prefix('\u{FEFF}').unwrap_or(pro_src).trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let root = parse_json_with_limit(trimmed, MAX_PAYLOAD_BYTES)
+        .map_err(|e| CoreError::fmt(format_args!("kicad_pro: invalid JSON: {}", e)))?;
     let Some(r) = root
         .get("board")
         .and_then(|b| b.get("design_settings"))
         .and_then(|ds| ds.get("rules"))
     else {
-        return;
+        return Ok(());
     };
     let extract_mm = |key: &str| -> Option<i64> {
         let v = match r.get(key)? {
@@ -779,6 +787,14 @@ pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
         rules.min_silk_to_mask_nm = rules.min_silk_to_mask_nm.max(v);
     }
     rules.min_via_od_nm = rules.min_via_od_nm.max(rules.min_via_drill_nm);
+    Ok(())
+}
+
+/// Optional helper: apply design rule limits from a companion KiCad 8/9 `.kicad_pro` JSON file.
+/// Strips a leading UTF-8 BOM and reads ONLY `root["board"]["design_settings"]["rules"]`.
+/// Tighten-only: never weakens the selected fab preset below its safety floor.
+pub fn apply_kicad_pro_rules(pro_src: &str, rules: &mut DesignRules) {
+    let _ = try_apply_kicad_pro_rules(pro_src, rules);
 }
 
 /// Strip `#` line comments outside double-quoted strings for KiCad `.kicad_dru` files
@@ -891,6 +907,7 @@ fn parse_dru_dim_nm(atom: &str, unit_atom: Option<&str>) -> Option<i64> {
 /// Returns human-readable notes describing applied rules and any skipped conditional/unsupported rules.
 pub fn apply_kicad_dru_rules(dru_src: &str, rules: &mut DesignRules) -> Vec<String> {
     let mut notes = Vec::new();
+    let dru_src = dru_src.strip_prefix('\u{FEFF}').unwrap_or(dru_src);
     let cleaned = strip_dru_hash_comments(dru_src);
     let exprs = match parse_sexprs(&cleaned) {
         Ok(e) => e,
@@ -4015,5 +4032,36 @@ mod tests {
           (gr_rect (start 10 10) (end 20 20) (layer "Edge.Cuts")))"#;
         let st = parse_kicad_pcb(nested, &rules).unwrap();
         assert_eq!(st.outline.as_ref().unwrap().cutouts.len(), 1);
+    }
+
+    #[test]
+    fn r6_utf8_bom_pcb_pro_dru_and_malformed_pro() {
+        let rules = DesignRules::jlcpcb_2l();
+
+        // 1. UTF-8 BOM-prefixed .kicad_pcb parses cleanly.
+        let pcb = "\u{FEFF}(kicad_pcb (version 20240108)\n  (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\")))";
+        let st = parse_kicad_pcb(pcb, &rules).expect("BOM-prefixed .kicad_pcb must parse");
+        assert!(st.outline.is_some());
+
+        // 2. UTF-8 BOM-prefixed .kicad_pro parses cleanly and tightens rules.
+        let mut pro_rules = DesignRules::jlcpcb_2l();
+        let pro = "\u{FEFF}{\"board\":{\"design_settings\":{\"rules\":{\"min_clearance\":0.30}}}}";
+        try_apply_kicad_pro_rules(pro, &mut pro_rules)
+            .expect("BOM-prefixed .kicad_pro must parse");
+        assert_eq!(pro_rules.min_clearance_nm, 300_000);
+
+        // 3. Malformed .kicad_pro returns Err from try_apply_kicad_pro_rules.
+        let mut bad_rules = DesignRules::jlcpcb_2l();
+        assert!(try_apply_kicad_pro_rules("{bad json", &mut bad_rules).is_err());
+
+        // 4. UTF-8 BOM-prefixed .kicad_dru applies cleanly.
+        let mut dru_rules = DesignRules::jlcpcb_2l();
+        let dru = "\u{FEFF}(version 1)\n(rule \"tight\" (constraint clearance (min 0.28mm)))";
+        let notes = apply_kicad_dru_rules(dru, &mut dru_rules);
+        assert!(
+            !notes.iter().any(|n| n.contains("parse error")),
+            "BOM-prefixed .kicad_dru must not error: {notes:?}"
+        );
+        assert_eq!(dru_rules.min_clearance_nm, 280_000);
     }
 }

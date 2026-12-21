@@ -53,6 +53,21 @@ function sanitizeToken(raw: string): string {
   return out;
 }
 
+/** True iff `raw` is non-empty printable ASCII with no spaces or control characters (safe unaliased in IPC-D-356A). */
+function isDirectAsciiNet(raw: string): boolean {
+  if (raw.length === 0) return false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c <= 0x20 || c >= 0x7f) return false;
+  }
+  return true;
+}
+
+/** Strip control chars (`< 0x20`, `0x7f`) so `P  NNAME` / `C  ...` lines can never inject forged IPC records. */
+function sanitizeCommentField(raw: string): string {
+  return raw.replace(/[\x00-\x1f\x7f]+/g, " ");
+}
+
 function padRight(s: string, width: number): string {
   if (s.length >= width) return s.slice(0, width);
   return s + " ".repeat(width - s.length);
@@ -97,11 +112,12 @@ function buildAliasTable(
   prefix: string,
   digits: number,
   reserved: Set<string>,
+  forceAlias: (v: string) => boolean = () => false,
 ): { map: Map<string, string>; entries: [string, string][] } {
   const unique = Array.from(new Set(values)).sort(cmpAscii);
   const taken = new Set<string>(reserved);
   for (const v of unique) {
-    if (v.length <= maxLen && !reserved.has(v)) {
+    if (v.length <= maxLen && !reserved.has(v) && !forceAlias(v)) {
       taken.add(v);
     }
   }
@@ -109,7 +125,7 @@ function buildAliasTable(
   const entries: [string, string][] = [];
   let seq = 1;
   for (const v of unique) {
-    if (v.length <= maxLen && !reserved.has(v)) continue;
+    if (v.length <= maxLen && !reserved.has(v) && !forceAlias(v)) continue;
     let alias = "";
     while (true) {
       const candidate = `${prefix}${String(seq).padStart(digits, "0")}`;
@@ -209,16 +225,32 @@ export function generateIpc356(board: BoardIrV1): string {
 
   // 1. Component pads (PTH -> 317, SMD -> 327, NPTH -> 367)
   for (const comp of board.components) {
-    const cleanRef = sanitizeToken(comp.refdes) || "COMP";
-    for (const pad of comp.pads) {
-      const cleanPin = sanitizeToken(pad.id) || "1";
-      const cleanNet = pad.net ? sanitizeToken(pad.net) : "";
+    const cleanRef = sanitizeToken(comp.refdes ?? "") || "COMP";
+    for (const pad of comp.pads ?? []) {
+      const padW = Array.isArray(pad.size) ? (pad.size[0] ?? 0) : 0;
+      const padH = Array.isArray(pad.size) ? (pad.size[1] ?? 0) : 0;
       const drillNm = effectivePadDrillNm(pad);
+      // Skip paste-only stencil apertures (never emit bogus zero-size 327 probe records),
+      // while preserving drilled NPTH tooling/mounting holes (367).
+      if (pad.hole_type !== "npth" && pad.has_copper === false) {
+        continue;
+      }
+      if (padW <= 0 && padH <= 0 && drillNm <= 0) {
+        continue;
+      }
+      if ((pad.hole_type ?? "none") === "none" && (padW <= 0 || padH <= 0)) {
+        continue;
+      }
+      const wp = Array.isArray(pad.world_pos) ? pad.world_pos : Array.isArray(pad.pos) ? pad.pos : [0, 0];
+      const cleanPin = sanitizeToken(pad.id ?? "") || "1";
+      // Preserve exact original non-empty net name so non-ASCII/space nets route through P  NNAME
+      // aliasing instead of colliding with stripped ASCII names or becoming empty N/C.
+      const rawNet = typeof pad.net === "string" && pad.net.length > 0 ? pad.net : "";
       if (drillNm > maxDrillNm) maxDrillNm = drillNm;
 
-      const isCircle = pad.shape === "circle" && pad.size[0] === pad.size[1];
-      const padXNm = pad.size[0];
-      const padYNm = isCircle ? 0 : pad.size[1];
+      const isCircle = pad.shape === "circle" && padW === padH;
+      const padXNm = padW;
+      const padYNm = isCircle ? 0 : padH;
 
       if (pad.hole_type === "pth") {
         if (padXNm > maxPadXNm) maxPadXNm = padXNm;
@@ -230,18 +262,18 @@ export function generateIpc356(board: BoardIrV1): string {
         }
         rawRecords.push({
           opCode: "317",
-          rawNet: cleanNet,
+          rawNet,
           rawRef: cleanRef,
           isVia: false,
           rawPin: cleanPin,
           drillNm,
           plating: "P",
           access: "A00",
-          xNm: pad.world_pos[0],
-          yNm: pad.world_pos[1],
+          xNm: wp[0] ?? 0,
+          yNm: wp[1] ?? 0,
           padXNm,
           padYNm,
-          rotMdeg: isCircle ? 0 : pad.world_rot_mdeg,
+          rotMdeg: isCircle ? 0 : (pad.world_rot_mdeg ?? 0),
           maskCode: "S0",
         });
       } else if (pad.hole_type === "npth") {
@@ -259,8 +291,8 @@ export function generateIpc356(board: BoardIrV1): string {
           drillNm,
           plating: "U",
           access: "A00",
-          xNm: pad.world_pos[0],
-          yNm: pad.world_pos[1],
+          xNm: wp[0] ?? 0,
+          yNm: wp[1] ?? 0,
           padXNm: 0,
           padYNm: 0,
           rotMdeg: 0,
@@ -273,18 +305,18 @@ export function generateIpc356(board: BoardIrV1): string {
         const access = comp.side === "bottom" ? bottomAccess : "A01";
         rawRecords.push({
           opCode: "327",
-          rawNet: cleanNet,
+          rawNet,
           rawRef: cleanRef,
           isVia: false,
           rawPin: cleanPin,
           drillNm: 0,
           plating: " ",
           access,
-          xNm: pad.world_pos[0],
-          yNm: pad.world_pos[1],
+          xNm: wp[0] ?? 0,
+          yNm: wp[1] ?? 0,
           padXNm,
           padYNm,
-          rotMdeg: isCircle ? 0 : pad.world_rot_mdeg,
+          rotMdeg: isCircle ? 0 : (pad.world_rot_mdeg ?? 0),
           maskCode: "S0",
         });
       }
@@ -294,10 +326,11 @@ export function generateIpc356(board: BoardIrV1): string {
   // 2. Vias from `all_vias` (through & outer-accessible blind/micro -> 317; skip buried!)
   const allVias = getAllVias(board);
   for (const via of allVias) {
+    if (!Array.isArray(via.pos)) continue;
     const touchesTop =
-      via.kind === "through" || via.start_layer === "top" || via.end_layer === "top";
+      via.kind === "through" || (via.start_layer ?? "top") === "top" || (via.end_layer ?? "bottom") === "top";
     const touchesBottom =
-      via.kind === "through" || via.start_layer === "bottom" || via.end_layer === "bottom";
+      via.kind === "through" || (via.start_layer ?? "top") === "bottom" || (via.end_layer ?? "bottom") === "bottom";
 
     // Buried vias have zero outer-surface test probe access — must be skipped!
     if (via.kind === "buried" || (!touchesTop && !touchesBottom)) {
@@ -316,19 +349,19 @@ export function generateIpc356(board: BoardIrV1): string {
       access = bottomAccess;
     }
 
-    const cleanNet = via.net ? sanitizeToken(via.net) : "";
+    const rawNet = typeof via.net === "string" && via.net.length > 0 ? via.net : "";
     rawRecords.push({
       opCode: "317",
-      rawNet: cleanNet,
+      rawNet,
       rawRef: "VIA",
       isVia: true,
       rawPin: "",
-      drillNm: via.drill_nm,
+      drillNm: via.drill_nm ?? 0,
       plating: "P",
       access,
-      xNm: via.pos[0],
-      yNm: via.pos[1],
-      padXNm: via.outer_dia_nm,
+      xNm: via.pos[0] ?? 0,
+      yNm: via.pos[1] ?? 0,
+      padXNm: via.outer_dia_nm ?? 0,
       padYNm: 0, // circular via pad
       rotMdeg: 0,
       maskCode: viaSoldermaskCode(via),
@@ -338,12 +371,19 @@ export function generateIpc356(board: BoardIrV1): string {
   // 3. Auto-select metric CUST 1 vs imperial CUST 0 fallback (> 9.999 mm drill or pad dimension)
   const metric = Math.max(maxDrillNm, maxPadXNm, maxPadYNm) <= MAX_METRIC_DRILL_NM;
 
-  // 4. Build deterministic collision-free alias tables (escape literal "N/C" nets so they never collide with unnetted N/C)
+  // 4. Build deterministic collision-free alias tables (escape literal "N/C" and non-ASCII/space nets so they never collide)
   const allNets = rawRecords.filter((r) => r.rawNet !== "").map((r) => r.rawNet);
   const allRefs = rawRecords.filter((r) => !r.isVia).map((r) => r.rawRef);
   const allPins = rawRecords.filter((r) => !r.isVia).map((r) => r.rawPin);
 
-  const netTable = buildAliasTable(allNets, 14, "NNAME", 4, new Set(["N/C"]));
+  const netTable = buildAliasTable(
+    allNets,
+    14,
+    "NNAME",
+    4,
+    new Set(["N/C"]),
+    (v) => !isDirectAsciiNet(v),
+  );
   const refTable = buildAliasTable(allRefs, 6, "C", 4, new Set(["VIA"]));
   const pinTable = buildAliasTable(allPins, 4, "P", 3, new Set());
 
@@ -405,7 +445,7 @@ export function generateIpc356(board: BoardIrV1): string {
   lines.push("P  IMAGE PRIMARY");
 
   for (const [alias, fullNet] of netTable.entries) {
-    lines.push(`P  NNAME ${alias} ${fullNet}`);
+    lines.push(`P  NNAME ${alias} ${sanitizeCommentField(fullNet)}`);
   }
 
   for (const item of resolved) {

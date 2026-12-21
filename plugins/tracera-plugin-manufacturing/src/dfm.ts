@@ -102,16 +102,18 @@ function padOccupiesLayer(comp: ComponentIr, pad: PadIr, layer: LayerName): bool
 
 function padMaskRect(pad: PadIr, defaultExpansionNm: number): OrientedRoundRect {
   const exp = pad.mask_expansion_nm ?? defaultExpansionNm;
+  const sz = Array.isArray(pad.size) ? pad.size : [0, 0];
   const baseR =
     pad.shape === "rect"
       ? 0
       : pad.shape === "rounded_rect"
-        ? pad.radius_nm
-        : Math.floor(Math.min(pad.size[0], pad.size[1]) / 2);
-  const w = Math.max(0, pad.size[0] + 2 * exp);
-  const h = Math.max(0, pad.size[1] + 2 * exp);
+        ? (pad.radius_nm ?? 0)
+        : Math.floor(Math.min(sz[0], sz[1]) / 2);
+  const w = Math.max(0, sz[0] + 2 * exp);
+  const h = Math.max(0, sz[1] + 2 * exp);
   const r = Math.max(0, Math.min(baseR + exp, Math.floor(Math.min(w, h) / 2)));
-  return makeOrientedRoundRect(pad.world_pos, w, h, r, pad.world_rot_mdeg);
+  const wp: Pt = Array.isArray(pad.world_pos) ? pad.world_pos : [0, 0];
+  return makeOrientedRoundRect(wp, w, h, r, pad.world_rot_mdeg ?? 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -137,15 +139,16 @@ function checkMaskSliver(
   for (const layer of ["top", "bottom"] as const) {
     const padMasks: PadMaskEntry[] = [];
     for (const comp of board.components) {
-      if (comp.footprint_name.toLowerCase().startsWith("fiducial")) continue;
-      for (const pad of comp.pads) {
+      if ((comp.footprint_name ?? "").toLowerCase().startsWith("fiducial")) continue;
+      for (const pad of comp.pads ?? []) {
         if (pad.hole_type === "npth") continue;
-        if (pad.size[0] <= 0 || pad.size[1] <= 0) continue;
+        if (!Array.isArray(pad.size) || pad.size[0] <= 0 || pad.size[1] <= 0) continue;
+        if (!Array.isArray(pad.world_pos)) continue;
         if (!padOccupiesLayer(comp, pad, layer)) continue;
         padMasks.push({
-          compRef: comp.refdes,
-          padId: pad.id,
-          net: pad.net,
+          compRef: comp.refdes ?? "",
+          padId: pad.id ?? "",
+          net: pad.net ?? null,
           mask: padMaskRect(pad, defaultExp),
         });
       }
@@ -204,8 +207,11 @@ function checkMaskSliver(
 
     // B. Pad-to-untented-via solder-mask dam check
     const untentedVias = allVias.filter((v) => {
+      if (!Array.isArray(v.pos)) return false;
+      const startLayer = v.start_layer ?? "top";
+      const endLayer = v.end_layer ?? "bottom";
       const touches =
-        v.kind === "through" || v.start_layer === layer || v.end_layer === layer;
+        v.kind === "through" || startLayer === layer || endLayer === layer;
       if (!touches) return false;
       return layer === "top" ? !v.tented_top : !v.tented_bottom;
     });
@@ -213,7 +219,7 @@ function checkMaskSliver(
 
     for (const pm of padMasks) {
       for (const via of untentedVias) {
-        const viaMaskR = Math.round(via.outer_dia_nm / 2 + defaultExp);
+        const viaMaskR = Math.round((via.outer_dia_nm ?? 0) / 2 + defaultExp);
         const viaBox: RectNm = [
           via.pos[0] - viaMaskR,
           via.pos[1] - viaMaskR,
@@ -285,21 +291,22 @@ function checkDrillAspect(
   };
 
   for (const comp of board.components) {
-    for (const pad of comp.pads) {
+    for (const pad of comp.pads ?? []) {
       if (pad.hole_type !== "pth") continue;
+      if (!Array.isArray(pad.world_pos)) continue;
       const drillNm =
-        pad.drill_nm > 0
+        (pad.drill_nm ?? 0) > 0
           ? pad.drill_nm
-          : pad.slot_nm
+          : Array.isArray(pad.slot_nm)
             ? Math.min(pad.slot_nm[0], pad.slot_nm[1])
             : 0;
-      recordThroughDrill(drillNm, pad.world_pos, `${comp.refdes}.${pad.id}`);
+      recordThroughDrill(drillNm, pad.world_pos, `${comp.refdes ?? ""}.${pad.id ?? ""}`);
     }
   }
 
   for (const via of getAllVias(board)) {
-    if (via.kind !== "through") continue;
-    recordThroughDrill(via.drill_nm, via.pos, `via(${via.net || "unnetted"})`);
+    if (via.kind !== "through" || !Array.isArray(via.pos)) continue;
+    recordThroughDrill(via.drill_nm ?? 0, via.pos, `via(${via.net || "unnetted"})`);
   }
 
   const sortedDrills = Array.from(offending.keys()).sort((a, b) => a - b);
@@ -334,12 +341,13 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
   let minY = 0;
   let maxX = outline.width_nm;
   let maxY = outline.height_nm;
-  if (outline.outer.length >= 3) {
+  const outerOutline = Array.isArray(outline.outer) ? outline.outer : [];
+  if (outerOutline.length >= 3) {
     minX = Number.POSITIVE_INFINITY;
     minY = Number.POSITIVE_INFINITY;
     maxX = Number.NEGATIVE_INFINITY;
     maxY = Number.NEGATIVE_INFINITY;
-    for (const p of outline.outer) {
+    for (const p of outerOutline) {
       if (p[0] < minX) minX = p[0];
       if (p[1] < minY) minY = p[1];
       if (p[0] > maxX) maxX = p[0];
@@ -366,15 +374,16 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
   // Board mask bitset (cells inside outer profile & outside cutouts)
   const boardMask = new Uint8Array(byteLen);
   let boardCells = 0;
-  const hasPolyOuter = outline.outer.length >= 3;
+  const hasPolyOuter = outerOutline.length >= 3;
+  const cutouts = Array.isArray(outline.cutouts) ? outline.cutouts : [];
   for (let r = 0; r < rows; r++) {
     const cy = minY + (r + 0.5) * stepY;
     for (let c = 0; c < cols; c++) {
       const cx = minX + (c + 0.5) * stepX;
-      if (hasPolyOuter && !pointInPolygon(cx, cy, outline.outer)) continue;
+      if (hasPolyOuter && !pointInPolygon(cx, cy, outerOutline)) continue;
       let inCutout = false;
-      for (const co of outline.cutouts) {
-        if (co.length >= 3 && pointInPolygon(cx, cy, co)) {
+      for (const co of cutouts) {
+        if (Array.isArray(co) && co.length >= 3 && pointInPolygon(cx, cy, co)) {
           inCutout = true;
           break;
         }
@@ -496,35 +505,38 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
   // Rasterize pours + spokes
   for (const pour of board.pours) {
     const buf = layerBits.get(pour.layer);
-    if (!buf) continue;
-    for (const sh of pour.shapes) {
-      markPoly(buf, sh.outer, sh.holes);
+    if (buf) {
+      for (const sh of pour.shapes ?? []) {
+        if (Array.isArray(sh.outer)) {
+          markPoly(buf, sh.outer, Array.isArray(sh.holes) ? sh.holes : []);
+        }
+      }
     }
-    for (const sp of pour.spokes) {
+    for (const sp of pour.spokes ?? []) {
       const sbuf = layerBits.get(sp.layer);
-      if (sbuf) markSegment(sbuf, sp.a, sp.b, sp.width_nm);
+      if (sbuf && Array.isArray(sp.a) && Array.isArray(sp.b)) markSegment(sbuf, sp.a, sp.b, sp.width_nm ?? 0);
     }
   }
 
   // Rasterize tracks
   for (const tr of board.tracks) {
     const buf = layerBits.get(tr.layer);
-    if (buf) markSegment(buf, tr.a, tr.b, tr.width_nm);
+    if (buf && Array.isArray(tr.a) && Array.isArray(tr.b)) markSegment(buf, tr.a, tr.b, tr.width_nm ?? 0);
   }
 
   // Rasterize teardrops
   for (const td of board.teardrops) {
     const buf = layerBits.get(td.layer);
-    if (buf) markPoly(buf, td.poly, []);
+    if (buf && Array.isArray(td.poly)) markPoly(buf, td.poly, []);
   }
 
   // Rasterize component pads
   for (const comp of board.components) {
-    for (const pad of comp.pads) {
-      if (pad.hole_type === "npth" || pad.size[0] <= 0 || pad.size[1] <= 0) continue;
-      const rect = makeOrientedRoundRect(pad.world_pos, pad.size[0], pad.size[1], 0, pad.world_rot_mdeg);
+    for (const pad of comp.pads ?? []) {
+      if (pad.hole_type === "npth" || !Array.isArray(pad.size) || !Array.isArray(pad.world_pos) || pad.size[0] <= 0 || pad.size[1] <= 0) continue;
+      const rect = makeOrientedRoundRect(pad.world_pos, pad.size[0], pad.size[1], 0, pad.world_rot_mdeg ?? 0);
       const targetLayers: LayerName[] =
-        pad.hole_type === "pth" ? Array.from(neededLayers) : [comp.side];
+        pad.hole_type === "pth" ? Array.from(neededLayers) : [comp.side ?? "top"];
       for (const layer of targetLayers) {
         const buf = layerBits.get(layer);
         if (!buf) continue;
@@ -541,7 +553,8 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
 
   // Rasterize vias (`all_vias`)
   for (const via of getAllVias(board)) {
-    const rad = via.outer_dia_nm / 2;
+    if (!Array.isArray(via.pos)) continue;
+    const rad = (via.outer_dia_nm ?? 0) / 2;
     for (const [layer, buf] of layerBits) {
       if (viaSpansLayer(via, layer, lc)) {
         markCircle(buf, via.pos, rad);
@@ -587,11 +600,12 @@ function checkCopperBalance(board: BoardIrV1, out: PluginDrcViolation[]): void {
 // ---------------------------------------------------------------------------
 
 function isFlexSensitiveMlccOrCrystal(comp: ComponentIr): boolean {
-  const stem = comp.refdes.includes("_")
-    ? comp.refdes.slice(comp.refdes.lastIndexOf("_") + 1)
-    : comp.refdes;
-  const fpLower = comp.footprint_name.toLowerCase();
-  const valLower = comp.value.toLowerCase();
+  const ref = comp.refdes ?? "";
+  const stem = ref.includes("_")
+    ? ref.slice(ref.lastIndexOf("_") + 1)
+    : ref;
+  const fpLower = (comp.footprint_name ?? "").toLowerCase();
+  const valLower = (comp.value ?? "").toLowerCase();
 
   // Exclude electrolytic / aluminum / tantalum polarized caps from ceramic MLCC flex-crack class
   const isElectrolytic =
@@ -623,7 +637,7 @@ function isFlexSensitiveMlccOrCrystal(comp: ComponentIr): boolean {
 
 function checkVscoreStress(board: BoardIrV1, out: PluginDrcViolation[]): void {
   const outline = board.outline;
-  if (!outline || outline.vscore_lines.length === 0) return;
+  if (!outline || !Array.isArray(outline.vscore_lines) || outline.vscore_lines.length === 0) return;
 
   const MLCC_ERR_NM = 1_000_000; // 1.0 mm
   const MLCC_WARN_NM = 1_500_000; // 1.5 mm
@@ -690,9 +704,10 @@ function checkVscoreStress(board: BoardIrV1, out: PluginDrcViolation[]): void {
 
 function isSmallPassive0402Or0603(comp: ComponentIr): boolean {
   if (comp.mount_type !== "smd" || comp.dnp) return false;
-  const smdPads = comp.pads.filter((p) => p.hole_type === "none");
-  if (smdPads.length !== 2 || comp.pads.length !== 2) return false;
-  return /(?:^|[^0-9])(0402|0603)(?:$|[^0-9])/.test(comp.footprint_name);
+  const pads = Array.isArray(comp.pads) ? comp.pads : [];
+  const smdPads = pads.filter((p) => (p.hole_type ?? "none") === "none");
+  if (smdPads.length !== 2 || pads.length !== 2) return false;
+  return /(?:^|[^0-9])(0402|0603)(?:$|[^0-9])/.test(comp.footprint_name ?? "");
 }
 
 interface PadThermalLoad {
@@ -707,14 +722,16 @@ function measurePadThermalLoad(
   comp: ComponentIr,
   pad: PadIr,
 ): PadThermalLoad {
-  const layer = comp.side;
+  const layer = comp.side ?? "top";
   const padNet = pad.net;
+  const wp: Pt = Array.isArray(pad.world_pos) ? pad.world_pos : [0, 0];
+  const sz = Array.isArray(pad.size) ? pad.size : [0, 0];
   const padRect = makeOrientedRoundRect(
-    pad.world_pos,
-    pad.size[0],
-    pad.size[1],
-    pad.shape === "circle" ? Math.min(pad.size[0], pad.size[1]) / 2 : pad.radius_nm,
-    pad.world_rot_mdeg,
+    wp,
+    sz[0] ?? 0,
+    sz[1] ?? 0,
+    pad.shape === "circle" ? Math.min(sz[0] ?? 0, sz[1] ?? 0) / 2 : (pad.radius_nm ?? 0),
+    pad.world_rot_mdeg ?? 0,
   );
 
   let directPour = false;
@@ -724,12 +741,12 @@ function measurePadThermalLoad(
     // Check materialized pours on comp.side matching padNet
     for (const pour of board.pours) {
       if (pour.layer !== layer || pour.net !== padNet) continue;
-      for (const sh of pour.shapes) {
-        if (sh.outer.length < 3) continue;
-        if (pointInPolygon(pad.world_pos[0], pad.world_pos[1], sh.outer)) {
+      for (const sh of pour.shapes ?? []) {
+        if (!Array.isArray(sh.outer) || sh.outer.length < 3) continue;
+        if (pointInPolygon(wp[0], wp[1], sh.outer)) {
           let insideHole = false;
-          for (const hole of sh.holes) {
-            if (hole.length >= 3 && pointInPolygon(pad.world_pos[0], pad.world_pos[1], hole)) {
+          for (const hole of sh.holes ?? []) {
+            if (Array.isArray(hole) && hole.length >= 3 && pointInPolygon(wp[0], wp[1], hole)) {
               insideHole = true;
               break;
             }
@@ -739,12 +756,12 @@ function measurePadThermalLoad(
           }
         }
       }
-      for (const sp of pour.spokes) {
-        if (sp.layer !== layer || sp.net !== padNet) continue;
-        const da = orientedRoundRectCircleDist(padRect, sp.a[0], sp.a[1], sp.width_nm / 2 + 20_000);
-        const db = orientedRoundRectCircleDist(padRect, sp.b[0], sp.b[1], sp.width_nm / 2 + 20_000);
+      for (const sp of pour.spokes ?? []) {
+        if (sp.layer !== layer || sp.net !== padNet || !Array.isArray(sp.a) || !Array.isArray(sp.b)) continue;
+        const da = orientedRoundRectCircleDist(padRect, sp.a[0], sp.a[1], (sp.width_nm ?? 0) / 2 + 20_000);
+        const db = orientedRoundRectCircleDist(padRect, sp.b[0], sp.b[1], (sp.width_nm ?? 0) / 2 + 20_000);
         if (da <= 0 || db <= 0) {
-          spokeWidthSumNm += sp.width_nm;
+          spokeWidthSumNm += sp.width_nm ?? 0;
         }
       }
     }
@@ -757,10 +774,10 @@ function measurePadThermalLoad(
           const b = pi.bounds;
           const insideBounds =
             !b ||
-            (pad.world_pos[0] >= b[0] &&
-              pad.world_pos[0] <= b[2] &&
-              pad.world_pos[1] >= b[1] &&
-              pad.world_pos[1] <= b[3]);
+            (wp[0] >= b[0] &&
+              wp[0] <= b[2] &&
+              wp[1] >= b[1] &&
+              wp[1] <= b[3]);
           if (insideBounds) directPour = true;
         }
       }
@@ -773,10 +790,10 @@ function measurePadThermalLoad(
   let maxTrackWidthNm = 0;
   let internalMaxWidthNm = 0;
   if (padNet) {
-    const px = pad.world_pos[0];
-    const py = pad.world_pos[1];
+    const px = wp[0];
+    const py = wp[1];
     for (const tr of board.tracks) {
-      if (tr.layer !== layer || tr.net !== padNet) continue;
+      if (tr.layer !== layer || tr.net !== padNet || !Array.isArray(tr.a) || !Array.isArray(tr.b)) continue;
       const touchR = tr.width_nm / 2 + 20_000;
       const da = orientedRoundRectCircleDist(padRect, tr.a[0], tr.a[1], touchR);
       const db = orientedRoundRectCircleDist(padRect, tr.b[0], tr.b[1], touchR);
@@ -905,7 +922,8 @@ function checkTombstone(board: BoardIrV1, out: PluginDrcViolation[]): void {
 function checkBomMissing(board: BoardIrV1, out: PluginDrcViolation[]): void {
   for (const comp of board.components) {
     if (comp.mount_type !== "smd" || comp.dnp) continue;
-    if (comp.footprint_name.toLowerCase().startsWith("fiducial")) continue;
+    const fp = comp.footprint_name ?? "";
+    if (fp.toLowerCase().startsWith("fiducial")) continue;
     const hasLcsc = typeof comp.lcsc === "string" && comp.lcsc.trim().length > 0;
     const hasMpn = typeof comp.mpn === "string" && comp.mpn.trim().length > 0;
     if (!hasLcsc && !hasMpn) {
@@ -915,9 +933,9 @@ function checkBomMissing(board: BoardIrV1, out: PluginDrcViolation[]): void {
           code: "dfm.bom_missing",
           layer: comp.side,
           pos: comp.pos,
-          refdes: comp.refdes,
-          message: `populated SMD component ${comp.refdes} (${comp.footprint_name}) is missing both LCSC and MPN part numbers`,
-          hint: `Specify lcsc="C..." or mpn="..." on ${comp.refdes} (or set dnp=true) for turnkey PCBA ordering.`,
+          refdes: comp.refdes ?? "",
+          message: `populated SMD component ${comp.refdes ?? ""} (${fp}) is missing both LCSC and MPN part numbers`,
+          hint: `Specify lcsc="C..." or mpn="..." on ${comp.refdes ?? ""} (or set dnp=true) for turnkey PCBA ordering.`,
         }),
       );
     }

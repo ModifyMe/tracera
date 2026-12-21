@@ -1,11 +1,13 @@
 import {
   activeLayers,
+  assertNoControlChars,
   checkViaClearance,
   distPt,
   fmtMm,
   formatViaCmd,
   mmToNm,
   normalizeLayerName,
+  sanitizeComment,
   type ViaObstacleCandidate,
 } from "./geom.ts";
 import type {
@@ -71,7 +73,15 @@ function inferViaKind(span: [LayerName, LayerName], layerCount: number): ViaKind
   return "buried";
 }
 
+const MIN_SPACING_MM = 0.2;
+const MIN_SPACING_NM = 200_000;
+const MAX_FENCE_VIAS = 500;
+const MAX_FENCE_CANDIDATES = 2_000;
+
 export function applyRfViaFence(board: BoardIrV1, rawParams: Record<string, unknown>): TransformResult {
+  if (typeof rawParams.net === "string") {
+    assertNoControlChars(rawParams.net, "rf_via_fence 'net'");
+  }
   const rfNet = typeof rawParams.net === "string" ? rawParams.net.trim() : "";
   if (!rfNet) {
     throw new Error("rf_via_fence requires non-empty string param 'net' (e.g. \"RF_50\")");
@@ -81,6 +91,9 @@ export function applyRfViaFence(board: BoardIrV1, rawParams: Record<string, unkn
     throw new Error("Board has no outline; cannot generate rf_via_fence");
   }
 
+  if (typeof rawParams.gnd === "string") {
+    assertNoControlChars(rawParams.gnd, "rf_via_fence 'gnd'");
+  }
   const gndNet = typeof rawParams.gnd === "string" && rawParams.gnd.trim() !== ""
     ? rawParams.gnd.trim()
     : "GND";
@@ -92,14 +105,17 @@ export function applyRfViaFence(board: BoardIrV1, rawParams: Record<string, unkn
   const offsetMm = typeof rawParams.offset_mm === "number" ? rawParams.offset_mm : 0.8;
   const bothSides = typeof rawParams.both_sides === "boolean" ? rawParams.both_sides : true;
 
-  if (!Number.isFinite(spacingMm) || spacingMm <= 0) {
-    throw new Error("rf_via_fence 'spacing_mm' must be > 0");
+  if (!Number.isFinite(spacingMm) || spacingMm < MIN_SPACING_MM) {
+    throw new Error(`rf_via_fence 'spacing_mm' must be finite and >= ${MIN_SPACING_MM}`);
   }
   if (!Number.isFinite(offsetMm) || offsetMm < 0) {
     throw new Error("rf_via_fence 'offset_mm' must be >= 0");
   }
 
   const spacingNm = mmToNm(spacingMm);
+  if (!Number.isFinite(spacingNm) || spacingNm < MIN_SPACING_NM) {
+    throw new Error(`rf_via_fence 'spacing_mm' must be >= ${MIN_SPACING_MM} mm (${MIN_SPACING_NM} nm)`);
+  }
   const offsetNm = mmToNm(offsetMm);
   const rules = board.rules;
   const drillNm =
@@ -109,7 +125,7 @@ export function applyRfViaFence(board: BoardIrV1, rawParams: Record<string, unkn
       ? mmToNm(rawParams.od_mm)
       : Math.max(rules.min_via_od_nm, drillNm + 2 * rules.min_via_annular_nm);
 
-  if (drillNm <= 0 || drillNm >= odNm) {
+  if (!Number.isFinite(drillNm) || !Number.isFinite(odNm) || drillNm <= 0 || drillNm >= odNm) {
     throw new Error("rf_via_fence via drill must be > 0 and < od");
   }
 
@@ -137,7 +153,7 @@ export function applyRfViaFence(board: BoardIrV1, rawParams: Record<string, unkn
   const sides: (1 | -1)[] = bothSides ? [1, -1] : [1];
   const placedVias: (ViaObstacleCandidate & { side: 1 | -1 })[] = [];
   const lines: string[] = [
-    `# rf_via_fence net=${rfNet} gnd=${gndNet} spacing=${fmtMm(spacingNm)}mm offset=${fmtMm(offsetNm)}mm both_sides=${bothSides}`,
+    `# rf_via_fence net=${sanitizeComment(rfNet)} gnd=${sanitizeComment(gndNet)} spacing=${fmtMm(spacingNm)}mm offset=${fmtMm(offsetNm)}mm both_sides=${bothSides}`,
   ];
 
   const rejectedByReason: Record<string, number> = {
@@ -150,11 +166,14 @@ export function applyRfViaFence(board: BoardIrV1, rawParams: Record<string, unkn
     pitch: 0,
   };
 
-  for (const seg of rfTracks) {
+  let candidatesChecked = 0;
+  let cappedReason: string | null = null;
+
+  outer: for (const seg of rfTracks) {
     const dx = seg.b[0] - seg.a[0];
     const dy = seg.b[1] - seg.a[1];
     const len = Math.hypot(dx, dy);
-    if (len < 1_000) continue;
+    if (!Number.isFinite(len) || len < 1_000) continue;
 
     const ux = dx / len;
     const uy = dy / len;
@@ -163,21 +182,27 @@ export function applyRfViaFence(board: BoardIrV1, rawParams: Record<string, unkn
     const ny = ux;
     const perpDist = seg.width_nm / 2 + offsetNm;
 
-    // Deterministic sampling along segment every spacingNm
+    // Deterministic sampling along segment every spacingNm without unbounded allocation
     const steps = Math.max(1, Math.floor(len / spacingNm));
-    const sampleS: number[] = [];
-    for (let i = 0; i <= steps; i++) {
-      sampleS.push(i * spacingNm);
-    }
-    if (len - steps * spacingNm >= spacingNm * 0.5) {
-      sampleS.push(len);
-    }
+    const hasTrailingSample = len - steps * spacingNm >= spacingNm * 0.5;
+    const sampleCount = steps + 1 + (hasTrailingSample ? 1 : 0);
 
     // Min same-side fence pitch to avoid crowding at bends/junctions
     const minSameSidePitch = Math.round(spacingNm * 0.8);
 
     for (const side of sides) {
-      for (const s of sampleS) {
+      for (let i = 0; i < sampleCount; i++) {
+        if (placedVias.length >= MAX_FENCE_VIAS) {
+          cappedReason = `Reached cap of ${MAX_FENCE_VIAS} placed fence vias`;
+          break outer;
+        }
+        if (candidatesChecked >= MAX_FENCE_CANDIDATES) {
+          cappedReason = `Reached cap of ${MAX_FENCE_CANDIDATES} candidate via positions`;
+          break outer;
+        }
+        candidatesChecked++;
+
+        const s = i <= steps ? i * spacingNm : len;
         const vx = Math.round(seg.a[0] + ux * s + side * nx * perpDist);
         const vy = Math.round(seg.a[1] + uy * s + side * ny * perpDist);
         const pos: PtNm = [vx, vy];
@@ -233,6 +258,9 @@ export function applyRfViaFence(board: BoardIrV1, rawParams: Record<string, unkn
   const notes = [
     `RF CPWG via fence on '${rfNet}' (${rfTracks.length} track segments): placed ${placedVias.length} '${gndNet}' vias (spacing=${fmtMm(spacingNm)}mm, offset=${fmtMm(offsetNm)}mm, drill=${fmtMm(drillNm)}mm, od=${fmtMm(odNm)}mm, span=(${span[0]},${span[1]}))`,
   ];
+  if (cappedReason) {
+    notes.push(cappedReason);
+  }
   if (rejParts.length > 0) {
     notes.push(`Filtered candidate positions: ${rejParts.join(", ")}`);
   }

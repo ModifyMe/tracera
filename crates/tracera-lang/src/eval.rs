@@ -2237,7 +2237,14 @@ impl<'a> Evaluator<'a> {
                 )?;
                 let n = pos_or_kw_req_usize(pos, 0, kw, "pins", line, "lqfp(n, ...) requires pin count")?;
                 let pitch = kw_opt_mm(kw, "pitch", line, 0.5)?;
-                let body = kw_opt_mm(kw, "body", line, 7.0)?;
+                let default_body_mm = match n {
+                    ..=48 => 7.0,
+                    49..=64 => 10.0,
+                    65..=80 => 12.0,
+                    81..=100 => 14.0,
+                    _ => 20.0,
+                };
+                let body = kw_opt_mm(kw, "body", line, default_body_mm)?;
                 let comp = lqfp(n, pitch, body, &self.state.rules)?;
                 finish_fp_draft(comp, kw, line, true)
             }
@@ -4891,7 +4898,11 @@ impl<'a> Evaluator<'a> {
                     line,
                 )?;
                 // Allow Turn-2 auto-orient passive to re-evaluate when a passive's `near()` constraint changes
-                if op == "near" && comp.pads.len() == 2 && !comp.locked {
+                if op == "near"
+                    && comp.pads.len() == 2
+                    && !comp.locked
+                    && !self.state.explicit_rot_refs.contains(&refdes)
+                {
                     comp.rot_mdeg = 0;
                 }
                 if op == "rot" {
@@ -9678,5 +9689,63 @@ keepout(4, 4, at=(25, 20), layers="top", copper=false, pour=true, name="ant", ow
         let mut net_hooks = DeltaHooks("unroute(\"B\", include_locked=true)\n".into());
         eval_script(&mut st, "plugin(\"p\")\n", &mut net_hooks).unwrap();
         assert_eq!(st.tracks.len(), 0);
+    }
+
+    #[test]
+    fn test_r6_turn2_near_preserves_explicit_rot90() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        eval_script(
+            &mut st,
+            "board(50, 40)\n\
+             U1 = soic(8) | at(25, 20)\n\
+             C1 = cap(\"0402\", \"100nF\") | rot(90) | near(U1.1)\n\
+             net(\"VCC\", [U1.1, C1.1])\n\
+             net(\"GND\", [U1.2, C1.2])\n",
+            &mut hooks,
+        )
+        .unwrap();
+        assert!(st.explicit_rot_refs.contains("C1"));
+        assert_eq!(
+            st.components["C1"].rot_mdeg, 90_000,
+            "Turn-1 explicit rot(90) | near() must stay at 90 deg"
+        );
+
+        // Turn-2 `C1 | near(...)` must NOT wipe the explicit Turn-1 rot(90) back to 0 deg.
+        eval_script(&mut st, "C1 | near(U1.2, side=\"east\")\n", &mut hooks).unwrap();
+        assert_eq!(
+            st.components["C1"].rot_mdeg, 90_000,
+            "Turn-2 near() must preserve explicit rot(90)"
+        );
+    }
+
+    #[test]
+    fn test_r6_lqfp_default_jedec_body_sizes() {
+        let mut st = BoardState::new();
+        let mut hooks = NoopHooks;
+        eval_script(
+            &mut st,
+            "board(120, 80)\n\
+             U48 = lqfp(48) | at(15, 20)\n\
+             U64 = lqfp(64) | at(35, 20)\n\
+             U80 = lqfp(80) | at(58, 20)\n\
+             U100 = lqfp(100) | at(85, 20)\n\
+             U144 = lqfp(144) | at(35, 55)\n\
+             U64_CUSTOM = lqfp(64, body=12.0) | at(85, 55)\n",
+            &mut hooks,
+        )
+        .unwrap();
+
+        assert_eq!(st.components["U48"].pads.len(), 48);
+        assert_eq!(st.components["U48"].body.width(), 7_000_000);
+        assert_eq!(st.components["U64"].pads.len(), 64);
+        assert_eq!(st.components["U64"].body.width(), 10_000_000);
+        assert_eq!(st.components["U80"].pads.len(), 80);
+        assert_eq!(st.components["U80"].body.width(), 12_000_000);
+        assert_eq!(st.components["U100"].pads.len(), 100);
+        assert_eq!(st.components["U100"].body.width(), 14_000_000);
+        assert_eq!(st.components["U144"].pads.len(), 144);
+        assert_eq!(st.components["U144"].body.width(), 20_000_000);
+        assert_eq!(st.components["U64_CUSTOM"].body.width(), 12_000_000);
     }
 }

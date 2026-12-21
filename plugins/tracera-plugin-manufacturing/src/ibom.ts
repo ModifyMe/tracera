@@ -242,28 +242,45 @@ function flattenPts(pts: Pt[]): number[] {
 }
 
 function resolveOutline(board: BoardIrV1): BoardOutlineIr {
-  if (board.outline) return board.outline;
+  if (board.outline) {
+    const o = board.outline;
+    return {
+      ...o,
+      width_nm: o.width_nm ?? 50_000_000,
+      height_nm: o.height_nm ?? 40_000_000,
+      corner_radius_nm: o.corner_radius_nm ?? 0,
+      thickness_nm: o.thickness_nm ?? 1_600_000,
+      copper_oz: o.copper_oz ?? 1,
+      layer_count: o.layer_count ?? 2,
+      stackup: o.stackup ?? `${o.layer_count ?? 2}l`,
+      dielectrics: Array.isArray(o.dielectrics) ? o.dielectrics : [],
+      outer: Array.isArray(o.outer) ? o.outer : [],
+      cutouts: Array.isArray(o.cutouts) ? o.cutouts : [],
+      vscore_lines: Array.isArray(o.vscore_lines) ? o.vscore_lines : [],
+    };
+  }
   // Derive sensible fallback bounds from geometry if outline is omitted
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
   const expand = (p: Pt) => {
+    if (!Array.isArray(p) || p.length < 2) return;
     if (p[0] < minX) minX = p[0];
     if (p[1] < minY) minY = p[1];
     if (p[0] > maxX) maxX = p[0];
     if (p[1] > maxY) maxY = p[1];
   };
   for (const c of board.components) {
-    expand(c.pos);
-    for (const p of c.pads) expand(p.world_pos);
+    if (Array.isArray(c.pos)) expand(c.pos);
+    for (const p of c.pads ?? []) if (Array.isArray(p.world_pos)) expand(p.world_pos);
   }
   for (const t of board.tracks) {
-    expand(t.a);
-    expand(t.b);
+    if (Array.isArray(t.a)) expand(t.a);
+    if (Array.isArray(t.b)) expand(t.b);
   }
   for (const v of getAllVias(board)) {
-    expand(v.pos);
+    if (Array.isArray(v.pos)) expand(v.pos);
   }
   if (!Number.isFinite(minX)) {
     minX = 0;
@@ -299,13 +316,14 @@ function resolveOutline(board: BoardIrV1): BoardOutlineIr {
 }
 
 function findPin1WorldMm(comp: ComponentIr): [number, number] | null {
-  if (comp.pads.length === 0) return null;
-  const preferred = comp.pads.find((p) => {
-    const id = p.id.toUpperCase();
+  const pads = Array.isArray(comp.pads) ? comp.pads : [];
+  if (pads.length === 0) return null;
+  const preferred = pads.find((p) => {
+    const id = (p.id ?? "").toUpperCase();
     return id === "1" || id === "A1" || id === "K" || id === "C" || id === "A";
   });
-  const target = preferred ?? (comp.pads.length >= 3 ? comp.pads[0] : undefined);
-  if (!target) return null;
+  const target = preferred ?? (pads.length >= 3 ? pads[0] : undefined);
+  if (!target || !Array.isArray(target.world_pos)) return null;
   return [nmToMm(target.world_pos[0]), nmToMm(target.world_pos[1])];
 }
 
@@ -351,7 +369,8 @@ function encodeViaKind(kind: ViaKind): number {
 
 function inferLayerCount(board: BoardIrV1, outline: BoardOutlineIr): number {
   let lc = Math.max(2, Math.min(8, Math.trunc(outline.layer_count || 2)));
-  const bumpLayer = (layer: LayerName) => {
+  const bumpLayer = (layer: LayerName | null | undefined) => {
+    if (typeof layer !== "string") return;
     if (layer.startsWith("in")) {
       const idx = parseInt(layer.slice(2), 10);
       if (Number.isFinite(idx) && idx >= 1 && idx <= 6) {
@@ -362,8 +381,8 @@ function inferLayerCount(board: BoardIrV1, outline: BoardOutlineIr): number {
   for (const t of board.tracks) bumpLayer(t.layer);
   for (const p of board.pours) bumpLayer(p.layer);
   for (const v of getAllVias(board)) {
-    bumpLayer(v.start_layer);
-    bumpLayer(v.end_layer);
+    bumpLayer(v.start_layer ?? "top");
+    bumpLayer(v.end_layer ?? "bottom");
   }
   return Math.max(2, Math.min(8, lc));
 }
@@ -377,7 +396,8 @@ function collectAllVias(board: BoardIrV1): ViaIr[] {
   const seen = new Set<string>();
   const out: ViaIr[] = [];
   for (const v of base) {
-    const key = `${v.pos[0]}|${v.pos[1]}|${v.drill_nm}|${v.start_layer}|${v.end_layer}`;
+    if (!Array.isArray(v.pos)) continue;
+    const key = `${v.pos[0]}|${v.pos[1]}|${v.drill_nm ?? 0}|${v.start_layer ?? "top"}|${v.end_layer ?? "bottom"}`;
     if (!seen.has(key)) {
       seen.add(key);
       out.push(v);
@@ -386,8 +406,10 @@ function collectAllVias(board: BoardIrV1): ViaIr[] {
   for (const comp of board.components) {
     if (!comp.thermal_vias || comp.thermal_vias.length === 0) continue;
     const isBottom = comp.side === "bottom";
+    const cPos: Pt = Array.isArray(comp.pos) ? comp.pos : [0, 0];
     for (const tv of comp.thermal_vias) {
-      const wp = localToBoard(tv.local_pos, comp.pos, comp.rot_mdeg, isBottom);
+      if (!Array.isArray(tv.local_pos)) continue;
+      const wp = localToBoard(tv.local_pos, cPos, comp.rot_mdeg ?? 0, isBottom);
       const key = `${wp[0]}|${wp[1]}|${tv.drill_nm}|top|bottom`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -425,7 +447,7 @@ export function buildIbomData(board: BoardIrV1): IbomPayload {
   let minYNm = 0;
   let maxXNm = Math.max(1_000_000, outline.width_nm);
   let maxYNm = Math.max(1_000_000, outline.height_nm);
-  let outerPts: Pt[] = outline.outer;
+  let outerPts: Pt[] = Array.isArray(outline.outer) ? outline.outer : [];
   if (outerPts.length >= 3) {
     minXNm = Number.POSITIVE_INFINITY;
     minYNm = Number.POSITIVE_INFINITY;
@@ -459,9 +481,9 @@ export function buildIbomData(board: BoardIrV1): IbomPayload {
     touchNet(n.name);
     if (n.power_source) netPower.set(n.name, true);
   }
-  const sortedComps = [...board.components].sort((a, b) => cmpNaturalRef(a.refdes, b.refdes));
+  const sortedComps = [...board.components].sort((a, b) => cmpNaturalRef(a.refdes ?? "", b.refdes ?? ""));
   for (const c of sortedComps) {
-    for (const p of c.pads) {
+    for (const p of c.pads ?? []) {
       if (p.net) {
         touchNet(p.net);
         netPadCnt.set(p.net, (netPadCnt.get(p.net) ?? 0) + 1);
@@ -507,51 +529,59 @@ export function buildIbomData(board: BoardIrV1): IbomPayload {
   const compPosByRef = new Map<string, [number, number]>();
   const comps: IbomComponentData[] = sortedComps.map((c) => {
     const isBottom = c.side === "bottom";
-    const cx = nmToMm(c.pos[0]);
-    const cy = nmToMm(c.pos[1]);
-    compPosByRef.set(c.refdes, [cx, cy]);
+    const cPos: Pt = Array.isArray(c.pos) ? c.pos : [0, 0];
+    const cx = nmToMm(cPos[0]);
+    const cy = nmToMm(cPos[1]);
+    const refdes = c.refdes ?? "";
+    compPosByRef.set(refdes, [cx, cy]);
 
     const silk: CompactSilk[] = [];
     for (const sk of c.silk ?? []) {
       if (sk.kind === "line") {
-        const wa = localToBoard(sk.a, c.pos, c.rot_mdeg, isBottom);
-        const wb = localToBoard(sk.b, c.pos, c.rot_mdeg, isBottom);
-        silk.push([0, nmToMm(wa[0]), nmToMm(wa[1]), nmToMm(wb[0]), nmToMm(wb[1]), nmToMm(sk.width_nm)]);
+        if (!Array.isArray(sk.a) || !Array.isArray(sk.b)) continue;
+        const wa = localToBoard(sk.a, cPos, c.rot_mdeg ?? 0, isBottom);
+        const wb = localToBoard(sk.b, cPos, c.rot_mdeg ?? 0, isBottom);
+        silk.push([0, nmToMm(wa[0]), nmToMm(wa[1]), nmToMm(wb[0]), nmToMm(wb[1]), nmToMm(sk.width_nm ?? 0)]);
       } else {
-        const wc = localToBoard(sk.center, c.pos, c.rot_mdeg, isBottom);
-        silk.push([1, nmToMm(wc[0]), nmToMm(wc[1]), nmToMm(sk.radius_nm), nmToMm(sk.width_nm), sk.filled ? 1 : 0]);
+        if (!Array.isArray(sk.center)) continue;
+        const wc = localToBoard(sk.center, cPos, c.rot_mdeg ?? 0, isBottom);
+        silk.push([1, nmToMm(wc[0]), nmToMm(wc[1]), nmToMm(sk.radius_nm ?? 0), nmToMm(sk.width_nm ?? 0), sk.filled ? 1 : 0]);
       }
     }
 
-    const pads: CompactPad[] = c.pads.map((p) => [
-      p.id,
-      nmToMm(p.world_pos[0]),
-      nmToMm(p.world_pos[1]),
-      nmToMm(p.size[0]),
-      nmToMm(p.size[1]),
-      mdegToDeg(p.world_rot_mdeg),
-      encodePadShape(p.shape),
-      nmToMm(p.radius_nm),
-      encodeHoleType(p.hole_type),
-      nmToMm(p.drill_nm),
-      p.slot_nm ? nmToMm(p.slot_nm[0]) : 0,
-      p.slot_nm ? nmToMm(p.slot_nm[1]) : 0,
-      resolveNetIdx(p.net),
-    ]);
+    const pads: CompactPad[] = (c.pads ?? []).map((p) => {
+      const wp: Pt = Array.isArray(p.world_pos) ? p.world_pos : Array.isArray(p.pos) ? p.pos : [0, 0];
+      const sz = Array.isArray(p.size) ? p.size : [0, 0];
+      return [
+        p.id ?? "",
+        nmToMm(wp[0]),
+        nmToMm(wp[1]),
+        nmToMm(sz[0] ?? 0),
+        nmToMm(sz[1] ?? 0),
+        mdegToDeg(p.world_rot_mdeg ?? 0),
+        encodePadShape(p.shape),
+        nmToMm(p.radius_nm ?? 0),
+        encodeHoleType(p.hole_type),
+        nmToMm(p.drill_nm ?? 0),
+        Array.isArray(p.slot_nm) ? nmToMm(p.slot_nm[0]) : 0,
+        Array.isArray(p.slot_nm) ? nmToMm(p.slot_nm[1]) : 0,
+        resolveNetIdx(p.net),
+      ];
+    });
 
     return {
-      r: c.refdes,
+      r: refdes,
       v: c.value || "-",
-      f: c.footprint_name,
+      f: c.footprint_name ?? "",
       l: c.lcsc ?? "",
       m: c.mpn ?? "",
       s: isBottom ? "bottom" : "top",
-      mt: c.mount_type,
+      mt: c.mount_type ?? "smd",
       dnp: c.dnp ? 1 : 0,
       x: cx,
       y: cy,
-      rot: mdegToDeg(c.rot_mdeg),
-      cy: flattenPts(compRectWorldPoly(c, c.courtyard)),
+      rot: mdegToDeg(c.rot_mdeg ?? 0),
+      cy: flattenPts(compRectWorldPoly(c, c.courtyard ?? c.body)),
       bd: flattenPts(compRectWorldPoly(c, c.body)),
       p1: findPin1WorldMm(c),
       sk: silk,
@@ -561,13 +591,14 @@ export function buildIbomData(board: BoardIrV1): IbomPayload {
 
   // Tracks (sorted deterministically)
   const tracks: CompactTrack[] = board.tracks
+    .filter((t) => Array.isArray(t.a) && Array.isArray(t.b))
     .map((t): CompactTrack => [
-      resolveLayerIdx(t.layer),
+      resolveLayerIdx(t.layer ?? "top"),
       nmToMm(t.a[0]),
       nmToMm(t.a[1]),
       nmToMm(t.b[0]),
       nmToMm(t.b[1]),
-      nmToMm(t.width_nm),
+      nmToMm(t.width_nm ?? 0),
       resolveNetIdx(t.net),
     ])
     .sort(
@@ -583,15 +614,16 @@ export function buildIbomData(board: BoardIrV1): IbomPayload {
 
   // Vias (sorted deterministically)
   const vias: CompactVia[] = allVias
+    .filter((v) => Array.isArray(v.pos))
     .map((v): CompactVia => [
       nmToMm(v.pos[0]),
       nmToMm(v.pos[1]),
-      nmToMm(v.outer_dia_nm),
-      nmToMm(v.drill_nm),
+      nmToMm(v.outer_dia_nm ?? 0),
+      nmToMm(v.drill_nm ?? 0),
       resolveNetIdx(v.net),
-      encodeViaKind(v.kind),
-      resolveLayerIdx(v.start_layer),
-      resolveLayerIdx(v.end_layer),
+      encodeViaKind(v.kind ?? "through"),
+      resolveLayerIdx(v.start_layer ?? "top"),
+      resolveLayerIdx(v.end_layer ?? "bottom"),
       (v.tented_top ? 1 : 0) | (v.tented_bottom ? 2 : 0),
     ])
     .sort(
@@ -610,15 +642,15 @@ export function buildIbomData(board: BoardIrV1): IbomPayload {
   // Copper Pours
   const pours: CompactPour[] = [];
   for (const pr of board.pours) {
-    const li = resolveLayerIdx(pr.layer);
+    const li = resolveLayerIdx(pr.layer ?? "top");
     const ni = resolveNetIdx(pr.net);
-    for (const sh of pr.shapes) {
-      if (sh.outer.length < 3) continue;
+    for (const sh of pr.shapes ?? []) {
+      if (!Array.isArray(sh.outer) || sh.outer.length < 3) continue;
       pours.push([
         li,
         ni,
         flattenPts(sh.outer),
-        sh.holes.filter((h) => h.length >= 3).map(flattenPts),
+        (Array.isArray(sh.holes) ? sh.holes : []).filter((h) => Array.isArray(h) && h.length >= 3).map(flattenPts),
       ]);
     }
   }
@@ -714,13 +746,15 @@ export function buildIbomData(board: BoardIrV1): IbomPayload {
       maxY: nmToMm(maxYNm),
       cr: nmToMm(outline.corner_radius_nm),
       outer: flattenPts(outerPts),
-      cutouts: outline.cutouts.filter((c) => c.length >= 3).map(flattenPts),
-      vscores: outline.vscore_lines.map(([a, b]) => [
-        nmToMm(a[0]),
-        nmToMm(a[1]),
-        nmToMm(b[0]),
-        nmToMm(b[1]),
-      ]),
+      cutouts: (Array.isArray(outline.cutouts) ? outline.cutouts : []).filter((c) => Array.isArray(c) && c.length >= 3).map(flattenPts),
+      vscores: (Array.isArray(outline.vscore_lines) ? outline.vscore_lines : [])
+        .filter((pair) => Array.isArray(pair) && Array.isArray(pair[0]) && Array.isArray(pair[1]))
+        .map(([a, b]) => [
+          nmToMm(a[0]),
+          nmToMm(a[1]),
+          nmToMm(b[0]),
+          nmToMm(b[1]),
+        ]),
     },
     nets,
     comps,

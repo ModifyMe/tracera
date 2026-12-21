@@ -259,6 +259,7 @@ pub fn import_kicad_sch(
     src: &str,
     state: &mut BoardState,
 ) -> Result<KicadSchImportSummary, CoreError> {
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
     let root = parse_sexpr(src)
         .map_err(|e| CoreError::new(e.msg.replacen("kicad_mod:", "kicad_sch:", 1)))?;
     let items = root
@@ -2797,5 +2798,21 @@ mod tests {
             st.nets.keys().collect::<Vec<_>>()
         );
         assert!(st.components["U1"].nc_pads.contains("2"));
+    }
+
+    #[test]
+    fn r6_utf8_bom_kicad_sch_parses_cleanly() {
+        let sch = "\u{FEFF}(kicad_sch (version 20231120) (generator \"eeschema\")
+          (lib_symbols
+            (symbol \"Device:R\"
+              (symbol \"Device:R_1_1\"
+                (pin passive line (at 0 2.54 270) (length 1.27) (name \"~\" (effects (font (size 1.27 1.27)))) (number \"1\" (effects (font (size 1.27 1.27)))))
+                (pin passive line (at 0 -2.54 90) (length 1.27) (name \"~\" (effects (font (size 1.27 1.27)))) (number \"2\" (effects (font (size 1.27 1.27))))))))
+          (symbol (lib_id \"Device:R\") (at 50 50 0) (unit 1)
+            (property \"Reference\" \"R1\" (at 0 0 0))
+            (property \"Value\" \"10k\" (at 0 0 0))))";
+        let rules = DesignRules::jlcpcb_2l();
+        let (st, _sum) = parse_kicad_sch(sch, &rules).expect("BOM-prefixed .kicad_sch must parse");
+        assert!(st.components.contains_key("R1"));
     }
 }

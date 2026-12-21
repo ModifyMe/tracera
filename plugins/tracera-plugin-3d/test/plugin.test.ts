@@ -2376,3 +2376,52 @@ describe("Round 2 adversarial hardening fixes (R2-D3 - 3d)", () => {
     expect(model.triangleCount).toBe(1);
   });
 });
+
+describe("Round 6 adversarial hardening fixes (R6-D - 3d)", () => {
+  test("R6-D P1-7: model3d/resolve_batch rejects overflowing or out-of-range board_thickness_nm and height_nm with -32602", () => {
+    for (const badThickness of [1e308, Number.POSITIVE_INFINITY, Number.NaN, 0, -1_600_000, 100_000_001]) {
+      const resp = handleRpcRequest({
+        jsonrpc: "2.0",
+        id: 301,
+        method: "model3d/resolve_batch",
+        params: {
+          board_thickness_nm: badThickness,
+          queries: [{ key: "R1", footprint: "R_0603", body_w_nm: 1_600_000, body_h_nm: 800_000 }],
+        },
+      });
+      expect("error" in resp && resp.error.code).toBe(-32602);
+    }
+
+    for (const badHeight of [1e308, Number.POSITIVE_INFINITY, Number.NaN, -1, 500_000_001]) {
+      const resp = handleRpcRequest({
+        jsonrpc: "2.0",
+        id: 302,
+        method: "model3d/resolve_batch",
+        params: {
+          board_thickness_nm: 1_600_000,
+          queries: [
+            { key: "U1", footprint: "QFN-16", body_w_nm: 4_000_000, body_h_nm: 4_000_000, height_nm: badHeight },
+          ],
+        },
+      });
+      expect("error" in resp && resp.error.code).toBe(-32602);
+    }
+
+    // Valid edge values pass cleanly with finite total_z_envelope_nm
+    const okResp = handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 303,
+      method: "model3d/resolve_batch",
+      params: {
+        board_thickness_nm: 100_000_000,
+        queries: [
+          { key: "U1", footprint: "QFN-16", body_w_nm: 4_000_000, body_h_nm: 4_000_000, height_nm: 500_000_000 },
+        ],
+      },
+    });
+    expect("result" in okResp).toBe(true);
+    const summary = (okResp as { result: { summary: { total_z_envelope_nm: number } } }).result.summary;
+    expect(Number.isFinite(summary.total_z_envelope_nm)).toBe(true);
+    expect(summary.total_z_envelope_nm).toBeGreaterThan(500_000_000);
+  });
+});

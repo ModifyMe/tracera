@@ -34,12 +34,18 @@ pub(crate) fn has_git_component(p: &Path) -> bool {
     })
 }
 
+fn has_forbidden_path_chars(raw: &str, block_colon: bool) -> bool {
+    raw.bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'\\' || (block_colon && b == b':'))
+        || raw.contains('\u{FF0E}')
+}
+
 /// Validate an output path against `root` (when sandboxing is enabled) and allowed extensions.
 pub fn resolve_safe_output_path(
     path_str: &str,
     sandbox_root: Option<&Path>,
 ) -> Result<PathBuf, CoreError> {
-    if path_str.is_empty() || path_str.contains('\0') {
+    if path_str.is_empty() || has_forbidden_path_chars(path_str, false) {
         return Err(CoreError::from_str("empty or invalid output path"));
     }
     let p = Path::new(path_str);
@@ -61,7 +67,15 @@ pub fn resolve_safe_output_path(
     }
 
     let Some(root) = sandbox_root else {
+        if !p.is_absolute() && has_dot_component(p) {
+            return Err(CoreError::from_str(
+                "refusing to write inside dot-prefixed path",
+            ));
+        }
         // Even without a workspace sandbox, reject dangling symlinks and symlinks resolving into .git/
+        let cwd_canon = std::env::current_dir()
+            .ok()
+            .and_then(|d| fs::canonicalize(d).ok());
         let mut cur = p;
         while !cur.as_os_str().is_empty() {
             if let Ok(meta) = fs::symlink_metadata(cur) {
@@ -69,6 +83,17 @@ pub fn resolve_safe_output_path(
                     Ok(canon) => {
                         if has_git_component(&canon) {
                             return Err(CoreError::from_str("refusing to write inside .git/"));
+                        }
+                        if !p.is_absolute() {
+                            if let Some(cwd) = &cwd_canon {
+                                if let Ok(rel) = canon.strip_prefix(cwd) {
+                                    if has_dot_component(rel) {
+                                        return Err(CoreError::from_str(
+                                            "refusing to write inside dot-prefixed path",
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(e) if meta.file_type().is_symlink() => {
@@ -108,6 +133,21 @@ pub fn resolve_safe_output_path(
         canon_root.join(p)
     };
 
+    if let Ok(rel_t) = target
+        .strip_prefix(&canon_root)
+        .or_else(|_| p.strip_prefix(root))
+    {
+        if has_dot_component(rel_t) {
+            return Err(CoreError::from_str(
+                "refusing to write inside dot-prefixed path",
+            ));
+        }
+    } else if !p.is_absolute() && has_dot_component(p) {
+        return Err(CoreError::from_str(
+            "refusing to write inside dot-prefixed path",
+        ));
+    }
+
     // Walk up via symlink_metadata so dangling symlinks at target or any ancestor are caught
     let mut anc = target.as_path();
     while fs::symlink_metadata(anc).is_err() {
@@ -121,14 +161,19 @@ pub fn resolve_safe_output_path(
             path_str, e
         ))
     })?;
-    if !canon_anc.starts_with(&canon_root) {
-        return Err(CoreError::fmt(format_args!(
+    let rel_anc = canon_anc.strip_prefix(&canon_root).map_err(|_| {
+        CoreError::fmt(format_args!(
             "output path '{}' escapes workspace root",
             path_str
-        )));
-    }
+        ))
+    })?;
     if has_git_component(&canon_anc) {
         return Err(CoreError::from_str("refusing to write inside .git/"));
+    }
+    if has_dot_component(rel_anc) {
+        return Err(CoreError::from_str(
+            "refusing to write inside dot-prefixed path",
+        ));
     }
     Ok(target)
 }
@@ -170,7 +215,7 @@ pub fn validate_plugin_export_dir(
 ) -> Result<(), CoreError> {
     let raw = out_dir.to_string_lossy();
     if out_dir.as_os_str().is_empty()
-        || raw.bytes().any(|b| b < 0x20 || b == b':')
+        || has_forbidden_path_chars(&raw, true)
         || has_git_component(out_dir)
     {
         return Err(CoreError::from_str("invalid plugin export output directory"));
@@ -306,7 +351,8 @@ fn resolve_plugin_export_path_inner(
         || rel_path.ends_with('/')
         || rel_path
             .bytes()
-            .any(|b| b < 0x20 || b == b'\\' || b == b':')
+            .any(|b| b < 0x20 || b == 0x7f || b == b'\\' || b == b':')
+        || rel_path.contains('\u{FF0E}')
     {
         return Err(CoreError::from_str("invalid plugin export rel_path"));
     }
@@ -864,6 +910,62 @@ mod tests {
             assert!(validate_plugin_export_dir(Path::new("link_vscode"), Some(&dir)).is_err());
             assert!(validate_plugin_export_dir(Path::new("link_vscode/sub"), Some(&dir)).is_err());
             let _ = fs::remove_dir_all(&outside);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r6_dot_dir_del_backslash_and_fullwidth_dot_rejected() {
+        let dir = mk_tmp("r6_sandbox_harden");
+        for bad in [
+            ".tracera/out.png",
+            ".vscode/settings.json",
+            ".vscode/out.svg",
+            ".github/workflows/ci.kicad_pcb",
+            ".git/out.png",
+            ".env.csv",
+            "sub/.hidden/out.png",
+            "bad\x7fname.png",
+            "sub\\out.png",
+            "\u{FF0E}\u{FF0E}/out.png",
+            "sub/\u{FF0E}env.png",
+        ] {
+            assert!(
+                resolve_safe_output_path(bad, Some(&dir)).is_err(),
+                "resolve_safe_output_path must reject '{}'",
+                bad
+            );
+        }
+        assert!(resolve_safe_output_path(".tracera/out.png", None).is_err());
+        assert!(resolve_safe_output_path("bad\x7f.png", None).is_err());
+        assert!(resolve_safe_output_path("sub\\out.png", None).is_err());
+        assert!(resolve_safe_output_path("\u{FF0E}hidden/out.png", None).is_err());
+        // Valid relative path with CurDir still allowed
+        assert!(resolve_safe_output_path("./out.png", Some(&dir)).is_ok());
+        assert!(resolve_safe_output_path("sub/out.png", Some(&dir)).is_ok());
+
+        for bad_dir in [
+            "bad\x7fdir",
+            "sub\\dir",
+            "\u{FF0E}vscode",
+            "exports/\u{FF0E}\u{FF0E}",
+        ] {
+            assert!(
+                validate_plugin_export_dir(Path::new(bad_dir), Some(&dir)).is_err(),
+                "validate_plugin_export_dir must reject '{}'",
+                bad_dir
+            );
+        }
+        assert!(resolve_plugin_export_path(&dir.join("exports"), "a\x7fb.txt", Some(&dir)).is_err());
+        assert!(resolve_plugin_export_path(&dir.join("exports"), "\u{FF0E}env.txt", Some(&dir)).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::create_dir_all(dir.join(".vscode")).unwrap();
+            symlink(dir.join(".vscode"), dir.join("link_vs")).unwrap();
+            assert!(resolve_safe_output_path("link_vs/out.png", Some(&dir)).is_err());
         }
 
         let _ = fs::remove_dir_all(&dir);

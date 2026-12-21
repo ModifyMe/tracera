@@ -22,6 +22,7 @@ import {
   ComponentIr,
   DielectricLayer,
   Pt,
+  RpcError,
   activeCopperLayers,
   cmpAscii,
   cmpNaturalRef,
@@ -34,6 +35,106 @@ import {
 
 const SHEET_W = 1200;
 const SHEET_H = 840;
+const MAX_COORD_NM = 2_000_000_000;
+
+function assertFiniteRange(val: unknown, field: string, opts?: { nonNegative?: boolean; maxAbs?: number }): number {
+  const maxAbs = opts?.maxAbs ?? MAX_COORD_NM;
+  if (typeof val !== "number" || !Number.isFinite(val) || Math.abs(val) > maxAbs) {
+    throw new RpcError(-32602, `Invalid coordinate or size for ${field}: must be finite within +/-${maxAbs} nm`);
+  }
+  if (opts?.nonNegative && val < 0) {
+    throw new RpcError(-32602, `Invalid size for ${field}: must be >= 0`);
+  }
+  return val;
+}
+
+function assertPointNm(pt: unknown, field: string): void {
+  if (!Array.isArray(pt) || pt.length < 2) {
+    throw new RpcError(-32602, `Invalid point for ${field}: expected [x, y] nanometer tuple`);
+  }
+  assertFiniteRange(pt[0], `${field}[0]`);
+  assertFiniteRange(pt[1], `${field}[1]`);
+}
+
+function assertRectNm(rect: unknown, field: string): void {
+  if (!Array.isArray(rect) || rect.length < 4) {
+    throw new RpcError(-32602, `Invalid rect for ${field}: expected [x0, y0, x1, y1] nanometer tuple`);
+  }
+  for (let i = 0; i < 4; i++) {
+    assertFiniteRange(rect[i], `${field}[${i}]`);
+  }
+}
+
+function validateDrawingBoard(board: BoardIrV1, outline: BoardOutlineIr): void {
+  assertFiniteRange(outline.width_nm, "outline.width_nm", { nonNegative: true });
+  assertFiniteRange(outline.height_nm, "outline.height_nm", { nonNegative: true });
+  if (outline.corner_radius_nm !== undefined) {
+    assertFiniteRange(outline.corner_radius_nm, "outline.corner_radius_nm", { nonNegative: true });
+  }
+  assertFiniteRange(outline.thickness_nm, "outline.thickness_nm", { nonNegative: true });
+  if (outline.copper_oz !== undefined) {
+    assertFiniteRange(outline.copper_oz, "outline.copper_oz", { nonNegative: true, maxAbs: 100 });
+  }
+  for (let i = 0; i < (outline.outer ?? []).length; i++) {
+    assertPointNm(outline.outer[i], `outline.outer[${i}]`);
+  }
+  for (let ci = 0; ci < (outline.cutouts ?? []).length; ci++) {
+    const cut = outline.cutouts[ci];
+    if (!Array.isArray(cut)) continue;
+    for (let i = 0; i < cut.length; i++) {
+      assertPointNm(cut[i], `outline.cutouts[${ci}][${i}]`);
+    }
+  }
+  for (let vi = 0; vi < (outline.vscore_lines ?? []).length; vi++) {
+    const line = outline.vscore_lines[vi];
+    if (!Array.isArray(line) || line.length < 2) continue;
+    assertPointNm(line[0], `outline.vscore_lines[${vi}][0]`);
+    assertPointNm(line[1], `outline.vscore_lines[${vi}][1]`);
+  }
+  for (let ci = 0; ci < board.components.length; ci++) {
+    const comp = board.components[ci]!;
+    const label = comp.refdes ?? `components[${ci}]`;
+    if (comp.pos !== undefined) assertPointNm(comp.pos, `${label}.pos`);
+    if (comp.rot_mdeg !== undefined && (typeof comp.rot_mdeg !== "number" || !Number.isFinite(comp.rot_mdeg))) {
+      throw new RpcError(-32602, `Invalid rotation for ${label}.rot_mdeg`);
+    }
+    if (comp.body !== undefined) assertRectNm(comp.body, `${label}.body`);
+    if (comp.courtyard !== undefined) assertRectNm(comp.courtyard, `${label}.courtyard`);
+    const pads = comp.pads ?? [];
+    for (let pi = 0; pi < pads.length; pi++) {
+      const pad = pads[pi]!;
+      const pLabel = `${label}.pads[${pi}]`;
+      if (pad.world_pos !== undefined) assertPointNm(pad.world_pos, `${pLabel}.world_pos`);
+      if (pad.size !== undefined) {
+        if (!Array.isArray(pad.size) || pad.size.length < 2) {
+          throw new RpcError(-32602, `Invalid size for ${pLabel}.size`);
+        }
+        assertFiniteRange(pad.size[0], `${pLabel}.size[0]`, { nonNegative: true });
+        assertFiniteRange(pad.size[1], `${pLabel}.size[1]`, { nonNegative: true });
+      }
+      if (pad.drill_nm !== undefined) {
+        assertFiniteRange(pad.drill_nm, `${pLabel}.drill_nm`, { nonNegative: true });
+      }
+      if (pad.slot_nm !== undefined && pad.slot_nm !== null) {
+        if (!Array.isArray(pad.slot_nm) || pad.slot_nm.length < 2) {
+          throw new RpcError(-32602, `Invalid slot for ${pLabel}.slot_nm`);
+        }
+        assertFiniteRange(pad.slot_nm[0], `${pLabel}.slot_nm[0]`, { nonNegative: true });
+        assertFiniteRange(pad.slot_nm[1], `${pLabel}.slot_nm[1]`, { nonNegative: true });
+      }
+      if (pad.world_rot_mdeg !== undefined && (typeof pad.world_rot_mdeg !== "number" || !Number.isFinite(pad.world_rot_mdeg))) {
+        throw new RpcError(-32602, `Invalid rotation for ${pLabel}.world_rot_mdeg`);
+      }
+    }
+  }
+  const allVias = getAllVias(board);
+  for (let vi = 0; vi < allVias.length; vi++) {
+    const via = allVias[vi]!;
+    if (via.pos !== undefined) assertPointNm(via.pos, `vias[${vi}].pos`);
+    if (via.drill_nm !== undefined) assertFiniteRange(via.drill_nm, `vias[${vi}].drill_nm`, { nonNegative: true });
+    if (via.outer_dia_nm !== undefined) assertFiniteRange(via.outer_dia_nm, `vias[${vi}].outer_dia_nm`, { nonNegative: true });
+  }
+}
 
 const DRILL_SYMBOLS: readonly string[] = [
   "+",
@@ -76,12 +177,31 @@ function drillSymbolForIndex(idx: number): string {
 }
 
 function f2(v: number): string {
+  if (!Number.isFinite(v)) {
+    throw new RpcError(-32602, `Invalid non-finite SVG coordinate: ${v}`);
+  }
   const r = Math.round(v * 100) / 100;
   return Object.is(r, -0) ? "0" : r.toFixed(2).replace(/\.00$/, "");
 }
 
 function defaultOutline(board: BoardIrV1): BoardOutlineIr {
-  if (board.outline) return board.outline;
+  if (board.outline) {
+    const o = board.outline;
+    return {
+      ...o,
+      width_nm: o.width_nm ?? 50_000_000,
+      height_nm: o.height_nm ?? 40_000_000,
+      corner_radius_nm: o.corner_radius_nm ?? 0,
+      thickness_nm: o.thickness_nm ?? 1_600_000,
+      copper_oz: o.copper_oz ?? 1,
+      layer_count: o.layer_count ?? 2,
+      stackup: o.stackup ?? `${o.layer_count ?? 2}l`,
+      dielectrics: Array.isArray(o.dielectrics) ? o.dielectrics : [],
+      outer: Array.isArray(o.outer) ? o.outer : [],
+      cutouts: Array.isArray(o.cutouts) ? o.cutouts : [],
+      vscore_lines: Array.isArray(o.vscore_lines) ? o.vscore_lines : [],
+    };
+  }
   return {
     width_nm: 50_000_000,
     height_nm: 40_000_000,
@@ -359,21 +479,22 @@ function collectDrillGroups(board: BoardIrV1): {
   const hits: DrillHit[] = [];
 
   for (const comp of board.components) {
-    for (const pad of comp.pads) {
-      if (pad.hole_type === "none") continue;
+    for (const pad of comp.pads ?? []) {
+      if ((pad.hole_type ?? "none") === "none") continue;
       const drillNm =
-        pad.drill_nm > 0
+        (pad.drill_nm ?? 0) > 0
           ? pad.drill_nm
           : pad.slot_nm
             ? Math.min(pad.slot_nm[0], pad.slot_nm[1])
             : 0;
       if (drillNm <= 0) continue;
+      const wp = Array.isArray(pad.world_pos) ? pad.world_pos : [0, 0];
       const isPth = pad.hole_type === "pth";
       hits.push({
-        xNm: pad.world_pos[0],
-        yNm: pad.world_pos[1],
+        xNm: wp[0],
+        yNm: wp[1],
         drillNm,
-        slotNm: pad.slot_nm,
+        slotNm: pad.slot_nm ?? null,
         type: isPth ? "PTH" : "NPTH",
         tol: isPth ? "±0.08" : "±0.05",
         isThroughPth: isPth,
@@ -382,7 +503,7 @@ function collectDrillGroups(board: BoardIrV1): {
   }
 
   for (const via of getAllVias(board)) {
-    if (via.drill_nm <= 0) continue;
+    if ((via.drill_nm ?? 0) <= 0 || !Array.isArray(via.pos)) continue;
     let type: DrillHit["type"] = "PTH (VIA)";
     let tol = "±0.08";
     let isThroughPth = true;
@@ -472,6 +593,7 @@ function renderDrillGlyph(sym: string, cx: number, cy: number, r: number): strin
 
 export function generateFabDrawingSvg(board: BoardIrV1): string {
   const outline = defaultOutline(board);
+  validateDrawingBoard(board, outline);
   const bounds = outlineBounds(outline);
   const { groups: drillGroups, totalHoles, minThroughPthNm } = collectDrillGroups(board);
 
@@ -829,7 +951,7 @@ export function generateFabDrawingSvg(board: BoardIrV1): string {
     "4. SOLDER MASK: LPI GREEN BOTH SIDES PER IPC-SM-840 CLASS H.",
     "5. SILKSCREEN: WHITE EPOXY NON-CONDUCTIVE INK, CLIP OFF PADS.",
     "6. ELECTRICAL TEST: 100% IPC-D-356A CONTINUITY & ISOLATION TEST.",
-    `7. MIN TRACE / SPACE: ${fmtNmMm(board.rules.min_trace_nm, 3)} / ${fmtNmMm(board.rules.min_clearance_nm, 3)} mm.`,
+    `7. MIN TRACE / SPACE: ${fmtNmMm(board.rules?.min_trace_nm ?? 150_000, 3)} / ${fmtNmMm(board.rules?.min_clearance_nm ?? 150_000, 3)} mm.`,
     "8. ALL DIMENSIONS IN MM; PROFILE TOLERANCE ±0.15 mm UNLESS NOTED.",
   ];
   if (outline.vscore_lines.length > 0 || board.panel) {
@@ -961,7 +1083,7 @@ export function generateFabDrawingSvg(board: BoardIrV1): string {
       "FABRICATION DRAWING",
       "SHEET 1 OF 2",
       outline,
-      board.rules.name,
+      board.rules?.name ?? "default",
       scaleMm / 3.78, // approximate drawing scale relative to 96dpi mm
     ),
   );
@@ -994,16 +1116,16 @@ function buildGroupedBom(components: ComponentIr[]): {
   let totalPopulated = 0;
   let totalDnp = 0;
 
-  const sortedComps = [...components].sort((a, b) => cmpNaturalRef(a.refdes, b.refdes));
+  const sortedComps = [...components].sort((a, b) => cmpNaturalRef(a.refdes ?? "", b.refdes ?? ""));
   for (const c of sortedComps) {
     if (c.dnp) totalDnp++;
     else totalPopulated++;
 
     const val = c.value || "-";
-    const fp = c.footprint_name;
+    const fp = c.footprint_name ?? "";
     const lcsc = c.lcsc ?? "";
     const mpn = c.mpn ?? "";
-    const mount = c.mount_type.toUpperCase();
+    const mount = (c.mount_type ?? "smd").toUpperCase();
     const key = `${c.dnp ? "1" : "0"}|${val}|${fp}|${lcsc}|${mpn}|${mount}`;
     let row = groups.get(key);
     if (!row) {
@@ -1015,12 +1137,12 @@ function buildGroupedBom(components: ComponentIr[]): {
         footprint: fp,
         lcsc: lcsc || mpn || "-",
         mount: c.dnp ? `${mount} (DNP)` : mount,
-        dnp: c.dnp,
+        dnp: Boolean(c.dnp),
       };
       groups.set(key, row);
     }
     row.qty++;
-    row.refdesList.push(c.refdes);
+    row.refdesList.push(c.refdes ?? "");
   }
 
   const rows = Array.from(groups.values());
@@ -1041,15 +1163,14 @@ function buildGroupedBom(components: ComponentIr[]): {
 }
 
 function findPin1Pad(comp: ComponentIr): Pt | null {
-  if (comp.pads.length === 0) return null;
-  const preferred = comp.pads.find((p) => {
-    const id = p.id.toUpperCase();
+  const pads = Array.isArray(comp.pads) ? comp.pads : [];
+  if (pads.length === 0) return null;
+  const preferred = pads.find((p) => {
+    const id = (p.id ?? "").toUpperCase();
     return id === "1" || id === "A1" || id === "K" || id === "C" || id === "A";
   });
-  if (preferred) return preferred.world_pos;
-  // For multi-pin ICs/connectors, fall back to first pad
-  if (comp.pads.length >= 3) return comp.pads[0]!.world_pos;
-  return null;
+  const target = preferred ?? (pads.length >= 3 ? pads[0] : undefined);
+  return target && Array.isArray(target.world_pos) ? target.world_pos : null;
 }
 
 function renderAssemblyViewport(
@@ -1116,28 +1237,31 @@ function renderAssemblyViewport(
     );
   }
 
-  const sortedComps = [...comps].sort((a, b) => cmpNaturalRef(a.refdes, b.refdes));
+  const sortedComps = [...comps].sort((a, b) => cmpNaturalRef(a.refdes ?? "", b.refdes ?? ""));
   for (const comp of sortedComps) {
-    parts.push(`<g data-refdes="${escapeXml(comp.refdes)}"${comp.dnp ? ' data-dnp="true"' : ""}>`);
+    const refdes = comp.refdes ?? "";
+    parts.push(`<g data-refdes="${escapeXml(refdes)}"${comp.dnp ? ' data-dnp="true"' : ""}>`);
 
     // 1. Dashed courtyard
-    const cyCorners = compRectWorldPoly(comp, comp.courtyard).map(toSvg);
+    const cyCorners = compRectWorldPoly(comp, comp.courtyard ?? comp.body).map(toSvg);
     const cyPts = cyCorners.map(([x, y]) => `${f2(x)},${f2(y)}`).join(" ");
     parts.push(
       `<polygon points="${cyPts}" fill="none" stroke="#94a3b8" stroke-width="0.7" stroke-dasharray="3,2"/>`,
     );
 
     // 2. Subtle pads
-    for (const pad of comp.pads) {
-      const [px, py] = toSvg(pad.world_pos);
-      const pw = Math.max(1.2, pad.size[0] * scaleNm);
-      const ph = Math.max(1.2, pad.size[1] * scaleNm);
+    for (const pad of comp.pads ?? []) {
+      const wp: Pt = Array.isArray(pad.world_pos) ? pad.world_pos : [0, 0];
+      const sz = Array.isArray(pad.size) ? pad.size : [0, 0];
+      const [px, py] = toSvg(wp);
+      const pw = Math.max(1.2, (sz[0] ?? 0) * scaleNm);
+      const ph = Math.max(1.2, (sz[1] ?? 0) * scaleNm);
       if (pad.shape === "circle") {
         parts.push(
           `<circle cx="${f2(px)}" cy="${f2(py)}" r="${f2(Math.min(pw, ph) / 2)}" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.5"/>`,
         );
       } else {
-        const rotDeg = ((mirrorX ? 1 : -1) * pad.world_rot_mdeg) / 1000;
+        const rotDeg = ((mirrorX ? 1 : -1) * (pad.world_rot_mdeg ?? 0)) / 1000;
         parts.push(
           `<rect x="${f2(px - pw / 2)}" y="${f2(py - ph / 2)}" width="${f2(pw)}" height="${f2(ph)}" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.5" transform="rotate(${f2(rotDeg)} ${f2(px)} ${f2(py)})"/>`,
         );
@@ -1183,7 +1307,7 @@ function renderAssemblyViewport(
     }
 
     // 5. Clean RefDes label centered on body
-    const [cx, cy] = toSvg(comp.pos);
+    const [cx, cy] = toSvg(Array.isArray(comp.pos) ? comp.pos : [0, 0]);
     const bodyWpx = Math.hypot(
       bodyCorners[1]![0] - bodyCorners[0]![0],
       bodyCorners[1]![1] - bodyCorners[0]![1],
@@ -1195,7 +1319,7 @@ function renderAssemblyViewport(
     const minDim = Math.min(bodyWpx, bodyHpx);
     const refFont = Math.max(5.5, Math.min(10, minDim * 0.42));
     parts.push(
-      `<text x="${f2(cx)}" y="${f2(cy + refFont * 0.35)}" text-anchor="middle" font-family="monospace" font-size="${f2(refFont)}" font-weight="bold" fill="#0f172a">${escapeXml(comp.refdes)}</text>`,
+      `<text x="${f2(cx)}" y="${f2(cy + refFont * 0.35)}" text-anchor="middle" font-family="monospace" font-size="${f2(refFont)}" font-weight="bold" fill="#0f172a">${escapeXml(refdes)}</text>`,
     );
 
     // 6. Bold Red X + DNP Badge on DNP parts
@@ -1229,6 +1353,7 @@ function renderAssemblyViewport(
 
 export function generateAssemblyDrawingSvg(board: BoardIrV1): string {
   const outline = defaultOutline(board);
+  validateDrawingBoard(board, outline);
   const topComps = board.components.filter((c) => c.side !== "bottom");
   const bottomComps = board.components.filter((c) => c.side === "bottom");
   const hasBottom = bottomComps.length > 0;
@@ -1379,7 +1504,7 @@ export function generateAssemblyDrawingSvg(board: BoardIrV1): string {
       "ASSEMBLY DRAWING",
       "SHEET 2 OF 2",
       outline,
-      board.rules.name,
+      board.rules?.name ?? "default",
       mainScaleMm / 3.78,
       "IPC-A-610 CLASS 2",
     ),

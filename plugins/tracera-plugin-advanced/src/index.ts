@@ -77,6 +77,9 @@ export function assertSafeTrcDelta(
   trcDelta: string,
   opts: AssertSafeTrcDeltaOptions = {},
 ): void {
+  if (trcDelta.includes("\r") || trcDelta.includes("\0")) {
+    throw new Error("Disallowed CR or NUL control character in trc_delta");
+  }
   const lines = trcDelta.split("\n");
   for (const rawLine of lines) {
     const line = rawLine.trim();

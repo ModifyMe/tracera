@@ -1361,10 +1361,10 @@ pub fn custom_footprint(
     auto_detect_fine_pitch(&mut built_pads);
     apply_adaptive_mask_clamping(&mut built_pads, rules);
 
-    let mount_type = if has_pth {
-        MountType::Tht
-    } else if has_smd_copper {
+    let mount_type = if has_smd_copper {
         MountType::Smd
+    } else if has_pth {
+        MountType::Tht
     } else {
         MountType::Mech
     };
@@ -2385,6 +2385,61 @@ pub(crate) mod tests {
         assert!(min_silk_to_mask_nm(&c, &rules) >= 155_000);
         // Courtyard must encompass all pads + 0.25 mm margin
         assert!(c.courtyard.min_y <= -1_500_000 - 400_000 - 250_000);
+
+        // Mixed SMD + PTH custom footprint must keep MountType::Smd (so CPL includes it).
+        let mixed_pads = vec![
+            CustomPadSpec {
+                id: "1".into(),
+                pos: Pt::new(-500_000, 0),
+                size: (600_000, 1_000_000),
+                rot_mdeg: 0,
+                shape: PadShape::Rect,
+                hole_type: HoleType::None,
+                drill_nm: 0,
+                slot_nm: None,
+            },
+            CustomPadSpec {
+                id: "SH1".into(),
+                pos: Pt::new(1_500_000, 0),
+                size: (1_400_000, 1_400_000),
+                rot_mdeg: 0,
+                shape: PadShape::Circle,
+                hole_type: HoleType::Pth,
+                drill_nm: 800_000,
+                slot_nm: None,
+            },
+        ];
+        let mixed = custom_footprint("MixedUsbLike", mixed_pads, None, vec![], &rules).unwrap();
+        assert_eq!(mixed.mount_type, MountType::Smd);
+        assert!(!mixed.pads[0].paste_apertures.is_empty());
+
+        // Pure PTH custom footprint stays MountType::Tht.
+        let pth_only_pads = vec![CustomPadSpec {
+            id: "1".into(),
+            pos: Pt::new(0, 0),
+            size: (1_700_000, 1_700_000),
+            rot_mdeg: 0,
+            shape: PadShape::Circle,
+            hole_type: HoleType::Pth,
+            drill_nm: 1_000_000,
+            slot_nm: None,
+        }];
+        let pth_only = custom_footprint("PurePth", pth_only_pads, None, vec![], &rules).unwrap();
+        assert_eq!(pth_only.mount_type, MountType::Tht);
+
+        // Pure NPTH custom footprint stays MountType::Mech.
+        let mech_only_pads = vec![CustomPadSpec {
+            id: "H1".into(),
+            pos: Pt::new(0, 0),
+            size: (2_000_000, 2_000_000),
+            rot_mdeg: 0,
+            shape: PadShape::Circle,
+            hole_type: HoleType::Npth,
+            drill_nm: 2_000_000,
+            slot_nm: None,
+        }];
+        let mech_only = custom_footprint("PureMech", mech_only_pads, None, vec![], &rules).unwrap();
+        assert_eq!(mech_only.mount_type, MountType::Mech);
     }
 
     #[test]

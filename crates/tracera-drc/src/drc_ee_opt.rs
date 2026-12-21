@@ -1156,6 +1156,106 @@ fn zoom_disconnected_bridge(
         }
     }
 
+    //    (c) boundary ring transitions between `src_reach` and `tgt_reach` neighborhoods
+    //        (handles wide barriers/keepouts wider than 1*step where no cell in `src_reach`
+    //        is 8-adjacent to `tgt_reach` and parallel barrier walls tie on Euclidean distance).
+    let classify_pt = |p: Pt| -> u8 {
+        if p.x < bb.min_x - 2 * step
+            || p.x > bb.max_x + 2 * step
+            || p.y < bb.min_y - 2 * step
+            || p.y > bb.max_y + 2 * step
+        {
+            return 0;
+        }
+        let gx = (((p.x - bb.min_x) / step) + 1).clamp(1, nx as i64) as isize;
+        let gy = (((p.y - bb.min_y) / step) + 1).clamp(1, ny as i64) as isize;
+        let mut mask = 0u8;
+        for dy in -2..=2isize {
+            let cy = gy + dy;
+            if cy < 1 || cy > ny as isize {
+                continue;
+            }
+            let row = cy as usize * w;
+            for dx in -2..=2isize {
+                let cx = gx + dx;
+                if cx < 1 || cx > nx as isize {
+                    continue;
+                }
+                let idx = row + cx as usize;
+                if bn[idx] > 0 {
+                    mask |= 1;
+                }
+                if tgt_reach[idx] {
+                    mask |= 2;
+                }
+                if mask == 3 {
+                    return 3;
+                }
+            }
+        }
+        mask
+    };
+    let max_span = (bb.width().max(bb.height()) * 3) / 4;
+    let mut transitions: Vec<(i64, Pt, Pt)> = Vec::new();
+    for ring in std::iter::once(&sh.outer).chain(sh.holes.iter()) {
+        let rlen = ring.len();
+        if rlen < 2 {
+            continue;
+        }
+        let mut start = None;
+        for (ri, &pt) in ring.iter().enumerate() {
+            let s = classify_pt(pt);
+            if s != 0 {
+                start = Some(ri);
+                break;
+            }
+        }
+        let Some(start_i) = start else {
+            continue;
+        };
+        let mut last: Option<(u8, Pt)> = None;
+        let mut prev_pt = ring[start_i];
+        let mut accum_len: i64 = 0;
+        for step_i in 0..=rlen {
+            let p = ring[(start_i + step_i) % rlen];
+            if step_i > 0 {
+                accum_len = accum_len.saturating_add(isqrt128(dist_sq128(prev_pt, p)) as i64);
+                prev_pt = p;
+            }
+            let s = classify_pt(p);
+            if s == 3 {
+                transitions.push((0, p, p));
+            } else if s == 1 || s == 2 {
+                if let Some((prev_s, prev_p)) = last {
+                    if prev_s != s && accum_len <= max_span {
+                        transitions.push((accum_len, prev_p, p));
+                    }
+                }
+                last = Some((s, p));
+                accum_len = 0;
+            }
+        }
+    }
+    tracera_core::compact_sort_by(&mut transitions, |a, b| a.0.cmp(&b.0));
+    let mut win_centers: Vec<Pt> = windows.iter().map(|win| win.center()).collect();
+    for (_, p0, p1) in transitions {
+        let cand = RectNm::new(
+            (p0.x.min(p1.x) - half).max(full_bb.min_x),
+            (p0.y.min(p1.y) - half).max(full_bb.min_y),
+            (p0.x.max(p1.x) + half).min(full_bb.max_x),
+            (p0.y.max(p1.y) + half).min(full_bb.max_y),
+        );
+        let cc = cand.center();
+        if win_centers.iter().any(|&c| dist_sq128(c, cc) < min_sep2) {
+            continue;
+        }
+        win_centers.push(cc);
+        windows.push(cand);
+        if windows.len() >= 17 {
+            break;
+        }
+    }
+
     let mut best_connected: Option<i64> = None;
     for win in windows {
         let mut best_sp: Option<(i128, Pt)> = None;
@@ -3968,5 +4068,86 @@ mod tests {
         )
         .unwrap();
         assert!(w_clean >= 9_800_000, "clean 10mm pour measured {w_clean} nm (< 9.8mm)");
+    }
+
+    #[test]
+    fn r6_pour_edt_wide_15mm_barrier_channel_resolution() {
+        // Exact notched outer-ring geometry matching 200x200 mm 2 A (req 0.65 mm) with 15 mm wide
+        // keepout barriers leaving a centered bridge channel at y = 100 mm.
+        let notched_200 = |bridge_mm: f64| {
+            let y_lo = 100.0 - bridge_mm * 0.5;
+            let y_hi = 100.0 + bridge_mm * 0.5;
+            PourShape {
+                outer: vec![
+                    p(0.30952, 0.30952),
+                    p(92.498, 0.30952),
+                    p(92.498, y_lo - 0.001),
+                    p(92.54042, y_lo),
+                    p(107.45958, y_lo),
+                    p(107.502, y_lo - 0.001),
+                    p(107.502, 0.30952),
+                    p(199.69047, 0.30952),
+                    p(199.69047, 199.69047),
+                    p(107.502, 199.69047),
+                    p(107.502, y_hi + 0.001),
+                    p(107.45958, y_hi),
+                    p(92.54042, y_hi),
+                    p(92.498, y_hi + 0.001),
+                    p(92.498, 199.69047),
+                    p(0.30952, 199.69047),
+                ],
+                holes: vec![],
+            }
+        };
+
+        // Valid 1.496 mm bridge must resolve accurately (~1.50 mm, passing 2 A req 0.65 mm).
+        let sh_ok = notched_200(1.496);
+        let w_ok = pour_min_slice_width_nm(
+            &sh_ok,
+            polygon_bbox(&sh_ok.outer),
+            &[p(20.0, 100.0), p(180.0, 100.0)],
+        )
+        .unwrap();
+        assert!(
+            (1_300_000..=1_650_000).contains(&w_ok),
+            "200x200 15mm-barrier 1.496mm bridge expected ~1.50mm, got {w_ok} nm"
+        );
+
+        // Sub-spec 0.30 mm, 0.40 mm, and 0.60 mm bridges across the same 15 mm barrier must FAIL (< 0.65 mm).
+        for bridge_mm in [0.30_f64, 0.40, 0.60] {
+            let sh = notched_200(bridge_mm);
+            let w_nm = pour_min_slice_width_nm(
+                &sh,
+                polygon_bbox(&sh.outer),
+                &[p(20.0, 100.0), p(180.0, 100.0)],
+            )
+            .unwrap();
+            assert!(
+                w_nm < 650_000,
+                "200x200 15mm-barrier {bridge_mm:.2}mm bridge must fail 2 A req (0.65mm), got {w_nm} nm"
+            );
+        }
+
+        // Completely disconnected halves must remain fail-closed (25_000 nm).
+        let sh_split = PourShape {
+            outer: vec![
+                p(0.3, 0.3),
+                p(199.7, 0.3),
+                p(199.7, 199.7),
+                p(0.3, 199.7),
+            ],
+            holes: vec![vec![
+                p(92.5, 0.2),
+                p(107.5, 0.2),
+                p(107.5, 199.8),
+                p(92.5, 199.8),
+            ]],
+        };
+        let w_split = pour_min_slice_width_nm(
+            &sh_split,
+            polygon_bbox(&sh_split.outer),
+            &[p(20.0, 100.0), p(180.0, 100.0)],
+        );
+        assert!(w_split.is_none_or(|w| w <= 25_000), "split pour must fail closed: {w_split:?}");
     }
 }

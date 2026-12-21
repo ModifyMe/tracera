@@ -543,7 +543,7 @@ impl Session {
             Some(preset) => Some(Arc::new(tracera_core::DesignRules::from_preset(preset)?)),
             None => None,
         };
-        let trimmed = src.trim();
+        let trimmed = src.strip_prefix('\u{FEFF}').unwrap_or(src).trim();
         if trimmed.starts_with("(kicad_pcb") {
             return self.eval_kicad_with_dru(trimmed, None, None, rules_preset, strict, targets, view);
         }
@@ -664,13 +664,14 @@ impl Session {
             Some(name) => tracera_core::DesignRules::from_preset(name)?,
             None => tracera_core::DesignRules::from_preset("jlcpcb_2l").unwrap(),
         };
+        let kicad_src = kicad_src.strip_prefix('\u{FEFF}').unwrap_or(kicad_src).trim();
         let (mut candidate, parse_notes) =
             tracera_fp::parse_kicad_pcb_with_options(kicad_src, &base_rules, !explicit_rules)?;
         let mut notes = vec!["imported KiCad .kicad_pcb".to_string()];
         if pro_src.is_some() || dru_src.is_some() {
             let mut eff = candidate.rules.as_ref().clone();
             if let Some(pro) = pro_src {
-                tracera_fp::apply_kicad_pro_rules(pro, &mut eff);
+                tracera_fp::try_apply_kicad_pro_rules(pro, &mut eff)?;
             }
             if let Some(dru) = dru_src {
                 notes.extend(tracera_fp::apply_kicad_dru_rules(dru, &mut eff));
@@ -704,6 +705,7 @@ impl Session {
     ) -> Result<SessionEvalResult, CoreError> {
         let prev = self.state.clone();
         let mut candidate = self.state.clone();
+        let sch_src = sch_src.strip_prefix('\u{FEFF}').unwrap_or(sch_src).trim();
         let summary = tracera_fp::import_kicad_sch(sch_src, &mut candidate)?;
         let mut notes = vec![format!(
             "imported KiCad .kicad_sch: {} part(s), {} net(s)",

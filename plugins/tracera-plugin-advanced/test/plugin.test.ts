@@ -1682,3 +1682,107 @@ describe("Round 2 adversarial hardening fixes (R2-D2 - advanced)", () => {
     expect(() => applyFreeroutingImport(board, { ses: sesOutOfBounds })).toThrow(/out of valid nanometer range/i);
   });
 });
+
+describe("Round 6 adversarial hardening fixes (R6-D - advanced)", () => {
+  test("R6-D P0-2: rf_via_fence rejects spacing_mm < 0.2 (1e-10, 0.00001) cleanly with -32602 in < 20 ms and enforces via cap", () => {
+    const board = makeBaseBoard(50, 30, 4, "4l_7628");
+    board.tracks.push({
+      layer: "top",
+      a: [5_000_000, 15_000_000],
+      b: [45_000_000, 15_000_000],
+      width_nm: 300_000,
+      net: "RF_50",
+      origin: "manual",
+      locked: true,
+    });
+
+    for (const badSpacing of [1e-10, 0.00001, 0, -1, 0.1999, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const t0 = performance.now();
+      const resp = handleRequest({
+        jsonrpc: "2.0",
+        id: 100,
+        method: "transform/apply",
+        params: { board, op: "rf_via_fence", params: { net: "RF_50", spacing_mm: badSpacing } },
+      });
+      const elapsedMs = performance.now() - t0;
+      expect(elapsedMs).toBeLessThan(20);
+      expect(resp.error?.code).toBe(-32602);
+      expect(resp.error?.message).toMatch(/spacing_mm/i);
+    }
+
+    // Hard cap of MAX_FENCE_VIAS = 500 even for a very long track at minimum spacing 0.2 mm
+    const hugeBoard = makeBaseBoard(500, 30, 4, "4l_7628");
+    hugeBoard.tracks.push({
+      layer: "top",
+      a: [5_000_000, 15_000_000],
+      b: [495_000_000, 15_000_000],
+      width_nm: 300_000,
+      net: "RF_50",
+      origin: "manual",
+      locked: true,
+    });
+    const cappedRes = applyRfViaFence(hugeBoard, {
+      net: "RF_50",
+      spacing_mm: 0.2,
+      drill_mm: 0.05,
+      od_mm: 0.1,
+      both_sides: true,
+    });
+    assertSafeTrcDelta(cappedRes.trc_delta);
+    const placedVias = parseEmittedVias(cappedRes.trc_delta);
+    expect(placedVias.length).toBeLessThanOrEqual(500);
+    expect(cappedRes.notes.some((n) => /cap/i.test(n))).toBe(true);
+  });
+
+  test("R6-D P0-3: control char / newline injection rejected with -32602 in rf_via_fence (gnd), bus_match (nets), and bga_fanout (ref)", () => {
+    const board = makeBaseBoard(50, 30, 4, "4l_7628");
+    const { comp, nets } = makeBgaComponent("U1", 20, 15, 4, 4, 0.8, 0.4);
+    board.components.push(comp);
+    board.nets.push(...nets);
+    board.tracks.push(
+      {
+        layer: "top",
+        a: [5_000_000, 10_000_000],
+        b: [35_000_000, 10_000_000],
+        width_nm: 300_000,
+        net: "RF_50",
+        origin: "manual",
+        locked: true,
+      },
+      {
+        layer: "top",
+        a: [5_000_000, 25_000_000],
+        b: [25_000_000, 25_000_000],
+        width_nm: 150_000,
+        net: "CLK",
+        origin: "manual",
+        locked: false,
+      },
+    );
+
+    const payloads = [
+      { op: "rf_via_fence", params: { net: "RF_50", gnd: 'GND\nremove("U1")\n#' } },
+      { op: "rf_via_fence", params: { net: "RF_50\r\nremove(\"U1\")" } },
+      { op: "rf_via_fence", params: { net: "RF_50", gnd: "GND\x00EVIL" } },
+      { op: "bus_match", params: { nets: ['CLK\nremove("U1")'] } },
+      { op: "bus_match", params: { nets: ["CLK", "DATA\r\n#injected"] } },
+      { op: "bga_fanout", params: { ref: 'U1\nremove("U1")' } },
+      { op: "bga_fanout", params: { ref: "U1\r" } },
+    ];
+
+    for (const p of payloads) {
+      const resp = handleRequest({
+        jsonrpc: "2.0",
+        id: 101,
+        method: "transform/apply",
+        params: { board, op: p.op, params: p.params },
+      });
+      expect(resp.error?.code).toBe(-32602);
+      expect(resp.error?.message).toMatch(/control characters|newlines/i);
+    }
+
+    // Also assertSafeTrcDelta rejects CR and NUL
+    expect(() => assertSafeTrcDelta("# safe\r\nremove(\"U1\")")).toThrow(/CR|NUL/i);
+    expect(() => assertSafeTrcDelta("# safe\x00evil")).toThrow(/CR|NUL/i);
+  });
+});

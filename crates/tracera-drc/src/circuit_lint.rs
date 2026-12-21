@@ -630,6 +630,72 @@ fn token_has_ohm_unit(tok: &str) -> bool {
     t.contains(['R', 'r'])
 }
 
+fn is_ohm_unit_only(tok: &str) -> bool {
+    let mut s = tok.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let mut has_base = false;
+    if let Some(rest) = s.strip_suffix(['Ω', 'ω', 'Ω', 'R', 'r']) {
+        s = rest;
+        has_base = true;
+    } else {
+        for suf in ["ohms", "ohm"] {
+            if s.len() >= suf.len() && s[s.len() - suf.len()..].eq_ignore_ascii_case(suf) {
+                s = &s[..s.len() - suf.len()];
+                has_base = true;
+                break;
+            }
+        }
+    }
+    has_base && matches!(s, "" | "u" | "µ" | "μ" | "m" | "k" | "K" | "M" | "G" | "g")
+}
+
+fn is_plain_unsigned_number(tok: &str) -> bool {
+    let s = tok.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            seen_digit = true;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    seen_digit
+}
+
+fn split_and_coalesce_value_tokens(raw: &str) -> Vec<String> {
+    let parts: Vec<&str> = raw
+        .split([' ', '\t', ',', '/', ';', '=', '(', ')', '[', ']'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    let mut i = 0usize;
+    while i < parts.len() {
+        if i + 1 < parts.len()
+            && is_plain_unsigned_number(parts[i])
+            && is_ohm_unit_only(parts[i + 1])
+        {
+            let mut merged = String::with_capacity(parts[i].len() + parts[i + 1].len());
+            merged.push_str(parts[i]);
+            merged.push_str(parts[i + 1]);
+            out.push(merged);
+            i += 2;
+        } else {
+            out.push(parts[i].to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
 fn bridge_resistance_ohms(comp: &Component) -> Option<f64> {
     let is_jp = comp.refdes.starts_with("JP") || comp.refdes.starts_with("SJ");
     if is_jp {
@@ -637,27 +703,28 @@ fn bridge_resistance_ohms(comp: &Component) -> Option<f64> {
         if matches!(
             up.as_str(),
             "JUMPER" | "SHUNT" | "SHORT" | "SOLDER_JUMPER" | "0R_BRIDGE"
-        ) || up.split([' ', ',', '/']).any(|tok| {
-            matches!(
-                tok.trim(),
-                "JUMPER" | "SHUNT" | "SHORT" | "SOLDER_JUMPER" | "0R_BRIDGE"
-            )
-        }) {
+        ) || up
+            .split([' ', '\t', ',', '/', ';', '=', '(', ')', '[', ']'])
+            .any(|tok| {
+                matches!(
+                    tok.trim(),
+                    "JUMPER" | "SHUNT" | "SHORT" | "SOLDER_JUMPER" | "0R_BRIDGE"
+                )
+            })
+        {
             return Some(0.0);
         }
     }
+    let tokens = split_and_coalesce_value_tokens(&comp.value);
     if comp.refdes.starts_with("FB") || is_inductor(comp) {
-        let tokens: Vec<&str> = comp
-            .value
-            .split([' ', ',', '/', ';', '\t'])
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .collect();
         if tokens.len() <= 1 {
-            return parse_resistance_ohms(&comp.value);
+            return tokens
+                .first()
+                .and_then(|t| parse_resistance_ohms(t))
+                .or_else(|| parse_resistance_ohms(&comp.value));
         }
         let mut best: Option<f64> = None;
-        for tok in tokens {
+        for tok in &tokens {
             if !token_has_ohm_unit(tok) {
                 continue;
             }
@@ -667,7 +734,10 @@ fn bridge_resistance_ohms(comp: &Component) -> Option<f64> {
         }
         return best;
     }
-    parse_resistance_ohms(&comp.value)
+    tokens
+        .first()
+        .and_then(|t| parse_resistance_ohms(t))
+        .or_else(|| parse_resistance_ohms(&comp.value))
 }
 
 impl<'a> ZeroOhmGroups<'a> {
@@ -679,7 +749,17 @@ impl<'a> ZeroOhmGroups<'a> {
             parent: (0..n).collect(),
             has_merges: false,
         };
-        let mut pair_g: Vec<((usize, usize), f64)> = Vec::new();
+        let is_rail_or_gnd: Vec<bool> = g
+            .names
+            .iter()
+            .map(|&name| {
+                state.nets.get(name).is_some_and(|net| {
+                    canonical_rail_voltage_mv(&net.name, net.class.voltage_mv).is_some()
+                        || is_power_rail_net(net)
+                })
+            })
+            .collect();
+        let mut edges: Vec<(usize, usize, f64)> = Vec::new();
         for comp in state.components.values() {
             let cu_pads = comp.pads.iter().filter(|p| p.has_copper()).count();
             let is_bridge = (2..=4).contains(&cu_pads)
@@ -736,38 +816,121 @@ impl<'a> ZeroOhmGroups<'a> {
                     }
                 }
             } else if ohms.is_finite() && ohms <= 100.0 {
-                let cond = 1.0 / ohms;
                 for i in 0..icount {
                     for j in (i + 1)..icount {
                         let a = idxs[i].min(idxs[j]);
                         let b = idxs[i].max(idxs[j]);
-                        pair_g.push(((a, b), cond));
+                        edges.push((a, b, ohms));
                     }
                 }
             }
         }
-        if !pair_g.is_empty() {
-            tracera_core::compact_sort_by(&mut pair_g, |x, y| x.0.cmp(&y.0));
+        // Fixed-point reduction: (A) parallel conductance on union-find roots, then
+        // (B) series reduction across non-rail/GND degree-2 intermediate roots.
+        let mut root_is_rail = vec![false; n];
+        for _iter in 0..32 {
+            if edges.is_empty() {
+                break;
+            }
+            // Step A: remap endpoints to current union-find roots and collapse parallel edges.
+            let mut remapped: Vec<((usize, usize), f64)> = Vec::with_capacity(edges.len());
+            for &(u, v, r) in &edges {
+                let ru = g.find(u);
+                let rv = g.find(v);
+                if ru == rv || !r.is_finite() || r <= 0.0 {
+                    continue;
+                }
+                let key = (ru.min(rv), ru.max(rv));
+                remapped.push((key, 1.0 / r));
+            }
+            tracera_core::compact_sort_by(&mut remapped, |x, y| x.0.cmp(&y.0));
+            let mut merged = false;
+            let mut collapsed: Vec<Option<(usize, usize, f64)>> = Vec::with_capacity(remapped.len());
             let mut i = 0usize;
-            while i < pair_g.len() {
-                let pair = pair_g[i].0;
-                let mut total_g = 0.0f64;
-                while i < pair_g.len() && pair_g[i].0 == pair {
-                    total_g += pair_g[i].1;
+            while i < remapped.len() {
+                let pair = remapped[i].0;
+                let mut g_sum = 0.0f64;
+                while i < remapped.len() && remapped[i].0 == pair {
+                    g_sum += remapped[i].1;
                     i += 1;
                 }
-                if total_g > 0.0 && (1.0 / total_g) <= 0.1 + 1e-9 {
-                    let ra = g.find(pair.0);
-                    let rb = g.find(pair.1);
-                    if ra != rb {
-                        if ra < rb {
-                            g.parent[rb] = ra;
-                        } else {
-                            g.parent[ra] = rb;
+                if g_sum > 0.0 && g_sum.is_finite() {
+                    let r_eq = 1.0 / g_sum;
+                    if r_eq <= 0.1 + 1e-9 {
+                        let ra = g.find(pair.0);
+                        let rb = g.find(pair.1);
+                        if ra != rb {
+                            if ra < rb {
+                                g.parent[rb] = ra;
+                            } else {
+                                g.parent[ra] = rb;
+                            }
+                            g.has_merges = true;
+                            merged = true;
                         }
-                        g.has_merges = true;
+                    } else {
+                        collapsed.push(Some((pair.0, pair.1, r_eq)));
                     }
                 }
+            }
+            if merged {
+                edges = collapsed.into_iter().flatten().collect();
+                continue;
+            }
+            // Step B: series reduction across non-rail/GND intermediate degree-2 roots.
+            root_is_rail.fill(false);
+            for (idx, &is_r) in is_rail_or_gnd.iter().enumerate() {
+                if is_r {
+                    let r = g.find(idx);
+                    root_is_rail[r] = true;
+                }
+            }
+            let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for (ei, entry) in collapsed.iter().enumerate() {
+                if let Some((a, b, _)) = *entry {
+                    incident[a].push(ei);
+                    incident[b].push(ei);
+                }
+            }
+            let mut reduced = false;
+            for m in 0..n {
+                if root_is_rail[m] || incident[m].is_empty() {
+                    continue;
+                }
+                incident[m].retain(|&ei| collapsed[ei].is_some());
+                if incident[m].len() != 2 {
+                    continue;
+                }
+                let e1 = incident[m][0];
+                let e2 = incident[m][1];
+                if e1 == e2 {
+                    continue;
+                }
+                let (Some((u1, v1, r1)), Some((u2, v2, r2))) = (collapsed[e1], collapsed[e2])
+                else {
+                    continue;
+                };
+                let a = if u1 == m { v1 } else { u1 };
+                let b = if u2 == m { v2 } else { u2 };
+                if a == b || a == m || b == m {
+                    continue;
+                }
+                let r_sum = r1 + r2;
+                if !r_sum.is_finite() || r_sum <= 0.0 {
+                    continue;
+                }
+                collapsed[e1] = None;
+                collapsed[e2] = None;
+                incident[m].clear();
+                let new_ei = collapsed.len();
+                collapsed.push(Some((a.min(b), a.max(b), r_sum)));
+                incident[a].push(new_ei);
+                incident[b].push(new_ei);
+                reduced = true;
+            }
+            edges = collapsed.into_iter().flatten().collect();
+            if !reduced {
+                break;
             }
         }
         g
@@ -3587,5 +3750,135 @@ mod tests {
             "0.25R || 0.25R = 0.125R must NOT collapse: {:?}",
             rep_par_ok.erc_errors
         );
+    }
+
+    #[test]
+    fn r6_zero_ohm_groups_bypasses_and_value_token_parsing() {
+        // 1. byp1_0R_plus_par_0p2: 0R (3V3-M) + 0.2R (3V3-5V) + 0.2R (M-5V) -> 0.10R
+        let mut st1 = BoardState::new();
+        add_comp(&mut st1, comp("JP1", "RES_0603", "0R", &["1", "2"]));
+        add_comp(&mut st1, comp("R1", "RES_0603", "0.2R", &["1", "2"]));
+        add_comp(&mut st1, comp("R2", "RES_0603", "0.2R", &["1", "2"]));
+        add_net(&mut st1, "3V3", &[("JP1", "1"), ("R1", "1")], true, None);
+        add_net(&mut st1, "M", &[("JP1", "2"), ("R2", "1")], false, None);
+        add_net(&mut st1, "5V", &[("R1", "2"), ("R2", "2")], true, None);
+        let rep1 = crate::verify_board(&st1);
+        assert!(
+            rep1.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "byp1_0R_plus_par_0p2 must fail CircuitPowerDomainShort: {:?}",
+            rep1.erc_errors
+        );
+
+        // 2. byp10_0R_plus_3x_0p3R: 0R (3V3-M1) + 0R (3V3-M2) + 3x0.3R -> 0.10R
+        let mut st10 = BoardState::new();
+        add_comp(&mut st10, comp("JP1", "RES_0603", "0R", &["1", "2"]));
+        add_comp(&mut st10, comp("JP2", "RES_0603", "0R", &["1", "2"]));
+        add_comp(&mut st10, comp("R1", "RES_0603", "0.3R", &["1", "2"]));
+        add_comp(&mut st10, comp("R2", "RES_0603", "0.3R", &["1", "2"]));
+        add_comp(&mut st10, comp("R3", "RES_0603", "0.3R", &["1", "2"]));
+        add_net(&mut st10, "3V3", &[("JP1", "1"), ("JP2", "1"), ("R2", "1")], true, None);
+        add_net(&mut st10, "M1", &[("JP1", "2"), ("R1", "1")], false, None);
+        add_net(&mut st10, "M2", &[("JP2", "2"), ("R3", "1")], false, None);
+        add_net(&mut st10, "5V", &[("R1", "2"), ("R2", "2"), ("R3", "2")], true, None);
+        let rep10 = crate::verify_board(&st10);
+        assert!(
+            rep10.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "byp10_0R_plus_3x_0p3R must fail CircuitPowerDomainShort: {:?}",
+            rep10.erc_errors
+        );
+
+        // 3. byp2_3x_series_0p15_par: 3 x (0.15R + 0.15R) in parallel -> 0.10R
+        let mut st2 = BoardState::new();
+        add_comp(&mut st2, comp("R1a", "RES_0603", "0.15R", &["1", "2"]));
+        add_comp(&mut st2, comp("R1b", "RES_0603", "0.15R", &["1", "2"]));
+        add_comp(&mut st2, comp("R2a", "RES_0603", "0.15R", &["1", "2"]));
+        add_comp(&mut st2, comp("R2b", "RES_0603", "0.15R", &["1", "2"]));
+        add_comp(&mut st2, comp("R3a", "RES_0603", "0.15R", &["1", "2"]));
+        add_comp(&mut st2, comp("R3b", "RES_0603", "0.15R", &["1", "2"]));
+        add_net(&mut st2, "3V3", &[("R1a", "1"), ("R2a", "1"), ("R3a", "1")], true, None);
+        add_net(&mut st2, "M1", &[("R1a", "2"), ("R1b", "1")], false, None);
+        add_net(&mut st2, "M2", &[("R2a", "2"), ("R2b", "1")], false, None);
+        add_net(&mut st2, "M3", &[("R3a", "2"), ("R3b", "1")], false, None);
+        add_net(&mut st2, "5V", &[("R1b", "2"), ("R2b", "2"), ("R3b", "2")], true, None);
+        let rep2 = crate::verify_board(&st2);
+        assert!(
+            rep2.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "byp2_3x_series_0p15_par must fail CircuitPowerDomainShort: {:?}",
+            rep2.erc_errors
+        );
+
+        // 4. Token delimiters and space-before-unit coalescing:
+        //    byp4_FB_DCR_eq, byp5_FB_parens, byp7_100_space_uR, byp13_FB_space_omega.
+        for (name, refd, fp, val) in [
+            ("byp4_FB_DCR_eq", "FB1", "RES_0603", "600R DCR=0.05R"),
+            ("byp5_FB_parens", "FB1", "RES_0603", "600R (0.05R)"),
+            ("byp7_100_space_uR", "R1", "RES_0603", "100 uR"),
+            ("byp13_FB_space_omega", "FB1", "RES_0603", "600R 0.05 \u{03A9}"),
+            ("fb_space_momega", "FB1", "IND_0603", "600R [50 m\u{03A9}]"),
+        ] {
+            let mut st = BoardState::new();
+            add_comp(&mut st, comp(refd, fp, val, &["1", "2"]));
+            add_net(&mut st, "3V3", &[(refd, "1")], true, None);
+            add_net(&mut st, "5V", &[(refd, "2")], true, None);
+            let rep = crate::verify_board(&st);
+            assert!(
+                rep.erc_errors.iter().any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+                "{name} ({refd}, {val:?}) must fail CircuitPowerDomainShort: {:?}",
+                rep.erc_errors
+            );
+        }
+
+        // 5. Negative controls (zero false positives):
+        //    2 x (0.15R + 0.15R) = 0.15R > 0.1R; 0R + (0.25R || 0.25R) = 0.125R > 0.1R;
+        //    FB1 with DCR=0.5R; R1 = "200 mR".
+        let mut st_2leg = BoardState::new();
+        add_comp(&mut st_2leg, comp("R1a", "RES_0603", "0.15R", &["1", "2"]));
+        add_comp(&mut st_2leg, comp("R1b", "RES_0603", "0.15R", &["1", "2"]));
+        add_comp(&mut st_2leg, comp("R2a", "RES_0603", "0.15R", &["1", "2"]));
+        add_comp(&mut st_2leg, comp("R2b", "RES_0603", "0.15R", &["1", "2"]));
+        add_net(&mut st_2leg, "3V3", &[("R1a", "1"), ("R2a", "1")], true, None);
+        add_net(&mut st_2leg, "M1", &[("R1a", "2"), ("R1b", "1")], false, None);
+        add_net(&mut st_2leg, "M2", &[("R2a", "2"), ("R2b", "1")], false, None);
+        add_net(&mut st_2leg, "5V", &[("R1b", "2"), ("R2b", "2")], true, None);
+        assert!(
+            !crate::verify_board(&st_2leg)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "2 x (0.15R + 0.15R) = 0.15R must NOT collapse"
+        );
+
+        let mut st_par_ok = BoardState::new();
+        add_comp(&mut st_par_ok, comp("JP1", "RES_0603", "0R", &["1", "2"]));
+        add_comp(&mut st_par_ok, comp("R1", "RES_0603", "0.25R", &["1", "2"]));
+        add_comp(&mut st_par_ok, comp("R2", "RES_0603", "0.25R", &["1", "2"]));
+        add_net(&mut st_par_ok, "3V3", &[("JP1", "1"), ("R1", "1")], true, None);
+        add_net(&mut st_par_ok, "M", &[("JP1", "2"), ("R2", "1")], false, None);
+        add_net(&mut st_par_ok, "5V", &[("R1", "2"), ("R2", "2")], true, None);
+        assert!(
+            !crate::verify_board(&st_par_ok)
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+            "0R + (0.25R || 0.25R) = 0.125R must NOT collapse"
+        );
+
+        for (refd, fp, val) in [
+            ("FB1", "IND_0603", "600R (DCR=0.5R)"),
+            ("FB1", "IND_0603", "600R 2 A"),
+            ("R1", "RES_0603", "200 mR"),
+        ] {
+            let mut st = BoardState::new();
+            add_comp(&mut st, comp(refd, fp, val, &["1", "2"]));
+            add_net(&mut st, "3V3", &[(refd, "1")], true, None);
+            add_net(&mut st, "5V", &[(refd, "2")], true, None);
+            assert!(
+                !crate::verify_board(&st)
+                    .erc_errors
+                    .iter()
+                    .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
+                "{refd} ({val:?}) must NOT false-fire CircuitPowerDomainShort"
+            );
+        }
     }
 }

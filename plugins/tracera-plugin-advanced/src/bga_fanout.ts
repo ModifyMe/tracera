@@ -1,5 +1,6 @@
 import {
   activeLayers,
+  assertNoControlChars,
   ceilToStep,
   checkViaClearance,
   distPt,
@@ -11,6 +12,7 @@ import {
   isSegmentClear,
   mmToNm,
   netTraceWidthNm,
+  sanitizeComment,
   spanDielectricNm,
   type TrackObstacleCandidate,
   type ViaObstacleCandidate,
@@ -111,6 +113,9 @@ function padAlreadyFannedOut(board: BoardIrV1, pad: PadIr, compSide: LayerName):
 }
 
 export function applyBgaFanout(board: BoardIrV1, rawParams: Record<string, unknown>): TransformResult {
+  if (typeof rawParams.ref === "string") {
+    assertNoControlChars(rawParams.ref, "bga_fanout 'ref'");
+  }
   const ref = typeof rawParams.ref === "string" ? rawParams.ref.trim() : "";
   if (!ref) {
     throw new Error("bga_fanout requires non-empty string param 'ref' (e.g. \"U1\")");
@@ -254,7 +259,7 @@ export function applyBgaFanout(board: BoardIrV1, rawParams: Record<string, unkno
   let blockedCount = 0;
 
   lines.push(
-    `# bga_fanout ref=${ref} pitch=${fmtMm(pitchNm)}mm rings=${maxRing + 1} mode=${resolvedMode} layers=${lc}L`,
+    `# bga_fanout ref=${sanitizeComment(ref)} pitch=${fmtMm(pitchNm)}mm rings=${maxRing + 1} mode=${resolvedMode} layers=${lc}L`,
   );
 
   for (const gp of gridPads) {

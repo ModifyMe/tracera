@@ -984,142 +984,151 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
         }
 
         for (pi, pad) in comp.pads.iter().enumerate() {
-            let px = if comp.is_bottom() { -pad.pos.x } else { pad.pos.x };
-            let py = -pad.pos.y; // KiCad local Y-down!
             // Board-absolute pad rotation (§6)!
             let prot = comp.pad_world_rot(pad);
-            let ptype = match pad.hole_type {
-                HoleType::None => "smd",
-                HoleType::Pth => "thru_hole",
-                HoleType::Npth => "np_thru_hole",
-            };
-            let shape_s = match (pad.hole_type, pad.slot_nm.filter(|&(w, l)| w > 0 && l > 0)) {
-                (HoleType::Npth, Some((sw, sl))) => {
-                    if sw == sl {
-                        "circle"
-                    } else {
-                        "oval"
-                    }
-                }
-                _ => match pad.shape {
-                    PadShape::Rect => "rect",
-                    PadShape::RoundedRect { .. } => "roundrect",
-                    PadShape::Circle if pad.size.0 == pad.size.1 => "circle",
-                    PadShape::Circle | PadShape::Obround => "oval",
-                },
-            };
+            let paste_only = pad.hole_type == HoleType::None
+                && !pad.has_copper()
+                && !pad.paste_apertures.is_empty();
             let custom_paste = !comp.dnp
                 && pad.hole_type == HoleType::None
                 && !pad.paste_apertures.is_empty()
-                && !(pad.paste_apertures.len() == 1
-                    && pad.paste_apertures[0].center() == Pt::new(0, 0)
-                    && (pad.paste_apertures[0].width() - pad.size.0).abs() <= 2_000
-                    && (pad.paste_apertures[0].height() - pad.size.1).abs() <= 2_000);
-            let layers_s = match pad.hole_type {
-                HoleType::Pth => "\"*.Cu\" \"*.Mask\"".to_string(),
-                HoleType::Npth => "\"*.Cu\" \"*.Mask\"".to_string(),
-                HoleType::None => {
-                    if comp.is_bottom() {
-                        if comp.dnp || pad.paste_apertures.is_empty() || custom_paste {
-                            "\"B.Cu\" \"B.Mask\"".to_string()
-                        } else {
-                            "\"B.Cu\" \"B.Paste\" \"B.Mask\"".to_string()
-                        }
-                    } else if comp.dnp || pad.paste_apertures.is_empty() || custom_paste {
-                        "\"F.Cu\" \"F.Mask\"".to_string()
-                    } else {
-                        "\"F.Cu\" \"F.Paste\" \"F.Mask\"".to_string()
-                    }
-                }
-            };
-            let mut extra = String::new();
-            if pad.hole_type != HoleType::None {
-                if let Some((sw, sl)) = pad.slot_nm.filter(|&(w, l)| w > 0 && l > 0) {
-                    // Mandatory `oval` keyword for KiCad 8 plated slots!
-                    let _ = write!(
-                        extra,
-                        " (drill oval {} {})",
-                        fmt_nm_mm(sw, 4),
-                        fmt_nm_mm(sl, 4)
-                    );
-                } else if pad.drill_nm > 0 {
-                    let _ = write!(extra, " (drill {})", fmt_nm_mm(pad.drill_nm, 4));
-                }
-            }
-            if shape_s == "roundrect" {
-                if let PadShape::RoundedRect { radius_nm } = pad.shape {
-                    let min_d = pad.size.0.min(pad.size.1).max(1) as f64;
-                    let ratio = ((radius_nm as f64) / min_d).clamp(0.0, 0.5);
-                    let _ = write!(extra, " (roundrect_rratio {:.3})", ratio);
-                }
-            }
-            if let Some(mexp) = pad.mask_expansion_nm {
-                let _ = write!(extra, " (solder_mask_margin {})", fmt_nm_mm(mexp, 4));
-                if mexp > state.rules.mask_expansion_nm {
-                    // Preserve a copper-free contrast ring (e.g. around optical fiducials)
-                    // so top/bottom pours never enter the oversized soldermask aperture.
-                    let pad_clr = mexp + state.rules.min_mask_bridge_nm + 50_000;
-                    let _ = write!(extra, " (clearance {})", fmt_nm_mm(pad_clr, 4));
-                }
-            }
-            let is_fine_or_bga_smd = pad.hole_type == HoleType::None
-                && (pad.fine_pitch
-                    || (pad.shape == PadShape::Circle
-                        && pad.size.0 == pad.size.1
-                        && pad.size.0 <= 500_000));
-            if (!pad.thermal_relief || is_fine_or_bga_smd) && pad.has_copper() {
-                let _ = write!(extra, " (zone_connect 2)");
-            }
-            if let Some(net_name) = state.pad_net(&comp.refdes, &pad.id) {
-                if let Some(nid) = net_id_of(net_name) {
-                    let _ = write!(extra, " (net {} \"{}\")", nid, kicad_escape(net_name));
-                }
-            }
-            if pad.hole_type == HoleType::Pth && !pad.thermal_relief && pad.has_copper() {
-                if let (Some(ref td), Some(net_name)) =
-                    (&td_clause, state.pad_net(&comp.refdes, &pad.id))
-                {
-                    if has_accepted_teardrop(
-                        &state.teardrops,
-                        comp.pad_world_pos(pad),
-                        net_name,
-                        None,
-                    ) {
-                        extra.push_str(td);
-                    }
-                }
-            }
-            let (size_x, size_y) =
-                if pad.hole_type == HoleType::Npth && (pad.size.0 <= 0 || pad.size.1 <= 0) {
-                    pad.slot_nm
-                        .filter(|&(w, l)| w > 0 && l > 0)
-                        .unwrap_or((pad.drill_nm, pad.drill_nm))
-                } else {
-                    pad.size
+                && (paste_only
+                    || !(pad.paste_apertures.len() == 1
+                        && pad.paste_apertures[0].center() == Pt::new(0, 0)
+                        && (pad.paste_apertures[0].width() - pad.size.0).abs() <= 2_000
+                        && (pad.paste_apertures[0].height() - pad.size.1).abs() <= 2_000));
+            if !paste_only {
+                let px = if comp.is_bottom() { -pad.pos.x } else { pad.pos.x };
+                let py = -pad.pos.y; // KiCad local Y-down!
+                let ptype = match pad.hole_type {
+                    HoleType::None => "smd",
+                    HoleType::Pth => "thru_hole",
+                    HoleType::Npth => "np_thru_hole",
                 };
-            let pad_num = if !board_only && pad.hole_type == HoleType::Npth {
-                ""
-            } else {
-                pad.id.as_str()
-            };
-            let _ = writeln!(
-                out,
-                "    (pad \"{}\" {} {} (at {} {} {}) (size {} {}){} (layers {}) (uuid \"{}\"))",
-                kicad_escape(pad_num),
-                ptype,
-                shape_s,
-                fmt_nm_mm(px, 4),
-                fmt_nm_mm(py, 4),
-                fmt_deg_kicad(prot),
-                fmt_nm_mm(size_x, 4),
-                fmt_nm_mm(size_y, 4),
-                extra,
-                layers_s,
-                det_uuid(&format!("fp:{}:pad:{}:{}", comp.refdes, pad.id, pi))
-            );
-            // Segmented paste-only sub-pads (e.g. QFN ePad stencil windows)
+                let shape_s = match (pad.hole_type, pad.slot_nm.filter(|&(w, l)| w > 0 && l > 0)) {
+                    (HoleType::Npth, Some((sw, sl))) => {
+                        if sw == sl {
+                            "circle"
+                        } else {
+                            "oval"
+                        }
+                    }
+                    _ => match pad.shape {
+                        PadShape::Rect => "rect",
+                        PadShape::RoundedRect { .. } => "roundrect",
+                        PadShape::Circle if pad.size.0 == pad.size.1 => "circle",
+                        PadShape::Circle | PadShape::Obround => "oval",
+                    },
+                };
+                let layers_s = match pad.hole_type {
+                    HoleType::Pth => "\"*.Cu\" \"*.Mask\"".to_string(),
+                    HoleType::Npth => "\"*.Cu\" \"*.Mask\"".to_string(),
+                    HoleType::None => {
+                        if comp.is_bottom() {
+                            if comp.dnp || pad.paste_apertures.is_empty() || custom_paste {
+                                "\"B.Cu\" \"B.Mask\"".to_string()
+                            } else {
+                                "\"B.Cu\" \"B.Paste\" \"B.Mask\"".to_string()
+                            }
+                        } else if comp.dnp || pad.paste_apertures.is_empty() || custom_paste {
+                            "\"F.Cu\" \"F.Mask\"".to_string()
+                        } else {
+                            "\"F.Cu\" \"F.Paste\" \"F.Mask\"".to_string()
+                        }
+                    }
+                };
+                let mut extra = String::new();
+                if pad.hole_type != HoleType::None {
+                    if let Some((sw, sl)) = pad.slot_nm.filter(|&(w, l)| w > 0 && l > 0) {
+                        // Mandatory `oval` keyword for KiCad 8 plated slots!
+                        let _ = write!(
+                            extra,
+                            " (drill oval {} {})",
+                            fmt_nm_mm(sw, 4),
+                            fmt_nm_mm(sl, 4)
+                        );
+                    } else if pad.drill_nm > 0 {
+                        let _ = write!(extra, " (drill {})", fmt_nm_mm(pad.drill_nm, 4));
+                    }
+                }
+                if shape_s == "roundrect" {
+                    if let PadShape::RoundedRect { radius_nm } = pad.shape {
+                        let min_d = pad.size.0.min(pad.size.1).max(1) as f64;
+                        let ratio = ((radius_nm as f64) / min_d).clamp(0.0, 0.5);
+                        let _ = write!(extra, " (roundrect_rratio {:.3})", ratio);
+                    }
+                }
+                if let Some(mexp) = pad.mask_expansion_nm {
+                    let _ = write!(extra, " (solder_mask_margin {})", fmt_nm_mm(mexp, 4));
+                    if mexp > state.rules.mask_expansion_nm {
+                        // Preserve a copper-free contrast ring (e.g. around optical fiducials)
+                        // so top/bottom pours never enter the oversized soldermask aperture.
+                        let pad_clr = mexp + state.rules.min_mask_bridge_nm + 50_000;
+                        let _ = write!(extra, " (clearance {})", fmt_nm_mm(pad_clr, 4));
+                    }
+                }
+                let is_fine_or_bga_smd = pad.hole_type == HoleType::None
+                    && (pad.fine_pitch
+                        || (pad.shape == PadShape::Circle
+                            && pad.size.0 == pad.size.1
+                            && pad.size.0 <= 500_000));
+                if (!pad.thermal_relief || is_fine_or_bga_smd) && pad.has_copper() {
+                    let _ = write!(extra, " (zone_connect 2)");
+                }
+                if let Some(net_name) = state.pad_net(&comp.refdes, &pad.id) {
+                    if let Some(nid) = net_id_of(net_name) {
+                        let _ = write!(extra, " (net {} \"{}\")", nid, kicad_escape(net_name));
+                    }
+                }
+                if pad.hole_type == HoleType::Pth && !pad.thermal_relief && pad.has_copper() {
+                    if let (Some(ref td), Some(net_name)) =
+                        (&td_clause, state.pad_net(&comp.refdes, &pad.id))
+                    {
+                        if has_accepted_teardrop(
+                            &state.teardrops,
+                            comp.pad_world_pos(pad),
+                            net_name,
+                            None,
+                        ) {
+                            extra.push_str(td);
+                        }
+                    }
+                }
+                let (size_x, size_y) =
+                    if pad.hole_type == HoleType::Npth && (pad.size.0 <= 0 || pad.size.1 <= 0) {
+                        pad.slot_nm
+                            .filter(|&(w, l)| w > 0 && l > 0)
+                            .unwrap_or((pad.drill_nm, pad.drill_nm))
+                    } else {
+                        pad.size
+                    };
+                let pad_num = if !board_only && pad.hole_type == HoleType::Npth {
+                    ""
+                } else {
+                    pad.id.as_str()
+                };
+                let _ = writeln!(
+                    out,
+                    "    (pad \"{}\" {} {} (at {} {} {}) (size {} {}){} (layers {}) (uuid \"{}\"))",
+                    kicad_escape(pad_num),
+                    ptype,
+                    shape_s,
+                    fmt_nm_mm(px, 4),
+                    fmt_nm_mm(py, 4),
+                    fmt_deg_kicad(prot),
+                    fmt_nm_mm(size_x, 4),
+                    fmt_nm_mm(size_y, 4),
+                    extra,
+                    layers_s,
+                    det_uuid(&format!("fp:{}:pad:{}:{}", comp.refdes, pad.id, pi))
+                );
+            }
+            // Segmented paste-only sub-pads (e.g. QFN ePad stencil windows) and standalone paste-only pads
             if custom_paste {
                 for (pai, pa) in pad.paste_apertures.iter().enumerate() {
+                    if pa.width() <= 0 || pa.height() <= 0 {
+                        continue;
+                    }
                     let local_c = pad.pos.add(rotate_pt(pa.center(), pad.rot_mdeg));
                     let pax = if comp.is_bottom() { -local_c.x } else { local_c.x };
                     let pay = -local_c.y;
@@ -1926,5 +1935,81 @@ mod tests {
         );
         assert_eq!(pcb.matches("Tracera_Cpl_Rot_Mdeg").count(), 1);
         assert_eq!(pcb.matches("Tracera_Cpl_Xy_Nm").count(), 1);
+    }
+
+    #[test]
+    fn test_r6_paste_only_pad_top_and_bottom_no_phantom_copper_mask() {
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            40 * NM_PER_MM,
+            30 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let mk_paste_only = || tracera_core::Pad {
+            id: "3".into(),
+            pos: Pt::new(1_500_000, 500_000),
+            size: (0, 0),
+            shape: PadShape::Rect,
+            hole_type: HoleType::None,
+            drill_nm: 0,
+            slot_nm: None,
+            rot_mdeg: 0,
+            pin_type: tracera_core::PinType::Passive,
+            mask_expansion_nm: None,
+            paste_apertures: vec![tracera_core::RectNm::from_center_size(
+                Pt::new(0, 0),
+                1_400_000,
+                1_000_000,
+            )],
+            fine_pitch: false,
+            thermal_relief: true,
+        };
+
+        let mut u_top = mk_comp("U1", "CUSTOM_PASTE", "TEST", MountType::Smd, 2);
+        u_top.side = Layer::Top;
+        u_top.pads.push(mk_paste_only());
+        Arc::make_mut(&mut st.components).insert("U1".into(), u_top);
+
+        let mut u_bot = mk_comp("U2", "CUSTOM_PASTE", "TEST", MountType::Smd, 2);
+        u_bot.side = Layer::Bottom;
+        u_bot.pos = Pt::new(25 * NM_PER_MM, 15 * NM_PER_MM);
+        u_bot.pads.push(mk_paste_only());
+        Arc::make_mut(&mut st.components).insert("U2".into(), u_bot);
+
+        let mut u_dnp = mk_comp("U3", "CUSTOM_PASTE", "TEST", MountType::Smd, 2);
+        u_dnp.side = Layer::Top;
+        u_dnp.dnp = true;
+        u_dnp.pos = Pt::new(30 * NM_PER_MM, 10 * NM_PER_MM);
+        u_dnp.pads.push(mk_paste_only());
+        Arc::make_mut(&mut st.components).insert("U3".into(), u_dnp);
+
+        let pcb = export_kicad_pcb(&st).unwrap();
+        assert!(
+            !pcb.contains("(size 0.0000 0.0000)"),
+            "paste-only pads must NOT emit phantom 0x0 copper+mask pads:\n{}",
+            pcb
+        );
+        assert!(
+            !pcb.contains("(pad \"3\""),
+            "paste-only pad \"3\" must NOT emit a numbered copper+mask pad:\n{}",
+            pcb
+        );
+        assert!(
+            pcb.contains("(pad \"\" smd rect (at 1.5000 -0.5000 0) (size 1.4000 1.0000) (layers \"F.Paste\")"),
+            "Top paste-only pad must emit exact F.Paste aperture:\n{}",
+            pcb
+        );
+        assert!(
+            pcb.contains("(pad \"\" smd rect (at -1.5000 -0.5000 0) (size 1.4000 1.0000) (layers \"B.Paste\")"),
+            "Bottom paste-only pad must emit exact mirrored B.Paste aperture:\n{}",
+            pcb
+        );
+        assert_eq!(
+            pcb.matches("(pad \"\" smd rect ").count(),
+            2,
+            "expected exactly 2 paste-only aperture pads (Top + Bottom, none for DNP):\n{}",
+            pcb
+        );
     }
 }

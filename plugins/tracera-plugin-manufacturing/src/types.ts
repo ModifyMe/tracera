@@ -82,6 +82,7 @@ export interface PadIr {
   hole_type: HoleType;
   drill_nm: number;
   slot_nm: [number, number] | null;
+  has_copper?: boolean;
   mask_expansion_nm: number | null;
   paste_apertures: RectNm[];
   pin_type: string;
@@ -292,11 +293,21 @@ export interface ExportFileArtifact {
   content_b64: string;
 }
 
+export class RpcError extends Error {
+  constructor(
+    public readonly code: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic Numeric, String & Geometry Utilities
 // ---------------------------------------------------------------------------
 
 export function normMdeg(mdeg: number): number {
+  if (!Number.isFinite(mdeg)) return 0;
   const r = Math.trunc(mdeg) % 360_000;
   return r < 0 ? r + 360_000 : r;
 }
@@ -336,12 +347,15 @@ export function rectCorners(r: RectNm): [Pt, Pt, Pt, Pt] {
 
 export function compRectWorldPoly(comp: ComponentIr, rect: RectNm): [Pt, Pt, Pt, Pt] {
   const isBottom = comp.side === "bottom";
-  const c = rectCorners(rect);
+  const r: RectNm = Array.isArray(rect) && rect.length >= 4 ? rect : [0, 0, 0, 0];
+  const pos: Pt = Array.isArray(comp.pos) && comp.pos.length >= 2 ? comp.pos : [0, 0];
+  const rot = typeof comp.rot_mdeg === "number" && Number.isFinite(comp.rot_mdeg) ? comp.rot_mdeg : 0;
+  const c = rectCorners(r);
   return [
-    localToBoard(c[0], comp.pos, comp.rot_mdeg, isBottom),
-    localToBoard(c[1], comp.pos, comp.rot_mdeg, isBottom),
-    localToBoard(c[2], comp.pos, comp.rot_mdeg, isBottom),
-    localToBoard(c[3], comp.pos, comp.rot_mdeg, isBottom),
+    localToBoard(c[0], pos, rot, isBottom),
+    localToBoard(c[1], pos, rot, isBottom),
+    localToBoard(c[2], pos, rot, isBottom),
+    localToBoard(c[3], pos, rot, isBottom),
   ];
 }
 
@@ -371,9 +385,11 @@ export function cmpAscii(a: string, b: string): number {
 
 /** Natural RefDes comparator (R1 < R2 < R10, P1x1_C2 < P1x1_C10). */
 export function cmpNaturalRef(a: string, b: string): number {
+  const saRaw = typeof a === "string" ? a : String(a ?? "");
+  const sbRaw = typeof b === "string" ? b : String(b ?? "");
   const re = /(\d+|\D+)/g;
-  const pa = a.match(re) ?? [a];
-  const pb = b.match(re) ?? [b];
+  const pa = saRaw.match(re) ?? [saRaw];
+  const pb = sbRaw.match(re) ?? [sbRaw];
   const n = Math.min(pa.length, pb.length);
   for (let i = 0; i < n; i++) {
     const sa = pa[i]!;
@@ -393,7 +409,8 @@ export function cmpNaturalRef(a: string, b: string): number {
 }
 
 /** Return physical 1-based stackup position of a layer (Top=1, In1=2, ..., Bottom=layerCount). */
-export function layerPhysPos(layer: LayerName, layerCount: number): number | null {
+export function layerPhysPos(layer: LayerName | null | undefined, layerCount: number): number | null {
+  if (typeof layer !== "string") return null;
   if (layer === "top") return 1;
   if (layer === "bottom") return layerCount;
   if (layer.startsWith("in")) {
@@ -421,8 +438,8 @@ export function viaSpansLayer(via: ViaIr, layer: LayerName, layerCount: number):
   const pos = layerPhysPos(layer, layerCount);
   if (pos === null) return false;
   if (via.kind === "through") return true;
-  const s = layerPhysPos(via.start_layer, layerCount);
-  const e = layerPhysPos(via.end_layer, layerCount);
+  const s = layerPhysPos(via.start_layer ?? "top", layerCount);
+  const e = layerPhysPos(via.end_layer ?? "bottom", layerCount);
   if (s === null || e === null) return false;
   const lo = Math.min(s, e);
   const hi = Math.max(s, e);
@@ -697,14 +714,15 @@ export function bboxGap(a: RectNm, b: RectNm): number {
 
 /** Strict XML 1.0 escaping for SVG text and attribute values. */
 export function escapeXml(raw: string): string {
+  const s = typeof raw === "string" ? raw : String(raw ?? "");
   let out = "";
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
     // Strip illegal XML 1.0 control characters
     if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) {
       continue;
     }
-    const ch = raw[i]!;
+    const ch = s[i]!;
     switch (ch) {
       case "&":
         out += "&amp;";
@@ -731,9 +749,10 @@ export function escapeXml(raw: string): string {
 
 /** Sanitize text for Tracera plugin DRC violation strings (strip < 0x20, cap <= maxChars). */
 export function sanitizePluginText(raw: string, maxChars = 256): string {
+  const s = typeof raw === "string" ? raw : String(raw ?? "");
   let out = "";
   let count = 0;
-  for (const ch of raw) {
+  for (const ch of s) {
     const cp = ch.codePointAt(0) ?? 0;
     if (cp < 0x20) continue;
     if (count >= maxChars) break;

@@ -1,4 +1,5 @@
 import {
+  assertNoControlChars,
   distPt,
   fmtMm,
   formatRouteCmd,
@@ -11,6 +12,7 @@ import {
   pointToPadDist,
   pointToSegmentDist,
   quoteTrcStr,
+  sanitizeComment,
   segmentToPadDist,
   segmentToSegmentDist,
   zDepthNm,
@@ -506,6 +508,7 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
     if (typeof item !== "string" || item.trim() === "") {
       throw new Error("bus_match 'nets' elements must be non-empty strings");
     }
+    assertNoControlChars(item, "bus_match 'nets' entry");
     const n = item.trim();
     if (!seenNets.has(n)) {
       seenNets.add(n);
@@ -548,7 +551,7 @@ export function applyBusMatch(board: BoardIrV1, rawParams: Record<string, unknow
   );
 
   const lines: string[] = [
-    `# bus_match nets=[${nets.join(", ")}] target=${fmtMm(targetNm)}mm tol=${fmtMm(tolNm)}mm`,
+    `# bus_match nets=[${nets.map(sanitizeComment).join(", ")}] target=${fmtMm(targetNm)}mm tol=${fmtMm(tolNm)}mm`,
   ];
   const notes: string[] = [
     `Bus length target=${fmtMm(targetNm)}mm (tol=±${fmtMm(tolNm)}mm) across ${nets.length} nets`,

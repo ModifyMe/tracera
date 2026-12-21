@@ -132,15 +132,39 @@ function extractBoardIr(params: Record<string, unknown>): BoardIrV1 | null {
   return null;
 }
 
+const MAX_BOARD_THICKNESS_NM = 100_000_000;
+const MAX_COMPONENT_HEIGHT_NM = 500_000_000;
+
+function validateBoardThicknessNm(val: unknown): number {
+  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0 || val > MAX_BOARD_THICKNESS_NM) {
+    throw new Error(
+      `model3d/resolve_batch 'board_thickness_nm' must be a finite number in (0, ${MAX_BOARD_THICKNESS_NM}]`,
+    );
+  }
+  return Math.max(100_000, Math.round(val));
+}
+
+function validateComponentHeightNm(val: unknown, key: string): number | null {
+  if (val === undefined || val === null) return null;
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > MAX_COMPONENT_HEIGHT_NM) {
+    throw new Error(
+      `model3d/resolve_batch component '${key}' 'height_nm' must be a finite number in [0, ${MAX_COMPONENT_HEIGHT_NM}]`,
+    );
+  }
+  return val;
+}
+
 export function handleModel3dResolveBatch(
   params: Record<string, unknown>,
 ): Model3dBatchResult {
   const board = extractBoardIr(params);
   const thicknessRaw =
-    typeof params.board_thickness_nm === "number"
+    params.board_thickness_nm !== undefined
       ? params.board_thickness_nm
-      : board?.outline?.thickness_nm ?? 1_600_000;
-  const boardThicknessNm = Math.max(100_000, Math.round(thicknessRaw));
+      : board?.outline?.thickness_nm !== undefined
+        ? board.outline.thickness_nm
+        : 1_600_000;
+  const boardThicknessNm = validateBoardThicknessNm(thicknessRaw);
   const halfT = Math.round(boardThicknessNm / 2);
   const zTopCu = halfT + COPPER_THICKNESS_NM;
   const zBotCu = -halfT - COPPER_THICKNESS_NM;
@@ -164,7 +188,7 @@ export function handleModel3dResolveBatch(
         value: typeof q.value === "string" ? q.value : "",
         side: typeof q.side === "string" ? q.side : "top",
         mount_type: typeof q.mount_type === "string" ? q.mount_type : "smd",
-        height_nm: typeof q.height_nm === "number" ? q.height_nm : null,
+        height_nm: validateComponentHeightNm(q.height_nm, key),
         pads: Array.isArray(q.pads) ? (q.pads as PadIr[]) : undefined,
       });
     }
@@ -183,7 +207,7 @@ export function handleModel3dResolveBatch(
         value: comp.value ?? "",
         side: comp.side ?? "top",
         mount_type: comp.mount_type ?? "smd",
-        height_nm: comp.height_nm ?? null,
+        height_nm: validateComponentHeightNm(comp.height_nm, comp.refdes),
         pads: comp.pads,
       });
     }

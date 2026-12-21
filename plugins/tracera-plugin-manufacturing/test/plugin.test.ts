@@ -55,6 +55,7 @@ function makePad(overrides: Partial<PadIr> & { id: string; world_pos: [number, n
     hole_type: overrides.hole_type ?? "none",
     drill_nm: overrides.drill_nm ?? 0,
     slot_nm: overrides.slot_nm ?? null,
+    ...(overrides.has_copper !== undefined ? { has_copper: overrides.has_copper } : {}),
     mask_expansion_nm: overrides.mask_expansion_nm ?? null,
     paste_apertures: overrides.paste_apertures ?? [],
     pin_type: overrides.pin_type ?? "passive",
@@ -1493,5 +1494,158 @@ describe("Round 5 adversarial hardening fixes (R5-D - manufacturing)", () => {
     expect(rec367).toBeDefined();
     expect(rec367!.length).toBe(80);
     expect(rec367!).toContain("D0800U");
+  });
+});
+
+describe("Round 6 adversarial hardening fixes (R6-B/C/D - manufacturing)", () => {
+  test("R6-C P1-2: ipc356 routes non-ASCII and space-containing nets through deterministic P  NNAME alias table without colliding or becoming N/C", () => {
+    const board = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "U1",
+          pads: [
+            makePad({ id: "1", world_pos: [10_000_000, 10_000_000], net: "MOTOR_1" }),
+            makePad({ id: "2", world_pos: [12_000_000, 10_000_000], net: "MOTOR_φ1" }),
+            makePad({ id: "3", world_pos: [14_000_000, 10_000_000], net: "日本語ネット" }),
+            makePad({ id: "4", world_pos: [16_000_000, 10_000_000], net: "A B" }),
+            makePad({ id: "5", world_pos: [18_000_000, 10_000_000], net: "A_B" }),
+            makePad({ id: "6", world_pos: [20_000_000, 10_000_000], net: null }),
+          ],
+        }),
+      ],
+    });
+
+    const ipc = generateIpc356(board);
+    const lines = ipc.trimEnd().split("\n");
+    const recs = lines.filter((l) => l.startsWith("327"));
+    expect(recs.length).toBe(6);
+    for (const r of recs) expect(r.length).toBe(80);
+
+    const netForPin = (pin: string) =>
+      recs.find((l) => l.slice(27, 31).trim() === pin)!.slice(3, 17).trim();
+
+    // Pure ASCII nets stay verbatim
+    expect(netForPin("1")).toBe("MOTOR_1");
+    expect(netForPin("5")).toBe("A_B");
+    // Unnetted pad stays N/C
+    expect(netForPin("6")).toBe("N/C");
+    // Unicode and space nets are aliased via NNAME000x, never colliding with MOTOR_1 / A_B / N/C!
+    const phiNet = netForPin("2");
+    const jpNet = netForPin("3");
+    const spaceNet = netForPin("4");
+    expect(phiNet).toMatch(/^NNAME\d{4}$/);
+    expect(jpNet).toMatch(/^NNAME\d{4}$/);
+    expect(spaceNet).toMatch(/^NNAME\d{4}$/);
+    expect(new Set([netForPin("1"), phiNet, jpNet, spaceNet, netForPin("5"), netForPin("6")]).size).toBe(6);
+
+    expect(lines).toContain(`P  NNAME ${phiNet} MOTOR_φ1`);
+    expect(lines).toContain(`P  NNAME ${jpNet} 日本語ネット`);
+    expect(lines).toContain(`P  NNAME ${spaceNet} A B`);
+  });
+
+  test("R6-B P1-2: ipc356 skips paste-only pads (has_copper=false or 0x0 with no drill) while preserving NPTH tooling holes", () => {
+    const board = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "U1",
+          pads: [
+            // Normal SMD pad -> kept
+            makePad({ id: "1", world_pos: [10_000_000, 10_000_000], size: [800_000, 800_000], hole_type: "none", net: "SIG" }),
+            // Paste-only pad marked has_copper=false -> skipped
+            makePad({ id: "P1", world_pos: [11_000_000, 10_000_000], size: [600_000, 600_000], hole_type: "none", has_copper: false, net: null }),
+            // Paste-only pad with 0x0 size and no drill -> skipped
+            makePad({ id: "P2", world_pos: [12_000_000, 10_000_000], size: [0, 0], hole_type: "none", drill_nm: 0, net: null }),
+            // Drilled NPTH mounting hole with 0x0 copper size and has_copper=false -> kept as 367!
+            makePad({ id: "MH1", world_pos: [15_000_000, 15_000_000], size: [0, 0], hole_type: "npth", has_copper: false, drill_nm: 3_200_000, net: null }),
+          ],
+        }),
+      ],
+    });
+    const ipc = generateIpc356(board);
+    const recs327 = ipc.split("\n").filter((l) => l.startsWith("327"));
+    const recs367 = ipc.split("\n").filter((l) => l.startsWith("367"));
+    expect(recs327.length).toBe(1);
+    expect(recs327[0]!.slice(27, 31).trim()).toBe("1");
+    expect(recs367.length).toBe(1);
+    expect(recs367[0]!.slice(27, 31).trim()).toBe("MH1");
+  });
+
+  test("R6-D P1-6: fab_drawing and assembly_drawing reject non-finite or > 2e9 nm coords with -32602 (never Infinity/NaN SVG)", () => {
+    const hugeBoard = makeBaseBoard({
+      components: [
+        makeComp({
+          refdes: "R1",
+          pos: [1e308, 10_000_000],
+          body: [-500_000, -500_000, 500_000, 500_000],
+        }),
+      ],
+    });
+    for (const fmt of ["fab-drawing", "assembly-drawing"]) {
+      const resp = handleRpcRequest({
+        jsonrpc: "2.0",
+        id: 201,
+        method: "export/generate",
+        params: { board: hugeBoard, format: fmt },
+      });
+      expect("error" in resp && resp.error.code).toBe(-32602);
+    }
+
+    const outOfRangeOutline = makeBaseBoard({
+      outline: {
+        width_nm: 3_000_000_000,
+        height_nm: 40_000_000,
+        corner_radius_nm: 0,
+        thickness_nm: 1_600_000,
+        copper_oz: 1,
+        layer_count: 2,
+        stackup: "2l",
+        dielectrics: [],
+        outer: [],
+        cutouts: [],
+        vscore_lines: [],
+      },
+    });
+    const respOutline = handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 202,
+      method: "export/generate",
+      params: { board: outOfRangeOutline, format: "assembly-drawing" },
+    });
+    expect("error" in respOutline && respOutline.error.code).toBe(-32602);
+  });
+
+  test("R6-D P1-6: partial/malformed BoardIrV1 never throws unhandled -32603 TypeError in drc/check or ibom/ipc356", () => {
+    const partialBoard = {
+      components: [
+        {
+          refdes: "R1",
+          // intentionally omit footprint_name, pads, body, courtyard, mount_type, pos
+          pads: [
+            { id: "1", world_pos: [10_000_000, 10_000_000] }, // missing size, hole_type, drill_nm
+          ],
+        },
+      ],
+      vias: [
+        { pos: [12_000_000, 12_000_000], outer_dia_nm: 500_000, drill_nm: 250_000, kind: "blind" }, // missing start_layer, end_layer
+      ],
+    };
+
+    const drcResp = handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 203,
+      method: "drc/check",
+      params: { board: partialBoard },
+    });
+    expect("result" in drcResp).toBe(true);
+
+    for (const fmt of ["ibom", "ipc356", "fab-drawing", "assembly-drawing"]) {
+      const expResp = handleRpcRequest({
+        jsonrpc: "2.0",
+        id: 204,
+        method: "export/generate",
+        params: { board: partialBoard, format: fmt },
+      });
+      expect("result" in expResp).toBe(true);
+    }
   });
 });

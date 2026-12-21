@@ -504,6 +504,12 @@ function sanitizeNode(net: string): string {
   return `n_${s}`;
 }
 
+/** Strict SPICE identifier sanitizer: replaces any char outside `[A-Za-z0-9_.-]` with `_` and guarantees non-empty. */
+export function sanitizeSpiceName(raw: string): string {
+  const s = raw.replace(/[^A-Za-z0-9_.-]/g, "_");
+  return s.length > 0 ? s : "_";
+}
+
 function footprintPackage(fp: string): string | null {
   const m = /(?:^|[^0-9])(0201|0402|0603|0805|1206|1210|1812|2010|2512)(?![0-9])/.exec(fp);
   return m ? m[1] : null;
@@ -679,8 +685,9 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
   const extraNodes: string[] = [];
   const nodeOf = (net: string | null): string | null => (net ? netToNode.get(net) ?? null : null);
   const newNode = (base: string) => {
-    let n = base.toLowerCase().replace(/[^a-z0-9_]/g, "_");
-    for (let k = 2; used.has(n); k++) n = `${base.toLowerCase()}_${k}`;
+    const stem = base.toLowerCase().replace(/[^a-z0-9_]/g, "_");
+    let n = stem;
+    for (let k = 2; used.has(n); k++) n = `${stem}_${k}`;
     used.add(n);
     extraNodes.push(n);
     return n;
@@ -690,6 +697,7 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
 
   for (const c of comps) {
     const ref = c.refdes.toUpperCase();
+    const refSafe = sanitizeSpiceName(c.refdes);
     const fp = c.footprint_name.toUpperCase();
     const text = partText(c);
     const pref = /^[A-Z]+/.exec(ref)?.[0] ?? "";
@@ -729,7 +737,7 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
       }
       const pkg = footprintPackage(fp);
       const ratingW = c.power_rating_mw ? c.power_rating_mw / 1000 : pkg ? RES_POWER_W[pkg] : fp.includes("AXIAL") || c.mount_type === "tht" ? 0.25 : undefined;
-      const name = `R${c.refdes}`;
+      const name = `R${refSafe}`;
       elements.push({ kind: "R", name, a: na, b: nb, r, ref: c.refdes });
       parts.set(c.refdes, { refdes: c.refdes, role, elements: [name], value: r, pkg: pkg ?? undefined, powerRatingW: ratingW, nets: { a: pn[0], b: pn[1] }, label: role === "fuse" ? "fuse/PTC 50 mΩ" : role === "ferrite" ? "ferrite bead 0.1 Ω" : `${c.value}` });
       if (role !== "resistor" || r <= 1) seriesEdges.push({ a: pn[0]!, b: pn[1]!, refdes: c.refdes, protective: false, dir: "bi" });
@@ -745,7 +753,7 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
         unknownValues.push({ refdes: c.refdes, value: c.value ?? "", role: "capacitor" });
         continue;
       }
-      const name = `C${c.refdes}`;
+      const name = `C${refSafe}`;
       elements.push({ kind: "C", name, a: na, b: nb, c: cv, ref: c.refdes });
       parts.set(c.refdes, { refdes: c.refdes, role: "capacitor", elements: [name], value: cv, nets: { a: pn[0], b: pn[1] }, label: `${c.value}` });
       continue;
@@ -756,7 +764,7 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
       const [na, nb] = pn ? [nodeOf(pn[0]), nodeOf(pn[1])] : [null, null];
       if (!pn || !na || !nb) continue;
       const lv = parsePassiveValue(c.value, "L");
-      const name = `L${c.refdes}`;
+      const name = `L${refSafe}`;
       if (lv === null) unknownValues.push({ refdes: c.refdes, value: c.value ?? "", role: "inductor (DC short assumed)" });
       elements.push({ kind: "L", name, a: na, b: nb, l: lv ?? 10e-6, rdc: 0.02, ref: c.refdes });
       parts.set(c.refdes, { refdes: c.refdes, role: "inductor", elements: [name], value: lv ?? undefined, nets: { a: pn[0], b: pn[1] }, label: `${c.value} (DCR 20 mΩ)` });
@@ -794,17 +802,17 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
       const kn = padNet(c, kPad);
       const [na, nk] = [nodeOf(an), nodeOf(kn)];
       if (!na || !nk) continue;
-      const { model, bidirectional } = diodeModelFor(c, `D_${c.refdes}`.toUpperCase());
+      const { model, bidirectional } = diodeModelFor(c, `D_${refSafe}`.toUpperCase());
       const role: PartRole = model.kind === "led" ? "led" : model.kind === "zener" ? "zener" : model.kind === "tvs" ? "tvs" : model.kind === "schottky" ? "schottky" : "diode";
       const names: string[] = [];
       if (bidirectional) {
         const mid = newNode(`${c.refdes}_mid`);
-        elements.push({ kind: "D", name: `D${c.refdes}a`, a: mid, k: nk, model, ref: c.refdes });
-        elements.push({ kind: "D", name: `D${c.refdes}b`, a: mid, k: na, model, ref: c.refdes });
-        names.push(`D${c.refdes}a`, `D${c.refdes}b`);
+        elements.push({ kind: "D", name: `D${refSafe}a`, a: mid, k: nk, model, ref: c.refdes });
+        elements.push({ kind: "D", name: `D${refSafe}b`, a: mid, k: na, model, ref: c.refdes });
+        names.push(`D${refSafe}a`, `D${refSafe}b`);
       } else {
-        elements.push({ kind: "D", name: `D${c.refdes}`, a: na, k: nk, model, ref: c.refdes });
-        names.push(`D${c.refdes}`);
+        elements.push({ kind: "D", name: `D${refSafe}`, a: na, k: nk, model, ref: c.refdes });
+        names.push(`D${refSafe}`);
       }
       parts.set(c.refdes, { refdes: c.refdes, role, elements: names, diode: model, nets: { a: an, k: kn }, label: model.label });
       if ((role === "diode" || role === "schottky") && an && kn && !isGroundNet(an) && !isGroundNet(kn)) {
@@ -829,13 +837,13 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
         notModeled.push({ refdes: c.refdes, reason: "MOSFET drain/source unconnected" });
         continue;
       }
-      const model = mosfetModelFor(c, `M_${c.refdes}`.toUpperCase());
-      const body = makeDiode(`DB_${c.refdes}`.toUpperCase(), "body", 0.8, 1, 1.0, 0.01, 10, model.pMaxW, "MOSFET body diode", model.vdsMax * 1.1);
-      elements.push({ kind: "M", name: `M${c.refdes}`, d: dNode, g: gNode, s: sNode, model, ref: c.refdes });
+      const model = mosfetModelFor(c, `M_${refSafe}`.toUpperCase());
+      const body = makeDiode(`DB_${refSafe}`.toUpperCase(), "body", 0.8, 1, 1.0, 0.01, 10, model.pMaxW, "MOSFET body diode", model.vdsMax * 1.1);
+      elements.push({ kind: "M", name: `M${refSafe}`, d: dNode, g: gNode, s: sNode, model, ref: c.refdes });
       // Body diode: N-channel source -> drain, P-channel drain -> source.
-      if (model.type === "N") elements.push({ kind: "D", name: `DB${c.refdes}`, a: sNode, k: dNode, model: body, ref: c.refdes });
-      else elements.push({ kind: "D", name: `DB${c.refdes}`, a: dNode, k: sNode, model: body, ref: c.refdes });
-      parts.set(c.refdes, { refdes: c.refdes, role: "mosfet", elements: [`M${c.refdes}`, `DB${c.refdes}`], mos: model, nets: { g: gn, d: dn, s: sn }, label: model.label });
+      if (model.type === "N") elements.push({ kind: "D", name: `DB${refSafe}`, a: sNode, k: dNode, model: body, ref: c.refdes });
+      else elements.push({ kind: "D", name: `DB${refSafe}`, a: dNode, k: sNode, model: body, ref: c.refdes });
+      parts.set(c.refdes, { refdes: c.refdes, role: "mosfet", elements: [`M${refSafe}`, `DB${refSafe}`], mos: model, nets: { g: gn, d: dn, s: sn }, label: model.label });
       if (dn && sn && !isGroundNet(dn) && !isGroundNet(sn)) seriesEdges.push({ a: dn, b: sn, refdes: c.refdes, protective: true, dir: "bi" });
       continue;
     }
@@ -849,8 +857,8 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
         const [p, n] = [nodeOf(sn), nodeOf(gn)];
         if (p && n && sn) {
           const vnom = netNameVoltage(sn) ?? 3.3;
-          elements.push({ kind: "LOAD", name: `I${c.refdes}`, p, n, iload: load.amps, vknee: 0.9 * vnom, ref: c.refdes });
-          parts.set(c.refdes, { refdes: c.refdes, role: "load", elements: [`I${c.refdes}`], nets: { vdd: sn, gnd: gn }, label: load.label });
+          elements.push({ kind: "LOAD", name: `I${refSafe}`, p, n, iload: load.amps, vknee: 0.9 * vnom, ref: c.refdes });
+          parts.set(c.refdes, { refdes: c.refdes, role: "load", elements: [`I${refSafe}`], nets: { vdd: sn, gnd: gn }, label: load.label });
           assumptions.push(`${c.refdes}: ${load.label} on ${sn}`);
           continue;
         }
@@ -905,7 +913,7 @@ export function buildCircuit(rawBoard: BoardIr, rawOpts: BuildOptions = {}): Cir
         if (comp && comp.pads.some((p) => p.net === fbNet)) fbUnknown.push(`${u.refdes} '${u.value}'`);
       }
     }
-    const name = `X${c.refdes}`;
+    const name = `X${sanitizeSpiceName(c.refdes)}`;
     const int = newNode(`${c.refdes}_int`);
     let vset: number | null = null;
     const vref = spec.kind === "buck" ? spec.vref : spec.vrefAdj;
@@ -1257,7 +1265,7 @@ export function fmtR(r: number): string {
 // ngspice deck emission (same element list the MNA solver uses)
 // ---------------------------------------------------------------------------------------------
 
-const ascii = (t: string) => t.replace(/Ω/g, "ohm").replace(/µ/g, "u").replace(/[^\x20-\x7e]/g, "?");
+const ascii = (t: string) => t.replace(/[\r\n]+/g, " ").replace(/Ω/g, "ohm").replace(/µ/g, "u").replace(/[^\x20-\x7e]/g, "?");
 const num = (v: number) => (Number.isInteger(v) ? String(v) : v.toPrecision(8).replace(/\.?0+(e|$)/, "$1"));
 
 export interface DeckOptions {
@@ -1278,73 +1286,92 @@ export function emitDeck(circ: Circuit, opts: DeckOptions = {}): string {
   for (const e of circ.elements) {
     if (e.kind === "D") {
       const m = e.model;
+      const mn = sanitizeSpiceName(m.name);
       const bv = m.bv !== undefined ? ` BV=${num(m.bv)} IBV=${num(m.ibv!)} NBV=${num(m.nbv!)}` : "";
-      models.set(m.name, `* ${ascii(m.label)}\n.model ${m.name} D(IS=${num(m.is)} N=${num(m.n)} RS=${num(m.rs)}${bv})`);
+      models.set(mn, `* ${ascii(m.label)}\n.model ${mn} D(IS=${num(m.is)} N=${num(m.n)} RS=${num(m.rs)}${bv})`);
     } else if (e.kind === "M") {
       const m = e.model;
+      const mn = sanitizeSpiceName(m.name);
+      const en = sanitizeSpiceName(e.name);
       const vto = m.type === "N" ? m.vth : -m.vth;
-      models.set(m.name, `* ${ascii(m.label)}, Ciss ${num(m.ciss)}\n.model ${m.name} ${m.type}MOS(LEVEL=1 VTO=${num(vto)} KP=${num(m.kp)} IS=1e-30 LAMBDA=0)`);
-      mosNames.set(e.name, m.name);
+      models.set(mn, `* ${ascii(m.label)}, Ciss ${num(m.ciss)}\n.model ${mn} ${m.type}MOS(LEVEL=1 VTO=${num(vto)} KP=${num(m.kp)} IS=1e-30 LAMBDA=0)`);
+      mosNames.set(en, mn);
     }
   }
   for (const e of circ.elements) {
+    const en = sanitizeSpiceName(e.name);
     switch (e.kind) {
       case "R":
-        out.push(`${e.name} ${e.a} ${e.b} ${num(e.r)}`);
+        out.push(`${en} ${sanitizeSpiceName(e.a)} ${sanitizeSpiceName(e.b)} ${num(e.r)}`);
         break;
       case "C":
-        out.push(`${e.name} ${e.a} ${e.b} ${num(e.c)}`);
+        out.push(`${en} ${sanitizeSpiceName(e.a)} ${sanitizeSpiceName(e.b)} ${num(e.c)}`);
         break;
       case "L":
-        out.push(`${e.name} ${e.a} ${e.name.toLowerCase()}_dcr ${num(e.l)}`);
-        out.push(`R${e.name}_dcr ${e.name.toLowerCase()}_dcr ${e.b} ${num(e.rdc)}`);
+        out.push(`${en} ${sanitizeSpiceName(e.a)} ${en.toLowerCase()}_dcr ${num(e.l)}`);
+        out.push(`R${en}_dcr ${en.toLowerCase()}_dcr ${sanitizeSpiceName(e.b)} ${num(e.rdc)}`);
         break;
       case "V": {
-        if (opts.disabled?.has(e.name)) {
-          out.push(`* ${e.name} disabled for this analysis`);
+        if (opts.disabled?.has(e.name) || opts.disabled?.has(en)) {
+          out.push(`* ${ascii(en)} disabled for this analysis`);
           break;
         }
-        const v = opts.sourceValues?.get(e.name) ?? e.v;
-        out.push(e.ramp ? `${e.name} ${e.p} ${e.n} PWL(0 0 ${num(e.ramp)} ${num(v)})` : `${e.name} ${e.p} ${e.n} DC ${num(v)}`);
+        const v = opts.sourceValues?.get(e.name) ?? opts.sourceValues?.get(en) ?? e.v;
+        const ep = sanitizeSpiceName(e.p);
+        const eNeg = sanitizeSpiceName(e.n);
+        out.push(e.ramp ? `${en} ${ep} ${eNeg} PWL(0 0 ${num(e.ramp)} ${num(v)})` : `${en} ${ep} ${eNeg} DC ${num(v)}`);
         break;
       }
       case "I":
-        out.push(`${e.name} ${e.p} ${e.n} DC ${num(e.i)}`);
+        out.push(`${en} ${sanitizeSpiceName(e.p)} ${sanitizeSpiceName(e.n)} DC ${num(e.i)}`);
         break;
       case "D":
-        out.push(`${e.name} ${e.a} ${e.k} ${e.model.name}`);
+        out.push(`${en} ${sanitizeSpiceName(e.a)} ${sanitizeSpiceName(e.k)} ${sanitizeSpiceName(e.model.name)}`);
         break;
       case "M":
-        out.push(`${e.name} ${e.d} ${e.g} ${e.s} ${e.s} ${mosNames.get(e.name)} W=100u L=100u`);
+        out.push(`${en} ${sanitizeSpiceName(e.d)} ${sanitizeSpiceName(e.g)} ${sanitizeSpiceName(e.s)} ${sanitizeSpiceName(e.s)} ${mosNames.get(en)} W=100u L=100u`);
         break;
-      case "LOAD":
-        out.push(`B${e.name} ${e.p} ${e.n} I = (v(${e.p},${e.n}) < ${num(e.vknee)}) ? ${num(e.iload / e.vknee)}*v(${e.p},${e.n}) : ${num(e.iload)}`);
+      case "LOAD": {
+        const ep = sanitizeSpiceName(e.p);
+        const eNeg = sanitizeSpiceName(e.n);
+        out.push(`B${en} ${ep} ${eNeg} I = (v(${ep},${eNeg}) < ${num(e.vknee)}) ? ${num(e.iload / e.vknee)}*v(${ep},${eNeg}) : ${num(e.iload)}`);
         break;
+      }
       case "REG": {
-        const vin = `v(${e.vin},${e.gnd})`;
+        const rvin = sanitizeSpiceName(e.vin);
+        const rgnd = sanitizeSpiceName(e.gnd);
+        const rout = sanitizeSpiceName(e.out);
+        const rint = sanitizeSpiceName(e.int);
+        const vin = `v(${rvin},${rgnd})`;
         let expr: string;
         if (e.type === "buck") {
-          const reg = e.vset !== null ? num(e.vset) : `1e4*(${num(e.vref)} - v(${e.fb},${e.gnd}))`;
+          const rfb = e.fb !== null ? sanitizeSpiceName(e.fb) : "";
+          const reg = e.vset !== null ? num(e.vset) : `1e4*(${num(e.vref)} - v(${rfb},${rgnd}))`;
           expr = `(${vin} < ${num(e.uvlo)}) ? 0 : min(max(${reg}, 0), ${num(e.dmax)}*${vin})`;
         } else {
-          const reg = e.vset !== null ? num(e.vset) : `v(${e.fb},${e.gnd}) + ${num(e.vref)}`;
+          const rfb = e.fb !== null ? sanitizeSpiceName(e.fb) : "";
+          const reg = e.vset !== null ? num(e.vset) : `v(${rfb},${rgnd}) + ${num(e.vref)}`;
           expr = `max(min(${reg}, ${vin} - ${num(e.vdrop)}), 0)`;
         }
-        const o = `${e.name.toLowerCase()}_o`;
-        out.push(`* ${e.ref} ${e.type === "buck" ? "buck (FB servo, max duty, UVLO)" : "LDO (setpoint clamped to Vin - Vdrop)"}`);
-        out.push(`B${e.name} ${e.int} ${e.gnd} V = ${expr}`);
-        out.push(`V${e.name}_s ${e.int} ${o} 0`);
-        out.push(`R${e.name}_o ${o} ${e.out} ${num(e.rout)}`);
-        const iout = `i(V${e.name}_s)`;
+        const o = `${en.toLowerCase()}_o`;
+        const refSafe = ascii(sanitizeSpiceName(e.ref));
+        out.push(`* ${refSafe} ${e.type === "buck" ? "buck (FB servo, max duty, UVLO)" : "LDO (setpoint clamped to Vin - Vdrop)"}`);
+        out.push(`B${en} ${rint} ${rgnd} V = ${expr}`);
+        out.push(`V${en}_s ${rint} ${o} 0`);
+        out.push(`R${en}_o ${o} ${rout} ${num(e.rout)}`);
+        const iout = `i(V${en}_s)`;
         const iq = `${num(e.iq)}*min(max(${vin}/0.5, 0), 1)`;
-        const iin = e.type === "buck" ? `max(v(${e.int},${e.gnd}),0)*${iout}/(${num(e.eff)}*max(${vin},0.5)) + ${iq}` : `max(${iout},0) + ${iq}`;
-        out.push(`B${e.name}_in ${e.vin} ${e.gnd} I = ${iin}`);
+        const iin = e.type === "buck" ? `max(v(${rint},${rgnd}),0)*${iout}/(${num(e.eff)}*max(${vin},0.5)) + ${iq}` : `max(${iout},0) + ${iq}`;
+        out.push(`B${en}_in ${rvin} ${rgnd} I = ${iin}`);
         break;
       }
     }
   }
   const isoNodes = new Set((circ.intentionalIsolatedGrounds ?? []).map((g) => circ.netToNode.get(g)));
-  for (const n of circ.nodes) out.push(`Rleak_${n} ${n} 0 ${num(1 / (isoNodes.has(n) ? G_ISO_REF : GLEAK))}`);
+  for (const n of circ.nodes) {
+    const sn = sanitizeSpiceName(n);
+    out.push(`Rleak_${sn} ${sn} 0 ${num(1 / (isoNodes.has(n) ? G_ISO_REF : GLEAK))}`);
+  }
   out.push(...[...models.values()].sort());
   out.push(opts.analysis ?? ".control\nop\nprint all\n.endc");
   out.push(".end");

@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { analyzeBoard } from "../src/checks.ts";
 import { handleRpcRequest, PLUGIN_INFO, processNdjsonLine } from "../src/index.ts";
 import type { BoardIr, ComponentIr } from "../src/ir.ts";
-import { buildCircuit, Circuit, diodeModelFor, emitDeck, isIsolatedGroundNet, ldoFixedVoltage, looksLikeGroundTypo, mosfetModelFor, regulatorSpecFor } from "../src/models.ts";
+import { buildCircuit, Circuit, diodeModelFor, emitDeck, isIsolatedGroundNet, ldoFixedVoltage, looksLikeGroundTypo, mosfetModelFor, regulatorSpecFor, sanitizeSpiceName } from "../src/models.ts";
 import { renderDecks, renderJson, renderMarkdown, violationsOf } from "../src/report.ts";
 import {
   chooseBackend,
@@ -1324,5 +1324,58 @@ describe("Round 4 adversarial hardening fixes (R4-D - spice)", () => {
     const mdOut = Buffer.from(files.find((f) => f.rel_path === "spice_report.md")!.content_b64, "base64").toString("utf8");
     expect(mdOut).toContain("Panelized board detected (2x1 tiles); simulating canonical tile P1x1");
     expect(mdOut).not.toContain("FAIL");
+  });
+});
+
+describe("Round 6 adversarial hardening fixes (R6-D - spice)", () => {
+  test("R6-D P0-1: sanitizeSpiceName prevents comp.refdes / e.name / comment SPICE directive injection in renderDecks and export/generate", async () => {
+    expect(sanitizeSpiceName("R1\n.include /etc/passwd\n*R1")).toBe("R1_.include__etc_passwd__R1");
+    expect(sanitizeSpiceName("Q1\r\n.control\nshell id\n.endc;\"'*")).toBe("Q1__.control_shell_id_.endc____");
+    expect(sanitizeSpiceName("")).toBe("_");
+
+    const evilRef = "R1\n.include /etc/passwd\n*R1";
+    const evilBoard = cleanBoard();
+    const r14 = evilBoard.components.find((c) => c.refdes === "R14")!;
+    r14.refdes = evilRef;
+    // Also inject via a regulator refdes (emitted in a `* ...` comment and B/V/R lines)
+    const u1 = evilBoard.components.find((c) => c.refdes === "U1")!;
+    u1.refdes = "U1\r\n.control\nshell whoami\n.endc";
+
+    const a = await analyzeBoard(evilBoard, MNA);
+    const decks = renderDecks(a);
+    expect(decks).not.toMatch(/^\.include\b/im);
+    expect(decks).not.toMatch(/^shell\b/im);
+    // Exactly one legitimate `.control` block per analysis deck (zero injected blocks)
+    expect(decks.match(/^\.control\b/gm)?.length).toBe(a.decks.length);
+
+    // Direct emitDeck call with unsanitized hand-crafted element + title
+    const handCirc = buildCircuit(cleanBoard());
+    handCirc.elements.push({
+      kind: "R",
+      name: "R_EVIL\n.include /etc/shadow\n.control\nshell id\n.endc",
+      a: "n_5v",
+      b: "0",
+      r: 10_000,
+    });
+    const rawDeck = emitDeck(handCirc, { title: "Board\r\n.include /etc/passwd\n*ok" });
+    expect(rawDeck).not.toMatch(/^\.include\b/im);
+    expect(rawDeck).not.toMatch(/^shell\b/im);
+    // Only the single default `.control` block is allowed
+    expect(rawDeck.match(/^\.control\b/gm)?.length).toBe(1);
+
+    // Full JSON-RPC export/generate -> spice_netlist.cir
+    const expRes = (await handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 601,
+      method: "export/generate",
+      params: { board: evilBoard, format: "spice-report", options: { backend: "mna" } },
+    })) as { result: { files: { rel_path: string; content_b64: string }[] } };
+    const cir = Buffer.from(
+      expRes.result.files.find((f) => f.rel_path === "spice_netlist.cir")!.content_b64,
+      "base64",
+    ).toString("utf8");
+    expect(cir).not.toMatch(/^\.include\b/im);
+    expect(cir).not.toMatch(/^shell\b/im);
+    expect(cir.match(/^\.control\b/gm)?.length).toBe(a.decks.length);
   });
 });

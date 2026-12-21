@@ -57,6 +57,21 @@ export function quoteTrcStr(s: string): string {
   return `"${clean}"`;
 }
 
+/** Reject any ASCII control character (`< 0x20`, including `\0`, `\r`, `\n`) or DEL (`0x7f`). */
+export function assertNoControlChars(val: string, field: string): void {
+  for (let i = 0; i < val.length; i++) {
+    const code = val.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new Error(`${field} must not contain control characters or newlines`);
+    }
+  }
+}
+
+/** Strip CR/LF and other control characters for safe single-line `# ...` `.trc` comments. */
+export function sanitizeComment(s: string): string {
+  return s.replace(/[\x00-\x1f\x7f]+/g, " ");
+}
+
 export function normalizeLayerName(raw: string): LayerName | null {
   switch (raw.trim().toLowerCase()) {
     case "top":

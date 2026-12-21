@@ -13,7 +13,7 @@ import { DfmConfig, runDfmChecks } from "./dfm.ts";
 import { generateAssemblyDrawingSvg, generateFabDrawingSvg } from "./fab_drawing.ts";
 import { generateIbomHtml } from "./ibom.ts";
 import { generateIpc356 } from "./ipc356.ts";
-import { BoardIrV1, ExportFileArtifact } from "./types.ts";
+import { BoardIrV1, ExportFileArtifact, RpcError } from "./types.ts";
 
 export interface JsonRpcRequest {
   jsonrpc: string;
@@ -189,6 +189,9 @@ export function handleRpcRequest(req: JsonRpcRequest): JsonRpcResponse {
         return err(id, -32601, `Method not found: ${req.method}`);
     }
   } catch (e) {
+    if (e instanceof RpcError) {
+      return err(id, e.code, e.message);
+    }
     const msg = e instanceof Error ? e.message : String(e);
     return err(id, -32603, `Internal error: ${msg}`);
   }
