@@ -26,7 +26,7 @@
 2. **Tracera Datasheet MCP (3 tools, zero API keys):** `bun run plugins/tracera-mcp-datasheets/src/index.ts`
    - `resolve_part(query, package_hint?, limit?)` — JLCPCB/LCSC + local KiCad symbols
    - `query_datasheet(part_id, topic, max_tokens?)` — compact verified pinout + PDF excerpts + Tracera snippet
-   - `cache_for_tracera(lcsc_id)` — caches EasyEDA v6 JSON into `$TRACERA_CACHE_DIR/lcsc/<Cxxxx>.json` for `part("lcsc:Cxxxx")`
+   - `cache_for_tracera(lcsc_id | part_id)` — caches EasyEDA v6 JSON (`lcsc:Cxxxx`) or official KiCad symbol+footprint (`kicad:<Lib>:<Symbol>` / `kicad_mod:<Lib>:<Fp>`) into `$TRACERA_CACHE_DIR` for `part(...)`
 
 ## CLI Quick Reference
 - `tracera spec [--topic core|workflow|footprints|routing|assembly|rules|schematic|plugins] [--gbnf]`
@@ -58,7 +58,7 @@ SW1 = tact_switch() | at(54.0, 19.0)                # SW1.A (1/2) -> signal, SW1
 # J_CAM = custom_footprint("FPC-24", pads=[pad(1, at=(-5.75,0), size=(0.3,1.2)), ..., pad("M1", at=(-6.8,-1.5), size=(1.2,1.8))], body=(14.5,4.5))
 # Also: res|cap|ind|led|diode("0402".."2512"|"SOD-123"|"SMA"|"SMB", val), sot23(3|5|6), sot223(),
 # soic|ssop|tssop, lqfp, qfn|dfn(n, pitch=0.5, body=3.0, epad=0), bga(r,c,pitch), header, screw_terminal, jst_ph(<=2A), jst_sh(<=1A),
-# part("lcsc:Cxxxx"), part("basic:res:0603:10k"), | model3d("path.wrl|.stl|.obj|.step"), use("std/usbc_5v")
+# part("lcsc:Cxxxx"), part("kicad:<Lib>:<Sym>"), part("kicad_mod:<Lib>:<Fp>"), kicad_mod_file("part.kicad_mod"), part("basic:res:0603:10k"), | model3d("path.wrl|.stl|.obj|.step"), use("std/usbc_5v")
 
 # Nets, Classes, Clustering & Copper-Only Antenna Keepout
 net("24V", [Q4["3"], D1.K, U1.VIN, C1.1, J2["1"]]) | class(width=0.5, current=4.0, voltage=30) | power_source()

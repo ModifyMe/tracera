@@ -2,11 +2,11 @@
   "schema_version": 1,
   "name": "parts",
   "version": "1.0.0",
-  "description": "Official Tracera Parts Plugin: curated JLCPCB Basic Parts, EasyEDA Standard v6 LCSC importer, KiCad .kicad_sym parser, and extended IPC-7351B parametric packages.",
+  "description": "Official Tracera Parts Plugin: curated JLCPCB Basic Parts, EasyEDA Standard v6 LCSC importer, universal KiCad .kicad_mod/.kicad_sym importer, and extended IPC-7351B + 80/20 verified IC catalog.",
   "protocol": "jsonrpc-2.0-stdio",
   "command": ["bun", "run", "src/index.ts"],
   "capabilities": ["part"],
-  "part_prefixes": ["lcsc:", "basic:", "kicad_sym:", "pkg:"],
+  "part_prefixes": ["lcsc:", "basic:", "kicad_sym:", "kicad_mod:", "kicad:", "pkg:"],
   "timeout_ms": 5000,
   "persistent": true,
   "permissions": {

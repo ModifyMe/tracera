@@ -2,8 +2,9 @@
  * Unified URI resolver for `tracera-plugin-parts`:
  *   - `basic:<kind>:<pkg>:<val>` (curated JLCPCB Basic Parts table)
  *   - `lcsc:<Cxxxx>` (EasyEDA v6 JSON via `params.json`, `TRACERA_CACHE_DIR`, bundled `fixtures/`, or curated LCSC fallback)
- *   - `kicad_sym:<name>` (KiCad 6/7/8/9 `.kicad_sym` via `params.src` or bundled symbols)
- *   - `pkg:<name>[:<variant>]` (parametric IPC-7351B extended packages)
+ *   - `kicad:<Lib>:<Symbol>` & `kicad_sym:<name>` (KiCad 6/7/8/9 `.kicad_sym` paired with real `.kicad_mod` geometry!)
+ *   - `kicad_mod:<Lib>:<Footprint>` (direct KiCad 5/6/7/8/9 `.kicad_mod` footprint importer!)
+ *   - `pkg:<name>[:<variant>]` (parametric IPC-7351B extended packages + 80/20 verified IC catalog)
  *
  * 100% deterministic, zero network calls (fully compatible with `TRACERA_OFFLINE=1`).
  */
@@ -14,7 +15,8 @@ import { fileURLToPath } from "node:url";
 
 import { BASIC_PARTS_TABLE, resolveBasicPart } from "./basic_parts.ts";
 import { type EasyEdaEnvelope, parseEasyEdaFootprint } from "./easyeda.ts";
-import { listBundledKicadSymbols, resolveKicadSymUri } from "./kicad_sym.ts";
+import { listBundledKicadMods, resolveKicadModUri } from "./kicad_mod.ts";
+import { listBundledKicadSymbols, resolveKicadSymUri, resolveKicadUri } from "./kicad_sym.ts";
 import { EXTENDED_PACKAGE_NAMES, resolvePackageUri } from "./packages.ts";
 import { type ComponentSpec, validateComponentSpec } from "./types.ts";
 
@@ -136,13 +138,17 @@ export function resolvePartUri(
     spec = resolveBasicPart(trimmed);
   } else if (trimmed.startsWith("lcsc:")) {
     spec = resolveLcscUri(trimmed, params);
+  } else if (trimmed.startsWith("kicad_mod:")) {
+    spec = resolveKicadModUri(trimmed, params);
   } else if (trimmed.startsWith("kicad_sym:")) {
     spec = resolveKicadSymUri(trimmed, params);
+  } else if (trimmed.startsWith("kicad:")) {
+    spec = resolveKicadUri(trimmed, params);
   } else if (trimmed.startsWith("pkg:")) {
     spec = resolvePackageUri(trimmed, params);
   } else {
     throw new Error(
-      `unsupported part URI prefix '${trimmed}' (supported: lcsc:, basic:, kicad_sym:, pkg:)`
+      `unsupported part URI prefix '${trimmed}' (supported: lcsc:, basic:, kicad:, kicad_mod:, kicad_sym:, pkg:)`
     );
   }
 
@@ -169,6 +175,7 @@ export function getPluginInfoPayload(): Record<string, unknown> {
     basic_parts_count: BASIC_PARTS_TABLE.length,
     offline_fixtures: listOfflineFixtures(),
     bundled_kicad_symbols: listBundledKicadSymbols(),
+    bundled_kicad_mods: listBundledKicadMods(),
     extended_packages: [...EXTENDED_PACKAGE_NAMES],
   };
 }

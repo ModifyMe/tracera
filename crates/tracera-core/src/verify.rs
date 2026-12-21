@@ -317,6 +317,11 @@ pub trait EvalHooks {
         Err(CoreError::from_str("module loader not enabled"))
     }
 
+    /// Read a sandboxed `.kicad_mod` footprint file from disk (`kicad_mod_file("...")`).
+    fn read_kicad_mod(&mut self, _path: &str) -> Result<String, CoreError> {
+        Err(CoreError::from_str("kicad_mod_file loader not enabled"))
+    }
+
     /// Resolve a component footprint via a registered `FootprintProvider` plugin (`part(...)`).
     fn resolve_part(&mut self, _uri: &str, _params: &Json) -> Result<Component, CoreError> {
         Err(CoreError::from_str("no part plugin registered"))

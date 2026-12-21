@@ -1154,7 +1154,7 @@ fn suggest_builtin_fn(name: &str) -> Option<&'static str> {
     const BUILTINS: &[&str] = &[
         "res", "cap", "ind", "led", "diode", "sot23", "sot223", "soic", "ssop", "tssop", "qfn",
         "dfn", "lqfp", "bga", "dpak", "usblc6", "xtal_3225", "tact_switch", "jst_ph",
-        "screw_terminal", "kicad_mod", "pad", "custom_footprint", "header", "testpoint",
+        "screw_terminal", "kicad_mod", "kicad_mod_file", "pad", "custom_footprint", "header", "testpoint",
         "fiducial", "hole", "usb_c", "jst_sh", "ch340c", "ams1117", "part", "board", "board_poly",
         "panelize", "keepout", "legalize", "autoplace", "autoroute", "cluster", "stitch_vias",
         "label", "teardrops", "remove", "drc", "erc", "net", "net_add", "net_remove", "diff_pair",
@@ -2063,7 +2063,7 @@ impl<'a> Evaluator<'a> {
         match name {
             "res" | "cap" | "ind" | "led" | "diode" | "sot23" | "sot223" | "soic" | "ssop"
             | "tssop" | "qfn" | "dfn" | "lqfp" | "bga" | "dpak" | "usblc6" | "xtal_3225"
-            | "tact_switch" | "jst_ph" | "screw_terminal" | "kicad_mod" | "pad"
+            | "tact_switch" | "jst_ph" | "screw_terminal" | "kicad_mod" | "kicad_mod_file" | "pad"
             | "custom_footprint" | "header" | "testpoint" | "fiducial" | "hole" | "usb_c"
             | "jst_sh" | "ch340c" | "ams1117" | "part" => self.eval_fp_builtin(name, &pos, &kw, line),
 
@@ -2353,6 +2353,25 @@ impl<'a> Evaluator<'a> {
                     "kicad_mod(src) requires S-expr string",
                 )?;
                 let comp = parse_kicad_mod(src, &self.state.rules)?;
+                finish_fp_draft(comp, kw, line, true)
+            }
+            "kicad_mod_file" => {
+                reject_unknown_kwargs(
+                    kw,
+                    &["path", "unused", "val", "value", "lcsc", "mpn", "dnp", "model3d"],
+                    "kicad_mod_file",
+                    line,
+                )?;
+                let path = pos_or_kw_req_str(
+                    pos,
+                    0,
+                    kw,
+                    "path",
+                    line,
+                    "kicad_mod_file(path) requires a .kicad_mod file path",
+                )?;
+                let src = self.hooks.read_kicad_mod(path)?;
+                let comp = parse_kicad_mod(&src, &self.state.rules)?;
                 finish_fp_draft(comp, kw, line, true)
             }
             "pad" => self.eval_pad_builtin(pos, kw, line),

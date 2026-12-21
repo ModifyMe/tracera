@@ -66,6 +66,7 @@ fn push_token(tokens: &mut Vec<Token>, tok: Token) -> Result<(), CoreError> {
 }
 
 fn tokenize(src: &str) -> Result<Vec<Token>, CoreError> {
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
     if src.len() > MAX_SEXPR_BYTES {
         return Err(CoreError::fmt(format_args!(
             "kicad_mod: S-expression input size {} bytes exceeds {} byte limit",
@@ -313,8 +314,18 @@ fn is_fab_layer(layer: &str) -> bool {
     layer == "F.Fab"
 }
 
-fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
-    // (pad <num> <smd|thru_hole|np_thru_hole|connect> <rect|roundrect|circle|oval> ...)
+enum ParsedPad {
+    Copper(Pad, Option<i64>),
+    PasteOnly {
+        pos: Pt,
+        size: (i64, i64),
+        rot_mdeg: i32,
+    },
+    Skip,
+}
+
+fn parse_pad(items: &[SExpr]) -> Result<ParsedPad, CoreError> {
+    // (pad <num> <smd|thru_hole|np_thru_hole|connect> <rect|roundrect|circle|oval|custom> ...)
     if items.len() < 4 {
         return Err(CoreError::from_str("kicad_mod: malformed (pad ...) expression"));
     }
@@ -359,8 +370,87 @@ fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
     if size_node.len() < 3 {
         return Err(CoreError::from_str("kicad_mod: pad (size w h) requires 2 values"));
     }
-    let w_nm = parse_mm(&size_node[1], "pad.size.w")?.abs();
-    let h_nm = parse_mm(&size_node[2], "pad.size.h")?.abs();
+    let mut w_nm = parse_mm(&size_node[1], "pad.size.w")?.abs();
+    let mut h_nm = parse_mm(&size_node[2], "pad.size.h")?.abs();
+
+    // Custom pad shapes: expand bbox to cover `(primitives ...)` geometry when larger than anchor pad
+    if pad_shape_s == "custom" {
+        if let Some(prims) = find_child(items, "primitives") {
+            let mut min_x = -w_nm / 2;
+            let mut max_x = w_nm / 2;
+            let mut min_y = -h_nm / 2;
+            let mut max_y = h_nm / 2;
+            for prim in prims.iter().skip(1) {
+                let Some(plist) = prim.as_list() else {
+                    continue;
+                };
+                match plist.first().and_then(|e| e.as_atom()) {
+                    Some("gr_poly") => {
+                        if let Some(pts_node) = find_child(plist, "pts") {
+                            for pe in pts_node.iter().skip(1) {
+                                if let Some(xy) = pe.as_list() {
+                                    if xy.first().and_then(|e| e.as_atom()) == Some("xy") {
+                                        let pt = parse_kicad_pt(xy, "pad.custom.xy")?;
+                                        min_x = min_x.min(pt.x);
+                                        max_x = max_x.max(pt.x);
+                                        min_y = min_y.min(pt.y);
+                                        max_y = max_y.max(pt.y);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some("gr_rect") | Some("gr_line") => {
+                        if let (Some(sn), Some(en)) =
+                            (find_child(plist, "start"), find_child(plist, "end"))
+                        {
+                            let a = parse_kicad_pt(sn, "pad.custom.start")?;
+                            let b = parse_kicad_pt(en, "pad.custom.end")?;
+                            min_x = min_x.min(a.x).min(b.x);
+                            max_x = max_x.max(a.x).max(b.x);
+                            min_y = min_y.min(a.y).min(b.y);
+                            max_y = max_y.max(a.y).max(b.y);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            w_nm = w_nm.max((max_x - min_x).abs());
+            h_nm = h_nm.max((max_y - min_y).abs());
+        }
+    }
+
+    // (layers ...) — detect copper vs paste-only stencil aperture vs non-copper graphic
+    let (has_copper_layer, has_paste_layer) = if hole_type != HoleType::None {
+        (hole_type == HoleType::Pth, false)
+    } else if let Some(layers_node) = find_child(items, "layers") {
+        let mut cu = false;
+        let mut paste = false;
+        for e in layers_node.iter().skip(1) {
+            if let Some(l) = e.as_atom() {
+                if matches!(l, "F.Cu" | "B.Cu" | "*.Cu") {
+                    cu = true;
+                }
+                if matches!(l, "F.Paste" | "B.Paste" | "*.Paste") {
+                    paste = true;
+                }
+            }
+        }
+        (cu, paste)
+    } else {
+        (true, pad_type_s == "smd")
+    };
+
+    if hole_type == HoleType::None && !has_copper_layer {
+        if has_paste_layer && w_nm > 0 && h_nm > 0 {
+            return Ok(ParsedPad::PasteOnly {
+                pos,
+                size: (w_nm, h_nm),
+                rot_mdeg,
+            });
+        }
+        return Ok(ParsedPad::Skip);
+    }
 
     // (roundrect_rratio r) — KiCad default is 0.25 if omitted
     let rratio = if let Some(rr_node) = find_child(items, "roundrect_rratio") {
@@ -416,17 +506,7 @@ fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
         }
     }
 
-    // (layers ...)
-    let has_paste = if hole_type != HoleType::None {
-        false
-    } else if let Some(layers_node) = find_child(items, "layers") {
-        layers_node.iter().skip(1).any(|e| {
-            e.as_atom()
-                .is_some_and(|l| matches!(l, "F.Paste" | "B.Paste" | "*.Paste"))
-        })
-    } else {
-        pad_type_s == "smd"
-    };
+    let has_paste = hole_type == HoleType::None && has_paste_layer;
 
     let paste_margin = find_child(items, "solder_paste_margin")
         .and_then(|v| v.get(1))
@@ -475,7 +555,7 @@ fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
         PinType::Passive
     };
 
-    Ok((
+    Ok(ParsedPad::Copper(
         Pad {
             id: raw_id,
             pos,
@@ -493,6 +573,95 @@ fn parse_pad(items: &[SExpr]) -> Result<(Pad, Option<i64>), CoreError> {
         },
         explicit_mask,
     ))
+}
+
+fn sample_arc_pts(start: Pt, mid: Pt, end: Pt, segs: usize) -> Vec<Pt> {
+    let ax = start.x as f64;
+    let ay = start.y as f64;
+    let bx = mid.x as f64;
+    let by = mid.y as f64;
+    let cx = end.x as f64;
+    let cy = end.y as f64;
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-3 {
+        return vec![start, mid, end];
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let r = (ax - ux).hypot(ay - uy);
+    if !r.is_finite() || r < 1.0 {
+        return vec![start, mid, end];
+    }
+    let ang_s = (ay - uy).atan2(ax - ux);
+    let ang_m = (by - uy).atan2(bx - ux);
+    let ang_e = (cy - uy).atan2(cx - ux);
+    let norm = |a: f64| {
+        let mut x = a % (2.0 * std::f64::consts::PI);
+        if x < 0.0 {
+            x += 2.0 * std::f64::consts::PI;
+        }
+        x
+    };
+    let ccw_m = norm(ang_m - ang_s);
+    let ccw_e = norm(ang_e - ang_s);
+    let sweep = if ccw_m <= ccw_e {
+        ccw_e
+    } else {
+        ccw_e - 2.0 * std::f64::consts::PI
+    };
+    let mut out = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let t = ang_s + sweep * (i as f64) / (segs as f64);
+        out.push(Pt::new(
+            (ux + r * t.cos()).round() as i64,
+            (uy + r * t.sin()).round() as i64,
+        ));
+    }
+    out
+}
+
+fn fold_paste_only_apertures(pads: &mut [Pad], paste_only: &[(Pt, (i64, i64), i32)]) {
+    for &(apos, (aw, ah), arot) in paste_only {
+        // Find enclosing copper SMD pad (prefer one with no paste yet or largest enclosing pad)
+        let mut best_idx: Option<usize> = None;
+        for (i, p) in pads.iter().enumerate() {
+            if p.hole_type != HoleType::None {
+                continue;
+            }
+            let bb = pad_local_bbox(p);
+            if apos.x >= bb.min_x && apos.x <= bb.max_x && apos.y >= bb.min_y && apos.y <= bb.max_y {
+                best_idx = Some(i);
+                if p.paste_apertures.is_empty() {
+                    break;
+                }
+            }
+        }
+        let Some(idx) = best_idx else {
+            continue;
+        };
+        let p = &mut pads[idx];
+        if p.paste_apertures.len() >= 64 {
+            continue;
+        }
+        let dx = (apos.x - p.pos.x) as f64;
+        let dy = (apos.y - p.pos.y) as f64;
+        let rad = -(p.rot_mdeg as f64) * std::f64::consts::PI / 180_000.0;
+        let (s, c) = rad.sin_cos();
+        let lx = (dx * c - dy * s).round() as i64;
+        let ly = (dx * s + dy * c).round() as i64;
+        let rel_rad = ((arot - p.rot_mdeg) as f64) * std::f64::consts::PI / 180_000.0;
+        let rc = rel_rad.cos().abs();
+        let rs = rel_rad.sin().abs();
+        let lw = ((aw as f64) * rc + (ah as f64) * rs).round() as i64;
+        let lh = ((aw as f64) * rs + (ah as f64) * rc).round() as i64;
+        if lw > 0 && lh > 0 {
+            p.paste_apertures
+                .push(RectNm::from_center_size(Pt::new(lx, ly), lw, lh));
+        }
+    }
 }
 
 /// Parse a KiCad 6/7/8 (or KiCad 5 `module`) `.kicad_mod` S-expression string into a Tracera [`Component`].
@@ -530,6 +699,7 @@ pub fn parse_kicad_mod(src: &str, rules: &DesignRules) -> Result<Component, Core
     let mut value = String::new();
     let mut pads: Vec<Pad> = Vec::new();
     let mut explicit_masks: Vec<Option<i64>> = Vec::new();
+    let mut paste_only: Vec<(Pt, (i64, i64), i32)> = Vec::new();
     let mut silk: Vec<SilkPrimitive> = Vec::new();
     let mut crtyd_bbox: Option<RectNm> = None;
     let mut fab_bbox: Option<RectNm> = None;
@@ -571,11 +741,16 @@ pub fn parse_kicad_mod(src: &str, rules: &DesignRules) -> Result<Component, Core
                     }
                 }
             }
-            "pad" => {
-                let (pad, emask) = parse_pad(sub)?;
-                pads.push(pad);
-                explicit_masks.push(emask);
-            }
+            "pad" => match parse_pad(sub)? {
+                ParsedPad::Copper(pad, emask) => {
+                    pads.push(pad);
+                    explicit_masks.push(emask);
+                }
+                ParsedPad::PasteOnly { pos, size, rot_mdeg } => {
+                    paste_only.push((pos, size, rot_mdeg));
+                }
+                ParsedPad::Skip => {}
+            },
             "fp_line" => {
                 let Some(layer) = find_child(sub, "layer")
                     .and_then(|l| l.get(1))
@@ -709,8 +884,50 @@ pub fn parse_kicad_mod(src: &str, rules: &DesignRules) -> Result<Component, Core
                     }
                 }
             }
+            "fp_arc" => {
+                let Some(layer) = find_child(sub, "layer")
+                    .and_then(|l| l.get(1))
+                    .and_then(|e| e.as_atom())
+                else {
+                    continue;
+                };
+                if let (Some(sn), Some(mn), Some(en)) = (
+                    find_child(sub, "start"),
+                    find_child(sub, "mid"),
+                    find_child(sub, "end"),
+                ) {
+                    let s = parse_kicad_pt(sn, "fp_arc.start")?;
+                    let m = parse_kicad_pt(mn, "fp_arc.mid")?;
+                    let e = parse_kicad_pt(en, "fp_arc.end")?;
+                    let pts = sample_arc_pts(s, m, e, 10);
+                    let mut bb = RectNm::new(pts[0].x, pts[0].y, pts[0].x, pts[0].y);
+                    for &p in &pts[1..] {
+                        bb = bb.union(&RectNm::new(p.x, p.y, p.x, p.y));
+                    }
+                    if is_silk_layer(layer) {
+                        let width_nm = parse_stroke_width(sub, SILK_W)?;
+                        for w in pts.windows(2) {
+                            if w[0] != w[1] {
+                                silk.push(SilkPrimitive::Line {
+                                    a: w[0],
+                                    b: w[1],
+                                    width_nm,
+                                });
+                            }
+                        }
+                    } else if is_crtyd_layer(layer) {
+                        union_opt(&mut crtyd_bbox, bb);
+                    } else if is_fab_layer(layer) {
+                        union_opt(&mut fab_bbox, bb);
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    if !paste_only.is_empty() {
+        fold_paste_only_apertures(&mut pads, &paste_only);
     }
 
     // Disambiguate empty & duplicate pad IDs deterministically while preserving alias resolution
@@ -1038,5 +1255,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exprs.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_bom_paste_only_epad_fp_arc_and_custom_pad() {
+        let rules = DesignRules::jlcpcb_2l();
+        let src = "\u{FEFF}(footprint \"ESP_EPAD_Test\"\n\
+          (attr smd)\n\
+          (fp_arc (start -2.0 -3.0) (mid 0.0 -3.5) (end 2.0 -3.0) (stroke (width 0.15)) (layer \"F.SilkS\"))\n\
+          (pad \"1\" smd custom (at -3.0 0) (size 0.5 0.3) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\")\n\
+            (primitives (gr_rect (start -0.45 -0.2) (end 0.45 0.2) (width 0.01))))\n\
+          (pad \"EP\" smd rect (at 0 0) (size 3.0 3.0) (layers \"F.Cu\" \"F.Mask\"))\n\
+          (pad \"\" smd rect (at -0.7 -0.7) (size 1.0 1.0) (layers \"F.Paste\"))\n\
+          (pad \"\" smd rect (at 0.7 -0.7) (size 1.0 1.0) (layers \"F.Paste\"))\n\
+          (pad \"\" smd rect (at -0.7 0.7) (size 1.0 1.0) (layers \"F.Paste\"))\n\
+          (pad \"\" smd rect (at 0.7 0.7) (size 1.0 1.0) (layers \"F.Paste\"))\n\
+          (pad \"\" smd rect (at 0 0) (size 1.0 1.0) (layers \"F.Mask\"))\n\
+        )";
+        let comp = parse_kicad_mod(src, &rules).unwrap();
+        // Only 2 copper pads ("1" and "EP"); paste-only and mask-only sub-pads must NOT become MP pads!
+        assert_eq!(comp.pads.len(), 2);
+        assert!(!comp.pads.iter().any(|p| p.id.starts_with("MP")));
+        let p1 = comp.pads.iter().find(|p| p.id == "1").unwrap();
+        assert_eq!(p1.size, (900_000, 400_000));
+        let ep = comp.pads.iter().find(|p| p.id == "EP").unwrap();
+        assert_eq!(ep.paste_apertures.len(), 4);
+        assert_eq!(comp.silk.len(), 10);
     }
 }

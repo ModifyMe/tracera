@@ -1375,12 +1375,23 @@ impl StdioPluginHost {
                 cmd.env(key, val);
             }
         }
-        // Read-only 3D model search roots (directory paths only; the 3D plugin sandboxes reads).
+        // Read-only KiCad 3D/footprint/symbol search roots (directory paths only; plugins sandbox reads).
         for key in [
             "TRACERA_3D_MODEL_DIRS",
             "KICAD7_3DMODEL_DIR",
             "KICAD8_3DMODEL_DIR",
             "KICAD9_3DMODEL_DIR",
+            "TRACERA_KICAD_FP_DIR",
+            "TRACERA_KICAD_SYM_DIR",
+            "KICAD_FOOTPRINT_DIR",
+            "KICAD7_FOOTPRINT_DIR",
+            "KICAD8_FOOTPRINT_DIR",
+            "KICAD9_FOOTPRINT_DIR",
+            "KICAD_SYMBOL_DIR",
+            "KICAD7_SYMBOL_DIR",
+            "KICAD8_SYMBOL_DIR",
+            "KICAD9_SYMBOL_DIR",
+            "TRACERA_NO_SYSTEM_KICAD",
         ] {
             if let Some(val) = std::env::var_os(key) {
                 cmd.env(key, val);
@@ -1726,10 +1737,10 @@ impl StdioPluginHost {
         merged.insert("uri".to_string(), Json::Str(uri.to_string()));
         let params_raw = Json::Obj(merged).to_json_line();
 
-        // Local workspace `.kicad_sym` files may be edited between turns; never serve them stale.
-        let cacheable = !uri
-            .get(..10)
-            .is_some_and(|p| p.eq_ignore_ascii_case("kicad_sym:"));
+        // Local/cached `.kicad_sym` & `.kicad_mod` files may change between turns; never serve them stale.
+        let cacheable = !(uri.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("kicad_sym:"))
+            || uri.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("kicad_mod:"))
+            || uri.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("kicad:")));
 
         let cache_key = if cacheable {
             let mut key =

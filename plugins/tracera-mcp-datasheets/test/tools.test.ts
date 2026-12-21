@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { resolveLcscUri } from "../../tracera-plugin-parts/src/resolver.ts";
+import { resolveLcscUri, resolvePartUri } from "../../tracera-plugin-parts/src/resolver.ts";
 import { writeJson } from "../src/cache.ts";
 import { FIXTURES_DIR } from "../src/config.ts";
 import { setNetworkHooks } from "../src/net.ts";
@@ -351,5 +352,53 @@ describe("local KiCad symbol index", () => {
   test("unknown kicad library is rejected safely", async () => {
     expect((await queryDatasheet({ part_id: "kicad:../../etc:passwd" })).isError).toBe(true);
     expect((await queryDatasheet({ part_id: "kicad:Nope:XR5430" })).isError).toBe(true);
+  });
+
+  test("cache_for_tracera caches kicad:<Lib>:<Sym> + kicad_mod:<Lib>:<Fp> from local/stubbed GitLab and resolves in tracera-plugin-parts", async () => {
+    const out = mkdtempSync(join(tmpdir(), "ds-kicad-cache-"));
+    process.env.TRACERA_ALLOWED_CACHE_ROOT = out;
+    process.env.TRACERA_OFFLINE = "0";
+
+    const symText = `(kicad_symbol_lib (version 20231120)
+      (symbol "ESP32-TEST"
+        (property "Value" "ESP32-TEST" (at 0 0 0))
+        (property "Footprint" "RF_Module:ESP32-TEST" (at 0 0 0))
+        (symbol "ESP32-TEST_1_1"
+          (pin power_in line (at 0 0 0) (length 2.54) (name "3V3" (effects)) (number "1" (effects)))
+          (pin power_in line (at 0 0 0) (length 2.54) (name "GND" (effects)) (number "2" (effects)))
+        )
+      )
+    )`;
+    const modText = `(footprint "ESP32-TEST" (attr smd)
+      (pad "1" smd rect (at -2 0) (size 1 0.5) (layers "F.Cu" "F.Paste" "F.Mask"))
+      (pad "2" smd rect (at 2 0) (size 1 0.5) (layers "F.Cu" "F.Paste" "F.Mask"))
+    )`;
+    setNetworkHooks({
+      lookup: async () => ["172.65.251.78"],
+      fetch: async (url) => {
+        if (url.endsWith("/RF_Test.kicad_sym")) return new Response(symText, { status: 200 });
+        if (url.endsWith("/RF_Module.pretty/ESP32-TEST.kicad_mod")) return new Response(modText, { status: 200 });
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const r = await cacheForTracera({ part_id: "kicad:RF_Test:ESP32-TEST", cache_dir: out });
+    expect(r.isError).toBeFalsy();
+    expect(r.content[0].text).toContain('part("kicad:RF_Test:ESP32-TEST")');
+
+    // Verify tracera-plugin-parts resolves it strictly offline from the written cache!
+    const prevCache = process.env.TRACERA_CACHE_DIR;
+    process.env.TRACERA_OFFLINE = "1";
+    process.env.TRACERA_CACHE_DIR = out;
+    try {
+      const spec = resolvePartUri("kicad:RF_Test:ESP32-TEST");
+      expect(spec.pads.length).toBe(2);
+      expect(spec.pin_aliases["3V3"]).toEqual(["1"]);
+      expect(spec.pin_aliases["GND"]).toEqual(["2"]);
+    } finally {
+      if (prevCache === undefined) delete process.env.TRACERA_CACHE_DIR;
+      else process.env.TRACERA_CACHE_DIR = prevCache;
+      rmSync(out, { recursive: true, force: true });
+    }
   });
 });

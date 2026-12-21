@@ -45,6 +45,10 @@ pub struct EngineHooks<'a> {
     host: Option<&'a StdioPluginHost>,
     #[cfg(feature = "native")]
     rules: Arc<DesignRules>,
+    #[cfg(feature = "native")]
+    sandbox_root: Option<&'a Path>,
+    #[cfg(feature = "native")]
+    base_dir: Option<&'a Path>,
     #[cfg(not(feature = "native"))]
     _marker: std::marker::PhantomData<&'a ()>,
 }
@@ -55,11 +59,15 @@ impl<'a> EngineHooks<'a> {
         loader: Option<SandboxModuleLoader>,
         host: Option<&'a StdioPluginHost>,
         rules: Arc<DesignRules>,
+        sandbox_root: Option<&'a Path>,
+        base_dir: Option<&'a Path>,
     ) -> Self {
         Self {
             loader,
             host,
             rules,
+            sandbox_root,
+            base_dir,
         }
     }
 
@@ -228,6 +236,32 @@ impl EvalHooks for EngineHooks<'_> {
             return Err(CoreError::from_str("module loader not enabled"));
         };
         loader.load_module(spec)
+    }
+
+    #[cfg(feature = "native")]
+    fn read_kicad_mod(&mut self, path_str: &str) -> Result<String, CoreError> {
+        let resolved_owned: String;
+        let query_path = if self.sandbox_root.is_none() && Path::new(path_str).is_relative() {
+            if let Some(base) = self.base_dir {
+                let candidate = base.join(path_str);
+                if candidate.exists() {
+                    resolved_owned = candidate
+                        .to_str()
+                        .ok_or_else(|| CoreError::from_str("non-UTF-8 kicad_mod path"))?
+                        .to_string();
+                    resolved_owned.as_str()
+                } else {
+                    path_str
+                }
+            } else {
+                path_str
+            }
+        } else {
+            path_str
+        };
+        let safe = resolve_safe_input_file(query_path, self.sandbox_root, &["kicad_mod"])?;
+        read_bounded_utf8_file(&safe, tracera_core::MAX_SEXPR_BYTES)
+            .map_err(|e| CoreError::fmt(format_args!("failed to read {}: {}", path_str, e.msg)))
     }
 
     #[cfg(feature = "native")]
@@ -605,6 +639,8 @@ impl Session {
             Some(self.make_module_loader()),
             host.as_deref(),
             forced_rules.clone().unwrap_or_else(|| candidate.rules.clone()),
+            self.sandbox_root.as_deref(),
+            self.base_dir.as_deref(),
         );
         #[cfg(not(feature = "native"))]
         let mut hooks = EngineHooks::new_wasm();
@@ -682,7 +718,13 @@ impl Session {
         #[cfg(feature = "native")]
         let host = self.ensure_plugin_host()?;
         #[cfg(feature = "native")]
-        let mut hooks = EngineHooks::new(None, host.as_deref(), candidate.rules.clone());
+        let mut hooks = EngineHooks::new(
+            None,
+            host.as_deref(),
+            candidate.rules.clone(),
+            self.sandbox_root.as_deref(),
+            self.base_dir.as_deref(),
+        );
         #[cfg(not(feature = "native"))]
         let mut hooks = EngineHooks::new_wasm();
         let report = hooks.verify(&mut candidate)?;
@@ -718,7 +760,13 @@ impl Session {
         #[cfg(feature = "native")]
         let host = self.ensure_plugin_host()?;
         #[cfg(feature = "native")]
-        let mut hooks = EngineHooks::new(None, host.as_deref(), candidate.rules.clone());
+        let mut hooks = EngineHooks::new(
+            None,
+            host.as_deref(),
+            candidate.rules.clone(),
+            self.sandbox_root.as_deref(),
+            self.base_dir.as_deref(),
+        );
         #[cfg(not(feature = "native"))]
         let mut hooks = EngineHooks::new_wasm();
         let report = hooks.verify(&mut candidate)?;
@@ -1972,6 +2020,7 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
             - Bare MCUs: pkg:rp2040 (QFN-56+EPAD), pkg:stm32f103c8t6 (LQFP-48), pkg:stm32f405rgt6 (LQFP-64), pkg:atmega328p (TQFP-32)\n\
             - Power / USB / Comms / LED / Motor: pkg:tps5430ddar (36V/3A buck), pkg:mp1584en (28V/3A buck), pkg:tp4056 (LiPo 1A), pkg:ap2112k_3v3 (600mA LDO), pkg:ch340n (SOIC-8 USB-UART), pkg:cp2102n (QFN-24), pkg:usblc6_2sc6, pkg:sn65hvd230 (3.3V CAN), pkg:ws2812b_5050, pkg:drv8833 (dual H-bridge), pkg:ina219 (I2C current)\n\
             - Extended packages: pkg:0201, pkg:smc, pkg:sod523, pkg:sot89, pkg:sot323, pkg:d2pak, pkg:to220, pkg:to92, pkg:dip:N, pkg:xtal_2pin, pkg:inductor_shielded, pkg:electrolytic_smd, pkg:electrolytic_radial, pkg:microsd, pkg:rj45, pkg:barrel_jack. Also part(\"lcsc:Cxxxx\") & part(\"basic:res:0603:10k\").\n\
+            - Universal External MCU/Footprint Import (ANY KiCad/vendor chip — ESP32/STM32/RP2040/nRF52/sensors/connectors): `part(\"kicad:<Lib>:<Symbol>\")` (pairs `.kicad_sym` pin names/types/NC with real `.kicad_mod` geometry), `part(\"kicad_mod:<Lib>:<Footprint>\")`, or core DSL `kicad_mod_file(\"path/to/part.kicad_mod\")` (sandboxed, no plugin needed). Pre-fetch any of 14k+ official KiCad parts via `bun run plugins/tracera-plugin-parts/scripts/fetch-kicad.ts <Lib>:<Symbol>` or `tracera-mcp-datasheets` `cache_for_tracera(part_id=\"kicad:<Lib>:<Symbol>\")` (or point `$KICAD8_FOOTPRINT_DIR` / `$TRACERA_KICAD_FP_DIR` at local KiCad libraries).\n\
             IC pin sides (CCW from pin 1): QFN/LQFP 1..N/4=west, N/4+1..N/2=south, N/2+1..3N/4=east, 3N/4+1..N=north. BGA pads use JEDEC row letters + col numbers (A1..K10, skips I/O/Q/S/X/Z).\n\
             Rules: | thermal_vias(grid=(r,c), drill=0.3, net=\"GND\") works on ANY component with an 'epad' pad or \"EPAD\" pin alias. `| unused_nc()` marks ONLY non-power signal pins as NC (NEVER power/GND — wire all power/GND pins explicitly!). Attach external 3D models via | model3d(\"path.wrl|.stl|.obj|.step\").",
         ),
@@ -1999,8 +2048,8 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
         ),
         "plugins" | "plugin" | "modules" => Ok(
             "Tracera 6 Official Plugins & MCPs (default-deny; opt-in via `--plugin-dir ./plugins --allow-plugins <csv>`):\n\
-            1. `tracera-mcp-datasheets` (Standalone Context7-style Datasheet MCP: `bun run plugins/tracera-mcp-datasheets/src/index.ts`): zero-API-key LCSC/EasyEDA/KiCad symbol lookup + on-demand PDF BM25 RAG (`resolve_part`, `query_datasheet`, `cache_for_tracera` -> populates `$TRACERA_CACHE_DIR/lcsc/<Cxxxx>.json` for `part(\"lcsc:Cxxxx\")`).\n\
-            2. `parts` (`--allow-plugins parts`): 38 `pkg:` footprints incl. 21-part datasheet-verified 80/20 IC catalog (ESP32/RAK3172, RP2040/STM32/ATmega, TPS5430/MP1584/TP4056/AP2112K/CH340N/CP2102N/USBLC6/SN65HVD230/WS2812B/DRV8833/INA219), ~130 `basic:` JLCPCB parts, `lcsc:Cxxxx`, `kicad_sym:`.\n\
+            1. `tracera-mcp-datasheets` (Standalone Context7-style Datasheet MCP: `bun run plugins/tracera-mcp-datasheets/src/index.ts`): zero-API-key LCSC/EasyEDA/KiCad symbol lookup + on-demand PDF BM25 RAG (`resolve_part`, `query_datasheet`, `cache_for_tracera` -> populates `$TRACERA_CACHE_DIR` for `part(\"lcsc:Cxxxx\")`, `part(\"kicad:<Lib>:<Symbol>\")`, and `part(\"kicad_mod:<Lib>:<Fp>\")`).\n\
+            2. `parts` (`--allow-plugins parts`): 38 `pkg:` footprints incl. 21-part datasheet-verified 80/20 IC catalog (ESP32/RAK3172, RP2040/STM32/ATmega, TPS5430/MP1584/TP4056/AP2112K/CH340N/CP2102N/USBLC6/SN65HVD230/WS2812B/DRV8833/INA219), ~130 `basic:` JLCPCB parts, `lcsc:Cxxxx`, universal `kicad:<Lib>:<Symbol>` + `kicad_mod:<Lib>:<Fp>` + `kicad_sym:`.\n\
             3. `spice` (`--allow-plugins spice`, `--export spice-report:<dir>`): behavioral SPICE physics verifier (`ngspice -b` + built-in pure-TS MNA fallback) checking resistor/LED power stress, buck/LDO FB-divider regulation, reverse-polarity/`Vgs(max)`, and `.tran` RC/gate rise time; writes `spice_report.md`/`.json`/`.cir`.\n\
             4. `3d` (`--allow-plugins 3d`, `--export 3d-html|gltf-detailed|step-detailed:<dir>`): interactive WebGL2 3D viewer with Solo/Peel/Stack/Ghost Layer Inspector, exact Earcut pours, and real `.wrl`/`.stl`/`.obj`/`.step` vendor model import (`| model3d(...)` + `TRACERA_3D_MODEL_DIRS` / `KICAD8_3DMODEL_DIR`).\n\
             5. `manufacturing` (`--allow-plugins manufacturing`, `--export ibom|ipc356|fab-drawing|assembly-drawing:<dir>`): interactive HTML BOM (`board_ibom.html`), IPC-D-356A netlist, Fab/Assembly SVG drawings, industrial DFM checks.\n\
@@ -3290,5 +3339,72 @@ route("GND", layer="top", width=0.3, pts=[R1.2, (11.0, 5.0), via(11.0, 5.0, to="
             s.state.outline.is_none(),
             "failed corrupt .kicad_dru eval must not commit board state"
         );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_kicad_mod_file_sandboxed_import_and_traversal_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_kicad_mod_file_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "tracera_kicad_mod_outside_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mod_src = r#"(footprint "MyMCU_4P"
+  (version 20240108)
+  (attr smd)
+  (property "Value" "MY_MCU" (at 0 2 0))
+  (pad "1" smd rect (at -2.0 -1.0) (size 1.0 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "2" smd rect (at -2.0 1.0) (size 1.0 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "3" smd rect (at 2.0 1.0) (size 1.0 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "4" smd rect (at 2.0 -1.0) (size 1.0 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))
+)"#;
+        std::fs::write(dir.join("MyMCU.kicad_mod"), mod_src).unwrap();
+        std::fs::write(dir.join("not_a_mod.txt"), mod_src).unwrap();
+        std::fs::write(outside.join("secret.kicad_mod"), mod_src).unwrap();
+
+        let mut s = Session::new(Some(dir.clone()));
+        let trc = r#"
+board(25, 20)
+U1 = kicad_mod_file("MyMCU.kicad_mod") | pins(1="3V3", 2="GND", 3="TX", 4="RX") | nc("TX", "RX") | at(12.5, 10)
+R1 = res("0603", "10k") | at(5, 10)
+net("3V3", [U1["3V3"], R1.1])
+net("GND", [U1.GND, R1.2])
+pour("GND", layer="bottom")
+autoroute()
+"#;
+        let res = s.eval(trc, false, &[], RenderView::Both).unwrap();
+        assert_eq!(res.status, EvalStatus::Ok, "report: {:?}", res.report);
+        assert_eq!(s.state.components.len(), 2);
+        let u1 = s.state.components.get("U1").unwrap();
+        assert_eq!(u1.footprint_name, "MyMCU_4P");
+        assert_eq!(u1.pads.len(), 4);
+
+        // Traversal, wrong extension, and symlink escape must all fail closed!
+        assert!(s
+            .eval(r#"U2 = kicad_mod_file("../secret.kicad_mod")"#, false, &[], RenderView::Both)
+            .is_err());
+        assert!(s
+            .eval(r#"U2 = kicad_mod_file("not_a_mod.txt")"#, false, &[], RenderView::Both)
+            .is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.kicad_mod"), dir.join("escape.kicad_mod")).unwrap();
+            assert!(s
+                .eval(r#"U2 = kicad_mod_file("escape.kicad_mod")"#, false, &[], RenderView::Both)
+                .is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

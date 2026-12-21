@@ -2,14 +2,24 @@
  * The 3 MCP tools: resolve_part, query_datasheet, cache_for_tracera.
  */
 
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
 import { parseEasyEdaFootprint } from "../../tracera-plugin-parts/src/easyeda.ts";
+import {
+  MAX_KICAD_MOD_BYTES,
+  assertSafeKicadSegment,
+  parseKicadMod,
+  tryLoadKicadModSource,
+} from "../../tracera-plugin-parts/src/kicad_mod.ts";
+import {
+  mergeSymbolOntoFootprint,
+  parseKicadSymLib,
+} from "../../tracera-plugin-parts/src/kicad_sym.ts";
 import { validateComponentSpec } from "../../tracera-plugin-parts/src/types.ts";
 import { LCSC_RE, atomicWrite, normalizeLcsc, readJson, safeJoin } from "./cache.ts";
 import { FIXTURES_DIR, datasheetCacheDir, isOffline, traceraHostPartsCacheDir, traceraPartsCacheDir } from "./config.ts";
-import { assertSafeUrl } from "./net.ts";
+import { PDF_MAX_BYTES, assertSafeUrl, safeFetch } from "./net.ts";
 import { type PagesResult, getDatasheetPages } from "./pdf.ts";
 import { type CardPin, type Snippet, groupByName, pinTableLine, summarizePins, traceraSnippet, unsafeAliasReason } from "./pins.ts";
 import { estimateTokens, retrieve, trimToTokens } from "./retrieval.ts";
@@ -89,14 +99,15 @@ export const TOOL_DEFS = [
   {
     name: "cache_for_tracera",
     description:
-      "Fetch the EasyEDA v6 footprint for an LCSC code, validate it with Tracera's parser, map symbol pin names to pads, and write it atomically to the Tracera parts cache so part(\"lcsc:Cxxxx\") works in `tracera eval --allow-plugins parts`.",
+      "Fetch & validate an EasyEDA/LCSC part (lcsc_id=\"C9864\") OR any official KiCad symbol+footprint (part_id=\"kicad:<Lib>:<Symbol>\" or \"kicad_mod:<Lib>:<Footprint>\"), then write it atomically to Tracera's parts cache so part(\"lcsc:...\") / part(\"kicad:...\") / part(\"kicad_mod:...\") works in `tracera eval --allow-plugins parts`.",
     inputSchema: {
       type: "object",
       properties: {
-        lcsc_id: { type: "string", description: "LCSC code, e.g. C9864" },
+        lcsc_id: { type: "string", description: "LCSC code, e.g. C9864 (legacy alias for part_id)" },
+        part_id: { type: "string", description: "lcsc:C9864 | kicad:RF_Module:ESP32-C3-MINI-1 | kicad_mod:Package_QFP:LQFP-64_10x10mm_P0.5mm" },
+        footprint: { type: "string", description: "Optional <FpLib>:<FpName> override when caching a kicad:<Lib>:<Symbol>" },
         cache_dir: { type: "string", description: "Override Tracera cache dir (default: $TRACERA_CACHE_DIR or ~/.cache/tracera/plugins/parts)" },
       },
-      required: ["lcsc_id"],
       additionalProperties: false,
     },
   },
@@ -548,19 +559,189 @@ export async function queryDatasheet(args: Record<string, unknown>): Promise<Too
 // cache_for_tracera
 // ---------------------------------------------------------------------------
 
-export async function cacheForTracera(args: Record<string, unknown>): Promise<ToolResult> {
-  let code: string;
+const KICAD_GITLAB_SYM_RAW = "https://gitlab.com/kicad/libraries/kicad-symbols/-/raw/master";
+const KICAD_GITLAB_MOD_RAW = "https://gitlab.com/kicad/libraries/kicad-footprints/-/raw/master";
+
+async function loadOrFetchKicadMod(fpLib: string, fpName: string): Promise<{ src: string; origin: string }> {
+  const local = tryLoadKicadModSource(fpLib, fpName);
+  if (local) return { src: local.source, origin: "local" };
+  const url = `${KICAD_GITLAB_MOD_RAW}/${encodeURIComponent(`${fpLib}.pretty`)}/${encodeURIComponent(`${fpName}.kicad_mod`)}`;
+  const r = await safeFetch(url, { accept: "text/plain, */*;q=0.1", maxBytes: MAX_KICAD_MOD_BYTES });
+  return { src: new TextDecoder("utf-8", { fatal: true }).decode(r.body), origin: "gitlab" };
+}
+
+async function loadOrFetchKicadSym(
+  symLib: string,
+  symName: string
+): Promise<{ src: string; origin: string; perFile: boolean; extraBases: Array<{ name: string; src: string }> }> {
   try {
-    code = normalizeLcsc(typeof args.lcsc_id === "string" ? args.lcsc_id : "");
-  } catch (err) {
-    return text(`cache_for_tracera: ${errMsg(err)}`, true);
+    const local = loadKicadSymbol(symLib, symName);
+    return { src: readFileSync(local.file, "utf8"), origin: "local", perFile: false, extraBases: [] };
+  } catch {
+    // Fall back to official KiCad GitLab symbol repository (KiCad 10 `.kicad_symdir` first, else monolithic `.kicad_sym`)
   }
+  const dirUrl = `${KICAD_GITLAB_SYM_RAW}/${encodeURIComponent(`${symLib}.kicad_symdir`)}/${encodeURIComponent(`${symName}.kicad_sym`)}`;
+  try {
+    const r = await safeFetch(dirUrl, { accept: "text/plain, */*;q=0.1", maxBytes: MAX_KICAD_MOD_BYTES });
+    const src = new TextDecoder("utf-8", { fatal: true }).decode(r.body);
+    const extraBases: Array<{ name: string; src: string }> = [];
+    const parsed = parseKicadSymLib(src);
+    const sym = parsed.get(symName) ?? Array.from(parsed.values()).find((s) => s.name.toLowerCase() === symName.toLowerCase());
+    if (sym && sym.extendsName && !parsed.has(sym.extendsName)) {
+      let nextExt: string | null = sym.extendsName;
+      for (let d = 0; d < 6 && nextExt; d++) {
+        const safeBase = assertSafeKicadSegment(nextExt, "base symbol");
+        const baseUrl = `${KICAD_GITLAB_SYM_RAW}/${encodeURIComponent(`${symLib}.kicad_symdir`)}/${encodeURIComponent(`${safeBase}.kicad_sym`)}`;
+        const br = await safeFetch(baseUrl, { accept: "text/plain, */*;q=0.1", maxBytes: MAX_KICAD_MOD_BYTES });
+        const bsrc = new TextDecoder("utf-8", { fatal: true }).decode(br.body);
+        extraBases.push({ name: safeBase, src: bsrc });
+        const bmap = parseKicadSymLib(bsrc);
+        const found = bmap.get(safeBase);
+        if (!found || found.pins.length > 0 || !found.extendsName) break;
+        nextExt = found.extendsName;
+      }
+    }
+    return { src, origin: "gitlab", perFile: true, extraBases };
+  } catch {
+    const monoUrl = `${KICAD_GITLAB_SYM_RAW}/${encodeURIComponent(symLib)}.kicad_sym`;
+    const r = await safeFetch(monoUrl, { accept: "text/plain, */*;q=0.1", maxBytes: PDF_MAX_BYTES * 2 });
+    return { src: new TextDecoder("utf-8", { fatal: true }).decode(r.body), origin: "gitlab", perFile: false, extraBases: [] };
+  }
+}
+
+async function cacheKicadForTracera(
+  rawPartId: string,
+  resolvedDir: string,
+  footprintOverride?: string
+): Promise<ToolResult> {
+  const isModOnly = rawPartId.startsWith("kicad_mod:");
+  const body = isModOnly
+    ? rawPartId.slice("kicad_mod:".length).trim()
+    : rawPartId.startsWith("kicad:")
+      ? rawPartId.slice("kicad:".length).trim()
+      : rawPartId.slice("kicad_sym:".length).trim();
+  const colon = body.indexOf(":");
+  if (colon === -1) {
+    return text(`cache_for_tracera: invalid KiCad target '${rawPartId}' (expected kicad:<Lib>:<Symbol> or kicad_mod:<FpLib>:<FpName>)`, true);
+  }
+  try {
+    const rawHostDir = traceraHostPartsCacheDir();
+    const hostDir = rawHostDir ?? "(none: HOME/LOCALAPPDATA unset)";
+
+    if (isModOnly) {
+      const fpLib = assertSafeKicadSegment(body.slice(0, colon).replace(/\.pretty$/i, ""), "footprint library");
+      const fpName = assertSafeKicadSegment(body.slice(colon + 1).replace(/\.kicad_mod$/i, ""), "footprint name");
+      const loaded = await loadOrFetchKicadMod(fpLib, fpName);
+      const spec = parseKicadMod(loaded.src, { lib: fpLib });
+      validateComponentSpec(spec);
+      const dest = safeJoin(resolvedDir, "kicad_mod", `${fpLib}.pretty`, `${fpName}.kicad_mod`);
+      atomicWrite(dest, loaded.src, resolvedDir, true);
+      const lines = [
+        `cached kicad_mod:${fpLib}:${fpName} (${loaded.origin}) → ${dest}`,
+        `footprint_name: ${spec.footprint_name} · pads: ${spec.pads.length} · mount: ${spec.mount_type}`,
+        ``,
+        `U1 = part("kicad_mod:${fpLib}:${fpName}")`,
+        `# eval: tracera eval --plugin-dir ./plugins --allow-plugins parts board.trc`,
+      ];
+      if (!rawHostDir || resolvedDir !== resolve(rawHostDir)) {
+        lines.push(`⚠ Tracera's plugin host sets TRACERA_CACHE_DIR=${hostDir} for the parts plugin.`);
+      }
+      return text(lines.join("\n"));
+    }
+
+    const symLib = assertSafeKicadSegment(body.slice(0, colon).replace(/\.(kicad_sym|kicad_symdir)$/i, ""), "symbol library");
+    const symName = assertSafeKicadSegment(body.slice(colon + 1), "symbol name");
+    const loadedSym = await loadOrFetchKicadSym(symLib, symName);
+    const parsedLib = parseKicadSymLib(loadedSym.src);
+    let sym =
+      parsedLib.get(symName) ??
+      Array.from(parsedLib.values()).find((s) => s.name.toLowerCase() === symName.toLowerCase());
+    if (!sym) throw new Error(`symbol '${symName}' not found in ${symLib}`);
+
+    if (loadedSym.extraBases.length > 0 && sym.pins.length === 0) {
+      const chain = [sym];
+      for (const extra of loadedSym.extraBases) {
+        const bmap = parseKicadSymLib(extra.src);
+        const found = bmap.get(extra.name);
+        if (found) chain.push(found);
+      }
+      const leaf = chain[chain.length - 1];
+      let mergedProps: Record<string, string> = {};
+      for (let k = chain.length - 1; k >= 0; k--) {
+        mergedProps = { ...mergedProps, ...chain[k].properties };
+      }
+      sym = { ...sym, properties: mergedProps, pins: leaf.pins };
+    }
+
+    const fpRaw = (footprintOverride ?? sym.properties.Footprint ?? "").trim().replace(/^kicad_mod:/, "");
+    const fpColon = fpRaw.indexOf(":");
+    if (fpColon === -1) {
+      throw new Error(`symbol '${symLib}:${sym.name}' has no '<FpLib>:<FpName>' Footprint property ('${fpRaw}'); pass footprint="<FpLib>:<FpName>"`);
+    }
+    const fpLib = assertSafeKicadSegment(fpRaw.slice(0, fpColon).replace(/\.pretty$/i, ""), "footprint library");
+    const fpName = assertSafeKicadSegment(fpRaw.slice(fpColon + 1).replace(/\.kicad_mod$/i, ""), "footprint name");
+    const loadedMod = await loadOrFetchKicadMod(fpLib, fpName);
+    const baseSpec = parseKicadMod(loadedMod.src, { lib: fpLib });
+    const spec = mergeSymbolOntoFootprint(sym, baseSpec);
+    validateComponentSpec(spec);
+
+    const symDest = loadedSym.perFile
+      ? safeJoin(resolvedDir, "kicad_sym", `${symLib}.kicad_symdir`, `${sym.name}.kicad_sym`)
+      : safeJoin(resolvedDir, "kicad_sym", `${symLib}.kicad_sym`);
+    const modDest = safeJoin(resolvedDir, "kicad_mod", `${fpLib}.pretty`, `${fpName}.kicad_mod`);
+    atomicWrite(symDest, loadedSym.src, resolvedDir, true);
+    for (const extra of loadedSym.extraBases) {
+      const baseDest = safeJoin(resolvedDir, "kicad_sym", `${symLib}.kicad_symdir`, `${extra.name}.kicad_sym`);
+      atomicWrite(baseDest, extra.src, resolvedDir, true);
+    }
+    atomicWrite(modDest, loadedMod.src, resolvedDir, true);
+
+    const lines = [
+      `cached kicad:${symLib}:${sym.name} (sym:${loadedSym.origin}, mod:${loadedMod.origin})`,
+      `  symbol:    ${symDest}`,
+      `  footprint: ${modDest}`,
+      `footprint_name: ${spec.footprint_name} · pads: ${spec.pads.length} · mount: ${spec.mount_type}`,
+      `pin aliases: ${Object.entries(spec.pin_aliases).slice(0, 16).map(([k, v]) => `${k}=${v.join("/")}`).join(", ") || "none"}${Object.keys(spec.pin_aliases).length > 16 ? ", ..." : ""}`,
+      `NC pins: ${spec.nc_pads.join(", ") || "none"}`,
+      ``,
+      `U1 = part("kicad:${symLib}:${sym.name}")`,
+      `# eval: tracera eval --plugin-dir ./plugins --allow-plugins parts board.trc`,
+    ];
+    if (!rawHostDir || resolvedDir !== resolve(rawHostDir)) {
+      lines.push(`⚠ Tracera's plugin host sets TRACERA_CACHE_DIR=${hostDir} for the parts plugin.`);
+    }
+    return text(lines.join("\n"));
+  } catch (err) {
+    return text(`cache_for_tracera(${rawPartId}): ${errMsg(err)}`, true);
+  }
+}
+
+export async function cacheForTracera(args: Record<string, unknown>): Promise<ToolResult> {
   if (args.cache_dir !== undefined && typeof args.cache_dir !== "string") {
     return text("cache_for_tracera: cache_dir must be a non-empty absolute path", true);
   }
   const rawDir = typeof args.cache_dir === "string" ? args.cache_dir : undefined;
   if (rawDir !== undefined && (rawDir.includes("\u0000") || rawDir.trim().length === 0 || rawDir.length > 4096 || !isAbsolute(rawDir.trim()))) {
     return text("cache_for_tracera: cache_dir must be a non-empty absolute path", true);
+  }
+
+  const rawInput =
+    typeof args.part_id === "string" && args.part_id.trim().length > 0
+      ? args.part_id.trim()
+      : typeof args.lcsc_id === "string"
+        ? args.lcsc_id.trim()
+        : "";
+  if (rawInput.startsWith("kicad:") || rawInput.startsWith("kicad_mod:") || rawInput.startsWith("kicad_sym:")) {
+    const dir = traceraPartsCacheDir(rawDir);
+    const fpOverride = typeof args.footprint === "string" && args.footprint.trim().length > 0 ? args.footprint.trim() : undefined;
+    return cacheKicadForTracera(rawInput, resolve(dir), fpOverride);
+  }
+
+  let code: string;
+  try {
+    code = normalizeLcsc(rawInput);
+  } catch (err) {
+    return text(`cache_for_tracera: ${errMsg(err)}`, true);
   }
   try {
     const dir = traceraPartsCacheDir(rawDir);

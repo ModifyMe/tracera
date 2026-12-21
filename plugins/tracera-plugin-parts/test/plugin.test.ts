@@ -38,7 +38,7 @@ describe("tracera-plugin.json manifest & --manifest CLI", () => {
     expect(m.protocol).toBe("jsonrpc-2.0-stdio");
     expect(m.command).toEqual(["bun", "run", "src/index.ts"]);
     expect(m.capabilities).toEqual(["part"]);
-    expect(m.part_prefixes).toEqual(["lcsc:", "basic:", "kicad_sym:", "pkg:"]);
+    expect(m.part_prefixes).toEqual(["lcsc:", "basic:", "kicad_sym:", "kicad_mod:", "kicad:", "pkg:"]);
     expect(m.timeout_ms).toBe(5000);
     expect(m.permissions).toEqual({ network: false, offline_cache: true });
     expect(["sh", "bash", "zsh", "dash", "cmd", "cmd.exe", "powershell", "pwsh"]).not.toContain(
@@ -56,7 +56,7 @@ describe("tracera-plugin.json manifest & --manifest CLI", () => {
     const parsed = JSON.parse(out) as Record<string, unknown>;
     expect(parsed.name).toBe("parts");
     expect(parsed.schema_version).toBe(1);
-    expect(parsed.part_prefixes).toEqual(["lcsc:", "basic:", "kicad_sym:", "pkg:"]);
+    expect(parsed.part_prefixes).toEqual(["lcsc:", "basic:", "kicad_sym:", "kicad_mod:", "kicad:", "pkg:"]);
   });
 });
 
@@ -361,7 +361,7 @@ ${pins}
       ["MCU_QFN", "Package_DFN_QFN:QFN-24-1EP_4x4mm_P0.5mm_EP2.7x2.7mm", 25],
       ["REG_DFN", "Package_DFN_QFN:DFN-8-1EP_2x2mm_P0.5mm", 9],
       ["SOC_BGA", "Package_BGA:BGA-64_5x5mm_Layout8x8_P0.5mm", 64],
-      ["MCU_LQFP", "Package_QFP:LQFP-48_7x7mm_P0.5mm", 48],
+      ["MCU_LQFP100", "Package_QFP:LQFP-100_14x14mm_P0.5mm", 100],
       ["TINY_DFN3", "Package_DFN_QFN:DFN-3_1x1mm", 3],
       ["BUCK_EP", "Package_SO:SOIC-8-1EP_3.9x4.9mm_P1.27mm_EP2.5x3.5mm", 9],
       ["NO_FP", null, 8],

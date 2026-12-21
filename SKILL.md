@@ -74,7 +74,7 @@ Tracera MCP exposes 4 tools (`< 950 o200k` tokens):
 Datasheet MCP (`tracera-mcp-datasheets`) exposes 3 Context7-style tools (zero API keys):
 - `resolve_part(query, package_hint?, limit?)` — Search JLCPCB/LCSC + local KiCad symbols.
 - `query_datasheet(part_id, topic, max_tokens?)` — Returns compact verified pin table + verbatim datasheet excerpts (`summary|pinout|abs_max|typical_app|equations|strapping|layout`) + copy-paste Tracera snippet.
-- `cache_for_tracera(lcsc_id)` — Saves validated EasyEDA v6 JSON into `$TRACERA_CACHE_DIR/lcsc/<Cxxxx>.json` for `part("lcsc:Cxxxx")`.
+- `cache_for_tracera(lcsc_id | part_id)` — Saves validated EasyEDA v6 JSON (`lcsc:Cxxxx`) OR official KiCad symbol+footprint (`kicad:<Lib>:<Symbol>` / `kicad_mod:<Lib>:<Fp>`) into `$TRACERA_CACHE_DIR` for `part("lcsc:...")`, `part("kicad:...")`, or `part("kicad_mod:...")`.
 
 ### Option B — Native CLI (`tracera`)
 ```bash
@@ -97,7 +97,8 @@ Pass any `.kicad_pcb` or `.kicad_sch` directly to `lint`, `inspect`, `render`, `
 
 Enable with `--plugin-dir ./plugins --allow-plugins parts,3d,spice,manufacturing,advanced`:
 
-- **`parts` (38 `pkg:` footprints + ~130 `basic:` + `lcsc:Cxxxx` + `kicad_sym:`):**
+- **`parts` (38 `pkg:` footprints + ~130 `basic:` + `lcsc:Cxxxx` + universal `kicad:<Lib>:<Symbol>` / `kicad_mod:<Lib>:<Fp>` / `kicad_sym:`):**
+  - **Universal External MCU/IC Importer:** Import ANY KiCad/vendor MCU or module via `part("kicad:<Lib>:<Symbol>")` (pairs `.kicad_sym` pin names/types/NC with real `.kicad_mod`), `part("kicad_mod:<Lib>:<Fp>")`, or core DSL `kicad_mod_file("path/to/part.kicad_mod")` (sandboxed, zero plugin needed). Fetch any official KiCad part via `bun run plugins/tracera-plugin-parts/scripts/fetch-kicad.ts <Lib>:<Symbol>` or `cache_for_tracera(part_id="kicad:<Lib>:<Symbol>")`.
   - **Wireless (castellated, `allow_edge_overhang`, `3.6V`, silver 3D RF shield):** `pkg:esp32_s3_wroom_1`, `pkg:esp32_wroom_32e`, `pkg:esp32_c3_wroom_02`, `pkg:esp32_c3_mini_1`, `pkg:esp32_c6_wroom_1`, `pkg:esp32_s3_mini_1`, `pkg:rak3172`
   - **Bare MCUs:** `pkg:rp2040`, `pkg:stm32f103c8t6`, `pkg:stm32f405rgt6`, `pkg:atmega328p`
   - **Power / USB / Comms / LED / Motor / Sensor:** `pkg:tps5430ddar`, `pkg:mp1584en`, `pkg:tp4056`, `pkg:ap2112k_3v3`, `pkg:ch340n`, `pkg:cp2102n`, `pkg:usblc6_2sc6`, `pkg:sn65hvd230`, `pkg:ws2812b_5050`, `pkg:drv8833`, `pkg:ina219`

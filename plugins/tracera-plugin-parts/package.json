@@ -8,7 +8,8 @@
     "start": "bun run src/index.ts",
     "manifest": "bun run src/index.ts --manifest",
     "test": "bun test",
-    "fetch-lcsc": "bun run scripts/fetch-lcsc.mjs"
+    "fetch-lcsc": "bun run scripts/fetch-lcsc.mjs",
+    "fetch-kicad": "bun run scripts/fetch-kicad.ts"
   },
   "dependencies": {},
   "devDependencies": {}
