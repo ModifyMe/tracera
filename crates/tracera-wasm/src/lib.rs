@@ -9,8 +9,9 @@
 //!   - On `wasm32` (`target_pointer_width = "32"`), `ptr` is the exact linear-memory byte offset
 //!     and `len` is the byte length. Callers copy out `[ptr .. ptr + len]` before calling
 //!     [`tracera_free`]`(ptr, len)`.
-//!   - JSON entry points ([`tracera_eval_json`], [`tracera_lint_kicad_json`]) always return a
-//!     UTF-8 JSON payload (with `"status": "error"` on parse/runtime/UTF-8 failures).
+//!   - JSON entry points ([`tracera_eval_json`], [`tracera_lint_kicad_json`],
+//!     [`tracera_lint_kicad_sch_json`], [`tracera_trace_json`]) always return a UTF-8 JSON payload
+//!     (with `"status": "error"` on parse/runtime/UTF-8 failures, or a `begin`/`end` error trace).
 //!   - Binary/artifact entry points ([`tracera_render_png`], [`tracera_render_svg`],
 //!     [`tracera_export_gerber_zip`], [`tracera_export_kicad_pcb`]) return `0` on failure and
 //!     record a diagnostic message retrievable via [`tracera_last_error`].
@@ -22,7 +23,9 @@ use std::ptr;
 use std::slice;
 use std::str;
 
-use tracera_core::{dist_sq128, fmt_nm_mm, isqrt128, CoreError, DrcViolation};
+use tracera_core::{
+    dist_sq128, fmt_nm_mm, isqrt128, BoardState, CoreError, DrcViolation, TraceRecorder,
+};
 use tracera_export::{export_gerber_zip, export_kicad_pcb, export_kicad_sch, export_spice};
 use tracera_mcp::json::Json;
 use tracera_mcp::{EvalStatus, RenderView, Session, SessionEvalResult};
@@ -364,6 +367,25 @@ pub fn eval_json(src: &str) -> String {
         Ok((session, res)) => build_eval_json(&session, &res),
         Err(e) => build_error_json(&e.msg),
     }
+}
+
+#[inline(never)]
+fn build_trace_error_json(msg: &str) -> String {
+    let mut tr = TraceRecorder::new();
+    let empty = BoardState::new();
+    tr.emit_begin("");
+    tr.emit_end(false, Some(msg), 0, &empty);
+    tr.to_json_array_string()
+}
+
+/// Evaluate a `.trc`, `.kicad_pcb`, or `.kicad_sch` source with design-trace recording enabled
+/// and return the deterministic step-by-step trace as a single UTF-8 JSON array (`[{...}, ...]`).
+#[inline(never)]
+pub fn trace_json_string(src: &str) -> String {
+    let mut session = Session::new(None);
+    session.enable_trace();
+    let _ = session.eval(src, false, &[], RenderView::Both);
+    session.trace_json_array().unwrap_or_else(|| "[]".into())
 }
 
 /// Lint a KiCad 6/7/8/9 `.kicad_pcb` source with optional `.kicad_pro` rules JSON.
@@ -867,6 +889,28 @@ pub unsafe extern "C" fn tracera_lint_kicad_sch_json(sch_ptr: *const u8, sch_len
         })) {
             Ok(s) => s,
             Err(_) => build_error_json("internal panic during tracera_lint_kicad_sch_json"),
+        };
+        pack_bytes(json.into_bytes())
+    }))
+    .unwrap_or(0)
+}
+
+/// Evaluate `.trc`, `.kicad_pcb`, or `.kicad_sch` UTF-8 input with design-trace recording enabled
+/// and return packed `(ptr << 32) | len` UTF-8 JSON array (`[{...}, ...]`).
+///
+/// # Safety
+/// `[src_ptr .. src_ptr + src_len]` must be valid readable memory (or `src_len == 0`).
+#[inline(never)]
+#[no_mangle]
+pub unsafe extern "C" fn tracera_trace_json(src_ptr: *const u8, src_len: usize) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        let json = match catch_unwind(AssertUnwindSafe(|| match read_utf8_arg(src_ptr, src_len) {
+            Ok(src) => trace_json_string(src),
+            Err(e) => build_trace_error_json(&e.msg),
+        })) {
+            Ok(s) => s,
+            Err(_) => build_trace_error_json("internal panic during tracera_trace_json"),
         };
         pack_bytes(json.into_bytes())
     }))
@@ -1460,5 +1504,124 @@ panelize(cols=2, rows=2, style="mousebite", rail=5.0, gap=2.0)
                 lj_bad
             );
         }
+    }
+
+    #[test]
+    fn test_ffi_trace_json_valid_board() {
+        let (ptr, len) = alloc_copy(SIMPLE_TRC.as_bytes());
+        let packed = unsafe { tracera_trace_json(ptr, len) };
+        unsafe { tracera_free(ptr, len) };
+        assert_ne!(packed, 0, "tracera_trace_json returned 0");
+
+        let raw = take_packed(packed);
+        let text = String::from_utf8(raw).expect("valid UTF-8 JSON");
+        let val = parse_json(&text).expect("valid JSON array");
+        let arr = val.as_arr().expect("trace must be a JSON array");
+        assert!(arr.len() >= 6, "expected trace events, got len={}", arr.len());
+
+        // Strict sequential event numbering 0..len
+        for (idx, ev) in arr.iter().enumerate() {
+            assert_eq!(
+                ev.get("n"),
+                Some(&Json::Int(idx as i64)),
+                "event {} has wrong n: {:?}",
+                idx,
+                ev
+            );
+        }
+
+        // First event: begin (v=1, rev=1)
+        let first = &arr[0];
+        assert_eq!(first.get("t").and_then(Json::as_str), Some("begin"));
+        assert_eq!(first.get("v"), Some(&Json::Int(1)));
+        assert_eq!(first.get("rev"), Some(&Json::Int(1)));
+        assert_eq!(first.get("source").and_then(Json::as_str), Some(SIMPLE_TRC));
+
+        // Contains core design lifecycle events
+        let has_kind = |k: &str| arr.iter().any(|e| e.get("t").and_then(Json::as_str) == Some(k));
+        assert!(has_kind("board"), "missing board event in trace");
+        assert!(has_kind("part"), "missing part event in trace");
+        assert!(has_kind("net"), "missing net event in trace");
+        assert!(has_kind("commit"), "missing commit event in trace");
+        assert!(has_kind("check"), "missing check event in trace");
+
+        // Last event: end (ok=true, board present)
+        let last = arr.last().unwrap();
+        assert_eq!(last.get("t").and_then(Json::as_str), Some("end"));
+        assert_eq!(last.get("ok").and_then(Json::as_bool), Some(true));
+        assert_eq!(last.get("error"), Some(&Json::Null));
+        let board = last.get("board").expect("end event must include board");
+        assert_eq!(board.get("ir_version"), Some(&Json::Int(1)));
+    }
+
+    #[test]
+    fn test_ffi_trace_json_invalid_script_and_invalid_utf8() {
+        // 1. Invalid .trc script -> begin + end(ok=false, error!=null, board present)
+        let bad_trc = b"board(25, 20) | nonexistent_fn(123)";
+        let (p, n) = alloc_copy(bad_trc);
+        let packed = unsafe { tracera_trace_json(p, n) };
+        unsafe { tracera_free(p, n) };
+        assert_ne!(packed, 0);
+
+        let txt = String::from_utf8(take_packed(packed)).expect("valid UTF-8");
+        let val = parse_json(&txt).expect("valid JSON");
+        let arr = val.as_arr().expect("trace must be JSON array");
+        assert!(arr.len() >= 2, "expected at least begin+end, got {}", txt);
+        for (idx, ev) in arr.iter().enumerate() {
+            assert_eq!(ev.get("n"), Some(&Json::Int(idx as i64)));
+        }
+        assert_eq!(arr[0].get("t").and_then(Json::as_str), Some("begin"));
+        assert_eq!(arr[0].get("v"), Some(&Json::Int(1)));
+        assert_eq!(arr[0].get("rev"), Some(&Json::Int(1)));
+
+        let last = arr.last().unwrap();
+        assert_eq!(last.get("t").and_then(Json::as_str), Some("end"));
+        assert_eq!(last.get("ok").and_then(Json::as_bool), Some(false));
+        assert!(
+            last.get("error")
+                .and_then(Json::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "expected non-empty error string, got: {}",
+            txt
+        );
+        assert_eq!(
+            last.get("board").and_then(|b| b.get("ir_version")),
+            Some(&Json::Int(1))
+        );
+
+        // 2. Invalid UTF-8 bytes -> exact 2-event JSON array (begin + end with ok=false, ms=0, empty board_ir_v1)
+        let bad_utf8: &[u8] = &[0xFF, 0xFE, 0xFD];
+        let (p, n) = alloc_copy(bad_utf8);
+        let packed = unsafe { tracera_trace_json(p, n) };
+        unsafe { tracera_free(p, n) };
+        assert_ne!(packed, 0);
+
+        let txt = String::from_utf8(take_packed(packed)).expect("valid UTF-8");
+        let val = parse_json(&txt).expect("valid JSON");
+        let arr = val.as_arr().expect("trace must be JSON array");
+        assert_eq!(arr.len(), 2, "expected 2-event error trace: {}", txt);
+        assert_eq!(arr[0].get("n"), Some(&Json::Int(0)));
+        assert_eq!(arr[0].get("t").and_then(Json::as_str), Some("begin"));
+        assert_eq!(arr[0].get("v"), Some(&Json::Int(1)));
+        assert_eq!(arr[0].get("rev"), Some(&Json::Int(1)));
+        assert_eq!(arr[0].get("source").and_then(Json::as_str), Some(""));
+
+        assert_eq!(arr[1].get("n"), Some(&Json::Int(1)));
+        assert_eq!(arr[1].get("t").and_then(Json::as_str), Some("end"));
+        assert_eq!(arr[1].get("ok").and_then(Json::as_bool), Some(false));
+        assert_eq!(arr[1].get("ms"), Some(&Json::Int(0)));
+        assert!(
+            arr[1]
+                .get("error")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .contains("UTF-8"),
+            "expected UTF-8 error message, got: {}",
+            txt
+        );
+        assert_eq!(
+            arr[1].get("board").and_then(|b| b.get("ir_version")),
+            Some(&Json::Int(1))
+        );
     }
 }

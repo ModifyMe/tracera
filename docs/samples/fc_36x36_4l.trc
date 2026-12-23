@@ -1,0 +1,135 @@
+# Sample 2 — 36 x 36 mm 4-Layer Flight Controller (30.5 x 30.5 mm M3 Mounting Pattern)
+# Stackup: JLC04161H-3313 — F.Cu (Signals + 90R USB) | In1.Cu (Solid GND) | In2.Cu (Solid 3V3) | B.Cu (Signals + Bypass)
+# Features: QFN-32 MCU + 16 MHz XTAL + DFN-8 SPI IMU + DFN-6 SPI Barometer + USB-C (ESD + CC) +
+#           Dual-diode USB/ESC 5V OR-ing + AMS1117 3.3V LDO + 4x Motor PWM ESC Header + UART RC Header + I2C GPS Header + Status LEDs
+board(36, 36, rules="jlcpcb_4l_3313", layers=4, stackup="3313", thickness=1.6, copper_oz=1)
+  | corner_radius(2.5)
+  | mount_holes(dia=3.2, head_dia=5.0, inset=2.75, corners=["nw", "ne", "sw", "se"])
+  | teardrops()
+
+w_usb = imp_width(90, diff=true)
+w_50  = imp_width(50)
+
+# --- USB-C Receptacle + ESD Protection + CC Pulldowns (West Edge) ---
+J_USB = usb_c("16p_m12") | nc(["SBU1", "SBU2"]) | edge("west", inset=0.0)
+R_CC1 = res("0603", "5.1k") | lcsc("C23186") | at(9.5, 22.0)
+R_CC2 = res("0603", "5.1k") | lcsc("C23186") | at(9.5, 14.0)
+U_ESD = usblc6() | nc(["IO3", "IO4"]) | at(11.0, 18.0)
+
+# --- 5V Power OR-ing + 3.3V LDO Regulator (North-West) ---
+D_USB = diode("SOD-123", "SS14") | lcsc("C2480") | at(8.5, 25.0)
+U_LDO = ams1117() | at(13.0, 29.0) | rot(270)
+C_IN  = cap("0805", "10uF") | lcsc("C15850") | at(8.0, 29.0) | rot(90)
+C_OUT = cap("0805", "10uF") | lcsc("C15850") | at(18.0, 29.0) | rot(90)
+
+# --- QFN-32 Flight Controller MCU (Center) ---
+# West: 1..8 | South: 9..16 | East: 17..24 | North: 25..32
+U1 = qfn(32, pitch=0.5, body=5.0, epad=3.2, unused="nc")
+  | value("STM32F4_FC_QFN32")
+  | pins(
+      1="VDD1", 2="USB_DN", 3="USB_DP", 4="GND1", 6="OSC_IN", 7="OSC_OUT",
+      9="GND2", 10="M1", 11="M2", 12="M3", 13="M4", 15="LED_STAT", 16="VDD2",
+      17="UART_TX", 18="UART_RX", 20="IMU_INT", 21="IMU_CS", 22="SPI_CLK", 23="SPI_MOSI", 24="SPI_MISO",
+      25="BARO_CS", 27="SDA", 28="SCL", 31="GND3", 32="VDD3",
+      epad="GND"
+    )
+  | thermal_vias(grid=(2, 2), drill=0.2, net="GND")
+  | at(18.0, 18.0)
+
+# Bottom-side 100nF decoupling capacitors directly under MCU power pins
+C_B1 = cap("0603", "100nF") | lcsc("C14663") | side("bottom") | at(14.5, 19.5)
+C_B2 = cap("0603", "100nF") | lcsc("C14663") | side("bottom") | at(21.5, 16.5)
+C_B3 = cap("0603", "100nF") | lcsc("C14663") | side("bottom") | at(17.5, 22.0)
+
+# --- 16 MHz 3225 Crystal + Load Caps (South-West of MCU) ---
+Y1   = xtal_3225() | value("16MHz") | lcsc("C13738") | at(12.5, 10.5)
+C_X1 = cap("0603", "18pF") | lcsc("C1647") | near(Y1.X1, gap=0.8, side="west") | rot(90)
+C_X2 = cap("0603", "18pF") | lcsc("C1647") | near(Y1.X2, gap=0.8, side="east") | rot(90)
+
+# --- 6-DOF SPI IMU + SPI Barometer (North-East) ---
+U_IMU = dfn(8, pitch=0.5, body=3.0, epad=1.4, unused="nc")
+  | value("ICM42688P_IMU")
+  | pins(1="SPI_CLK", 2="SPI_MOSI", 3="SPI_MISO", 4="IMU_CS", 5="IMU_INT", 6="GND", 8="VDD", epad="GND")
+  | thermal_vias(grid=(1, 1), drill=0.2, net="GND")
+  | at(25.5, 21.0)
+C_IMU = cap("0603", "100nF") | lcsc("C14663") | side("bottom") | at(25.5, 21.0)
+
+U_BARO = dfn(6, pitch=0.5, body=2.5, epad=0.0, unused="nc")
+  | value("BMP390_BARO")
+  | pins(1="SPI_CLK", 2="SPI_MOSI", 3="SPI_MISO", 4="BARO_CS", 5="GND", 6="VDD")
+  | at(26.5, 26.5)
+C_BARO = cap("0603", "100nF") | lcsc("C14663") | side("bottom") | at(26.5, 26.5)
+
+# --- I2C GPS / Mag Header (North Edge) + 4.7k Pull-ups ---
+J_GPS = header(1, 4, pitch=2.54)
+  | pins(1="3V3", 2="GND", 3="SDA", 4="SCL")
+  | dnp()
+  | edge("north", inset=2.5, offset=5.0)
+R_SDA = res("0603", "4.7k") | lcsc("C23162") | at(22.0, 26.5) | rot(90)
+R_SCL = res("0603", "4.7k") | lcsc("C23162") | beside(R_SDA, gap=0.8, dir="west") | rot(90)
+
+# --- 4-in-1 ESC Motor PWM Header (South Edge) ---
+J_ESC = header(1, 6, pitch=2.54)
+  | pins(1="5V_ESC", 2="GND", 3="M1", 4="M2", 5="M3", 6="M4")
+  | dnp()
+  | edge("south", inset=2.5)
+D_ESC = diode("SOD-123", "SS14") | lcsc("C2480") | at(9.5, 6.5)
+
+# --- RC / UART Telemetry Header (East Edge) ---
+J_RC = header(1, 4, pitch=2.54)
+  | pins(1="3V3", 2="GND", 3="UART_TX", 4="UART_RX")
+  | dnp()
+  | edge("east", inset=2.5, offset=-1.5)
+
+# --- Status LEDs (Power Green + Telemetry Red) ---
+R_PWR  = res("0603", "1k") | lcsc("C21190") | at(26.0, 12.5) | rot(90)
+D_PWR  = led("0603", "green") | lcsc("C72043") | beside(R_PWR, gap=0.8, dir="east") | rot(90)
+R_STAT = res("0603", "1k") | lcsc("C21190") | at(21.5, 11.5) | rot(90)
+D_STAT = led("0603", "red") | lcsc("C2286") | beside(R_STAT, gap=0.8, dir="east") | rot(90)
+
+# --- 3 Asymmetric Optical Fiducials (>= 4.5 mm from edges) ---
+F1 = fiducial(at=(6.0, 8.5))
+F2 = fiducial(at=(30.0, 7.5))
+F3 = fiducial(at=(29.5, 29.5))
+
+# --- Nets & Impedance Classes ---
+net("VBUS",    [J_USB.VBUS, U_ESD.VBUS, D_USB.A]) | class(current=1.0) | power_source()
+net("5V_ESC",  [J_ESC["5V_ESC"], D_ESC.A]) | class(current=1.0) | power_source()
+net("5V_SYS",  [D_USB.K, D_ESC.K, U_LDO.VIN, C_IN.1]) | class(current=1.0) | power_source()
+net("3V3",     [U_LDO.VOUT, C_OUT.1, U1.VDD1, U1.VDD2, U1.VDD3, C_B1.1, C_B2.1, C_B3.1, U_IMU.VDD, C_IMU.1, U_BARO.VDD, C_BARO.1, J_GPS["3V3"], R_SDA.1, R_SCL.1, J_RC["3V3"], R_PWR.1]) | class(current=0.8) | power_source()
+net("GND",     [J_USB.GND, J_USB.SHIELD, R_CC1.2, R_CC2.2, U_ESD.GND, U_LDO.GND, C_IN.2, C_OUT.2, U1.GND, U1.GND1, U1.GND2, U1.GND3, C_B1.2, C_B2.2, C_B3.2, Y1.GND, C_X1.2, C_X2.2, U_IMU.GND, C_IMU.2, U_BARO.GND, C_BARO.2, J_GPS.GND, J_ESC.GND, J_RC.GND, D_PWR.K, D_STAT.K])
+
+net("CC1",      [J_USB.CC1, R_CC1.1])
+net("CC2",      [J_USB.CC2, R_CC2.1])
+net("USB_DP",   [J_USB.DP, U_ESD.IO1, U1.USB_DP]) | class(width=w_usb)
+net("USB_DN",   [J_USB.DN, U_ESD.IO2, U1.USB_DN]) | class(width=w_usb)
+net("OSC_IN",   [U1.OSC_IN, Y1.X1, C_X1.1])
+net("OSC_OUT",  [U1.OSC_OUT, Y1.X2, C_X2.1])
+net("SPI_CLK",  [U1.SPI_CLK, U_IMU.SPI_CLK, U_BARO.SPI_CLK]) | class(width=w_50)
+net("SPI_MOSI", [U1.SPI_MOSI, U_IMU.SPI_MOSI, U_BARO.SPI_MOSI])
+net("SPI_MISO", [U1.SPI_MISO, U_IMU.SPI_MISO, U_BARO.SPI_MISO])
+net("IMU_CS",   [U1.IMU_CS, U_IMU.IMU_CS])
+net("IMU_INT",  [U1.IMU_INT, U_IMU.IMU_INT])
+net("BARO_CS",  [U1.BARO_CS, U_BARO.BARO_CS])
+net("SDA",      [U1.SDA, J_GPS.SDA, R_SDA.2])
+net("SCL",      [U1.SCL, J_GPS.SCL, R_SCL.2])
+net("M1",       [U1.M1, J_ESC.M1])
+net("M2",       [U1.M2, J_ESC.M2])
+net("M3",       [U1.M3, J_ESC.M3])
+net("M4",       [U1.M4, J_ESC.M4])
+net("UART_TX",  [U1.UART_TX, J_RC.UART_TX])
+net("UART_RX",  [U1.UART_RX, J_RC.UART_RX])
+net("LED_PWR",  [R_PWR.2, D_PWR.A])
+net("LED_STAT", [U1.LED_STAT, R_STAT.1])
+net("LED_ST_A", [R_STAT.2, D_STAT.A])
+
+diff_pair("USB_DP", "USB_DN", max_skew=2.0)
+
+# Dedicated inner planes declared BEFORE autoroute():
+# In1.Cu = solid unbroken GND reference plane; In2.Cu = solid 3V3 power plane
+pour("GND", layer="in1", clearance=0.18, thermal=true)
+pour("3V3", layer="in2", clearance=0.18, thermal=true)
+
+legalize()
+autoroute(ripup=50, via_cost=8)
+label("FC36 4L v1.0", at=(10.5, 33.8), size=0.9)

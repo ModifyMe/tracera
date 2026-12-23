@@ -37,6 +37,9 @@ const kicadPcb = tracera.exportKicadPcb(trcSource);
 
 // Lint existing KiCad 6/7/8/9 board + optional `.kicad_pro` rules
 const kicadReport = tracera.lintKicadJson(kicadPcbSource, kicadProJson);
+
+// Record deterministic step-by-step design trace events (`begin`, `board`, `part`, ..., `check`, `end`)
+const traceEvents = tracera.traceJson(trcSource);
 ```
 
 ### Bun / Node / Cloudflare Workers (raw bytes or `WebAssembly.Module`)
@@ -64,6 +67,7 @@ All exports use pure `extern "C"` linear-memory passing with packed `u64` return
 | `tracera_free` | `(ptr: i32, len: i32)` | Frees a buffer allocated by `tracera_alloc` or returned by any entry point |
 | `tracera_last_error` | `() -> i64` | Packed UTF-8 error message from the last failed artifact call (or `0`) |
 | `tracera_eval_json` | `(src_ptr, src_len) -> i64` | Evaluates `.trc`, `.kicad_pcb`, or `.kicad_sch` → UTF-8 JSON (`status`, `mode`, `summary`, `erc`, `drc`, `lint`, `airwires`, `parts`, `nets`) |
+| `tracera_trace_json` | `(src_ptr, src_len) -> i64` | Evaluates `.trc`, `.kicad_pcb`, or `.kicad_sch` with design tracing → UTF-8 JSON array (`begin`, design events, `check`, `end`) |
 | `tracera_lint_kicad_json` | `(pcb_ptr, pcb_len, pro_ptr, pro_len) -> i64` | Lints `.kicad_pcb` + optional `.kicad_pro` → UTF-8 JSON |
 | `tracera_lint_kicad_sch_json` | `(sch_ptr, sch_len) -> i64` | Lints `.kicad_sch` (v1.4+) → UTF-8 JSON |
 | `tracera_render_png` | `(src_ptr, src_len, view_code) -> i64` | Renders `.trc`, `.kicad_pcb`, or `.kicad_sch` → PNG bytes (`0=both, 1=layers, 2=top, 3=bottom, 4=in1, 5=in2, 6=schematic/"sch", 7=in3, 8=in4, 9=in5, 10=in6`) |

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createTraceraWasm, loadTraceraWasm } from "../src/index.ts";
 import { loadTraceraWasm as loadTraceraWasmMjs } from "../src/index.mjs";
@@ -214,6 +216,7 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
         "tracera_export_spice"
       );
       expect(() => fromBytes.lintKicadSch("(kicad_sch)")).toThrow("tracera_lint_kicad_sch_json");
+      expect(() => fromBytes.traceJson("board(20, 20)")).toThrow("tracera_trace_json");
     }
 
     const fromArrayBuf = await loadTraceraWasm(wasmBytes.buffer.slice(0));
@@ -347,6 +350,15 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
               })
             )
           ),
+        tracera_trace_json: () =>
+          pack(
+            enc.encode(
+              JSON.stringify([
+                { n: 0, t: "begin", v: 1, rev: 1, source: "board(10,10)" },
+                { n: 1, t: "end", ok: true, error: null, ms: 0, board: { ir_version: 1 } },
+              ])
+            )
+          ),
       },
     } as unknown as WebAssembly.Instance;
 
@@ -386,6 +398,11 @@ describe("@tracera/wasm TypeScript & ESM wrapper", () => {
     const schLint = api.lintKicadSch("(kicad_sch)");
     expect(schLint.mode).toBe("circuit");
     expect(schLint.clean).toBe(true);
+    const traceEvents = api.traceJson("board(10,10)");
+    expect(traceEvents.length).toBe(2);
+    expect(traceEvents[0]?.t).toBe("begin");
+    expect(traceEvents[1]?.t).toBe("end");
+    expect(traceEvents[1]?.ok).toBe(true);
     expect(live.size).toBe(0);
   });
 
@@ -544,6 +561,91 @@ autoroute()
       for (const v of ["in3", "in4", "in5", "in6"] as const) {
         const png = tracera.renderPng(board8l, v);
         expect(Array.from(png.slice(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      }
+
+      // traceJson: valid board & error script (via both TS and ESM wrappers)
+      for (const loader of [loadTraceraWasm, loadTraceraWasmMjs]) {
+        const inst = await loader(bytes);
+        const trace = inst.traceJson(SIMPLE_TRC);
+        expect(Array.isArray(trace)).toBe(true);
+        expect(trace.length).toBeGreaterThanOrEqual(6);
+        for (let i = 0; i < trace.length; i++) {
+          expect(trace[i].n).toBe(i);
+        }
+        expect(trace[0].t).toBe("begin");
+        expect(trace[0].v).toBe(1);
+        expect(trace[0].rev).toBe(1);
+        const kinds = new Set(trace.map((e) => e.t));
+        expect(kinds.has("board")).toBe(true);
+        expect(kinds.has("part")).toBe(true);
+        expect(kinds.has("net")).toBe(true);
+        expect(kinds.has("commit")).toBe(true);
+        expect(kinds.has("check")).toBe(true);
+        const last = trace[trace.length - 1];
+        expect(last.t).toBe("end");
+        expect(last.ok).toBe(true);
+        expect(last.error).toBeNull();
+        expect(last.ms).toBe(0);
+        expect(last.board?.ir_version).toBe(1);
+
+        const errTrace = inst.traceJson("board(20, 20) | bad_fn()");
+        expect(Array.isArray(errTrace)).toBe(true);
+        expect(errTrace.length).toBeGreaterThanOrEqual(2);
+        for (let i = 0; i < errTrace.length; i++) {
+          expect(errTrace[i].n).toBe(i);
+        }
+        expect(errTrace[0].t).toBe("begin");
+        const errLast = errTrace[errTrace.length - 1];
+        expect(errLast.t).toBe("end");
+        expect(errLast.ok).toBe(false);
+        expect(typeof errLast.error).toBe("string");
+        expect((errLast.error as string).length).toBeGreaterThan(0);
+        expect(errLast.board?.ir_version).toBe(1);
+      }
+
+      // Exact CLI-vs-WASM event parity on examples/sensor_breakout.trc
+      const repoRoot = resolve(HERE, "..", "..", "..");
+      const boardPath = resolve(repoRoot, "examples", "sensor_breakout.trc");
+      const boardSrc = readFileSync(boardPath, "utf8");
+      const cliCandidates = [
+        resolve(repoRoot, "target", "debug", "tracera"),
+        resolve(repoRoot, "target", "release", "tracera"),
+      ].filter((p) => existsSync(p));
+      cliCandidates.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+      let cliBin = cliCandidates[0];
+      if (!cliBin) {
+        const build = spawnSync("cargo", ["build", "-p", "tracera-cli"], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        });
+        if (build.status !== 0) {
+          throw new Error(`Failed to build tracera-cli for parity test: ${build.stderr}`);
+        }
+        cliBin = resolve(repoRoot, "target", "debug", "tracera");
+      }
+
+      const workTmp = mkdtempSync(join(tmpdir(), "tracera-wasm-cli-parity-"));
+      try {
+        const traceOut = join(workTmp, "sensor_breakout.jsonl");
+        const cliRun = spawnSync(cliBin, ["eval", "--trace", traceOut, boardPath], {
+          encoding: "utf8",
+        });
+        expect(cliRun.status).toBe(0);
+
+        const cliEvents = readFileSync(traceOut, "utf8")
+          .trimEnd()
+          .split("\n")
+          .filter((l) => l.length > 0)
+          .map((l) => JSON.parse(l));
+        expect(cliEvents.length).toBeGreaterThanOrEqual(6);
+        const cliLast = cliEvents[cliEvents.length - 1];
+        expect(cliLast.t).toBe("end");
+        cliLast.ms = 0;
+
+        const wasmEvents = tracera.traceJson(boardSrc);
+        expect(wasmEvents).toEqual(cliEvents);
+      } finally {
+        rmSync(workTmp, { recursive: true, force: true });
       }
     });
   }

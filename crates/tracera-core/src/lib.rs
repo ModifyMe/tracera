@@ -10,6 +10,7 @@ pub mod rules;
 pub mod schematic;
 pub mod spatial;
 pub mod stroke_font;
+pub mod trace;
 pub mod verify;
 
 pub use board::*;
@@ -22,6 +23,7 @@ pub use refdes::*;
 pub use rules::*;
 pub use schematic::*;
 pub use spatial::*;
+pub use trace::*;
 pub use verify::*;
 
 /// Compact, deterministic, stable in-place merge sort.

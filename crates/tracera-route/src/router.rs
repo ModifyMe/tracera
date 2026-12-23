@@ -15,16 +15,16 @@
 //! - Pipeline: route/commit -> `meander::match_diff_pair_lengths` -> `teardrops::materialize_teardrops` -> `pours::materialize_pours`.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
 use tracera_core::{
     cross128, dist_sq128, dot128, isqrt128, point_in_polygon, point_to_oriented_roundrect_dist,
     point_to_segment_dist_sq, segment_to_oriented_roundrect_dist, segment_to_segment_dist_sq,
     BoardOutline, BoardState, CopperOrigin, CoreError, HoleType, Keepout, KeepoutShape, Layer,
-    OrientedRoundRect, Pt, RectNm, RouteConfig, SpatialHash, TrackSegment, Via, ViaKind,
-    DEFAULT_CELL_NM, MAX_ASTAR_POPS_GLOBAL, MAX_ASTAR_POPS_PER_PAIR, MAX_SPLIT_PLANE_HEAL_ROUNDS,
-    POUR_GUARD_BAND_NM, ROUTER_WATCHDOG_MS,
+    OrientedRoundRect, Pt, RectNm, RipWhy, RouteConfig, SpatialHash, TraceRecorder, TrackSegment,
+    Via, ViaKind, DEFAULT_CELL_NM, MAX_ASTAR_POPS_GLOBAL, MAX_ASTAR_POPS_PER_PAIR,
+    MAX_SPLIT_PLANE_HEAL_ROUNDS, POUR_GUARD_BAND_NM, ROUTER_WATCHDOG_MS,
 };
 
 use crate::meander::match_diff_pair_lengths;
@@ -5207,11 +5207,146 @@ fn route_coupled_pairs_pass<'a>(
     routed
 }
 
+#[inline(never)]
+fn trace_phase1_start(
+    tr: &mut TraceRecorder,
+    iter: u32,
+    net_list: &[(i32, usize, String, Vec<PadTerminal>)],
+    prev_failed: &[String],
+    prev_routed: &[String],
+) {
+    if iter > 1 {
+        for (_, _, net_name, _) in net_list {
+            if prev_failed.iter().any(|f| f == net_name) {
+                tr.emit_rip(net_name, iter, RipWhy::Failed);
+            } else if prev_routed.iter().any(|r| r == net_name) {
+                tr.emit_rip(net_name, iter, RipWhy::Replaced);
+            }
+        }
+    }
+    let names: Vec<&str> = net_list.iter().map(|(_, _, n, _)| n.as_str()).collect();
+    tr.emit_pass(1, iter, &names);
+}
+
+#[inline(never)]
+fn trace_phase2_start(
+    tr: &mut TraceRecorder,
+    iter: u32,
+    pf_iter: u32,
+    ripup_set: &[usize],
+    net_list: &[(i32, usize, String, Vec<PadTerminal>)],
+    net_routes: &[NetRoute],
+    prev_failed: &[String],
+    prev_routed: &[String],
+) {
+    for &ni in ripup_set {
+        let name = &net_list[ni].2;
+        if pf_iter > 1 {
+            let why = if !net_routes[ni].ok {
+                RipWhy::Failed
+            } else {
+                RipWhy::Conflict
+            };
+            tr.emit_rip(name, iter, why);
+        } else if prev_failed.iter().any(|f| f == name) {
+            tr.emit_rip(name, iter, RipWhy::Failed);
+        } else if prev_routed.iter().any(|r| r == name) {
+            tr.emit_rip(name, iter, RipWhy::Replaced);
+        }
+    }
+    let names: Vec<&str> = ripup_set
+        .iter()
+        .map(|&ni| net_list[ni].2.as_str())
+        .collect();
+    tr.emit_pass(2, iter, &names);
+}
+
+#[inline(never)]
+fn trace_phase3_start(
+    tr: &mut TraceRecorder,
+    iter: u32,
+    dirty_nets: &[usize],
+    net_list: &[(i32, usize, String, Vec<PadTerminal>)],
+    net_routes: &[NetRoute],
+) {
+    let names: Vec<&str> = dirty_nets
+        .iter()
+        .map(|&ni| net_list[ni].2.as_str())
+        .collect();
+    tr.emit_pass(3, iter, &names);
+    for &ni in dirty_nets {
+        if !net_routes[ni].tracks.is_empty() || !net_routes[ni].vias.is_empty() {
+            tr.emit_rip(&net_list[ni].2, iter, RipWhy::Conflict);
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn trace_final_route_state(
+    tr: &mut TraceRecorder,
+    state: &BoardState,
+    selected_nets: Option<&[String]>,
+    has_unrouted: bool,
+) {
+    if has_unrouted {
+        for net_name in state.nets.keys() {
+            if selected_nets.is_some_and(|ns| !ns.iter().any(|n| n == net_name)) {
+                continue;
+            }
+            let (ncomp, airwires) = tracera_drc::net_connected_components(state, net_name);
+            if ncomp > 1 {
+                for aw in airwires {
+                    tr.emit_unrouted(net_name, aw.a, aw.b);
+                }
+            }
+        }
+    }
+
+    let mut by_net: BTreeMap<&str, (Vec<TrackSegment>, Vec<Via>)> = BTreeMap::new();
+    for net_name in state.nets.keys() {
+        if selected_nets.is_none_or(|ns| ns.iter().any(|n| n == net_name)) {
+            by_net.entry(net_name.as_str()).or_default();
+        }
+    }
+    for t in state.tracks.iter() {
+        by_net.entry(t.net.as_str()).or_default().0.push(t.clone());
+    }
+    for v in state.vias.iter() {
+        by_net.entry(v.net.as_str()).or_default().1.push(v.clone());
+    }
+    for (net_name, (tracks, vias)) in by_net {
+        tr.emit_commit(net_name, &tracks, &vias);
+    }
+
+    for p in state.pours.iter() {
+        tr.emit_pour(p);
+    }
+}
+
 /// Main 2L/4L plane-preserving 3-phase PathFinder router entry point (§5.3, v1.2b).
 pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<String, CoreError> {
+    autoroute_board_traced(state, cfg, None)
+}
+
+/// Traced variant of [`autoroute_board`] emitting deterministic `pass`, `rip`, `route`,
+/// `unrouted`, `commit`, and `pour` events into `trace` when `Some`.
+pub fn autoroute_board_traced(
+    state: &mut BoardState,
+    cfg: RouteConfig,
+    trace: Option<&mut TraceRecorder>,
+) -> Result<String, CoreError> {
     if cfg.incremental {
-        return crate::incremental::autoroute_incremental(state, &cfg);
+        return crate::incremental::autoroute_incremental_traced(state, &cfg, trace);
     }
+    autoroute_board_inner(state, cfg, trace, true)
+}
+
+pub(crate) fn autoroute_board_inner(
+    state: &mut BoardState,
+    cfg: RouteConfig,
+    mut trace: Option<&mut TraceRecorder>,
+    emit_final: bool,
+) -> Result<String, CoreError> {
     let outline = state
         .outline
         .as_ref()
@@ -6021,6 +6156,10 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         }
     }
 
+    // Trace bookkeeping (remains empty / zero allocations when `trace.is_none()`).
+    let mut prev_failed: Vec<String> = Vec::new();
+    let mut prev_routed: Vec<String> = Vec::new();
+
     for _heal_round in 0..MAX_SPLIT_PLANE_HEAL_ROUNDS {
         let mut cur_tracks: Vec<TrackSegment> = Vec::new();
         let mut cur_vias: Vec<Via> = Vec::new();
@@ -6045,6 +6184,18 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             dyn_vias.clear();
             unrouted = 0;
 
+            if let Some(tr) = trace.as_deref_mut() {
+                trace_phase1_start(
+                    tr,
+                    total_iters as u32,
+                    &net_list,
+                    &prev_failed,
+                    &prev_routed,
+                );
+                prev_failed.clear();
+                prev_routed.clear();
+            }
+
             let mut failed_nets: Vec<String> = Vec::new();
             let mut failed_corridors: Vec<RectNm> = Vec::new();
 
@@ -6065,6 +6216,12 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     global_pop_limit,
                     &watchdog,
                 ) {
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.emit_route(&net_list[ni].2, total_iters as u32, &segs, &vias, true);
+                        if !segs.is_empty() || !vias.is_empty() {
+                            prev_routed.push(net_list[ni].2.clone());
+                        }
+                    }
                     cur_tracks.extend(segs);
                     cur_vias.extend(vias);
                     coupled_done[ni] = true;
@@ -6105,6 +6262,14 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     0,
                     &couple,
                 );
+                if let Some(tr) = trace.as_deref_mut() {
+                    tr.emit_route(net_name, total_iters as u32, &ntrks, &nvias, nunr == 0);
+                    if nunr > 0 {
+                        prev_failed.push(net_name.clone());
+                    } else if !ntrks.is_empty() || !nvias.is_empty() {
+                        prev_routed.push(net_name.clone());
+                    }
+                }
                 for s in ntrks {
                     dyn_grid.push(dyn_seg_of(&s, ctx.net_id, ctx.clr));
                     cur_tracks.push(s);
@@ -6189,6 +6354,16 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     pf_pop_limit,
                     &watchdog,
                 ) {
+                    if let Some(tr) = trace.as_deref_mut() {
+                        let name = &net_list[ni].2;
+                        let p2_iter = (total_iters + 1) as u32;
+                        if prev_failed.iter().any(|f| f == name) {
+                            tr.emit_rip(name, p2_iter, RipWhy::Failed);
+                        } else if prev_routed.iter().any(|r| r == name) {
+                            tr.emit_rip(name, p2_iter, RipWhy::Replaced);
+                        }
+                        tr.emit_route(name, p2_iter, &segs, &vias, true);
+                    }
                     let occ_cells = rasterize_net_occ(&mut grid, &segs, &vias, clr);
                     net_routes[ni] = NetRoute {
                         tracks: segs,
@@ -6213,6 +6388,19 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                 pf_iter += 1;
                 let p_fac: u32 = (8 + pf_iter * 6).min(128);
                 let h_inc: u32 = (6 + pf_iter * 2).min(24);
+
+                if let Some(tr) = trace.as_deref_mut() {
+                    trace_phase2_start(
+                        tr,
+                        total_iters as u32,
+                        pf_iter,
+                        &ripup_set,
+                        &net_list,
+                        &net_routes,
+                        &prev_failed,
+                        &prev_routed,
+                    );
+                }
 
                 // Rip up ONLY nets scheduled for reroute
                 for &ni in &ripup_set {
@@ -6263,6 +6451,15 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                         occ_cells,
                         ok: nunr == 0,
                     };
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.emit_route(
+                            net_name,
+                            total_iters as u32,
+                            &net_routes[ni].tracks,
+                            &net_routes[ni].vias,
+                            net_routes[ni].ok,
+                        );
+                    }
                     if nunr > 0 {
                         conflicts[ni] = true;
                         if nbneck.is_some() {
@@ -6423,6 +6620,12 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
             let p3_pop_limit = pf_pop_limit
                 .max(global_pops + 500_000 * budget_scale_pct / 100)
                 .min(5_400_000 * budget_scale_pct / 100);
+            let p3_iter = (total_iters + 1) as u32;
+            if !dirty_nets.is_empty() {
+                if let Some(tr) = trace.as_deref_mut() {
+                    trace_phase3_start(tr, p3_iter, &dirty_nets, &net_list, &net_routes);
+                }
+            }
             let mut final_unrouted = 0usize;
             for ni in dirty_nets {
                 let (_, _, ref net_name, ref terms) = net_list[ni];
@@ -6454,6 +6657,9 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     0,
                     &couple,
                 );
+                if let Some(tr) = trace.as_deref_mut() {
+                    tr.emit_route(net_name, p3_iter, &ntrks, &nvias, nunr == 0);
+                }
                 for s in ntrks {
                     dyn_grid.push(dyn_seg_of(&s, ctx.net_id, ctx.clr));
                     final_tracks.push(s);
@@ -6466,6 +6672,18 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
                     final_unrouted += nunr;
                     if nbneck.is_some() {
                         last_bottleneck = nbneck;
+                    }
+                }
+            }
+
+            if trace.is_some() {
+                prev_failed.clear();
+                prev_routed.clear();
+                for (_, _, name, _) in &net_list {
+                    if final_tracks.iter().any(|t| &t.net == name)
+                        || final_vias.iter().any(|v| &v.net == name)
+                    {
+                        prev_routed.push(name.clone());
                     }
                 }
             }
@@ -6699,6 +6917,12 @@ pub fn autoroute_board(state: &mut BoardState, cfg: RouteConfig) -> Result<Strin
         let heal: Vec<String> =
             plane_nets.iter().map(|(n, _)| n.clone()).filter(|n| is_selected(n)).collect();
         crate::pours::heal_plane_pockets(state, &heal)?;
+    }
+
+    if emit_final {
+        if let Some(tr) = trace {
+            trace_final_route_state(tr, state, cfg.nets.as_deref(), best_unrouted > 0);
+        }
     }
 
     if best_unrouted == 0 {
@@ -14134,5 +14358,217 @@ mod tests {
                 s
             );
         }
+    }
+
+    #[test]
+    fn test_autoroute_board_traced_parity_and_ripup_events() {
+        // Congested 2L board with a tight bottleneck channel that forces rip-up & reroute,
+        // plus a bottom GND pour so `pass`, `rip`, `route`, `commit`, and `pour` are all emitted.
+        let mut st = base_board(22, 16);
+        let mk_hdr = |refdes: &str, x_mm: i64| {
+            let pads = (0..6)
+                .map(|i| make_smd_pad(&(i + 1).to_string(), Pt::new(0, (i as i64 - 2) * 1_200_000), 900_000, 600_000))
+                .collect();
+            make_comp(refdes, Layer::Top, Pt::new(x_mm * NM_PER_MM, 8 * NM_PER_MM), pads)
+        };
+        let comps = Arc::make_mut(&mut st.components);
+        comps.insert("J1".into(), mk_hdr("J1", 4));
+        comps.insert("J2".into(), mk_hdr("J2", 18));
+        comps.insert(
+            "G1".into(),
+            make_comp("G1", Layer::Top, Pt::new(4 * NM_PER_MM, 2_500_000), vec![
+                make_pth_pad("1", Pt::new(0, 0), 1_400_000, 700_000, true),
+            ]),
+        );
+        comps.insert(
+            "G2".into(),
+            make_comp("G2", Layer::Top, Pt::new(18 * NM_PER_MM, 2_500_000), vec![
+                make_pth_pad("1", Pt::new(0, 0), 1_400_000, 700_000, true),
+            ]),
+        );
+
+        // Two keepout walls spanning full board height except a tight 1.6 mm central slit,
+        // forcing crossing nets to contend and trigger rip-up & reroute iterations.
+        let keepouts = Arc::make_mut(&mut st.keepouts);
+        keepouts.push(Keepout {
+            label: "WALL_TOP".into(),
+            shape: KeepoutShape::Rect(RectNm::new(10_200_000, 8_800_000, 11_800_000, 16_000_000)),
+            layers: KeepoutLayers::Both,
+            block_copper: true,
+            block_vias: true,
+            block_components: false,
+            block_pour: false,
+            owner_ref: None,
+        });
+        keepouts.push(Keepout {
+            label: "WALL_BOT".into(),
+            shape: KeepoutShape::Rect(RectNm::new(10_200_000, 0, 11_800_000, 7_200_000)),
+            layers: KeepoutLayers::Both,
+            block_copper: true,
+            block_vias: true,
+            block_components: false,
+            block_pour: false,
+            owner_ref: None,
+        });
+
+        let nets = Arc::make_mut(&mut st.nets);
+        // Reversed pin order across the narrow channel forces contention & rip-up iterations
+        for i in 1..=6usize {
+            let name = format!("SIG{}", i);
+            let dst = (7 - i).to_string();
+            nets.insert(
+                name.clone(),
+                Net {
+                    name,
+                    pads: vec![PadRef::new("J1", i.to_string()), PadRef::new("J2", dst)],
+                    class: NetClass::default(),
+                    power_source: false,
+                },
+            );
+        }
+        nets.insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("G1", "1"), PadRef::new("G2", "1")],
+                class: NetClass::default(),
+                power_source: true,
+            },
+        );
+        Arc::make_mut(&mut st.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: None,
+            polygon: Vec::new(),
+        });
+
+        let cfg = RouteConfig {
+            ripup: 12,
+            via_cost: 6.0,
+            grid_nm: 250_000,
+            nets: None,
+            timeout_ms: Some(15_000),
+            incremental: false,
+        };
+
+        let mut st_untraced = st.clone();
+        let mut st_traced = st;
+        let res_untraced = autoroute_board(&mut st_untraced, cfg.clone()).unwrap();
+
+        let mut tr = TraceRecorder::new();
+        tr.emit_begin("test_trace");
+        let res_traced = autoroute_board_traced(&mut st_traced, cfg, Some(&mut tr)).unwrap();
+
+        assert_eq!(res_traced, res_untraced, "traced summary must match untraced");
+        assert_eq!(st_traced.tracks, st_untraced.tracks, "traced tracks must match untraced");
+        assert_eq!(st_traced.vias, st_untraced.vias, "traced vias must match untraced");
+        assert_eq!(st_traced.pours, st_untraced.pours, "traced pours must match untraced");
+        assert_eq!(st_traced.teardrops, st_untraced.teardrops, "traced teardrops must match untraced");
+        assert_eq!(
+            tracera_core::board_to_ir_json_string(&st_traced, false),
+            tracera_core::board_to_ir_json_string(&st_untraced, false),
+            "serialized board IR must be byte-identical"
+        );
+
+        let jsonl = tr.to_jsonl();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut phases: BTreeSet<i64> = BTreeSet::new();
+        let mut rip_whys: BTreeSet<String> = BTreeSet::new();
+        for (idx, line) in jsonl.lines().enumerate() {
+            let j = tracera_core::json::parse_json(line).expect("valid trace JSON line");
+            assert_eq!(j.get("n").unwrap().as_i64().unwrap(), idx as i64);
+            let t = j.get("t").unwrap().as_str().unwrap().to_string();
+            if t == "pass" {
+                phases.insert(j.get("phase").unwrap().as_i64().unwrap());
+            } else if t == "rip" {
+                let why = j.get("why").unwrap().as_str().unwrap().to_string();
+                assert!(
+                    matches!(why.as_str(), "conflict" | "failed" | "replaced"),
+                    "unexpected rip why: {}",
+                    why
+                );
+                rip_whys.insert(why);
+            }
+            *counts.entry(t).or_default() += 1;
+        }
+        assert!(counts.get("pass").copied().unwrap_or(0) >= 2, "expected multiple passes (rip-up & reroute), got {:?}", counts);
+        assert!(counts.get("rip").copied().unwrap_or(0) >= 1, "expected rip events on congested board, got {:?}", counts);
+        assert!(counts.get("route").copied().unwrap_or(0) >= 6, "expected route attempt events, got {:?}", counts);
+        assert!(counts.get("commit").copied().unwrap_or(0) >= 1, "expected final commit events, got {:?}", counts);
+        assert!(counts.get("pour").copied().unwrap_or(0) >= 1, "expected final pour event, got {:?}", counts);
+        assert!(phases.contains(&1), "expected Phase 1 pass, got {:?}", phases);
+        assert!(!rip_whys.is_empty(), "expected non-empty rip reasons");
+
+        // Verify incremental path parity & tracing
+        let inc_cfg = RouteConfig {
+            ripup: 6,
+            via_cost: 6.0,
+            grid_nm: 250_000,
+            nets: None,
+            timeout_ms: Some(10_000),
+            incremental: true,
+        };
+        let mut st_inc_a = st_untraced.clone();
+        // Strip one net's tracks to create an airwire for incremental routing
+        Arc::make_mut(&mut st_inc_a.tracks).retain(|t| t.net != "SIG1");
+        Arc::make_mut(&mut st_inc_a.vias).retain(|v| v.net != "SIG1");
+        let mut st_inc_b = st_inc_a.clone();
+        let res_inc_a = autoroute_board(&mut st_inc_a, inc_cfg.clone()).unwrap();
+        let mut tr_inc = TraceRecorder::new();
+        tr_inc.emit_begin("inc_trace");
+        let res_inc_b = autoroute_board_traced(&mut st_inc_b, inc_cfg, Some(&mut tr_inc)).unwrap();
+        assert_eq!(res_inc_a, res_inc_b, "incremental traced summary must match untraced");
+        assert_eq!(
+            tracera_core::board_to_ir_json_string(&st_inc_a, false),
+            tracera_core::board_to_ir_json_string(&st_inc_b, false),
+            "incremental traced BoardState must be byte-identical"
+        );
+        let inc_types: Vec<String> = tr_inc
+            .to_jsonl()
+            .lines()
+            .map(|l| tracera_core::json::parse_json(l).unwrap().get("t").unwrap().as_str().unwrap().to_string())
+            .collect();
+        assert!(inc_types.iter().any(|t| t == "pass"), "expected incremental pass event: {:?}", inc_types);
+        assert!(inc_types.iter().any(|t| t == "route"), "expected incremental route event: {:?}", inc_types);
+        assert!(inc_types.iter().any(|t| t == "commit"), "expected incremental commit event: {:?}", inc_types);
+
+        // Verify materialize_pours_traced & stitch_vias_traced emit pour/commit and stay parity-identical
+        let mut st_pour_a = st_untraced.clone();
+        Arc::make_mut(&mut st_pour_a.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Top,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 300_000,
+            bounds: None,
+            polygon: Vec::new(),
+        });
+        let mut st_pour_b = st_pour_a.clone();
+        materialize_pours(&mut st_pour_a).unwrap();
+        let mut tr_pour = TraceRecorder::new();
+        tr_pour.emit_begin("pours_and_stitch");
+        crate::pours::materialize_pours_traced(&mut st_pour_b, Some(&mut tr_pour)).unwrap();
+        assert_eq!(st_pour_a.pours, st_pour_b.pours);
+
+        let scfg = tracera_core::StitchConfig {
+            net: "GND".into(),
+            pitch_nm: 3_000_000,
+        };
+        let n_a = crate::pours::stitch_vias(&mut st_pour_a, scfg.clone()).unwrap();
+        let n_b = crate::pours::stitch_vias_traced(&mut st_pour_b, scfg, Some(&mut tr_pour)).unwrap();
+        assert_eq!(n_a, n_b);
+        assert!(n_a > 0, "expected stitching vias between Top & Bottom GND pours");
+        assert_eq!(st_pour_a.vias, st_pour_b.vias);
+        assert_eq!(st_pour_a.pours, st_pour_b.pours);
+        let pour_types: Vec<String> = tr_pour
+            .to_jsonl()
+            .lines()
+            .map(|l| tracera_core::json::parse_json(l).unwrap().get("t").unwrap().as_str().unwrap().to_string())
+            .collect();
+        assert!(pour_types.iter().any(|t| t == "pour"), "expected pour events: {:?}", pour_types);
+        assert!(pour_types.iter().any(|t| t == "commit"), "expected commit event after stitch_vias_traced: {:?}", pour_types);
     }
 }

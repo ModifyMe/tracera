@@ -27,23 +27,23 @@ const MAX_VIOLATION_TEXT_CHARS: usize = 256;
 // Zero-Allocation Streaming JSON Writer
 // ---------------------------------------------------------------------------
 
-struct Jw(String);
+pub(crate) struct Jw(pub(crate) String);
 
 impl Jw {
     #[inline(never)]
-    fn raw(&mut self, s: &str) {
+    pub(crate) fn raw(&mut self, s: &str) {
         self.0.push_str(s);
     }
 
     #[inline(never)]
-    fn sep(&mut self, i: usize) {
+    pub(crate) fn sep(&mut self, i: usize) {
         if i > 0 {
             self.0.push(',');
         }
     }
 
     #[inline(never)]
-    fn key(&mut self, comma: bool, k: &str) {
+    pub(crate) fn key(&mut self, comma: bool, k: &str) {
         if comma {
             self.0.push(',');
         }
@@ -53,13 +53,13 @@ impl Jw {
     }
 
     #[inline(never)]
-    fn kv_i64(&mut self, comma: bool, k: &str, v: i64) {
+    pub(crate) fn kv_i64(&mut self, comma: bool, k: &str, v: i64) {
         self.key(comma, k);
         write_i64(&mut self.0, v);
     }
 
     #[inline(never)]
-    fn kv_opt_i64(&mut self, comma: bool, k: &str, v: Option<i64>) {
+    pub(crate) fn kv_opt_i64(&mut self, comma: bool, k: &str, v: Option<i64>) {
         self.key(comma, k);
         match v {
             Some(n) => write_i64(&mut self.0, n),
@@ -68,19 +68,19 @@ impl Jw {
     }
 
     #[inline(never)]
-    fn kv_bool(&mut self, comma: bool, k: &str, v: bool) {
+    pub(crate) fn kv_bool(&mut self, comma: bool, k: &str, v: bool) {
         self.key(comma, k);
         self.0.push_str(if v { "true" } else { "false" });
     }
 
     #[inline(never)]
-    fn kv_str(&mut self, comma: bool, k: &str, v: &str) {
+    pub(crate) fn kv_str(&mut self, comma: bool, k: &str, v: &str) {
         self.key(comma, k);
         write_json_str(v, &mut self.0);
     }
 
     #[inline(never)]
-    fn kv_opt_str(&mut self, comma: bool, k: &str, v: Option<&str>) {
+    pub(crate) fn kv_opt_str(&mut self, comma: bool, k: &str, v: Option<&str>) {
         self.key(comma, k);
         match v {
             Some(s) => write_json_str(s, &mut self.0),
@@ -89,7 +89,7 @@ impl Jw {
     }
 
     #[inline(never)]
-    fn pt(&mut self, p: Pt) {
+    pub(crate) fn pt(&mut self, p: Pt) {
         self.0.push('[');
         write_i64(&mut self.0, p.x);
         self.0.push(',');
@@ -98,13 +98,13 @@ impl Jw {
     }
 
     #[inline(never)]
-    fn kv_pt(&mut self, comma: bool, k: &str, p: Pt) {
+    pub(crate) fn kv_pt(&mut self, comma: bool, k: &str, p: Pt) {
         self.key(comma, k);
         self.pt(p);
     }
 
     #[inline(never)]
-    fn pts(&mut self, pts: &[Pt]) {
+    pub(crate) fn pts(&mut self, pts: &[Pt]) {
         self.0.push('[');
         for (i, &p) in pts.iter().enumerate() {
             if i > 0 {
@@ -116,7 +116,7 @@ impl Jw {
     }
 
     #[inline(never)]
-    fn rect(&mut self, r: RectNm) {
+    pub(crate) fn rect(&mut self, r: RectNm) {
         self.0.push('[');
         write_i64(&mut self.0, r.min_x);
         self.0.push(',');
@@ -129,7 +129,7 @@ impl Jw {
     }
 
     #[inline(never)]
-    fn kv_rect(&mut self, comma: bool, k: &str, r: RectNm) {
+    pub(crate) fn kv_rect(&mut self, comma: bool, k: &str, r: RectNm) {
         self.key(comma, k);
         self.rect(r);
     }
@@ -193,7 +193,7 @@ fn write_origin(w: &mut Jw, o: &CopperOrigin) {
 }
 
 #[inline(never)]
-fn write_outline(w: &mut Jw, state: &BoardState) {
+pub(crate) fn write_outline(w: &mut Jw, state: &BoardState) {
     let Some(o) = state.outline.as_ref() else {
         w.raw("null");
         return;
@@ -305,9 +305,13 @@ fn write_panel(w: &mut Jw, panel: Option<PanelConfig>) {
 }
 
 #[inline(never)]
-fn write_component(w: &mut Jw, c: &Component, pad_to_net: &[((&str, &str), &str)]) {
-    w.raw("{");
-    w.kv_str(false, "refdes", &c.refdes);
+pub(crate) fn write_component_fields(
+    w: &mut Jw,
+    leading_comma: bool,
+    c: &Component,
+    pad_to_net: &[((&str, &str), &str)],
+) {
+    w.kv_str(leading_comma, "refdes", &c.refdes);
     w.kv_str(true, "footprint_name", &c.footprint_name);
     w.kv_str(true, "value", &c.value);
     w.kv_opt_str(true, "lcsc", c.lcsc.as_deref());
@@ -472,11 +476,18 @@ fn write_component(w: &mut Jw, c: &Component, pad_to_net: &[((&str, &str), &str)
         w.kv_bool(true, "tented_bottom", tv.tented_bottom);
         w.raw("}");
     }
-    w.raw("]}");
+    w.raw("]");
 }
 
 #[inline(never)]
-fn write_via(w: &mut Jw, v: &Via) {
+pub(crate) fn write_component(w: &mut Jw, c: &Component, pad_to_net: &[((&str, &str), &str)]) {
+    w.raw("{");
+    write_component_fields(w, false, c, pad_to_net);
+    w.raw("}");
+}
+
+#[inline(never)]
+pub(crate) fn write_via(w: &mut Jw, v: &Via) {
     w.raw("{");
     w.kv_pt(false, "pos", v.pos);
     w.kv_i64(true, "drill_nm", v.drill_nm);
@@ -492,6 +503,105 @@ fn write_via(w: &mut Jw, v: &Via) {
     w.kv_str(true, "kind", v.kind.as_str());
     w.kv_bool(true, "filled_capped", v.filled_capped);
     w.raw("}");
+}
+
+#[inline(never)]
+pub(crate) fn write_track(w: &mut Jw, t: &crate::board::TrackSegment) {
+    w.raw("{");
+    w.kv_str(false, "layer", t.layer.as_str());
+    w.kv_pt(true, "a", t.a);
+    w.kv_pt(true, "b", t.b);
+    w.kv_i64(true, "width_nm", t.width_nm);
+    w.kv_str(true, "net", &t.net);
+    w.key(true, "origin");
+    write_origin(w, &t.origin);
+    w.kv_bool(true, "locked", t.locked);
+    w.raw("}");
+}
+
+#[inline(never)]
+pub(crate) fn write_net_fields(w: &mut Jw, leading_comma: bool, n: &crate::board::Net) {
+    w.kv_str(leading_comma, "name", &n.name);
+    w.kv_bool(true, "power_source", n.power_source);
+    w.key(true, "pads");
+    w.raw("[");
+    for (j, pr) in n.pads.iter().enumerate() {
+        w.sep(j);
+        w.raw("{");
+        w.kv_str(false, "refdes", &pr.refdes);
+        w.kv_str(true, "pad_id", &pr.pad_id);
+        w.raw("}");
+    }
+    w.raw("]");
+    w.key(true, "class");
+    w.raw("{");
+    w.kv_opt_i64(false, "width_nm", n.class.width_nm);
+    w.kv_opt_i64(true, "clearance_nm", n.class.clearance_nm);
+    w.kv_opt_i64(true, "via_drill_nm", n.class.via_drill_nm);
+    w.kv_opt_i64(true, "via_od_nm", n.class.via_od_nm);
+    w.kv_i64(true, "priority", n.class.priority as i64);
+    w.kv_opt_i64(
+        true,
+        "voltage_coated_warn_v",
+        n.class.voltage_coated_warn_v.map(|v| v as i64),
+    );
+    w.kv_opt_i64(true, "voltage_mv", n.class.voltage_mv);
+    w.kv_opt_i64(true, "current_ma", n.class.current_ma);
+    w.raw("}");
+}
+
+#[inline(never)]
+pub(crate) fn write_pour_shapes(w: &mut Jw, shapes: &[crate::board::PourShape]) {
+    w.raw("[");
+    for (j, s) in shapes.iter().enumerate() {
+        w.sep(j);
+        w.raw("{");
+        w.key(false, "outer");
+        w.pts(&s.outer);
+        w.key(true, "holes");
+        w.raw("[");
+        for (k, h) in s.holes.iter().enumerate() {
+            w.sep(k);
+            w.pts(h);
+        }
+        w.raw("]}");
+    }
+    w.raw("]");
+}
+
+#[inline(never)]
+pub(crate) fn write_pour_spokes(w: &mut Jw, spokes: &[crate::board::ThermalSpoke]) {
+    w.raw("[");
+    for (j, sp) in spokes.iter().enumerate() {
+        w.sep(j);
+        w.raw("{");
+        w.kv_str(false, "layer", sp.layer.as_str());
+        w.kv_pt(true, "a", sp.a);
+        w.kv_pt(true, "b", sp.b);
+        w.kv_i64(true, "width_nm", sp.width_nm);
+        w.kv_str(true, "net", &sp.net);
+        w.raw("}");
+    }
+    w.raw("]");
+}
+
+#[inline(never)]
+pub(crate) fn build_pad_to_net(st: &BoardState) -> Vec<((&str, &str), &str)> {
+    let mut pad_to_net: Vec<((&str, &str), &str)> = Vec::new();
+    for net in st.nets.values() {
+        for pr in &net.pads {
+            let key = (pr.refdes.as_str(), pr.pad_id.as_str());
+            if let Err(idx) = pad_to_net.binary_search_by_key(&key, |e| e.0) {
+                let mut i = pad_to_net.len();
+                pad_to_net.push((key, net.name.as_str()));
+                while i > idx {
+                    pad_to_net.swap(i - 1, i);
+                    i -= 1;
+                }
+            }
+        }
+    }
+    pad_to_net
 }
 
 /// Stream `BoardState` directly into a canonical deterministic single-line `board_ir_v1` JSON string
@@ -517,20 +627,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     };
 
     let lc = st.layer_count();
-    let mut pad_to_net: Vec<((&str, &str), &str)> = Vec::new();
-    for net in st.nets.values() {
-        for pr in &net.pads {
-            let key = (pr.refdes.as_str(), pr.pad_id.as_str());
-            if let Err(idx) = pad_to_net.binary_search_by_key(&key, |e| e.0) {
-                let mut i = pad_to_net.len();
-                pad_to_net.push((key, net.name.as_str()));
-                while i > idx {
-                    pad_to_net.swap(i - 1, i);
-                    i -= 1;
-                }
-            }
-        }
-    }
+    let pad_to_net = build_pad_to_net(st);
 
     let mut w = Jw(String::with_capacity(4096));
     w.raw("{");
@@ -558,33 +655,8 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     for (i, n) in st.nets.values().enumerate() {
         w.sep(i);
         w.raw("{");
-        w.kv_str(false, "name", &n.name);
-        w.kv_bool(true, "power_source", n.power_source);
-        w.key(true, "pads");
-        w.raw("[");
-        for (j, pr) in n.pads.iter().enumerate() {
-            w.sep(j);
-            w.raw("{");
-            w.kv_str(false, "refdes", &pr.refdes);
-            w.kv_str(true, "pad_id", &pr.pad_id);
-            w.raw("}");
-        }
-        w.raw("]");
-        w.key(true, "class");
-        w.raw("{");
-        w.kv_opt_i64(false, "width_nm", n.class.width_nm);
-        w.kv_opt_i64(true, "clearance_nm", n.class.clearance_nm);
-        w.kv_opt_i64(true, "via_drill_nm", n.class.via_drill_nm);
-        w.kv_opt_i64(true, "via_od_nm", n.class.via_od_nm);
-        w.kv_i64(true, "priority", n.class.priority as i64);
-        w.kv_opt_i64(
-            true,
-            "voltage_coated_warn_v",
-            n.class.voltage_coated_warn_v.map(|v| v as i64),
-        );
-        w.kv_opt_i64(true, "voltage_mv", n.class.voltage_mv);
-        w.kv_opt_i64(true, "current_ma", n.class.current_ma);
-        w.raw("}}");
+        write_net_fields(&mut w, false, n);
+        w.raw("}");
     }
     w.raw("]");
 
@@ -625,16 +697,7 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
     w.raw("[");
     for (i, t) in st.tracks.iter().enumerate() {
         w.sep(i);
-        w.raw("{");
-        w.kv_str(false, "layer", t.layer.as_str());
-        w.kv_pt(true, "a", t.a);
-        w.kv_pt(true, "b", t.b);
-        w.kv_i64(true, "width_nm", t.width_nm);
-        w.kv_str(true, "net", &t.net);
-        w.key(true, "origin");
-        write_origin(&mut w, &t.origin);
-        w.kv_bool(true, "locked", t.locked);
-        w.raw("}");
+        write_track(&mut w, t);
     }
     w.raw("]");
 
@@ -676,34 +739,10 @@ pub fn board_to_ir_json_string(state: &BoardState, expand_panel_if_present: bool
         w.kv_str(true, "layer", p.layer.as_str());
         w.kv_i64(true, "clearance_nm", p.clearance_nm);
         w.key(true, "shapes");
-        w.raw("[");
-        for (j, s) in p.shapes.iter().enumerate() {
-            w.sep(j);
-            w.raw("{");
-            w.key(false, "outer");
-            w.pts(&s.outer);
-            w.key(true, "holes");
-            w.raw("[");
-            for (k, h) in s.holes.iter().enumerate() {
-                w.sep(k);
-                w.pts(h);
-            }
-            w.raw("]}");
-        }
-        w.raw("]");
+        write_pour_shapes(&mut w, &p.shapes);
         w.key(true, "spokes");
-        w.raw("[");
-        for (j, sp) in p.spokes.iter().enumerate() {
-            w.sep(j);
-            w.raw("{");
-            w.kv_str(false, "layer", sp.layer.as_str());
-            w.kv_pt(true, "a", sp.a);
-            w.kv_pt(true, "b", sp.b);
-            w.kv_i64(true, "width_nm", sp.width_nm);
-            w.kv_str(true, "net", &sp.net);
-            w.raw("}");
-        }
-        w.raw("]}");
+        write_pour_spokes(&mut w, &p.spokes);
+        w.raw("}");
     }
     w.raw("]");
 

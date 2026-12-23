@@ -13,7 +13,8 @@ use tracera_core::{
     validate_model3d_path, validate_panel_config, BoardOutline, BoardState, CardinalDir, Component,
     CopperOrigin,
     CoreError, DesignRules, DiffPair, EvalHooks, HoleType, Keepout, KeepoutLayers, KeepoutShape,
-    Layer, Model3dRef, MountType, Net, NetClass, Pad, PadRef, PadShape, PanelConfig, PanelStyle,
+    Layer, Model3dRef, MountType, MoveWhy, Net, NetClass, Pad, PadRef, PadShape, PanelConfig,
+    PanelStyle,
     PinType, PlacementConstraint, PlaneIntent, Pt, RectNm, RouteConfig, ScalarValue, SilkLabel,
     StackupKind, StitchConfig, TeardropConfig, TrackSegment, Via, ViaKind, MAX_BOARD_DIM_NM,
     MAX_COMPONENTS, MAX_CUTOUTS, MAX_DEF_RECURSION, MAX_EVAL_STEPS, MAX_LABELS, MAX_LABEL_CHARS,
@@ -39,8 +40,8 @@ const MAX_EVAL_VAL_NODES: usize = 100_000;
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt, UnaryOp};
 use crate::parser::parse_script;
 use crate::placer::{
-    check_placement_cycles, legalize_with_rot_locks, optimize_placement_with_rot_locks,
-    resolve_placement_with_rot_locks,
+    check_placement_cycles, legalize_with_rot_locks_traced,
+    optimize_placement_with_rot_locks_traced, resolve_placement_with_rot_locks_traced,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -939,14 +940,21 @@ pub fn eval_script_with_forced_rules(
         }
     }
     if !errs.is_empty() {
+        ctx.trace_set_line(None);
         return Err(CoreError::new(errs.join("\n")));
     }
     ctx.finalize_unused_nc();
+    ctx.trace_set_line(None);
     // Resolve any pending dirty placement constraints and refresh auto-refdes before exiting
     if ctx.state.outline.is_some() {
         if !ctx.state.placement_dirty.is_empty() {
             let rot_locks = ctx.state.explicit_rot_refs.clone();
-            resolve_placement_with_rot_locks(ctx.state, false, &rot_locks)?;
+            resolve_placement_with_rot_locks_traced(
+                ctx.state,
+                false,
+                &rot_locks,
+                ctx.hooks.trace(),
+            )?;
         }
         refresh_auto_refdes(ctx.state);
     }
@@ -1192,6 +1200,94 @@ fn suggest_builtin_fn(name: &str) -> Option<&'static str> {
 
 impl<'a> Evaluator<'a> {
     #[inline(never)]
+    fn trace_set_line(&mut self, line: Option<usize>) {
+        if let Some(tr) = self.hooks.trace() {
+            tr.set_line(line);
+        }
+    }
+
+    #[inline(never)]
+    fn trace_board(&mut self) {
+        if let Some(tr) = self.hooks.trace() {
+            tr.emit_board(self.state);
+        }
+    }
+
+    #[inline(never)]
+    fn trace_part(&mut self, refdes: &str) {
+        if let Some(tr) = self.hooks.trace() {
+            if let Some(comp) = self.state.components.get(refdes) {
+                tr.emit_part(comp, self.state);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn trace_move(
+        &mut self,
+        refdes: &str,
+        from: Pt,
+        to: Pt,
+        rot_from: i32,
+        rot_to: i32,
+        why: MoveWhy,
+    ) {
+        if let Some(tr) = self.hooks.trace() {
+            tr.emit_move(refdes, from, to, rot_from, rot_to, why);
+        }
+    }
+
+    #[inline(never)]
+    fn trace_gone(&mut self, refdes: &str) {
+        if let Some(tr) = self.hooks.trace() {
+            tr.emit_gone(refdes);
+        }
+    }
+
+    #[inline(never)]
+    fn trace_net(&mut self, net_name: &str) {
+        if let Some(tr) = self.hooks.trace() {
+            if let Some(net) = self.state.nets.get(net_name) {
+                tr.emit_net(net);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn trace_sync_parts_and_nets(&mut self) {
+        if let Some(tr) = self.hooks.trace() {
+            for comp in self.state.components.values() {
+                tr.emit_part(comp, self.state);
+            }
+            for net in self.state.nets.values() {
+                tr.emit_net(net);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn trace_comp_mutation(&mut self, refdes: &str, prev: &Component, cur: &Component) {
+        if prev == cur {
+            return;
+        }
+        let mut prev_moved = prev.clone();
+        prev_moved.pos = cur.pos;
+        prev_moved.rot_mdeg = cur.rot_mdeg;
+        if prev_moved == *cur {
+            self.trace_move(
+                refdes,
+                prev.pos,
+                cur.pos,
+                prev.rot_mdeg,
+                cur.rot_mdeg,
+                MoveWhy::Place,
+            );
+        } else {
+            self.trace_part(refdes);
+        }
+    }
+
+    #[inline(never)]
     fn finalize_unused_nc(&mut self) {
         if self.auto_unused_nc_comps.is_empty() {
             return;
@@ -1345,6 +1441,14 @@ impl<'a> Evaluator<'a> {
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> Result<(), CoreError> {
+        if self.import_depth == 0 && !self.in_trc_delta {
+            let stmt_line = match stmt {
+                Stmt::Def { line, .. } | Stmt::Assign { line, .. } | Stmt::Expr { line, .. } => {
+                    *line
+                }
+            };
+            self.trace_set_line(Some(stmt_line));
+        }
         match stmt {
             Stmt::Def {
                 name,
@@ -1601,9 +1705,10 @@ impl<'a> Evaluator<'a> {
         if let Some(c) = constraint {
             Arc::make_mut(&mut self.state.placement_dag).insert(refdes.clone(), c);
             check_placement_cycles(&self.state.placement_dag)?;
-            Arc::make_mut(&mut self.state.placement_dirty).insert(refdes);
+            Arc::make_mut(&mut self.state.placement_dirty).insert(refdes.clone());
         }
         self.state.pours_dirty = true;
+        self.trace_part(&refdes);
         Ok(())
     }
 
@@ -2023,6 +2128,7 @@ impl<'a> Evaluator<'a> {
         let dag_keys: Vec<String> = self.state.placement_dag.keys().cloned().collect();
         Arc::make_mut(&mut self.state.placement_dirty).extend(dag_keys);
         self.state.pours_dirty = true;
+        self.trace_board();
     }
 
     #[inline(never)]
@@ -2999,7 +3105,7 @@ impl<'a> Evaluator<'a> {
                     self.guarded_autoplace()?
                 } else {
                     let rot_locks = self.state.explicit_rot_refs.clone();
-                    legalize_with_rot_locks(self.state, &rot_locks)?
+                    legalize_with_rot_locks_traced(self.state, &rot_locks, self.hooks.trace())?
                 };
                 refresh_auto_refdes(self.state);
                 self.outcome.moved = moved;
@@ -3052,7 +3158,12 @@ impl<'a> Evaluator<'a> {
                 self.require_board("autoroute", line)?;
                 if !self.state.placement_dirty.is_empty() {
                     let rot_locks = self.state.explicit_rot_refs.clone();
-                    resolve_placement_with_rot_locks(self.state, false, &rot_locks)?;
+                    resolve_placement_with_rot_locks_traced(
+                        self.state,
+                        false,
+                        &rot_locks,
+                        self.hooks.trace(),
+                    )?;
                 }
                 let ripup_raw = kw
                     .get("ripup")
@@ -3258,13 +3369,32 @@ impl<'a> Evaluator<'a> {
             self.state.placement_dirty.clone(),
         );
         let rot_locks = self.state.explicit_rot_refs.clone();
-        let moved = optimize_placement_with_rot_locks(self.state, &self.clusters, &rot_locks)?;
+        let moved = optimize_placement_with_rot_locks_traced(
+            self.state,
+            &self.clusters,
+            &rot_locks,
+            self.hooks.trace(),
+        )?;
         let d = self.placement_drc()?;
         if d > 0 {
             let opt = std::mem::replace(&mut self.state.components, c0);
             self.state.placement_dirty = d0;
-            let plain = legalize_with_rot_locks(self.state, &rot_locks)?;
+            let plain = legalize_with_rot_locks_traced(self.state, &rot_locks, None)?;
             if self.placement_drc()? < d {
+                if let Some(tr) = self.hooks.trace() {
+                    for (refdes, cur) in self.state.components.iter() {
+                        if let Some(prev) = opt.get(refdes) {
+                            tr.emit_move(
+                                refdes,
+                                prev.pos,
+                                cur.pos,
+                                prev.rot_mdeg,
+                                cur.rot_mdeg,
+                                MoveWhy::Legalize,
+                            );
+                        }
+                    }
+                }
                 return Ok(plain);
             }
             self.state.components = opt;
@@ -3298,7 +3428,12 @@ impl<'a> Evaluator<'a> {
         };
         if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
             let rot_locks = self.state.explicit_rot_refs.clone();
-            resolve_placement_with_rot_locks(self.state, false, &rot_locks)?;
+            resolve_placement_with_rot_locks_traced(
+                self.state,
+                false,
+                &rot_locks,
+                self.hooks.trace(),
+            )?;
         }
         let Some(removed_comp) = Arc::make_mut(&mut self.state.components).remove(&refdes) else {
             return Err(line_err3(line, "component '", &refdes, "' does not exist"));
@@ -3343,6 +3478,7 @@ impl<'a> Evaluator<'a> {
         // Prune pads from nets and collect affected/ghost nets
         let mut ghost_nets = BTreeSet::new();
         let mut singleton_nets = BTreeSet::new();
+        let mut modified_nets: Vec<String> = Vec::new();
         {
             let nets = Arc::make_mut(&mut self.state.nets);
             for (nname, net) in nets.iter_mut() {
@@ -3351,8 +3487,11 @@ impl<'a> Evaluator<'a> {
                 if net.pads.len() < before {
                     if net.pads.is_empty() {
                         ghost_nets.insert(nname.clone());
-                    } else if net.pads.len() < 2 {
-                        singleton_nets.insert(nname.clone());
+                    } else {
+                        modified_nets.push(nname.clone());
+                        if net.pads.len() < 2 {
+                            singleton_nets.insert(nname.clone());
+                        }
                     }
                 }
             }
@@ -3396,6 +3535,10 @@ impl<'a> Evaluator<'a> {
         Arc::make_mut(&mut self.state.labels)
             .retain(|l| l.auto_refdes.as_deref() != Some(refdes.as_str()));
         self.state.pours_dirty = true;
+        self.trace_gone(&refdes);
+        for nname in &modified_nets {
+            self.trace_net(nname);
+        }
         Ok(Val::Unit)
     }
 
@@ -3544,6 +3687,7 @@ impl<'a> Evaluator<'a> {
                     &singleton_nets,
                 );
                 self.state.pours_dirty = true;
+                self.trace_net(&net_name);
                 Ok(Val::NetRef(net_name))
             }
             "diff_pair" => {
@@ -3633,12 +3777,16 @@ impl<'a> Evaluator<'a> {
                     !((d.net_p == np && d.net_n == nn) || (d.net_p == nn && d.net_n == np))
                 });
                 dp.push(DiffPair {
-                    net_p: np,
-                    net_n: nn,
+                    net_p: np.clone(),
+                    net_n: nn.clone(),
                     max_skew_nm: max_skew,
                     gap_nm,
                     impedance_ohm,
                 });
+                if impedance_ohm.is_some() {
+                    self.trace_net(&np);
+                    self.trace_net(&nn);
+                }
                 Ok(Val::Unit)
             }
             "pour" => self.eval_pour_builtin(pos, kw, line),
@@ -4001,7 +4149,12 @@ impl<'a> Evaluator<'a> {
         self.require_board("route", line)?;
         if !self.state.placement_dirty.is_empty() {
             let rot_locks = self.state.explicit_rot_refs.clone();
-        resolve_placement_with_rot_locks(self.state, false, &rot_locks)?;
+            resolve_placement_with_rot_locks_traced(
+                self.state,
+                false,
+                &rot_locks,
+                self.hooks.trace(),
+            )?;
         }
         let net_name = pos
             .first()
@@ -4404,6 +4557,8 @@ impl<'a> Evaluator<'a> {
                     parsed.rules = fr.clone();
                 }
                 *self.state = parsed;
+                self.trace_board();
+                self.trace_sync_parts_and_nets();
                 self.outcome.notes.extend(notes);
                 Ok(Val::BoardRef)
             }
@@ -4433,6 +4588,7 @@ impl<'a> Evaluator<'a> {
                     summary.components, summary.nets
                 ));
                 self.outcome.notes.extend(summary.notes);
+                self.trace_sync_parts_and_nets();
                 Ok(Val::Unit)
             }
             "import_netlist" => self.eval_import_netlist_builtin(pos, kw, line),
@@ -4567,7 +4723,12 @@ impl<'a> Evaluator<'a> {
         let params = kwargs_to_json(kw, &["op"], line)?;
         if self.state.outline.is_some() && !self.state.placement_dirty.is_empty() {
             let rot_locks = self.state.explicit_rot_refs.clone();
-        resolve_placement_with_rot_locks(self.state, false, &rot_locks)?;
+            resolve_placement_with_rot_locks_traced(
+                self.state,
+                false,
+                &rot_locks,
+                self.hooks.trace(),
+            )?;
         }
         let snapshot = self.state.clone();
         let out = match self.hooks.apply_plugin_transform(self.state, op, &params) {
@@ -4819,6 +4980,7 @@ impl<'a> Evaluator<'a> {
         }
 
         self.state.pours_dirty = true;
+        self.trace_sync_parts_and_nets();
         self.outcome.notes.push(format!(
             "imported netlist: {} net(s), {} warning(s)",
             wired_nets,
@@ -4901,6 +5063,11 @@ impl<'a> Evaluator<'a> {
                     .get(&refdes)
                     .ok_or_else(|| line_err3(line, "unknown component '", &refdes, "'"))?
                     .clone();
+                let prev_comp = if self.hooks.trace().is_some() {
+                    Some(comp.clone())
+                } else {
+                    None
+                };
                 let prev_pos = comp.pos;
                 let prev_rot = comp.rot_mdeg;
                 let prev_side = comp.side;
@@ -4947,6 +5114,9 @@ impl<'a> Evaluator<'a> {
                 }
                 if !matches!(op, "rating" | "group" | "height" | "model3d") {
                     self.state.pours_dirty = true;
+                }
+                if let Some(ref prev) = prev_comp {
+                    self.trace_comp_mutation(&refdes, prev, &comp);
                 }
                 if let Some(new_ref) = custom_ref {
                     if new_ref != refdes {
@@ -5013,11 +5183,17 @@ impl<'a> Evaluator<'a> {
                 dirty.insert(new_ref.to_string());
             }
         }
+        let mut modified_nets: Vec<String> = Vec::new();
         for net in Arc::make_mut(&mut self.state.nets).values_mut() {
+            let mut changed = false;
             for pr in &mut net.pads {
                 if pr.refdes == old_ref {
                     pr.refdes = new_ref.to_string();
+                    changed = true;
                 }
+            }
+            if changed {
+                modified_nets.push(net.name.clone());
             }
         }
         for label in Arc::make_mut(&mut self.state.labels).iter_mut() {
@@ -5049,6 +5225,11 @@ impl<'a> Evaluator<'a> {
             }
         }
         self.state.pours_dirty = true;
+        self.trace_gone(old_ref);
+        self.trace_part(new_ref);
+        for nname in &modified_nets {
+            self.trace_net(nname);
+        }
         Ok(())
     }
 
@@ -5106,6 +5287,7 @@ impl<'a> Evaluator<'a> {
                 outline.corner_radius_nm = r;
                 outline.outer = poly;
                 self.state.pours_dirty = true;
+                self.trace_board();
                 Ok(())
             }
             "mount_holes" => {
@@ -5211,8 +5393,9 @@ impl<'a> Evaluator<'a> {
                         block_pour: !plated,
                         block_vias: true,
                         block_components: true,
-                        owner_ref: Some(refdes),
+                        owner_ref: Some(refdes.clone()),
                     });
+                    self.trace_part(&refdes);
                 }
                 self.state.pours_dirty = true;
                 Ok(())
@@ -5294,6 +5477,7 @@ impl<'a> Evaluator<'a> {
                 }
                 outline.cutouts.push(cut_pts);
                 self.state.pours_dirty = true;
+                self.trace_board();
                 Ok(())
             }
             "fiducial" => Err(line_err(line, "fiducial() is a standalone component constructor, not a board pipe — write FID1 = fiducial() | at(5, 5)")),
@@ -6061,6 +6245,7 @@ impl<'a> Evaluator<'a> {
         if let Some(note) = safety_note {
             self.outcome.notes.push(note);
         }
+        self.trace_net(net_name);
         Ok(())
     }
 }
@@ -9766,5 +9951,234 @@ keepout(4, 4, at=(25, 20), layers="top", copper=false, pour=true, name="ant", ow
         assert_eq!(st.components["U144"].pads.len(), 144);
         assert_eq!(st.components["U144"].body.width(), 20_000_000);
         assert_eq!(st.components["U64_CUSTOM"].body.width(), 12_000_000);
+    }
+
+    struct TestTraceHooks {
+        trace: tracera_core::TraceRecorder,
+    }
+
+    impl TestTraceHooks {
+        fn new() -> Self {
+            Self {
+                trace: tracera_core::TraceRecorder::new(),
+            }
+        }
+    }
+
+    impl EvalHooks for TestTraceHooks {
+        fn autoroute(
+            &mut self,
+            state: &mut BoardState,
+            cfg: RouteConfig,
+        ) -> Result<String, CoreError> {
+            NoopHooks.autoroute(state, cfg)
+        }
+        fn materialize_pours(&mut self, state: &mut BoardState) -> Result<(), CoreError> {
+            NoopHooks.materialize_pours(state)
+        }
+        fn stitch_vias(
+            &mut self,
+            state: &mut BoardState,
+            cfg: StitchConfig,
+        ) -> Result<usize, CoreError> {
+            NoopHooks.stitch_vias(state, cfg)
+        }
+        fn verify(&mut self, state: &mut BoardState) -> Result<tracera_core::VerifyReport, CoreError> {
+            NoopHooks.verify(state)
+        }
+        fn trace(&mut self) -> Option<&mut tracera_core::TraceRecorder> {
+            Some(&mut self.trace)
+        }
+    }
+
+    #[test]
+    fn test_trace_eval_and_placer_events_and_parity() {
+        let script1 = "\
+board(40, 30)
+U1 = soic(8, unused=\"nc\") | at(\"center\")
+R1 = res(\"0603\", \"10k\") | at(10, 10)
+R2 = res(\"0603\", \"10k\") | at(10, 10)
+R3 = res(\"0603\", \"10k\") | at(0.1, 15)
+keepout(6, 6, at=(30, 15))
+R4 = res(\"0603\", \"10k\") | at(30, 15)
+net(\"SIG1\", [U1.1, R1.1, R2.1]) | class(width=0.3)
+legalize()
+R5 = res(\"0603\", \"1k\")
+net(\"SIG2\", [U1.2, R5.1])
+autoplace()
+";
+        let script2 = "\
+R1 | at(12, 12)
+R1 | rot(90)
+R1 | value(\"4.7k\")
+R1 | dnp()
+remove(R2)
+";
+
+        let mut st_off = BoardState::new();
+        let mut noop = NoopHooks;
+        eval_script(&mut st_off, script1, &mut noop).unwrap();
+        eval_script(&mut st_off, script2, &mut noop).unwrap();
+
+        let mut st_on = BoardState::new();
+        let mut th = TestTraceHooks::new();
+        eval_script(&mut st_on, script1, &mut th).unwrap();
+        assert_eq!(th.trace.current_line(), None);
+        eval_script(&mut st_on, script2, &mut th).unwrap();
+        assert_eq!(th.trace.current_line(), None);
+
+        // Recording ON vs OFF must produce 100% identical BoardState.
+        assert_eq!(st_on.outline, st_off.outline);
+        assert_eq!(st_on.components, st_off.components);
+        assert_eq!(st_on.nets, st_off.nets);
+        assert_eq!(st_on.placement_dag, st_off.placement_dag);
+        assert_eq!(st_on.placement_dirty, st_off.placement_dirty);
+        assert_eq!(st_on.explicit_rot_refs, st_off.explicit_rot_refs);
+        assert_eq!(st_on.keepouts, st_off.keepouts);
+        assert_eq!(st_on.labels, st_off.labels);
+        assert_eq!(
+            tracera_core::board_to_ir_json_string(&st_on, false),
+            tracera_core::board_to_ir_json_string(&st_off, false),
+        );
+
+        let events: Vec<Json> = th
+            .trace
+            .to_jsonl()
+            .lines()
+            .map(|l| tracera_core::json::parse_json(l).expect("valid trace json"))
+            .collect();
+
+        let has = |t: &str, line: Option<i64>| {
+            events.iter().any(|e| {
+                e.get("t").and_then(Json::as_str) == Some(t)
+                    && line.is_none_or(|ln| e.get("line").and_then(Json::as_i64) == Some(ln))
+            })
+        };
+        let has_move = |why: &str, line: Option<i64>| {
+            events.iter().any(|e| {
+                e.get("t").and_then(Json::as_str) == Some("move")
+                    && e.get("why").and_then(Json::as_str) == Some(why)
+                    && line.is_none_or(|ln| e.get("line").and_then(Json::as_i64) == Some(ln))
+            })
+        };
+
+        assert!(has("board", Some(1)), "expected board event on line 1");
+        assert!(has("part", Some(2)), "expected U1 part event on line 2");
+        assert!(has("net", Some(8)), "expected SIG1 net event on line 8");
+        assert!(has_move("place", Some(9)), "expected place move for U1 on legalize line 9");
+        assert!(has_move("legalize", Some(9)), "expected legalize move for R1/R2 on line 9");
+        assert!(has_move("edge_clamp", Some(9)), "expected edge_clamp move for R3 on line 9");
+        assert!(has_move("keepout", Some(9)), "expected keepout move for R4 on line 9");
+        assert!(has_move("optimize", Some(12)), "expected optimize move for R5 on autoplace line 12");
+        assert!(has_move("place", Some(1)), "expected Turn-2 R1 | at() move on line 1");
+        assert!(has_move("place", Some(2)), "expected Turn-2 R1 | rot() move on line 2");
+        assert!(has("part", Some(3)), "expected Turn-2 R1 | value() part on line 3");
+        assert!(has("part", Some(4)), "expected Turn-2 R1 | dnp() part on line 4");
+        assert!(
+            events.iter().any(|e| {
+                e.get("t").and_then(Json::as_str) == Some("gone")
+                    && e.get("ref").and_then(Json::as_str) == Some("R2")
+                    && e.get("line").and_then(Json::as_i64) == Some(5)
+            }),
+            "expected gone event for R2 on Turn-2 line 5"
+        );
+
+        // Replay parity: every move must have continuous (from -> to, rot_from -> rot_to)
+        // and final replayed poses must match st_on.components exactly.
+        let mut replayed: BTreeMap<String, (Pt, i32)> = BTreeMap::new();
+        for ev in &events {
+            let t = ev.get("t").and_then(Json::as_str).unwrap();
+            match t {
+                "part" => {
+                    let r = ev.get("refdes").and_then(Json::as_str).unwrap().to_string();
+                    let pos = ev.get("pos").and_then(Json::as_arr).unwrap();
+                    let pt = Pt::new(pos[0].as_i64().unwrap(), pos[1].as_i64().unwrap());
+                    let rot = ev.get("rot_mdeg").and_then(Json::as_i64).unwrap() as i32;
+                    replayed.insert(r, (pt, rot));
+                }
+                "move" => {
+                    let r = ev.get("ref").and_then(Json::as_str).unwrap();
+                    let f = ev.get("from").and_then(Json::as_arr).unwrap();
+                    let to = ev.get("to").and_then(Json::as_arr).unwrap();
+                    let from_pt = Pt::new(f[0].as_i64().unwrap(), f[1].as_i64().unwrap());
+                    let to_pt = Pt::new(to[0].as_i64().unwrap(), to[1].as_i64().unwrap());
+                    let rf = ev.get("rot_from").and_then(Json::as_i64).unwrap() as i32;
+                    let rt = ev.get("rot_to").and_then(Json::as_i64).unwrap() as i32;
+                    assert!(
+                        from_pt != to_pt || rf != rt,
+                        "no-op move emitted for {}",
+                        r
+                    );
+                    let cur = replayed.get_mut(r).expect("move for unknown part");
+                    assert_eq!(
+                        *cur,
+                        (from_pt, rf),
+                        "move discontinuity for {}: expected {:?}, got {:?}",
+                        r,
+                        *cur,
+                        (from_pt, rf)
+                    );
+                    *cur = (to_pt, rt);
+                }
+                "gone" => {
+                    let r = ev.get("ref").and_then(Json::as_str).unwrap();
+                    replayed.remove(r);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(replayed.len(), st_on.components.len());
+        for (refdes, comp) in st_on.components.iter() {
+            assert_eq!(
+                replayed.get(refdes),
+                Some(&(comp.pos, comp.rot_mdeg)),
+                "replayed pose mismatch for {}",
+                refdes
+            );
+        }
+    }
+
+    #[test]
+    fn test_trace_direct_placer_traced_and_rename_parity() {
+        let src = "\
+board(40, 30) | corner_radius(2.0)
+U1 = soic(8, unused=\"nc\") | at(20, 15)
+R1 = res(\"0603\", \"10k\") | at(20, 15)
+R2 = res(\"0603\", \"10k\")
+net(\"N1\", [U1.1, R1.1, R2.1])
+";
+        let mut st_off = BoardState::new();
+        eval_script(&mut st_off, src, &mut NoopHooks).unwrap();
+        crate::placer::legalize(&mut st_off).unwrap();
+        crate::placer::optimize_placement(&mut st_off, &[]).unwrap();
+        eval_script(&mut st_off, "R1 | ref(\"R10\")\n", &mut NoopHooks).unwrap();
+
+        let mut st_on = BoardState::new();
+        let mut th = TestTraceHooks::new();
+        eval_script(&mut st_on, src, &mut th).unwrap();
+        crate::placer::legalize_traced(&mut st_on, Some(&mut th.trace)).unwrap();
+        crate::placer::optimize_placement_traced(&mut st_on, &[], Some(&mut th.trace)).unwrap();
+        eval_script(&mut st_on, "R1 | ref(\"R10\")\n", &mut th).unwrap();
+
+        assert_eq!(
+            tracera_core::board_to_ir_json_string(&st_on, false),
+            tracera_core::board_to_ir_json_string(&st_off, false),
+        );
+        let events: Vec<Json> = th
+            .trace
+            .to_jsonl()
+            .lines()
+            .map(|l| tracera_core::json::parse_json(l).expect("valid trace json"))
+            .collect();
+        assert!(events.iter().any(|e| {
+            e.get("t").and_then(Json::as_str) == Some("gone")
+                && e.get("ref").and_then(Json::as_str) == Some("R1")
+                && e.get("line").and_then(Json::as_i64) == Some(1)
+        }));
+        assert!(events.iter().any(|e| {
+            e.get("t").and_then(Json::as_str) == Some("part")
+                && e.get("refdes").and_then(Json::as_str) == Some("R10")
+                && e.get("line").and_then(Json::as_i64) == Some(1)
+        }));
     }
 }

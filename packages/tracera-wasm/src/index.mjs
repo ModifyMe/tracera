@@ -115,10 +115,10 @@ export function createTraceraWasm(instance) {
     return readAndFreePacked(packed);
   };
 
-  const requireExport = (fn, name) => {
+  const requireExport = (fn, name, since = "v1.4+") => {
     if (typeof fn !== "function") {
       throw new Error(
-        `Tracera WASM binary does not export '${name}' (requires tracera-wasm v1.4+)`
+        `Tracera WASM binary does not export '${name}' (requires tracera-wasm ${since})`
       );
     }
     return fn;
@@ -135,6 +135,26 @@ export function createTraceraWasm(instance) {
       }
       if (BigInt.asUintN(64, packed) === 0n) {
         throw new Error(readLastError("Tracera WASM evalJson failed"));
+      }
+      const out = readAndFreePacked(packed);
+      return JSON.parse(decoder.decode(out));
+    },
+
+    traceJson(src) {
+      const fn = requireExport(
+        exports.tracera_trace_json,
+        "tracera_trace_json",
+        "with trace support"
+      );
+      const inBuf = allocUtf8(src);
+      let packed;
+      try {
+        packed = fn(inBuf.ptr, inBuf.len);
+      } finally {
+        freeBuf(inBuf);
+      }
+      if (BigInt.asUintN(64, packed) === 0n) {
+        throw new Error(readLastError("Tracera WASM traceJson failed"));
       }
       const out = readAndFreePacked(packed);
       return JSON.parse(decoder.decode(out));

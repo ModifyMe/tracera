@@ -2425,3 +2425,323 @@ describe("Round 6 adversarial hardening fixes (R6-D - 3d)", () => {
     expect(summary.total_z_envelope_nm).toBeGreaterThan(500_000_000);
   });
 });
+
+describe("glTF separate parts mode (--gltf-parts)", () => {
+  function quatRotateVec3(
+    q: [number, number, number, number],
+    v: [number, number, number],
+  ): [number, number, number] {
+    const [qx, qy, qz, qw] = q;
+    const [vx, vy, vz] = v;
+    const tx = 2 * (qy * vz - qz * vy);
+    const ty = 2 * (qz * vx - qx * vz);
+    const tz = 2 * (qx * vy - qy * vx);
+    return [
+      vx + qw * tx + (qy * tz - qz * ty),
+      vy + qw * ty + (qz * tx - qx * tz),
+      vz + qw * tz + (qx * ty - qy * tx),
+    ];
+  }
+
+  function makePartsBoard(): BoardIrV1 {
+    const rPads = [
+      makeRectPad("1", -0.75, 0, 0.7, 0.85, { net: "VCC" }),
+      makeRectPad("2", 0.75, 0, 0.7, 0.85, { net: "GND" }),
+    ];
+    const rBody: [number, number, number, number] = [mm(-0.8), mm(-0.4), mm(0.8), mm(0.4)];
+    const components: (ComponentIr & { silk?: unknown[] })[] = [
+      {
+        refdes: "R1",
+        footprint_name: "R_0603",
+        value: "10k",
+        mount_type: "smd",
+        dnp: false,
+        side: "top",
+        pos: [mm(8), mm(10)],
+        rot_mdeg: 0,
+        height_nm: null,
+        body: rBody,
+        pads: rPads,
+        silk: [
+          { kind: "line", a: [mm(-0.9), mm(0.5)], b: [mm(0.9), mm(0.5)], width_nm: 150_000 },
+          { kind: "circle", center: [mm(-1.1), 0], radius_nm: 150_000, width_nm: 120_000, filled: true },
+        ],
+      },
+      {
+        refdes: "R2",
+        footprint_name: "R_0603",
+        value: "4.7k",
+        mount_type: "smd",
+        dnp: false,
+        side: "top",
+        pos: [mm(14), mm(10)],
+        rot_mdeg: 90_000,
+        height_nm: null,
+        body: rBody,
+        pads: [
+          makeRectPad("1", -0.75, 0, 0.7, 0.85, { net: "SIG1" }),
+          makeRectPad("2", 0.75, 0, 0.7, 0.85, { net: "SIG2" }),
+        ],
+      },
+      {
+        refdes: "R3",
+        footprint_name: "R_0603",
+        value: "1k",
+        mount_type: "smd",
+        dnp: false,
+        side: "bottom",
+        pos: [mm(20), mm(12)],
+        rot_mdeg: 135_000,
+        height_nm: null,
+        body: rBody,
+        pads: rPads,
+        silk: [
+          { kind: "circle", center: [0, mm(0.6)], radius_nm: 200_000, width_nm: 120_000, filled: false },
+        ],
+      },
+      {
+        refdes: "C1",
+        footprint_name: "C_0805",
+        value: "100nF",
+        mount_type: "smd",
+        dnp: false,
+        side: "top",
+        pos: [mm(26), mm(10)],
+        rot_mdeg: 45_000,
+        height_nm: null,
+        body: [mm(-1.0), mm(-0.625), mm(1.0), mm(0.625)],
+        pads: [
+          makeRectPad("1", -0.95, 0, 0.9, 1.3, { net: "VCC" }),
+          makeRectPad("2", 0.95, 0, 0.9, 1.3, { net: "GND" }),
+        ],
+      },
+      {
+        refdes: "U1",
+        footprint_name: "SOIC-8",
+        value: "LM358",
+        mount_type: "smd",
+        dnp: false,
+        side: "bottom",
+        pos: [mm(18), mm(20)],
+        rot_mdeg: 270_000,
+        height_nm: null,
+        body: [mm(-2.0), mm(-2.5), mm(2.0), mm(2.5)],
+        pads: [
+          makeRectPad("1", -2.7, 1.905, 1.5, 0.6),
+          makeRectPad("4", -2.7, -1.905, 1.5, 0.6),
+          makeRectPad("5", 2.7, -1.905, 1.5, 0.6),
+          makeRectPad("8", 2.7, 1.905, 1.5, 0.6),
+        ],
+      },
+      {
+        refdes: "R_DNP",
+        footprint_name: "R_0603",
+        value: "DNP",
+        mount_type: "smd",
+        dnp: true,
+        side: "top",
+        pos: [mm(32), mm(10)],
+        rot_mdeg: 0,
+        height_nm: null,
+        body: rBody,
+        pads: rPads,
+      },
+      {
+        refdes: "H1",
+        footprint_name: "MountingHole_M3",
+        value: "M3",
+        mount_type: "mech",
+        dnp: false,
+        side: "top",
+        pos: [mm(4), mm(4)],
+        rot_mdeg: 0,
+        height_nm: null,
+        body: [mm(-1.5), mm(-1.5), mm(1.5), mm(1.5)],
+        pads: [makeRectPad("1", 0, 0, 0, 0, { hole_type: "npth", drill_nm: mm(3.2) })],
+      },
+    ];
+
+    return {
+      ir_version: 1,
+      outline: {
+        width_nm: mm(40),
+        height_nm: mm(30),
+        thickness_nm: mm(1.6),
+        layer_count: 4,
+        outer: [
+          [0, 0],
+          [mm(40), 0],
+          [mm(40), mm(30)],
+          [0, mm(30)],
+        ],
+        cutouts: [],
+      },
+      components,
+      tracks: [
+        { layer: "top", a: [mm(8), mm(10)], b: [mm(14), mm(10)], width_nm: 250_000, net: "SIG1" },
+        { layer: "in1", a: [mm(10), mm(15)], b: [mm(30), mm(15)], width_nm: 200_000, net: "CLK" },
+        { layer: "bottom", a: [mm(18), mm(20)], b: [mm(20), mm(12)], width_nm: 250_000, net: "GND" },
+      ],
+      vias: [
+        { pos: [mm(15), mm(15)], drill_nm: 300_000, outer_dia_nm: 600_000, net: "GND", start_layer: "top", end_layer: "bottom" },
+        { pos: [mm(22), mm(15)], drill_nm: 150_000, outer_dia_nm: 350_000, net: "CLK", start_layer: "top", end_layer: "in1" },
+      ],
+      pours: [
+        {
+          net: "GND",
+          layer: "in2",
+          clearance_nm: 250_000,
+          shapes: [
+            {
+              outer: [
+                [mm(2), mm(2)],
+                [mm(38), mm(2)],
+                [mm(38), mm(28)],
+                [mm(2), mm(28)],
+              ],
+              holes: [],
+            },
+          ],
+          spokes: [{ layer: "in2", a: [mm(15), mm(14)], b: [mm(15), mm(16)], width_nm: 250_000, net: "GND" }],
+        },
+      ],
+      labels: [
+        { text: "R1", pos: [mm(8), mm(12)], layer: "top", size_nm: mm(1), stroke_nm: 150_000, rot_mdeg: 0 },
+        { text: "BOT", pos: [mm(20), mm(14)], layer: "bottom", size_nm: mm(1), stroke_nm: 150_000, rot_mdeg: 0 },
+      ],
+    } as BoardIrV1;
+  }
+
+  test("emits separate board/copper/mask/silk nodes, 1-to-1 component transforms, shared meshes, and byte-identical default export", () => {
+    const board = makePartsBoard();
+
+    // 1. Default export remains 100% byte-identical and single-node
+    const defA = exportGltfDetailed(board);
+    const defB = exportGltfDetailed(board, { gltf_parts: false, parts: false });
+    expect(defA.gltf).toBe(defB.gltf);
+    const defDoc = JSON.parse(defA.gltf);
+    expect(defDoc.nodes).toEqual([{ name: "Board_Detailed", mesh: 0 }]);
+    expect(defDoc.materials.length).toBe(12);
+
+    // 2. gltf_parts & alias `parts` & RPC `gltf-detailed-parts` produce identical output
+    const resA = exportGltfDetailed(board, { gltf_parts: true });
+    const resB = exportGltfDetailed(board, { parts: true });
+    expect(resA.gltf).toBe(resB.gltf);
+
+    const rpcOpt = handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 401,
+      method: "export/generate",
+      params: { format: "gltf-detailed", board, options: { gltf_parts: true } },
+    });
+    expect("result" in rpcOpt).toBe(true);
+    const rpcOptGltf = Buffer.from(
+      (rpcOpt as { result: { files: { content_b64: string }[] } }).result.files[0].content_b64,
+      "base64",
+    ).toString("utf8");
+    expect(rpcOptGltf).toBe(resA.gltf);
+
+    const rpcAlias = handleRpcRequest({
+      jsonrpc: "2.0",
+      id: 402,
+      method: "export/generate",
+      params: { format: "gltf-detailed-parts", board },
+    });
+    expect("result" in rpcAlias).toBe(true);
+    const rpcAliasRes = (rpcAlias as { result: { files: { rel_path: string; content_b64: string }[] } }).result;
+    expect(rpcAliasRes.files[0].rel_path).toBe("board_detailed.gltf");
+    expect(Buffer.from(rpcAliasRes.files[0].content_b64, "base64").toString("utf8")).toBe(resA.gltf);
+
+    // Shuffled component order produces byte-identical glTF
+    const shuffledBoard: BoardIrV1 = { ...board, components: [...(board.components ?? [])].reverse() };
+    expect(exportGltfDetailed(shuffledBoard, { gltf_parts: true }).gltf).toBe(resA.gltf);
+
+    // 3. Verify structure, materials, layer nodes, transforms, and mesh deduplication
+    const doc = JSON.parse(resA.gltf);
+    const nodeByName = new Map<string, Record<string, unknown>>();
+    for (const nd of doc.nodes as Record<string, unknown>[]) {
+      const name = String(nd.name);
+      expect(nodeByName.has(name)).toBe(false);
+      nodeByName.set(name, nd);
+    }
+
+    expect(doc.materials.length).toBe(14);
+    expect(doc.materials[12].name).toBe("SolderMask_Green");
+    expect(doc.materials[12].alphaMode).toBe("BLEND");
+    expect(doc.materials[13].name).toBe("Silkscreen_White");
+
+    for (const layerName of [
+      "Board_FR4",
+      "Copper_top",
+      "Copper_in1",
+      "Copper_in2",
+      "Copper_bottom",
+      "SolderMask_top",
+      "SolderMask_bottom",
+      "Silkscreen_top",
+      "Silkscreen_bottom",
+    ]) {
+      const nd = nodeByName.get(layerName);
+      expect(nd).toBeDefined();
+      expect(typeof nd?.mesh).toBe("number");
+    }
+
+    // 4. 1-to-1 component nodes with exact translation & quaternion rotation
+    const halfT = mm(0.8);
+    const zTopCu = halfT + 35_000;
+    const zBotCu = -halfT - 35_000;
+
+    for (const comp of board.components ?? []) {
+      const nd = nodeByName.get(comp.refdes);
+      expect(nd).toBeDefined();
+      const tr = nd!.translation as [number, number, number];
+      const rot = nd!.rotation as [number, number, number, number];
+      const isBot = comp.side === "bottom";
+      const zSurf = isBot ? zBotCu : zTopCu;
+
+      expect(tr[0]).toBeCloseTo(comp.pos[0] * 1e-9, 7);
+      expect(tr[1]).toBeCloseTo(comp.pos[1] * 1e-9, 7);
+      expect(tr[2]).toBeCloseTo(zSurf * 1e-9, 7);
+
+      const theta = ((comp.rot_mdeg ?? 0) * Math.PI) / 180_000;
+      const expQ: [number, number, number, number] = isBot
+        ? [-Math.sin(theta / 2), Math.cos(theta / 2), 0, 0]
+        : [0, 0, Math.sin(theta / 2), Math.cos(theta / 2)];
+      for (let k = 0; k < 4; k++) {
+        expect(rot[k]).toBeCloseTo(expQ[k], 6);
+      }
+
+      // Check transformed local point (+1mm, +0.5mm, +0.8mm) matches local_to_board + Z flip
+      const lx = 0.001;
+      const ly = 0.0005;
+      const lz = 0.0008;
+      const rPt = quatRotateVec3(rot, [lx, ly, lz]);
+      const wx = tr[0] + rPt[0];
+      const wy = tr[1] + rPt[1];
+      const wz = tr[2] + rPt[2];
+      const mx = isBot ? -lx : lx;
+      const expWx = comp.pos[0] * 1e-9 + mx * Math.cos(theta) - ly * Math.sin(theta);
+      const expWy = comp.pos[1] * 1e-9 + mx * Math.sin(theta) + ly * Math.cos(theta);
+      const expWz = zSurf * 1e-9 + (isBot ? -lz : lz);
+      expect(wx).toBeCloseTo(expWx, 6);
+      expect(wy).toBeCloseTo(expWy, 6);
+      expect(wz).toBeCloseTo(expWz, 6);
+    }
+
+    // 5. Identical 0603 resistors (R1 top 0°, R2 top 90°, R3 bottom 135°) share ONE mesh!
+    expect(nodeByName.get("R1")!.mesh).toBe(nodeByName.get("R2")!.mesh);
+    expect(nodeByName.get("R1")!.mesh).toBe(nodeByName.get("R3")!.mesh);
+    expect(nodeByName.get("R1")!.mesh).not.toBe(nodeByName.get("C1")!.mesh);
+    expect(nodeByName.get("R1")!.mesh).not.toBe(nodeByName.get("U1")!.mesh);
+
+    // 6. Non-physical & DNP parts get transform-only nodes with extras.dnp
+    expect(nodeByName.get("R_DNP")!.mesh).toBeUndefined();
+    expect((nodeByName.get("R_DNP")!.extras as { dnp: boolean }).dnp).toBe(true);
+    expect(nodeByName.get("H1")!.mesh).toBeUndefined();
+    expect((nodeByName.get("H1")!.extras as { dnp: boolean }).dnp).toBe(false);
+
+    // Total nodes = 9 layer nodes + 7 component nodes = 16
+    expect(doc.nodes.length).toBe(16);
+    expect(doc.scenes[0].nodes.length).toBe(16);
+  });
+});

@@ -1836,6 +1836,18 @@ impl StdioPluginHost {
         out_dir: &Path,
         sandbox_root: Option<&Path>,
     ) -> Result<Vec<PathBuf>, CoreError> {
+        self.run_export_plugin_with_options(state, format, out_dir, sandbox_root, None)
+    }
+
+    #[inline(never)]
+    pub fn run_export_plugin_with_options(
+        &self,
+        state: &BoardState,
+        format: &str,
+        out_dir: &Path,
+        sandbox_root: Option<&Path>,
+        options_json: Option<&str>,
+    ) -> Result<Vec<PathBuf>, CoreError> {
         let plugin = self
             .plugins
             .iter()
@@ -1854,12 +1866,15 @@ impl StdioPluginHost {
             })?;
 
         let ir = board_to_ir_json_string(state, true);
-        let mut params_raw = String::with_capacity(ir.len() + format.len() + 48);
+        let opts = options_json.unwrap_or("{}");
+        let mut params_raw = String::with_capacity(ir.len() + format.len() + opts.len() + 48);
         params_raw.push_str("{\"board\":");
         params_raw.push_str(&ir);
         params_raw.push_str(",\"format\":");
         write_json_str(format, &mut params_raw);
-        params_raw.push_str(",\"options\":{}}");
+        params_raw.push_str(",\"options\":");
+        params_raw.push_str(opts);
+        params_raw.push('}');
 
         let res = self.invoke_manifest(plugin, "export/generate", &params_raw)?;
         let files = res

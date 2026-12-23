@@ -84,6 +84,37 @@ export interface WasmEvalResult {
   nets: WasmNet[];
 }
 
+export type WasmTraceEventKind =
+  | "begin"
+  | "board"
+  | "part"
+  | "move"
+  | "gone"
+  | "net"
+  | "pass"
+  | "rip"
+  | "route"
+  | "commit"
+  | "unrouted"
+  | "pour"
+  | "check"
+  | "cut"
+  | "end";
+
+export interface WasmTraceEvent {
+  n: number;
+  t: WasmTraceEventKind | (string & {});
+  line?: number;
+  v?: number;
+  rev?: number;
+  source?: string;
+  ok?: boolean;
+  error?: string | null;
+  ms?: number;
+  board?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface TraceraWasmExports extends WebAssembly.Exports {
   memory: WebAssembly.Memory;
   tracera_alloc: (len: number) => number;
@@ -106,10 +137,12 @@ export interface TraceraWasmExports extends WebAssembly.Exports {
   tracera_export_kicad_sch?: (srcPtr: number, srcLen: number) => bigint;
   tracera_export_spice?: (srcPtr: number, srcLen: number) => bigint;
   tracera_lint_kicad_sch_json?: (schPtr: number, schLen: number) => bigint;
+  tracera_trace_json?: (srcPtr: number, srcLen: number) => bigint;
 }
 
 export interface TraceraWasm {
   evalJson(src: string): WasmEvalResult;
+  traceJson(src: string): WasmTraceEvent[];
   lintKicadJson(kicadPcb: string, kicadPro?: string): WasmEvalResult;
   lintKicadSch(schSrc: string): WasmEvalResult;
   renderPng(src: string, view?: RenderView): Uint8Array;
@@ -247,11 +280,12 @@ export function createTraceraWasm(instance: WebAssembly.Instance): TraceraWasm {
 
   const requireExport = <T extends (...args: never[]) => unknown>(
     fn: T | undefined,
-    name: string
+    name: string,
+    since = "v1.4+"
   ): T => {
     if (typeof fn !== "function") {
       throw new Error(
-        `Tracera WASM binary does not export '${name}' (requires tracera-wasm v1.4+)`
+        `Tracera WASM binary does not export '${name}' (requires tracera-wasm ${since})`
       );
     }
     return fn;
@@ -271,6 +305,26 @@ export function createTraceraWasm(instance: WebAssembly.Instance): TraceraWasm {
       }
       const out = readAndFreePacked(packed);
       return JSON.parse(decoder.decode(out)) as WasmEvalResult;
+    },
+
+    traceJson(src: string): WasmTraceEvent[] {
+      const fn = requireExport(
+        exports.tracera_trace_json,
+        "tracera_trace_json",
+        "with trace support"
+      );
+      const inBuf = allocUtf8(src);
+      let packed: bigint;
+      try {
+        packed = fn(inBuf.ptr, inBuf.len);
+      } finally {
+        freeBuf(inBuf);
+      }
+      if (BigInt.asUintN(64, packed) === 0n) {
+        throw new Error(readLastError("Tracera WASM traceJson failed"));
+      }
+      const out = readAndFreePacked(packed);
+      return JSON.parse(decoder.decode(out)) as WasmTraceEvent[];
     },
 
     lintKicadJson(kicadPcb: string, kicadPro?: string): WasmEvalResult {

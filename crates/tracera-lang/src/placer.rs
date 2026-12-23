@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tracera_core::{
     BoardState, CardinalDir, Component, CoreError, Keepout, KeepoutLayers, KeepoutShape, Layer,
-    PlacementConstraint, Pt, RectNm, MAX_LEGALIZE_ITERS,
+    MoveWhy, PlacementConstraint, Pt, RectNm, TraceRecorder, MAX_LEGALIZE_ITERS,
 };
 
 /// Detect any cycle in `state.placement_dag` via deterministic 3-color DFS.
@@ -132,6 +132,17 @@ pub(crate) fn resolve_placement_with_rot_locks(
     force_all: bool,
     explicit_rot_refs: &BTreeSet<String>,
 ) -> Result<(), CoreError> {
+    resolve_placement_with_rot_locks_traced(state, force_all, explicit_rot_refs, None)
+}
+
+/// Traced variant of [`resolve_placement_with_rot_locks`]; strictly observational when `trace` is `Some`.
+#[inline(never)]
+pub(crate) fn resolve_placement_with_rot_locks_traced(
+    state: &mut BoardState,
+    force_all: bool,
+    explicit_rot_refs: &BTreeSet<String>,
+    mut trace: Option<&mut TraceRecorder>,
+) -> Result<(), CoreError> {
     let outline = state
         .outline
         .as_ref()
@@ -168,6 +179,10 @@ pub(crate) fn resolve_placement_with_rot_locks(
         if !comps.contains_key(&refdes) {
             continue;
         }
+        let (prev_pos, prev_rot) = {
+            let c = &comps[&refdes];
+            (c.pos, c.rot_mdeg)
+        };
         let new_pos = solve_single(
             &refdes,
             constraint,
@@ -177,8 +192,14 @@ pub(crate) fn resolve_placement_with_rot_locks(
             &nets_snapshot,
             explicit_rot_refs,
         )?;
-        if let Some(comp) = comps.get_mut(&refdes) {
+        let new_rot = if let Some(comp) = comps.get_mut(&refdes) {
             comp.pos = new_pos;
+            comp.rot_mdeg
+        } else {
+            prev_rot
+        };
+        if let Some(tr) = trace.as_deref_mut() {
+            tr.emit_move(&refdes, prev_pos, new_pos, prev_rot, new_rot, MoveWhy::Place);
         }
     }
     Arc::make_mut(&mut state.placement_dirty).clear();
@@ -876,17 +897,60 @@ fn keepout_push(
     Some((sx, sy, ox.min(oy)))
 }
 
+#[inline(never)]
+fn trace_push_and_clamp(
+    trace: &mut Option<&mut TraceRecorder>,
+    name: &str,
+    rot_mdeg: i32,
+    before_push: Pt,
+    after_push: Pt,
+    after_clamp: Pt,
+    push_why: MoveWhy,
+) {
+    let Some(tr) = trace.as_deref_mut() else {
+        return;
+    };
+    if after_clamp == before_push {
+        return;
+    }
+    if after_push == before_push {
+        tr.emit_move(name, before_push, after_clamp, rot_mdeg, rot_mdeg, MoveWhy::EdgeClamp);
+    } else {
+        tr.emit_move(name, before_push, after_push, rot_mdeg, rot_mdeg, push_why);
+        if after_clamp != after_push {
+            tr.emit_move(name, after_push, after_clamp, rot_mdeg, rot_mdeg, MoveWhy::EdgeClamp);
+        }
+    }
+}
+
 /// Damped iterative courtyard/keepout/outline legalizer (§5.2).
 /// Returns `(refdes, displacement_nm)` for every component moved > 10 um.
 pub fn legalize(state: &mut BoardState) -> Result<Vec<(String, i64)>, CoreError> {
-    legalize_with_rot_locks(state, &BTreeSet::new())
+    legalize_traced(state, None)
 }
 
+/// Traced variant of [`legalize`]; strictly observational when `trace` is `Some`.
+pub fn legalize_traced(
+    state: &mut BoardState,
+    trace: Option<&mut TraceRecorder>,
+) -> Result<Vec<(String, i64)>, CoreError> {
+    legalize_with_rot_locks_traced(state, &BTreeSet::new(), trace)
+}
+
+#[allow(dead_code)]
 pub(crate) fn legalize_with_rot_locks(
     state: &mut BoardState,
     explicit_rot_refs: &BTreeSet<String>,
 ) -> Result<Vec<(String, i64)>, CoreError> {
-    legalize_impl(state, &[], explicit_rot_refs)
+    legalize_with_rot_locks_traced(state, explicit_rot_refs, None)
+}
+
+pub(crate) fn legalize_with_rot_locks_traced(
+    state: &mut BoardState,
+    explicit_rot_refs: &BTreeSet<String>,
+    trace: Option<&mut TraceRecorder>,
+) -> Result<Vec<(String, i64)>, CoreError> {
+    legalize_impl(state, &[], explicit_rot_refs, trace)
 }
 
 /// legalize() core; `pin[i]` additionally pins the i-th (sorted) component in place
@@ -896,9 +960,10 @@ fn legalize_impl(
     state: &mut BoardState,
     pin: &[bool],
     explicit_rot_refs: &BTreeSet<String>,
+    mut trace: Option<&mut TraceRecorder>,
 ) -> Result<Vec<(String, i64)>, CoreError> {
     // 1. Resolve any dirty placement DAG subtrees first
-    resolve_placement_with_rot_locks(state, false, explicit_rot_refs)?;
+    resolve_placement_with_rot_locks_traced(state, false, explicit_rot_refs, trace.as_deref_mut())?;
 
     let outline = state
         .outline
@@ -935,8 +1000,16 @@ fn legalize_impl(
     // 2. Damped projection loop (damping = 0.6, max MAX_LEGALIZE_ITERS iterations)
     let mut last_max_overlap = 0_i64;
     let mut deltas: Vec<(i64, i64)> = vec![(0, 0); n_comps];
+    let mut has_overlap: Vec<bool> = if trace.is_some() {
+        vec![false; n_comps]
+    } else {
+        Vec::new()
+    };
     for _iter in 0..MAX_LEGALIZE_ITERS {
         deltas.fill((0, 0));
+        if !has_overlap.is_empty() {
+            has_overlap.fill(false);
+        }
         let mut max_overlap = 0_i64;
 
         // 2a. Pairwise component courtyard overlap
@@ -988,14 +1061,24 @@ fn legalize_impl(
                     sy = -sy;
                     deltas[j].0 += sx;
                     deltas[j].1 += sy;
+                    if !has_overlap.is_empty() {
+                        has_overlap[j] = true;
+                    }
                 } else if pj {
                     deltas[i].0 += sx;
                     deltas[i].1 += sy;
+                    if !has_overlap.is_empty() {
+                        has_overlap[i] = true;
+                    }
                 } else {
                     deltas[i].0 += sx / 2;
                     deltas[i].1 += sy / 2;
                     deltas[j].0 -= sx / 2;
                     deltas[j].1 -= sy / 2;
+                    if !has_overlap.is_empty() {
+                        has_overlap[i] = true;
+                        has_overlap[j] = true;
+                    }
                 }
             }
         }
@@ -1038,10 +1121,28 @@ fn legalize_impl(
                 }
             }
             let comp = comps.get_mut(name).unwrap();
+            let before_push = comp.pos;
             comp.pos.x += dx;
             comp.pos.y += dy;
+            let after_push = comp.pos;
             if clamp_comp_to_board(comp, edge_lock[i], board_bbox, &outline.outer, edge_margin) {
                 any_clamped = true;
+            }
+            if !has_overlap.is_empty() {
+                let why = if has_overlap[i] {
+                    MoveWhy::Legalize
+                } else {
+                    MoveWhy::Keepout
+                };
+                trace_push_and_clamp(
+                    &mut trace,
+                    name,
+                    comp.rot_mdeg,
+                    before_push,
+                    after_push,
+                    comp.pos,
+                    why,
+                );
             }
         }
 
@@ -1104,23 +1205,35 @@ fn legalize_impl(
                         continue;
                     } else if pi {
                         let cj = comps.get_mut(nj).unwrap();
+                        let p0 = cj.pos;
                         cj.pos.x -= sx;
                         cj.pos.y -= sy;
+                        let p1 = cj.pos;
                         clamp_comp_to_board(cj, edge_lock[j], board_bbox, &outline.outer, edge_margin);
+                        trace_push_and_clamp(&mut trace, nj, cj.rot_mdeg, p0, p1, cj.pos, MoveWhy::Legalize);
                     } else if pj {
                         let ci = comps.get_mut(ni).unwrap();
+                        let p0 = ci.pos;
                         ci.pos.x += sx;
                         ci.pos.y += sy;
+                        let p1 = ci.pos;
                         clamp_comp_to_board(ci, edge_lock[i], board_bbox, &outline.outer, edge_margin);
+                        trace_push_and_clamp(&mut trace, ni, ci.rot_mdeg, p0, p1, ci.pos, MoveWhy::Legalize);
                     } else {
                         let ci = comps.get_mut(ni).unwrap();
+                        let p0 = ci.pos;
                         ci.pos.x += sx / 2;
                         ci.pos.y += sy / 2;
+                        let p1 = ci.pos;
                         clamp_comp_to_board(ci, edge_lock[i], board_bbox, &outline.outer, edge_margin);
+                        trace_push_and_clamp(&mut trace, ni, ci.rot_mdeg, p0, p1, ci.pos, MoveWhy::Legalize);
                         let cj = comps.get_mut(nj).unwrap();
+                        let q0 = cj.pos;
                         cj.pos.x -= sx / 2;
                         cj.pos.y -= sy / 2;
+                        let q1 = cj.pos;
                         clamp_comp_to_board(cj, edge_lock[j], board_bbox, &outline.outer, edge_margin);
+                        trace_push_and_clamp(&mut trace, nj, cj.rot_mdeg, q0, q1, cj.pos, MoveWhy::Legalize);
                     }
                 }
             }
@@ -1153,9 +1266,12 @@ fn legalize_impl(
                         }
                     }
                     let comp = comps.get_mut(name).unwrap();
+                    let p0 = comp.pos;
                     comp.pos.x += kdx;
                     comp.pos.y += kdy;
+                    let p1 = comp.pos;
                     clamp_comp_to_board(comp, edge_lock[i], board_bbox, &outline.outer, edge_margin);
+                    trace_push_and_clamp(&mut trace, name, comp.rot_mdeg, p0, p1, comp.pos, MoveWhy::Keepout);
                 }
             }
             if max_ov == 0 {
@@ -1553,16 +1669,37 @@ pub fn optimize_placement(
     state: &mut BoardState,
     clusters: &[Vec<String>],
 ) -> Result<Vec<(String, i64)>, CoreError> {
-    optimize_placement_with_rot_locks(state, clusters, &BTreeSet::new())
+    optimize_placement_traced(state, clusters, None)
 }
 
+/// Traced variant of [`optimize_placement`]; strictly observational when `trace` is `Some`.
+#[inline(never)]
+pub fn optimize_placement_traced(
+    state: &mut BoardState,
+    clusters: &[Vec<String>],
+    trace: Option<&mut TraceRecorder>,
+) -> Result<Vec<(String, i64)>, CoreError> {
+    optimize_placement_with_rot_locks_traced(state, clusters, &BTreeSet::new(), trace)
+}
+
+#[allow(dead_code)]
 #[inline(never)]
 pub(crate) fn optimize_placement_with_rot_locks(
     state: &mut BoardState,
     clusters: &[Vec<String>],
     explicit_rot_refs: &BTreeSet<String>,
 ) -> Result<Vec<(String, i64)>, CoreError> {
-    resolve_placement_with_rot_locks(state, false, explicit_rot_refs)?;
+    optimize_placement_with_rot_locks_traced(state, clusters, explicit_rot_refs, None)
+}
+
+#[inline(never)]
+pub(crate) fn optimize_placement_with_rot_locks_traced(
+    state: &mut BoardState,
+    clusters: &[Vec<String>],
+    explicit_rot_refs: &BTreeSet<String>,
+    mut trace: Option<&mut TraceRecorder>,
+) -> Result<Vec<(String, i64)>, CoreError> {
+    resolve_placement_with_rot_locks_traced(state, false, explicit_rot_refs, trace.as_deref_mut())?;
     let outline = state
         .outline
         .as_ref()
@@ -1572,7 +1709,7 @@ pub(crate) fn optimize_placement_with_rot_locks(
     let names: Vec<String> = state.components.keys().cloned().collect();
     let initial_pos: Vec<Pt> = state.components.values().map(|c| c.pos).collect();
     if names.len() <= 1 {
-        return legalize(state);
+        return legalize_traced(state, trace);
     }
     let n = names.len();
     let idx_of = |r: &str| names.binary_search_by(|s| s.as_str().cmp(r)).ok();
@@ -1761,14 +1898,18 @@ pub(crate) fn optimize_placement_with_rot_locks(
         .enumerate()
     {
         if root[i] == i {
+            let prev_pos = c.pos;
             c.pos = pos[i];
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.emit_move(&c.refdes, prev_pos, c.pos, c.rot_mdeg, c.rot_mdeg, MoveWhy::Optimize);
+            }
         }
     }
     mark_roots_dirty(state, &names, &root);
-    legalize_impl(state, &pin, explicit_rot_refs)?;
+    legalize_impl(state, &pin, explicit_rot_refs, trace.as_deref_mut())?;
     // Re-attach followers to their (possibly shoved) roots so groups start rigidly consistent.
     mark_roots_dirty(state, &names, &root);
-    resolve_placement_with_rot_locks(state, false, explicit_rot_refs)?;
+    resolve_placement_with_rot_locks_traced(state, false, explicit_rot_refs, trace.as_deref_mut())?;
 
     // 3. Deterministic simulated annealing on weighted HPWL with strictly legal moves.
     for (i, c) in state.components.values().enumerate() {
@@ -1909,7 +2050,11 @@ pub(crate) fn optimize_placement_with_rot_locks(
     let comps = Arc::make_mut(&mut state.components);
     for (i, c) in comps.values_mut().enumerate() {
         if root[i] != usize::MAX {
+            let prev_pos = c.pos;
             c.pos = pos[i];
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.emit_move(&c.refdes, prev_pos, c.pos, c.rot_mdeg, c.rot_mdeg, MoveWhy::Optimize);
+            }
         }
     }
     for &r in &roots {
@@ -1961,6 +2106,9 @@ pub(crate) fn optimize_placement_with_rot_locks(
             }
         }
         (c.rot_mdeg, pos[r], c.pos) = (best.2, best.3, best.3);
+        if let Some(tr) = trace.as_deref_mut() {
+            tr.emit_move(&c.refdes, p0, c.pos, orig, c.rot_mdeg, MoveWhy::Optimize);
+        }
         model.refresh_comp(r, c);
         ctx.rel[r] = rel_box(c);
     }
@@ -1972,7 +2120,7 @@ pub(crate) fn optimize_placement_with_rot_locks(
         *p = roots.contains(&i) && mem_start[i + 1] - mem_start[i] > 1;
     }
     mark_roots_dirty(state, &names, &root);
-    legalize_impl(state, &pin, explicit_rot_refs)?;
+    legalize_impl(state, &pin, explicit_rot_refs, trace)?;
     Ok(moved_since(state, names, initial_pos))
 }
 

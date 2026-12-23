@@ -16,6 +16,7 @@ import {
   isPhysicalComponent,
   localMechanicalEnvelope,
 } from "./classify.ts";
+import { earcutPolygon } from "./earcut.ts";
 import {
   BoardIrV1,
   ComponentIr,
@@ -25,6 +26,7 @@ import {
   isBottomSide,
   isTopLayer,
   LayerKey,
+  localToBoardNm,
   normalizeLayerKey,
   PadIr,
   padOccupiesBottom,
@@ -92,6 +94,10 @@ export interface GltfExportOptions {
   include_copper?: boolean;
   include_tracks?: boolean;
   layer_groups?: boolean;
+  /** Emit separate glTF nodes per board/copper/mask/silk layer and 1-to-1 per component with deduplicated part meshes. */
+  gltf_parts?: boolean;
+  /** Alias for `gltf_parts`. */
+  parts?: boolean;
   /** Import real manufacturer models from `comp.model3d` (default true). */
   external_models?: boolean;
   /** Extra allowed model roots (absolute dirs), searched before env / bundled roots. */
@@ -1498,7 +1504,7 @@ function addCopperTrackPrism(
  */
 export function placeExternalModel(
   ext: ResolvedComponentModel,
-  xform: LocalTransform,
+  xform: LocalTransform | undefined,
   meshFor: (mat: ModelMaterial) => PrimMesh,
 ): number {
   const mesh = ext.mesh;
@@ -1527,6 +1533,10 @@ export function exportGltfDetailed(
 ): GltfExportResult {
   if (!board.outline || !board.outline.outer || board.outline.outer.length < 3) {
     throw new Error("board_ir_v1 requires a valid outline.outer polygon (>= 3 vertices) for glTF export");
+  }
+
+  if (options.gltf_parts || options.parts) {
+    return exportGltfDetailedParts(board, options);
   }
 
   const includeCopper = options.include_copper ?? true;
@@ -2197,6 +2207,887 @@ export function exportGltfDetailed(
       binary_bytes: bin.byteLength,
       archetypes: sortedArchetypes,
       ...(layerSummaries ? { layers: layerSummaries } : {}),
+      external_models: externalModelStats(modelRes, renderedExternal),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Node Parts Exporter (`--gltf-parts`)
+// ---------------------------------------------------------------------------
+
+interface SilkPrimitiveIr {
+  kind: "line" | "circle" | string;
+  a?: Pt2;
+  b?: Pt2;
+  center?: Pt2;
+  radius_nm?: number;
+  width_nm?: number;
+  filled?: boolean;
+}
+
+interface SilkLabelIr {
+  text: string;
+  pos: Pt2;
+  layer: string;
+  size_nm: number;
+  stroke_nm: number;
+  rot_mdeg?: number;
+}
+
+interface TeardropIr {
+  layer: string;
+  net?: string;
+  poly: Pt2[];
+}
+
+const MAT_PARTS_SOLDERMASK = NUM_MATERIALS; // 12
+const MAT_PARTS_SILKSCREEN = NUM_MATERIALS + 1; // 13
+const NUM_PARTS_BASE_MATERIALS = NUM_MATERIALS + 2; // 14
+
+const PARTS_EXTRA_MATERIALS: readonly MaterialDef[] = [
+  {
+    name: "SolderMask_Green",
+    baseColorFactor: [0.05, 0.42, 0.18, 0.72],
+    metallicFactor: 0.02,
+    roughnessFactor: 0.38,
+    alphaMode: "BLEND",
+  },
+  {
+    name: "Silkscreen_White",
+    baseColorFactor: [0.95, 0.95, 0.94, 1.0],
+    metallicFactor: 0.02,
+    roughnessFactor: 0.65,
+  },
+];
+
+// Compact 4x6 grid stroke font for silkscreen labels (grid x in 0..4, y in 0..6)
+const SILK_GLYPHS: Record<string, readonly [number, number, number, number][]> = {
+  "0": [[0, 0, 4, 0], [4, 0, 4, 6], [4, 6, 0, 6], [0, 6, 0, 0], [0, 1, 4, 5]],
+  "1": [[1, 5, 2, 6], [2, 6, 2, 0], [1, 0, 3, 0]],
+  "2": [[0, 5, 1, 6], [1, 6, 3, 6], [3, 6, 4, 5], [4, 5, 0, 0], [0, 0, 4, 0]],
+  "3": [[0, 6, 4, 6], [4, 6, 2, 3], [2, 3, 4, 1], [4, 1, 3, 0], [3, 0, 0, 0]],
+  "4": [[3, 0, 3, 6], [3, 6, 0, 2], [0, 2, 4, 2]],
+  "5": [[4, 6, 0, 6], [0, 6, 0, 3], [0, 3, 3, 3], [3, 3, 4, 2], [4, 2, 4, 1], [4, 1, 3, 0], [3, 0, 0, 0]],
+  "6": [[3, 6, 0, 6], [0, 6, 0, 0], [0, 0, 4, 0], [4, 0, 4, 3], [4, 3, 0, 3]],
+  "7": [[0, 6, 4, 6], [4, 6, 1, 0]],
+  "8": [[0, 0, 4, 0], [4, 0, 4, 6], [4, 6, 0, 6], [0, 6, 0, 0], [0, 3, 4, 3]],
+  "9": [[4, 3, 0, 3], [0, 3, 0, 6], [0, 6, 4, 6], [4, 6, 4, 0], [4, 0, 1, 0]],
+  A: [[0, 0, 0, 4], [0, 4, 2, 6], [2, 6, 4, 4], [4, 4, 4, 0], [0, 2, 4, 2]],
+  B: [[0, 0, 0, 6], [0, 6, 3, 6], [3, 6, 4, 5], [4, 5, 3, 3], [3, 3, 0, 3], [3, 3, 4, 1], [4, 1, 3, 0], [3, 0, 0, 0]],
+  C: [[4, 5, 3, 6], [3, 6, 1, 6], [1, 6, 0, 5], [0, 5, 0, 1], [0, 1, 1, 0], [1, 0, 3, 0], [3, 0, 4, 1]],
+  D: [[0, 0, 0, 6], [0, 6, 3, 6], [3, 6, 4, 5], [4, 5, 4, 1], [4, 1, 3, 0], [3, 0, 0, 0]],
+  E: [[4, 6, 0, 6], [0, 6, 0, 0], [0, 0, 4, 0], [0, 3, 3, 3]],
+  F: [[4, 6, 0, 6], [0, 6, 0, 0], [0, 3, 3, 3]],
+  G: [[4, 5, 3, 6], [3, 6, 0, 6], [0, 6, 0, 0], [0, 0, 4, 0], [4, 0, 4, 3], [4, 3, 2, 3]],
+  H: [[0, 0, 0, 6], [4, 0, 4, 6], [0, 3, 4, 3]],
+  I: [[1, 6, 3, 6], [2, 6, 2, 0], [1, 0, 3, 0]],
+  J: [[1, 6, 4, 6], [3, 6, 3, 1], [3, 1, 2, 0], [2, 0, 0, 0]],
+  K: [[0, 0, 0, 6], [4, 6, 0, 3], [0, 3, 4, 0]],
+  L: [[0, 6, 0, 0], [0, 0, 4, 0]],
+  M: [[0, 0, 0, 6], [0, 6, 2, 3], [2, 3, 4, 6], [4, 6, 4, 0]],
+  N: [[0, 0, 0, 6], [0, 6, 4, 0], [4, 0, 4, 6]],
+  O: [[0, 0, 4, 0], [4, 0, 4, 6], [4, 6, 0, 6], [0, 6, 0, 0]],
+  P: [[0, 0, 0, 6], [0, 6, 4, 6], [4, 6, 4, 3], [4, 3, 0, 3]],
+  Q: [[0, 0, 4, 0], [4, 0, 4, 6], [4, 6, 0, 6], [0, 6, 0, 0], [2, 2, 4, 0]],
+  R: [[0, 0, 0, 6], [0, 6, 4, 6], [4, 6, 4, 3], [4, 3, 0, 3], [2, 3, 4, 0]],
+  S: [[4, 6, 0, 6], [0, 6, 0, 3], [0, 3, 4, 3], [4, 3, 4, 0], [4, 0, 0, 0]],
+  T: [[0, 6, 4, 6], [2, 6, 2, 0]],
+  U: [[0, 6, 0, 0], [0, 0, 4, 0], [4, 0, 4, 6]],
+  V: [[0, 6, 2, 0], [2, 0, 4, 6]],
+  W: [[0, 6, 1, 0], [1, 0, 2, 3], [2, 3, 3, 0], [3, 0, 4, 6]],
+  X: [[0, 6, 4, 0], [4, 6, 0, 0]],
+  Y: [[0, 6, 2, 3], [4, 6, 2, 3], [2, 3, 2, 0]],
+  Z: [[0, 6, 4, 6], [4, 6, 0, 0], [0, 0, 4, 0]],
+  "-": [[0, 3, 4, 3]],
+  "_": [[0, 0, 4, 0]],
+  ".": [[2, 1, 2, 0]],
+  "/": [[0, 0, 4, 6]],
+  "+": [[0, 3, 4, 3], [2, 1, 2, 5]],
+  ":": [[2, 5, 2, 4], [2, 2, 2, 1]],
+  "(": [[3, 6, 1, 4], [1, 4, 1, 2], [1, 2, 3, 0]],
+  ")": [[1, 6, 3, 4], [3, 4, 3, 2], [3, 2, 1, 0]],
+};
+
+function layoutSilkLabelSegments(
+  text: string,
+  pos: Pt2,
+  sizeNm: number,
+  rotMdeg: number,
+  mirrorX: boolean,
+): [Pt2, Pt2][] {
+  const chars = Array.from(text);
+  if (chars.length === 0) return [];
+  const scale = sizeNm / 6;
+  const step = 5.5 * scale;
+  const totalW = chars.length * step - 1.5 * scale;
+  const xStart = -totalW / 2;
+  const yStart = -3 * scale;
+  const segs: [Pt2, Pt2][] = [];
+  for (let ci = 0; ci < chars.length; ci++) {
+    const ch = chars[ci].toUpperCase();
+    const strokes = SILK_GLYPHS[ch];
+    if (!strokes) continue;
+    const gx = xStart + ci * step;
+    for (const [x0, y0, x1, y1] of strokes) {
+      let ax = Math.round(gx + x0 * scale);
+      const ay = Math.round(yStart + y0 * scale);
+      let bx = Math.round(gx + x1 * scale);
+      const by = Math.round(yStart + y1 * scale);
+      if (mirrorX) {
+        ax = -ax;
+        bx = -bx;
+      }
+      const ra = rotatePtNm([ax, ay], rotMdeg);
+      const rb = rotatePtNm([bx, by], rotMdeg);
+      segs.push([
+        [pos[0] + ra[0], pos[1] + ra[1]],
+        [pos[0] + rb[0], pos[1] + rb[1]],
+      ]);
+    }
+  }
+  return segs;
+}
+
+function addOrientedFlatDisc(
+  mesh: PrimMesh,
+  cxNm: number,
+  cyNm: number,
+  rNm: number,
+  zNm: number,
+  facingTop: boolean,
+  sides = 8,
+): void {
+  const r = Math.max(20_000, rNm);
+  const z = nmToM(zNm);
+  const nz = facingTop ? 1 : -1;
+  const base = mesh.positions.length / 3;
+  for (let i = 0; i < sides; i++) {
+    const ang = (i * 2 * Math.PI) / sides;
+    mesh.positions.push(
+      nmToM(Math.round(cxNm + r * Math.cos(ang))),
+      nmToM(Math.round(cyNm + r * Math.sin(ang))),
+      z,
+    );
+    mesh.normals.push(0, 0, nz);
+  }
+  for (let i = 1; i < sides - 1; i++) {
+    if (facingTop) {
+      mesh.indices.push(base, base + i, base + i + 1);
+    } else {
+      mesh.indices.push(base, base + i + 1, base + i);
+    }
+  }
+}
+
+function addOrientedFlatQuad(
+  mesh: PrimMesh,
+  a: Pt2,
+  b: Pt2,
+  widthNm: number,
+  zNm: number,
+  facingTop: boolean,
+): void {
+  const hw = Math.max(25_000, Math.round(widthNm * 0.5));
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len = Math.hypot(dx, dy);
+  if (len < 100) {
+    addOrientedFlatDisc(mesh, a[0], a[1], hw, zNm, facingTop, 8);
+    return;
+  }
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = Math.round(-uy * hw);
+  const py = Math.round(ux * hw);
+  const ex = Math.round(ux * hw * 0.45);
+  const ey = Math.round(uy * hw * 0.45);
+  const ax = a[0] - ex;
+  const ay = a[1] - ey;
+  const bx = b[0] + ex;
+  const by = b[1] + ey;
+  const z = nmToM(zNm);
+  const nz = facingTop ? 1 : -1;
+  const base = mesh.positions.length / 3;
+  mesh.positions.push(
+    nmToM(ax - px), nmToM(ay - py), z,
+    nmToM(bx - px), nmToM(by - py), z,
+    nmToM(bx + px), nmToM(by + py), z,
+    nmToM(ax + px), nmToM(ay + py), z,
+  );
+  mesh.normals.push(0, 0, nz, 0, 0, nz, 0, 0, nz, 0, 0, nz);
+  if (facingTop) {
+    mesh.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  } else {
+    mesh.indices.push(base, base + 2, base + 1, base, base + 3, base + 2);
+  }
+}
+
+function addOrientedPourSheet(
+  mesh: PrimMesh,
+  outerPoly: readonly Pt2[],
+  cutouts: readonly Pt2[][],
+  zNm: number,
+  facingTop: boolean,
+): void {
+  if (outerPoly.length < 3) return;
+  const { vertices, indices } = earcutPolygon(outerPoly, cutouts);
+  if (indices.length === 0) return;
+  const z = nmToM(zNm);
+  const nz = facingTop ? 1 : -1;
+  const remap = new Int32Array(vertices.length).fill(-1);
+  let nextLocal = mesh.positions.length / 3;
+  for (let k = 0; k < indices.length; k += 3) {
+    const tri = facingTop
+      ? [indices[k], indices[k + 1], indices[k + 2]]
+      : [indices[k], indices[k + 2], indices[k + 1]];
+    for (const origIdx of tri) {
+      let mapped = remap[origIdx];
+      if (mapped < 0) {
+        mapped = nextLocal++;
+        remap[origIdx] = mapped;
+        const p = vertices[origIdx];
+        mesh.positions.push(nmToM(p[0]), nmToM(p[1]), z);
+        mesh.normals.push(0, 0, nz);
+      }
+      mesh.indices.push(mapped);
+    }
+  }
+}
+
+function componentPartQuaternion(rotMdeg: number, isBottom: boolean): [number, number, number, number] {
+  const halfRad = (rotMdeg * Math.PI) / 360_000;
+  const snap = (v: number): number => (Math.abs(v) < 1e-12 ? 0 : cleanF32(v));
+  const s = snap(Math.sin(halfRad));
+  const c = snap(Math.cos(halfRad));
+  return isBottom ? [cleanF32(-s), c, 0, 0] : [0, 0, s, c];
+}
+
+function buildProceduralArchetype(
+  targetMeshes: PrimMesh[],
+  comp: ComponentIr,
+  cls: ClassifiedComponent,
+  thicknessNm: number,
+  xform: LocalTransform,
+): void {
+  switch (cls.archetype as ComponentArchetype) {
+    case "ChipPassive":
+      buildChipPassive(targetMeshes, comp, cls, xform);
+      break;
+    case "ChipLed":
+      buildChipLed(targetMeshes, comp, cls, xform);
+      break;
+    case "GullwingIc":
+      buildGullwingIc(targetMeshes, comp, cls, xform);
+      break;
+    case "LeadlessIc":
+      buildLeadlessIc(targetMeshes, comp, cls, xform);
+      break;
+    case "RfShieldModule":
+      buildRfShieldModule(targetMeshes, comp, cls, xform);
+      break;
+    case "BgaPackage":
+      buildBgaPackage(targetMeshes, comp, cls, xform);
+      break;
+    case "ElectrolyticCan":
+      buildElectrolyticCan(targetMeshes, comp, cls, xform);
+      break;
+    case "UsbCReceptacle":
+      buildUsbCReceptacle(targetMeshes, comp, cls, thicknessNm, xform);
+      break;
+    case "HeaderJstTerminal":
+      buildHeaderJstTerminal(targetMeshes, comp, cls, thicknessNm, xform);
+      break;
+    case "TactSwitch":
+      buildTactSwitch(targetMeshes, comp, cls, thicknessNm, xform);
+      break;
+    case "Crystal":
+      buildCrystal(targetMeshes, comp, cls, xform);
+      break;
+  }
+}
+
+function proceduralPartDedupKey(comp: ComponentIr, cls: ClassifiedComponent): string {
+  const body = effectiveBodyRect(comp);
+  const padsSig = (comp.pads ?? [])
+    .map(
+      (p) =>
+        `${p.id}:${p.pos[0]},${p.pos[1]}:${p.size[0]},${p.size[1]}:${p.rot_mdeg ?? 0}:${p.hole_type ?? "none"}`,
+    )
+    .join(";");
+  const mount = (comp.mount_type ?? "").toLowerCase();
+  let extra = "";
+  if (cls.archetype === "HeaderJstTerminal") {
+    const fp = (comp.footprint_name ?? "").toLowerCase();
+    const val = (comp.value ?? "").toLowerCase();
+    const hay = `${fp} ${val}`;
+    const smdPadCount = (comp.pads ?? []).filter((p) => (p.hole_type ?? "none") === "none").length;
+    const pthPadCount = (comp.pads ?? []).filter((p) => (p.hole_type ?? "none") === "pth").length;
+    const isSmdConn =
+      (cls.headerKind === "jst" ||
+        hay.includes("jst") ||
+        hay.includes("molex") ||
+        hay.includes("sh1.0") ||
+        hay.includes("gh1.25") ||
+        hay.includes("fpc") ||
+        hay.includes("ffc") ||
+        hay.includes("tf-smd") ||
+        hay.includes("sd") ||
+        hay.includes("sim") ||
+        hay.includes("card")) &&
+      (smdPadCount > pthPadCount || (mount !== "tht" && pthPadCount === 0));
+    extra = `|${isSmdConn ? 1 : 0}|${fp.includes("header") ? 1 : 0}`;
+  }
+  return `proc|${cls.archetype}|${cls.heightNm}|${cls.passiveKind ?? ""}|${cls.headerKind ?? ""}|${mount}|${body.join(",")}${extra}|${padsSig}`;
+}
+
+function exportGltfDetailedParts(
+  board: BoardIrV1,
+  options: GltfExportOptions,
+): GltfExportResult {
+  const outline = board.outline!;
+  const includeCopper = options.include_copper ?? true;
+  const includeTracks = options.include_tracks ?? true;
+
+  const thicknessNm = Math.max(100_000, Math.round(outline.thickness_nm || 1_600_000));
+  const halfT = Math.round(thicknessNm / 2);
+  const zTopCu = halfT + COPPER_THICKNESS_NM;
+  const zBotCu = -halfT - COPPER_THICKNESS_NM;
+
+  const components = [...(board.components ?? [])].sort((a, b) =>
+    a.refdes < b.refdes ? -1 : a.refdes > b.refdes ? 1 : 0,
+  );
+
+  interface MeshSpec {
+    name: string;
+    prims: { matIdx: number; mesh: PrimMesh; extras?: Record<string, unknown> }[];
+  }
+  interface NodeSpec {
+    name: string;
+    mesh?: number;
+    translation?: [number, number, number];
+    rotation?: [number, number, number, number];
+    extras?: Record<string, unknown>;
+  }
+
+  const meshSpecs: MeshSpec[] = [];
+  const nodeSpecs: NodeSpec[] = [];
+
+  const pushLayerNode = (name: string, mesh: PrimMesh, matIdx: number): void => {
+    if (mesh.indices.length > 0 && mesh.positions.length > 0) {
+      const meshIdx = meshSpecs.length;
+      meshSpecs.push({ name, prims: [{ matIdx, mesh }] });
+      nodeSpecs.push({ name, mesh: meshIdx });
+    } else {
+      nodeSpecs.push({ name });
+    }
+  };
+
+  // 1. Bare FR-4 substrate
+  const fr4Mesh = new PrimMesh();
+  fr4Mesh.addWorldPolygonPrism(outline.outer, outline.cutouts ?? [], -halfT, halfT);
+  pushLayerNode("Board_FR4", fr4Mesh, MAT_FR4_GREEN);
+
+  // 2. Per-layer Copper nodes (pads, tracks, vias, teardrops, pours & spokes)
+  const stackup = computeStackupLayers(board);
+  const layerByKey = new Map<LayerKey, number>();
+  for (const l of stackup) layerByKey.set(l.key, l.index);
+  const resolveLayerIdx = (name?: string, fallbackIdx = 0): number => {
+    const k = normalizeLayerKey(name);
+    const found = layerByKey.get(k);
+    if (typeof found === "number") return found;
+    return Math.max(0, Math.min(stackup.length - 1, fallbackIdx));
+  };
+
+  const copperMeshes = stackup.map(() => new PrimMesh());
+  const trackCounts = stackup.map(() => 0);
+  const padCounts = stackup.map(() => 0);
+  const pourCounts = stackup.map(() => 0);
+  const pourNetSets = stackup.map(() => new Set<string>());
+  const viaCounts = stackup.map(() => 0);
+
+  if (includeCopper) {
+    const topIdx = 0;
+    const botIdx = stackup.length - 1;
+
+    for (const comp of components) {
+      for (const pad of comp.pads ?? []) {
+        const isPth = pad.hole_type === "pth";
+        if (padOccupiesTop(pad, comp.side)) {
+          const L = stackup[topIdx];
+          addCopperPadPrism(copperMeshes[topIdx], comp, pad, L.z0Nm + 1_000, L.z1Nm);
+          padCounts[topIdx]++;
+        }
+        if (botIdx > 0 && padOccupiesBottom(pad, comp.side)) {
+          const L = stackup[botIdx];
+          addCopperPadPrism(copperMeshes[botIdx], comp, pad, L.z0Nm, L.z1Nm - 1_000);
+          padCounts[botIdx]++;
+        }
+        if (isPth && stackup.length > 2) {
+          for (let li = 1; li < botIdx; li++) {
+            const L = stackup[li];
+            addCopperPadPrism(copperMeshes[li], comp, pad, L.z0Nm, L.z1Nm);
+            padCounts[li]++;
+          }
+        }
+      }
+    }
+
+    const vias = board.all_vias ?? board.vias ?? [];
+    for (const via of vias) {
+      const rOuter = Math.max(50_000, Math.round((via.outer_dia_nm || 450_000) * 0.5));
+      const idxA = resolveLayerIdx(via.start_layer ?? "top", topIdx);
+      const idxB = resolveLayerIdx(via.end_layer ?? "bottom", botIdx);
+      const sIdx = Math.min(idxA, idxB);
+      const eIdx = Math.max(idxA, idxB);
+      for (let li = sIdx; li <= eIdx; li++) {
+        const L = stackup[li];
+        const facingTop = L.key !== "bottom";
+        const zPad = L.key === "top" ? L.z1Nm + 1_000 : L.key === "bottom" ? L.z0Nm - 1_000 : L.zCenterNm + 5_000;
+        addOrientedFlatDisc(copperMeshes[li], via.pos[0], via.pos[1], rOuter, zPad, facingTop, 10);
+        viaCounts[li]++;
+      }
+    }
+
+    if (includeTracks) {
+      for (const trk of board.tracks ?? []) {
+        const li = resolveLayerIdx(trk.layer, topIdx);
+        const L = stackup[li];
+        addCopperTrackPrism(copperMeshes[li], trk.a, trk.b, trk.width_nm, L.z0Nm, L.z1Nm);
+        trackCounts[li]++;
+      }
+    }
+
+    const teardrops = (board as { teardrops?: TeardropIr[] }).teardrops ?? [];
+    for (const td of teardrops) {
+      if (!td.poly || td.poly.length < 3) continue;
+      const li = resolveLayerIdx(td.layer, topIdx);
+      const L = stackup[li];
+      addOrientedPourSheet(copperMeshes[li], td.poly, [], L.zCenterNm, L.key !== "bottom");
+    }
+
+    for (const pour of board.pours ?? []) {
+      const li = resolveLayerIdx(pour.layer, topIdx);
+      const L = stackup[li];
+      const facingTop = L.key !== "bottom";
+      const zPour = L.key === "top" ? L.z1Nm - 8_000 : L.key === "bottom" ? L.z0Nm + 8_000 : L.zCenterNm - 4_000;
+      const shapes = pour.shapes ?? [];
+      if (shapes.length > 0) {
+        pourCounts[li]++;
+        if (pour.net) pourNetSets[li].add(pour.net);
+        for (const sh of shapes) {
+          if (!sh.outer || sh.outer.length < 3) continue;
+          addOrientedPourSheet(copperMeshes[li], sh.outer, sh.holes ?? [], zPour, facingTop);
+        }
+      }
+      for (const sp of pour.spokes ?? []) {
+        const sLi = resolveLayerIdx(sp.layer ?? pour.layer, li);
+        const sL = stackup[sLi];
+        addCopperTrackPrism(copperMeshes[sLi], sp.a, sp.b, sp.width_nm, sL.z0Nm, sL.z1Nm);
+      }
+    }
+  }
+
+  const layerSummaries: LayerSummaryInfo[] = stackup.map((L, i) => ({
+    key: L.key,
+    label: L.label,
+    shortLabel: L.shortLabel,
+    index: i,
+    zCenterM: nmToM(L.zCenterNm),
+    colorHex: L.colorHex,
+    colorLin: L.colorLin,
+    trackCount: trackCounts[i],
+    padCount: padCounts[i],
+    pourCount: pourCounts[i],
+    pourNets: Array.from(pourNetSets[i]).sort(),
+    viaCount: viaCounts[i],
+  }));
+
+  for (let i = 0; i < stackup.length; i++) {
+    pushLayerNode(`Copper_${stackup[i].key}`, copperMeshes[i], MAT_COPPER_ENIG);
+  }
+
+  // 3. SolderMask_top & SolderMask_bottom (translucent green film with cutouts)
+  const maskTopMesh = new PrimMesh();
+  maskTopMesh.addWorldPolygonPrism(outline.outer, outline.cutouts ?? [], halfT + 12_000, halfT + 22_000);
+  pushLayerNode("SolderMask_top", maskTopMesh, MAT_PARTS_SOLDERMASK);
+
+  const maskBotMesh = new PrimMesh();
+  maskBotMesh.addWorldPolygonPrism(outline.outer, outline.cutouts ?? [], -halfT - 22_000, -halfT - 12_000);
+  pushLayerNode("SolderMask_bottom", maskBotMesh, MAT_PARTS_SOLDERMASK);
+
+  // 4. Silkscreen_top & Silkscreen_bottom (component silk + board labels)
+  const zSilkTop = halfT + 55_000;
+  const zSilkBot = -halfT - 55_000;
+  const silkTopMesh = new PrimMesh();
+  const silkBotMesh = new PrimMesh();
+
+  for (const comp of components) {
+    const compSilk = (comp as { silk?: SilkPrimitiveIr[] }).silk ?? [];
+    if (compSilk.length === 0) continue;
+    const bottom = isBottomSide(comp.side);
+    const mesh = bottom ? silkBotMesh : silkTopMesh;
+    const zSilk = bottom ? zSilkBot : zSilkTop;
+    const rot = comp.rot_mdeg ?? 0;
+    for (const sp of compSilk) {
+      if (sp.kind === "line" && sp.a && sp.b) {
+        const wa = localToBoardNm(sp.a, comp.pos, rot, bottom);
+        const wb = localToBoardNm(sp.b, comp.pos, rot, bottom);
+        addOrientedFlatQuad(mesh, wa, wb, Math.max(100_000, sp.width_nm ?? 150_000), zSilk, !bottom);
+      } else if (sp.kind === "circle" && sp.center) {
+        const wc = localToBoardNm(sp.center, comp.pos, rot, bottom);
+        const r = Math.max(50_000, sp.radius_nm ?? 150_000);
+        if (sp.filled) {
+          addOrientedFlatDisc(mesh, wc[0], wc[1], r, zSilk, !bottom, 8);
+        } else {
+          const w = Math.max(100_000, sp.width_nm ?? 150_000);
+          const ring = regularPolygonCcw(wc[0], wc[1], r, 12);
+          for (let i = 0; i < ring.length; i++) {
+            addOrientedFlatQuad(mesh, ring[i], ring[(i + 1) % ring.length], w, zSilk, !bottom);
+          }
+        }
+      }
+    }
+  }
+
+  const boardExt = board as { labels?: SilkLabelIr[]; silk_labels?: SilkLabelIr[] };
+  const labels = boardExt.labels ?? boardExt.silk_labels ?? [];
+  for (const lbl of labels) {
+    const bottom = isBottomLayer(lbl.layer);
+    const mesh = bottom ? silkBotMesh : silkTopMesh;
+    const zSilk = bottom ? zSilkBot : zSilkTop;
+    const w = Math.max(100_000, lbl.stroke_nm || 150_000);
+    const segs = layoutSilkLabelSegments(
+      lbl.text,
+      lbl.pos,
+      lbl.size_nm || 1_000_000,
+      lbl.rot_mdeg ?? 0,
+      bottom,
+    );
+    for (const [a, b] of segs) {
+      addOrientedFlatQuad(mesh, a, b, w, zSilk, !bottom);
+    }
+  }
+
+  pushLayerNode("Silkscreen_top", silkTopMesh, MAT_PARTS_SILKSCREEN);
+  pushLayerNode("Silkscreen_bottom", silkBotMesh, MAT_PARTS_SILKSCREEN);
+
+  // 5. One independently transformable node per component with shared deduplicated local meshes
+  let componentCount = 0;
+  let skippedCount = 0;
+  const archetypeCounts: Record<string, number> = {};
+
+  const modelRes = resolveModelsForBoard(board, options);
+  const extMaterials: MaterialDef[] = [];
+  const extMatIndex = new Map<string, number>();
+  const renderedExternal = new Set<string>();
+  const extMaterialFor = (m: {
+    name: string;
+    baseColorFactor: [number, number, number, number];
+    metallicFactor: number;
+    roughnessFactor: number;
+  }): number => {
+    const key = `${m.baseColorFactor.join(",")}|${m.metallicFactor}|${m.roughnessFactor}`;
+    const hit = extMatIndex.get(key);
+    if (hit !== undefined) return hit;
+    const idx = NUM_PARTS_BASE_MATERIALS + extMaterials.length;
+    const def: MaterialDef = {
+      name: `Ext_${extMaterials.length}_${m.name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 32)}`,
+      baseColorFactor: m.baseColorFactor,
+      metallicFactor: m.metallicFactor,
+      roughnessFactor: m.roughnessFactor,
+    };
+    if (m.baseColorFactor[3] < 0.99) def.alphaMode = "BLEND";
+    extMaterials.push(def);
+    extMatIndex.set(key, idx);
+    return idx;
+  };
+
+  const IDENTITY_XFORM: LocalTransform = {
+    compPos: [0, 0],
+    compRotMdeg: 0,
+    isBottom: false,
+    zSurfaceNm: 0,
+  };
+  const partMeshCache = new Map<string, number>();
+
+  for (const comp of components) {
+    const bottom = isBottomSide(comp.side);
+    const zSurfaceNm = bottom ? zBotCu : zTopCu;
+    const translation: [number, number, number] = [
+      nmToM(comp.pos[0]),
+      nmToM(comp.pos[1]),
+      nmToM(zSurfaceNm),
+    ];
+    const rotation = componentPartQuaternion(comp.rot_mdeg ?? 0, bottom);
+
+    if (!isPhysicalComponent(comp)) {
+      skippedCount++;
+      nodeSpecs.push({
+        name: comp.refdes,
+        translation,
+        rotation,
+        extras: { dnp: Boolean(comp.dnp) },
+      });
+      continue;
+    }
+
+    const ext = modelRes.models.get(comp.refdes);
+    if (ext && ext.mesh) {
+      componentCount++;
+      archetypeCounts.ExternalModel = (archetypeCounts.ExternalModel ?? 0) + 1;
+      renderedExternal.add(comp.refdes);
+      const extKey = `ext|${ext.meshPath ?? ext.requestedPath}|${ext.toLocal.join(",")}`;
+      let meshIdx = partMeshCache.get(extKey);
+      if (meshIdx === undefined) {
+        const localExtMeshes = new Map<number, PrimMesh>();
+        placeExternalModel(ext, undefined, (mat) => {
+          const matIdx = extMaterialFor(mat);
+          let pm = localExtMeshes.get(matIdx);
+          if (!pm) {
+            pm = new PrimMesh();
+            localExtMeshes.set(matIdx, pm);
+          }
+          return pm;
+        });
+        const prims: MeshSpec["prims"] = [];
+        for (const [matIdx, pm] of [...localExtMeshes.entries()].sort((a, b) => a[0] - b[0])) {
+          if (pm.indices.length > 0 && pm.positions.length > 0) {
+            prims.push({ matIdx, mesh: pm, extras: { external: true } });
+          }
+        }
+        if (prims.length > 0) {
+          meshIdx = meshSpecs.length;
+          meshSpecs.push({ name: `PartExt_${partMeshCache.size}`, prims });
+          partMeshCache.set(extKey, meshIdx);
+        }
+      }
+      const node: NodeSpec = { name: comp.refdes, translation, rotation };
+      if (meshIdx !== undefined) node.mesh = meshIdx;
+      else node.extras = { dnp: Boolean(comp.dnp) };
+      nodeSpecs.push(node);
+      continue;
+    }
+
+    const cls = classifyComponent(comp);
+    componentCount++;
+    archetypeCounts[cls.archetype] = (archetypeCounts[cls.archetype] ?? 0) + 1;
+
+    const dedupKey = proceduralPartDedupKey(comp, cls);
+    let meshIdx = partMeshCache.get(dedupKey);
+    if (meshIdx === undefined) {
+      const localMeshes: PrimMesh[] = Array.from({ length: NUM_MATERIALS }, () => new PrimMesh());
+      buildProceduralArchetype(localMeshes, comp, cls, thicknessNm, IDENTITY_XFORM);
+      const prims: MeshSpec["prims"] = [];
+      for (let matIdx = 0; matIdx < NUM_MATERIALS; matIdx++) {
+        const pm = localMeshes[matIdx];
+        if (pm.indices.length > 0 && pm.positions.length > 0) {
+          prims.push({ matIdx, mesh: pm });
+        }
+      }
+      if (prims.length > 0) {
+        meshIdx = meshSpecs.length;
+        meshSpecs.push({ name: `PartBody_${partMeshCache.size}`, prims });
+        partMeshCache.set(dedupKey, meshIdx);
+      }
+    }
+
+    const node: NodeSpec = { name: comp.refdes, translation, rotation };
+    if (meshIdx !== undefined) node.mesh = meshIdx;
+    else node.extras = { dnp: Boolean(comp.dnp) };
+    nodeSpecs.push(node);
+  }
+
+  // 6. Pack all unique meshes into a single 4-byte-aligned binary buffer
+  let totalBytes = 0;
+  for (const ms of meshSpecs) {
+    for (const p of ms.prims) {
+      totalBytes += p.mesh.positions.length * 4;
+      totalBytes += p.mesh.normals.length * 4;
+      totalBytes += p.mesh.indices.length * 4;
+    }
+  }
+  if (totalBytes === 0 || meshSpecs.length === 0) {
+    throw new Error("cannot export empty 3D mesh to glTF");
+  }
+
+  const bin = new Uint8Array(totalBytes);
+  const view = new DataView(bin.buffer);
+  let byteOffset = 0;
+
+  const bufferViews: { buffer: number; byteOffset: number; byteLength: number; target: number }[] = [];
+  const accessors: {
+    bufferView: number;
+    componentType: number;
+    count: number;
+    type: "VEC3" | "SCALAR";
+    min?: [number, number, number];
+    max?: [number, number, number];
+  }[] = [];
+  const gltfMeshes: {
+    name: string;
+    primitives: {
+      attributes: { POSITION: number; NORMAL: number };
+      indices: number;
+      material: number;
+      mode: 4;
+      extras?: Record<string, unknown>;
+    }[];
+  }[] = [];
+
+  let totalVertices = 0;
+  let totalTriangles = 0;
+  let totalPrimitives = 0;
+
+  for (const ms of meshSpecs) {
+    const primsOut: (typeof gltfMeshes)[number]["primitives"] = [];
+    for (const p of ms.prims) {
+      const mesh = p.mesh;
+      totalVertices += mesh.vertexCount;
+      totalTriangles += mesh.triangleCount;
+      totalPrimitives++;
+
+      const posOffset = byteOffset;
+      let minX = Number.POSITIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let minZ = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      let maxZ = Number.NEGATIVE_INFINITY;
+      for (let i = 0; i < mesh.positions.length; i += 3) {
+        const px = cleanF32(mesh.positions[i]);
+        const py = cleanF32(mesh.positions[i + 1]);
+        const pz = cleanF32(mesh.positions[i + 2]);
+        if (px < minX) minX = px;
+        if (py < minY) minY = py;
+        if (pz < minZ) minZ = pz;
+        if (px > maxX) maxX = px;
+        if (py > maxY) maxY = py;
+        if (pz > maxZ) maxZ = pz;
+        view.setFloat32(byteOffset, px, true);
+        view.setFloat32(byteOffset + 4, py, true);
+        view.setFloat32(byteOffset + 8, pz, true);
+        byteOffset += 12;
+      }
+      const posViewIdx = bufferViews.length;
+      bufferViews.push({
+        buffer: 0,
+        byteOffset: posOffset,
+        byteLength: byteOffset - posOffset,
+        target: 34962,
+      });
+      const posAccIdx = accessors.length;
+      accessors.push({
+        bufferView: posViewIdx,
+        componentType: 5126,
+        count: mesh.vertexCount,
+        type: "VEC3",
+        min: [cleanF32(minX), cleanF32(minY), cleanF32(minZ)],
+        max: [cleanF32(maxX), cleanF32(maxY), cleanF32(maxZ)],
+      });
+
+      const normOffset = byteOffset;
+      for (let i = 0; i < mesh.normals.length; i++) {
+        view.setFloat32(byteOffset, cleanF32(mesh.normals[i]), true);
+        byteOffset += 4;
+      }
+      const normViewIdx = bufferViews.length;
+      bufferViews.push({
+        buffer: 0,
+        byteOffset: normOffset,
+        byteLength: byteOffset - normOffset,
+        target: 34962,
+      });
+      const normAccIdx = accessors.length;
+      accessors.push({
+        bufferView: normViewIdx,
+        componentType: 5126,
+        count: mesh.vertexCount,
+        type: "VEC3",
+      });
+
+      const idxOffset = byteOffset;
+      for (let i = 0; i < mesh.indices.length; i++) {
+        view.setUint32(byteOffset, mesh.indices[i] >>> 0, true);
+        byteOffset += 4;
+      }
+      const idxViewIdx = bufferViews.length;
+      bufferViews.push({
+        buffer: 0,
+        byteOffset: idxOffset,
+        byteLength: byteOffset - idxOffset,
+        target: 34963,
+      });
+      const idxAccIdx = accessors.length;
+      accessors.push({
+        bufferView: idxViewIdx,
+        componentType: 5125,
+        count: mesh.indices.length,
+        type: "SCALAR",
+      });
+
+      const primObj: (typeof primsOut)[number] = {
+        attributes: { POSITION: posAccIdx, NORMAL: normAccIdx },
+        indices: idxAccIdx,
+        material: p.matIdx,
+        mode: 4,
+      };
+      if (p.extras) primObj.extras = p.extras;
+      primsOut.push(primObj);
+    }
+    gltfMeshes.push({ name: ms.name, primitives: primsOut });
+  }
+
+  const b64 = Buffer.from(bin).toString("base64");
+  const materialsJson = [...PBR_MATERIALS, ...PARTS_EXTRA_MATERIALS, ...extMaterials].map((m) => {
+    const obj: Record<string, unknown> = {
+      name: m.name,
+      pbrMetallicRoughness: {
+        baseColorFactor: m.baseColorFactor,
+        metallicFactor: m.metallicFactor,
+        roughnessFactor: m.roughnessFactor,
+      },
+    };
+    if (m.alphaMode) obj.alphaMode = m.alphaMode;
+    return obj;
+  });
+
+  const gltfDoc = {
+    asset: {
+      version: "2.0",
+      generator: "Tracera Plugin 3D 1.0.0",
+    },
+    scene: 0,
+    scenes: [{ name: "PCB", nodes: nodeSpecs.map((_, i) => i) }],
+    nodes: nodeSpecs,
+    materials: materialsJson,
+    meshes: gltfMeshes,
+    accessors,
+    bufferViews,
+    buffers: [
+      {
+        byteLength: bin.byteLength,
+        uri: `data:application/octet-stream;base64,${b64}`,
+      },
+    ],
+  };
+
+  const sortedArchetypes: Record<string, number> = {};
+  for (const k of Object.keys(archetypeCounts).sort()) {
+    sortedArchetypes[k] = archetypeCounts[k];
+  }
+
+  return {
+    gltf: JSON.stringify(gltfDoc, null, 2) + "\n",
+    stats: {
+      component_count: componentCount,
+      skipped_count: skippedCount,
+      primitive_count: totalPrimitives,
+      triangle_count: totalTriangles,
+      vertex_count: totalVertices,
+      binary_bytes: bin.byteLength,
+      archetypes: sortedArchetypes,
+      layers: layerSummaries,
       external_models: externalModelStats(modelRes, renderedExternal),
     },
   };

@@ -15,11 +15,12 @@ use std::sync::Arc;
 
 use tracera_core::{
     point_in_polygon, point_to_oriented_roundrect_dist, point_to_segment_dist_sq, BoardState,
-    CopperOrigin, CoreError, OrientedRoundRect, Pt, RectNm, RouteConfig, VerifyReport, MAX_RIPUP,
+    CopperOrigin, CoreError, OrientedRoundRect, Pt, RectNm, RipWhy, RouteConfig, TraceRecorder,
+    VerifyReport, MAX_RIPUP,
 };
 
-use crate::pours::materialize_pours;
-use crate::router::autoroute_board;
+use crate::pours::{materialize_pours, trace_pours};
+use crate::router::{autoroute_board_inner, trace_final_route_state};
 
 /// At most this many foreign nets are ripped up for one incremental pass.
 const MAX_BLOCKERS: usize = 3;
@@ -62,13 +63,24 @@ fn movable(origin: &CopperOrigin, locked: bool) -> bool {
 }
 
 #[inline(never)]
-pub(crate) fn autoroute_incremental(
+fn trace_incremental_rips(tr: &mut TraceRecorder, ripped: &[String], iter: u32) {
+    for net in ripped {
+        tr.emit_rip(net, iter, RipWhy::Conflict);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn autoroute_incremental_traced(
     state: &mut BoardState,
     cfg: &RouteConfig,
+    mut trace: Option<&mut TraceRecorder>,
 ) -> Result<String, CoreError> {
-    if state.pours_dirty {
+    let pours_refreshed = if state.pours_dirty {
         materialize_pours(state)?;
-    }
+        true
+    } else {
+        false
+    };
     let base = tracera_drc::verify_board(state);
     let base_key = key_of(&base);
     let base_unrouted = unrouted_nets(&base);
@@ -78,6 +90,11 @@ pub(crate) fn autoroute_incremental(
         .cloned()
         .collect();
     if targets.is_empty() {
+        if pours_refreshed {
+            if let Some(tr) = trace {
+                trace_pours(tr, state);
+            }
+        }
         return Ok(format!("incremental: nothing to route ({} unrouted)", base_key.0));
     }
     let snapshot = state.clone();
@@ -99,6 +116,9 @@ pub(crate) fn autoroute_incremental(
                 break;
             }
             with_pair_partners(&snapshot, &mut ripped);
+            if let Some(tr) = trace.as_deref_mut() {
+                trace_incremental_rips(tr, &ripped, (attempt + 1) as u32);
+            }
         }
         let mut st = snapshot.clone();
         let hit = |n: &String| ripped.contains(n);
@@ -157,7 +177,7 @@ pub(crate) fn autoroute_incremental(
         let mut nets = targets.clone();
         nets.extend(ripped.iter().cloned());
         with_pair_partners(&snapshot, &mut nets);
-        let routed = autoroute_board(
+        let routed = autoroute_board_inner(
             &mut st,
             RouteConfig {
                 ripup: if attempt == 0 { cfg.ripup } else { (cfg.ripup * 2).min(MAX_RIPUP) },
@@ -167,6 +187,8 @@ pub(crate) fn autoroute_incremental(
                 timeout_ms: cfg.timeout_ms,
                 incremental: false,
             },
+            trace.as_deref_mut(),
+            false,
         );
         if let Err(e) = routed {
             // Keep an admissible earlier attempt rather than losing it to a later failure.
@@ -194,20 +216,30 @@ pub(crate) fn autoroute_incremental(
         still = unrouted_nets(&rep);
     }
     let nets_s = targets.join(", ");
-    Ok(match best {
+    let (final_unrouted, msg) = match best {
         Some((k, st, rip)) => {
             *state = st;
             let note = if rip { format!(", ripped up {}", ripped.join(", ")) } else { String::new() };
-            format!(
-                "incremental: [{nets_s}]{note}; unrouted {} -> {}, DRC {} -> {}",
-                base_key.0, k.0, base_key.1, k.1
+            (
+                k.0,
+                format!(
+                    "incremental: [{nets_s}]{note}; unrouted {} -> {}, DRC {} -> {}",
+                    base_key.0, k.0, base_key.1, k.1
+                ),
             )
         }
         None => {
             *state = snapshot;
-            format!("incremental: no improvement on [{nets_s}] (rolled back; {} unrouted)", base_key.0)
+            (
+                base_key.0,
+                format!("incremental: no improvement on [{nets_s}] (rolled back; {} unrouted)", base_key.0),
+            )
         }
-    })
+    };
+    if let Some(tr) = trace {
+        trace_final_route_state(tr, state, None, final_unrouted > 0);
+    }
+    Ok(msg)
 }
 
 /// Coarse multi-layer grid search for each blocked airwire: fixed copper (pads, locked / thermal

@@ -305,8 +305,16 @@ export function handleExportGenerate(params: Record<string, unknown>): unknown {
       ? (params.options as Record<string, unknown>)
       : {};
 
-  if (rawFormat === "gltf-detailed" || rawFormat === "gltf") {
-    const res = exportGltfDetailed(board, options as GltfExportOptions);
+  if (
+    rawFormat === "gltf-detailed" ||
+    rawFormat === "gltf" ||
+    rawFormat === "gltf-detailed-parts"
+  ) {
+    const gltfOpts: GltfExportOptions =
+      rawFormat === "gltf-detailed-parts"
+        ? { ...(options as GltfExportOptions), gltf_parts: true }
+        : (options as GltfExportOptions);
+    const res = exportGltfDetailed(board, gltfOpts);
     const buf = Buffer.from(res.gltf, "utf8");
     return {
       format: "gltf-detailed",

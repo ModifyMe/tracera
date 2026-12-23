@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tracera_mcp::{
-    core_spec_text, discover_plugins, is_valid_plugin_name, run_mcp_stdio_with_config,
+    core_spec_text, discover_plugins, is_valid_plugin_name, run_mcp_stdio_with_trace,
     try_topic_spec_text, EvalStatus, ExportTarget, PluginHostConfig, RenderView, Session,
     StdioPluginHost,
 };
@@ -421,6 +421,65 @@ fn eval_input(
     }
 }
 
+#[inline(never)]
+fn has_git_component(p: &Path) -> bool {
+    p.components().any(|comp| {
+        matches!(
+            comp,
+            std::path::Component::Normal(os) if os.to_string_lossy().eq_ignore_ascii_case(".git")
+        )
+    })
+}
+
+#[inline(never)]
+fn validate_safe_trace_path(p: &Path) -> Result<(), String> {
+    let raw = p.to_string_lossy();
+    if p.as_os_str().is_empty() || raw.contains('\0') {
+        return Err("--trace path cannot be empty or contain NUL".to_string());
+    }
+    if has_git_component(p) {
+        return Err("refusing to write --trace inside .git/".to_string());
+    }
+    if let Ok(meta) = fs::symlink_metadata(p) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing symlink target for --trace".to_string());
+        }
+        if meta.is_dir() {
+            return Err("--trace target is an existing directory".to_string());
+        }
+    }
+    let mut cur = p;
+    while !cur.as_os_str().is_empty() {
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            match fs::canonicalize(cur) {
+                Ok(canon) => {
+                    if has_git_component(&canon) {
+                        return Err("refusing to write --trace inside .git/".to_string());
+                    }
+                }
+                Err(_) if meta.file_type().is_symlink() => {
+                    return Err("refusing dangling symlink in --trace path".to_string());
+                }
+                Err(_) => {}
+            }
+            break;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn flush_trace_file(path: &Path, session: &mut Session) -> Result<(), String> {
+    validate_safe_trace_path(path)?;
+    let jsonl = session.drain_trace_jsonl().unwrap_or_default();
+    tracera_mcp::sandbox::write_atomic(path, jsonl.as_bytes())
+        .map_err(|e| format!("failed to write --trace {}: {}", path.display(), e.msg))
+}
+
 fn print_usage() {
     println!("tracera v2.7 — pure-Rust AI-native 2L-8L PCB & schematic engine, modular plugins, SPICE & KiCad oracle");
     println!("Usage:");
@@ -429,7 +488,7 @@ fn print_usage() {
     println!("               # NOTE: fab outputs (.zip/.drl/Gerbers/.cpl/ipc356) are refused on failing boards unless --force-export is passed; --strict also exits non-zero on ERC/DRC/UNROUTED");
     println!("               [--kicad-sch circuit.kicad_sch] [--spice circuit.cir] [--schematic out.svg|out.png]");
     println!("               [--bom bom.csv] [--cpl cpl.csv] [--render preview.png] [--view both|layers|top|bottom|in1..in6|schematic]");
-    println!("               [--draw blueprint.svg] [--gltf board.gltf] [--step board.step] [--export <fmt>:<dir>]");
+    println!("               [--draw blueprint.svg] [--gltf board.gltf [--gltf-parts]] [--step board.step] [--export <fmt>:<dir>] [--trace trace.jsonl]");
     println!("               [--allow-plugins <csv>] [--plugin-dir <dir>] [--module-dir <dir>] [--trust-workspace-plugins] [--allow-plugin-net] [--offline]");
     println!("               [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
     println!("  tracera schematic [--rules <preset>] [in.trc|in.kicad_sch|-] <out.svg|out.png>");
@@ -439,7 +498,7 @@ fn print_usage() {
     println!("  tracera inspect [--json] [--rules <preset>] [--view parts|nets] [--part U1] [--net 3V3] [--topic <t>] [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
     println!("  tracera lint [--json] [--rules <preset>] [--allow-plugins <csv>] [--plugin-dir <dir>] [in.trc|board.kicad_pcb|circuit.kicad_sch|-]");
     println!("  tracera plugin <list|info|init|run|check> [args...]");
-    println!("  tracera mcp [--root <workspace_dir>] [--log <session.jsonl>] [--allow-plugins <csv>] [--plugin-dir <dir>] [--module-dir <dir>]");
+    println!("  tracera mcp [--root <workspace_dir>] [--log <session.jsonl>] [--trace-dir <dir>] [--allow-plugins <csv>] [--plugin-dir <dir>] [--module-dir <dir>]");
 }
 
 fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
@@ -496,9 +555,12 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let log_path: Option<PathBuf> = pargs
                 .opt_value_from_str("--log")
                 .map_err(|e| e.to_string())?;
+            let trace_dir: Option<PathBuf> = pargs
+                .opt_value_from_str("--trace-dir")
+                .map_err(|e| e.to_string())?;
             let pcfg = parse_plugin_flags(&mut pargs)?;
             reject_remaining_args(pargs, dd)?;
-            run_mcp_stdio_with_config(root, log_path, pcfg).map_err(|e| e.to_string())?;
+            run_mcp_stdio_with_trace(root, log_path, trace_dir, pcfg).map_err(|e| e.to_string())?;
             Ok(ExitCode::SUCCESS)
         }
         "lint" => {
@@ -648,6 +710,10 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             let strict = pargs.contains("--strict");
             let force_export = pargs.contains("--force-export");
             let critique = pargs.contains("--critique");
+            let gltf_parts = pargs.contains("--gltf-parts");
+            let trace_path: Option<PathBuf> = pargs
+                .opt_value_from_str("--trace")
+                .map_err(|e| e.to_string())?;
             let rules_preset: Option<String> = pargs
                 .opt_value_from_str("--rules")
                 .map_err(|e| e.to_string())?;
@@ -666,7 +732,11 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                         "--step" => validate_export_ext(&p, &["step", "stp"], flag)?,
                         _ => {}
                     }
-                    targets.push(ExportTarget::auto(p));
+                    if flag == "--gltf" && gltf_parts {
+                        targets.push(ExportTarget::gltf_parts(p));
+                    } else {
+                        targets.push(ExportTarget::auto(p));
+                    }
                 }
             }
             while let Some(p) = pargs
@@ -745,22 +815,52 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                     sub, sub, ext
                 ));
             }
+            if let Some(ref tp) = trace_path {
+                validate_safe_trace_path(tp)?;
+            }
             let input = read_input_source(script_path)?;
 
             let gate_fab = !force_export;
             let mut session = Session::with_plugins(None, input.base_dir.clone(), pcfg);
-            let mut res = eval_input(
+            if trace_path.is_some() {
+                session.enable_trace();
+            }
+            let eval_res = eval_input(
                 &mut session,
                 &input,
                 rules_preset.as_deref(),
                 gate_fab,
                 &targets,
                 view,
-            )?;
+            );
+            if let Some(ref tp) = trace_path {
+                if let Err(te) = flush_trace_file(tp, &mut session) {
+                    return match eval_res {
+                        Err(ee) => Err(format!("{} ({})", ee, te)),
+                        Ok(_) => Err(te),
+                    };
+                }
+            }
+            let mut res = eval_res?;
             for (fmt, out_dir) in plugin_exports {
-                let pe = session
-                    .export_plugin_format(&fmt, Path::new(&out_dir), gate_fab)
-                    .map_err(|e| e.msg)?;
+                let pe = if fmt.eq_ignore_ascii_case("gltf-detailed-parts") {
+                    session.export_plugin_format_with_options(
+                        "gltf-detailed",
+                        Path::new(&out_dir),
+                        gate_fab,
+                        Some("{\"gltf_parts\":true}"),
+                    )
+                } else if gltf_parts && fmt.eq_ignore_ascii_case("gltf-detailed") {
+                    session.export_plugin_format_with_options(
+                        &fmt,
+                        Path::new(&out_dir),
+                        gate_fab,
+                        Some("{\"gltf_parts\":true}"),
+                    )
+                } else {
+                    session.export_plugin_format(&fmt, Path::new(&out_dir), gate_fab)
+                }
+                .map_err(|e| e.msg)?;
                 res.exports.wrote.extend(pe.wrote);
                 res.exports.refused.extend(pe.refused);
             }
@@ -1295,6 +1395,268 @@ route("B", layer="top", width=0.25, pts=[R1.2, (10, 7.5), R2.2])
             "unexpected error for .kicad_dru: {}",
             err_dru
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_eval_trace_success_error_kicad_and_safety() {
+        let dir = std::env::temp_dir().join(format!("tracera_cli_trace_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid .trc with nested --trace path (creates parent dir)
+        let ok_trc = dir.join("ok.trc");
+        fs::write(
+            &ok_trc,
+            "board(20, 15)\nR1 = res(\"0603\", \"10k\") | at(6, 7.5)\nR2 = res(\"0603\", \"10k\") | at(14, 7.5)\nnet(\"S\", [R1.1, R2.1])\nnet(\"GND\", [R1.2, R2.2])\nautoroute()\n",
+        )
+        .unwrap();
+        let ok_trace = dir.join("nested/ok.jsonl");
+        assert_eq!(
+            run_with_args(os_args(&[
+                "eval",
+                "--strict",
+                "--trace",
+                ok_trace.to_str().unwrap(),
+                ok_trc.to_str().unwrap(),
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let ok_txt = fs::read_to_string(&ok_trace).unwrap();
+        let ok_lines: Vec<tracera_mcp::json::Json> = ok_txt
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| tracera_mcp::json::parse_json(l).unwrap())
+            .collect();
+        assert!(ok_lines.len() >= 4);
+        assert_eq!(ok_lines.first().unwrap().get("t").and_then(|v| v.as_str()), Some("begin"));
+        assert_eq!(ok_lines.last().unwrap().get("t").and_then(|v| v.as_str()), Some("end"));
+        assert_eq!(ok_lines.last().unwrap().get("ok"), Some(&tracera_mcp::json::Json::Bool(true)));
+
+        // 2. Failing .trc (parse error) STILL writes trace with begin + end(ok=false, error)
+        let bad_trc = dir.join("bad.trc");
+        fs::write(&bad_trc, "board(20, 15)\nthis_is_a_syntax_error((\n").unwrap();
+        let bad_trace = dir.join("err_trace.jsonl");
+        assert!(run_with_args(os_args(&[
+            "eval",
+            "--trace",
+            bad_trace.to_str().unwrap(),
+            bad_trc.to_str().unwrap(),
+        ]))
+        .is_err());
+        let bad_txt = fs::read_to_string(&bad_trace).expect("trace must be written even on eval error");
+        let bad_lines: Vec<tracera_mcp::json::Json> = bad_txt
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| tracera_mcp::json::parse_json(l).unwrap())
+            .collect();
+        assert!(bad_lines.len() >= 2);
+        assert_eq!(bad_lines.first().unwrap().get("t").and_then(|v| v.as_str()), Some("begin"));
+        let bad_end = bad_lines.last().unwrap();
+        assert_eq!(bad_end.get("t").and_then(|v| v.as_str()), Some("end"));
+        assert_eq!(bad_end.get("ok"), Some(&tracera_mcp::json::Json::Bool(false)));
+        assert!(bad_end.get("error").and_then(|v| v.as_str()).is_some());
+
+        // 3. .kicad_pcb input also emits begin + check + end trace
+        let pcb = dir.join("board.kicad_pcb");
+        fs::write(
+            &pcb,
+            "(kicad_pcb (version 20240108)\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (gr_rect (start 100 100) (end 120 120) (layer \"Edge.Cuts\"))\n)\n",
+        )
+        .unwrap();
+        let kicad_trace = dir.join("kicad.jsonl");
+        assert_eq!(
+            run_with_args(os_args(&[
+                "eval",
+                "--trace",
+                kicad_trace.to_str().unwrap(),
+                pcb.to_str().unwrap(),
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let kt = fs::read_to_string(&kicad_trace).unwrap();
+        assert!(kt.contains("\"t\":\"begin\""));
+        assert!(kt.contains("\"t\":\"check\""));
+        assert!(kt.contains("\"t\":\"end\""));
+
+        // 4. Reject .git path and symlink target for --trace
+        assert!(run_with_args(os_args(&[
+            "eval",
+            "--trace",
+            dir.join(".git/trace.jsonl").to_str().unwrap(),
+            ok_trc.to_str().unwrap(),
+        ]))
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_t = dir.join("real_target.jsonl");
+            fs::write(&real_t, b"").unwrap();
+            let link_t = dir.join("link_trace.jsonl");
+            symlink(&real_t, &link_t).unwrap();
+            assert!(run_with_args(os_args(&[
+                "eval",
+                "--trace",
+                link_t.to_str().unwrap(),
+                ok_trc.to_str().unwrap(),
+            ]))
+            .is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_gltf_parts_and_plugin_options() {
+        let dir = std::env::temp_dir().join(format!("tracera_cli_gltf_parts_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let trc = dir.join("board.trc");
+        fs::write(
+            &trc,
+            "board(25, 18)\nR1 = res(\"0603\", \"10k\") | at(8, 9)\nR2 = res(\"0603\", \"10k\") | at(17, 9)\nnet(\"S\", [R1.1, R2.1])\nnet(\"GND\", [R1.2, R2.2])\nautoroute()\n",
+        )
+        .unwrap();
+        let trc_s = trc.to_str().unwrap();
+
+        let gltf_single = dir.join("single.gltf");
+        let gltf_parts = dir.join("parts.gltf");
+
+        assert_eq!(
+            run_with_args(os_args(&["eval", "--gltf", gltf_single.to_str().unwrap(), trc_s])).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_with_args(os_args(&[
+                "eval",
+                "--gltf",
+                gltf_parts.to_str().unwrap(),
+                "--gltf-parts",
+                trc_s,
+            ]))
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        let j_single = tracera_mcp::json::parse_json(&fs::read_to_string(&gltf_single).unwrap()).unwrap();
+        let j_parts = tracera_mcp::json::parse_json(&fs::read_to_string(&gltf_parts).unwrap()).unwrap();
+        let single_nodes = j_single.get("nodes").and_then(|v| v.as_arr()).unwrap();
+        let parts_nodes = j_parts.get("nodes").and_then(|v| v.as_arr()).unwrap();
+        assert_eq!(single_nodes.len(), 1, "legacy --gltf must keep single-node format");
+        assert!(
+            parts_nodes.len() > 2,
+            "--gltf --gltf-parts must emit separate per-part/per-layer nodes, got {}",
+            parts_nodes.len()
+        );
+        let parts_txt = fs::read_to_string(&gltf_parts).unwrap();
+        assert!(parts_txt.contains("\"R1\"") && parts_txt.contains("\"R2\""));
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(dir.join("plugs/mock3d")).unwrap();
+            fs::write(
+                dir.join("plugs/mock3d/run.py"),
+                r#"import sys, json, base64
+req = json.loads(sys.stdin.readline())
+m = req["method"]
+if m == "export/generate":
+    payload = json.dumps({"format": req["params"]["format"], "options": req["params"].get("options", {})}).encode()
+    res = {"files": [{"rel_path": "opts.json", "content_b64": base64.b64encode(payload).decode()}]}
+else:
+    res = {"ok": True}
+print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
+"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("plugs/mock3d/tracera-plugin.json"),
+                r#"{"schema_version":1,"name":"mock3d","command":["python3","run.py"],"capabilities":["export"],"export_formats":["gltf-detailed"]}"#,
+            )
+            .unwrap();
+            let pdir = dir.join("plugs");
+            let pdir_s = pdir.to_str().unwrap();
+
+            let out_def = dir.join("exp_default");
+            let out_pts = dir.join("exp_parts");
+            let out_alias = dir.join("exp_alias");
+
+            assert_eq!(
+                run_with_args(os_args(&[
+                    "eval",
+                    "--plugin-dir",
+                    pdir_s,
+                    "--allow-plugins",
+                    "mock3d",
+                    "--export",
+                    &format!("gltf-detailed:{}", out_def.display()),
+                    trc_s,
+                ]))
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(
+                run_with_args(os_args(&[
+                    "eval",
+                    "--plugin-dir",
+                    pdir_s,
+                    "--allow-plugins",
+                    "mock3d",
+                    "--export",
+                    &format!("gltf-detailed:{}", out_pts.display()),
+                    "--gltf-parts",
+                    trc_s,
+                ]))
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(
+                run_with_args(os_args(&[
+                    "eval",
+                    "--plugin-dir",
+                    pdir_s,
+                    "--allow-plugins",
+                    "mock3d",
+                    "--export",
+                    &format!("gltf-detailed-parts:{}", out_alias.display()),
+                    trc_s,
+                ]))
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+
+            let j_def = tracera_mcp::json::parse_json(
+                &fs::read_to_string(out_def.join("opts.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                j_def.get("options").and_then(|o| o.get("gltf_parts")),
+                None,
+                "default gltf-detailed must not set gltf_parts"
+            );
+
+            let j_pts = tracera_mcp::json::parse_json(
+                &fs::read_to_string(out_pts.join("opts.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                j_pts.get("options").and_then(|o| o.get("gltf_parts")),
+                Some(&tracera_mcp::json::Json::Bool(true))
+            );
+
+            let j_alias = tracera_mcp::json::parse_json(
+                &fs::read_to_string(out_alias.join("opts.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                j_alias.get("options").and_then(|o| o.get("gltf_parts")),
+                Some(&tracera_mcp::json::Json::Bool(true))
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

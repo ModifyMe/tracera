@@ -13,7 +13,9 @@ pub use plugins::{
     PluginManifest, SandboxModuleLoader, StdioPluginHost,
 };
 #[cfg(feature = "native")]
-pub use server::{run_mcp_stdio, run_mcp_stdio_with_config, run_mcp_stdio_with_log};
+pub use server::{
+    run_mcp_stdio, run_mcp_stdio_with_config, run_mcp_stdio_with_log, run_mcp_stdio_with_trace,
+};
 pub use session::{
     core_spec_text, topic_spec_text, try_topic_spec_text, EvalDelta, EvalStatus, ExportBatchResult,
     ExportKind, ExportTarget, Session, SessionEvalResult,

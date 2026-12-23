@@ -163,9 +163,112 @@ fn open_safe_log_file(p: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(p)
 }
 
+#[inline(never)]
+fn open_safe_trace_dir_file(dir: &Path) -> io::Result<(PathBuf, File)> {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--trace-dir path cannot be empty",
+        ));
+    }
+    if crate::sandbox::has_git_component(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to write --trace-dir inside .git/",
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlink for --trace-dir",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--trace-dir must be a directory",
+            ));
+        }
+    }
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() {
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            match fs::canonicalize(cur) {
+                Ok(canon) => {
+                    if crate::sandbox::has_git_component(&canon) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "refusing to write --trace-dir inside .git/",
+                        ));
+                    }
+                }
+                Err(_) if meta.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing dangling symlink in --trace-dir path",
+                    ));
+                }
+                Err(_) => {}
+            }
+            break;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    fs::create_dir_all(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "--trace-dir must be a real directory (not a symlink)",
+        ));
+    }
+    let canon = fs::canonicalize(dir)?;
+    if crate::sandbox::has_git_component(&canon) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to write --trace-dir inside .git/",
+        ));
+    }
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for n in 0u32..=1024 {
+        let fname = if n == 0 {
+            format!("session_{}_{}.jsonl", unix_ms, pid)
+        } else {
+            format!("session_{}_{}_{}.jsonl", unix_ms, pid, n)
+        };
+        let path = dir.join(fname);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique session trace file",
+    ))
+}
+
 pub fn run_mcp_stdio_with_config(
     root: Option<PathBuf>,
     log_path: Option<PathBuf>,
+    plugin_config: PluginHostConfig,
+) -> io::Result<()> {
+    run_mcp_stdio_with_trace(root, log_path, None, plugin_config)
+}
+
+pub fn run_mcp_stdio_with_trace(
+    root: Option<PathBuf>,
+    log_path: Option<PathBuf>,
+    trace_dir: Option<PathBuf>,
     plugin_config: PluginHostConfig,
 ) -> io::Result<()> {
     let sandbox = root.or_else(|| std::env::current_dir().ok());
@@ -174,11 +277,25 @@ pub fn run_mcp_stdio_with_config(
         Some(p) => Some(open_safe_log_file(&p)?),
         None => None,
     };
+    let mut trace_file = match trace_dir {
+        Some(d) => {
+            let (_path, f) = open_safe_trace_dir_file(&d)?;
+            session.enable_trace();
+            Some(f)
+        }
+        None => None,
+    };
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut reader = io::BufReader::new(stdin.lock());
-    run_mcp_loop(&mut reader, &mut out, &mut session, log_file.as_mut())
+    run_mcp_loop(
+        &mut reader,
+        &mut out,
+        &mut session,
+        log_file.as_mut(),
+        trace_file.as_mut(),
+    )
 }
 
 fn drain_to_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
@@ -202,6 +319,7 @@ fn run_mcp_loop<R: BufRead, W: Write>(
     out: &mut W,
     session: &mut Session,
     mut log_file: Option<&mut File>,
+    mut trace_file: Option<&mut File>,
 ) -> io::Result<()> {
     let mut raw = Vec::new();
 
@@ -322,16 +440,38 @@ fn run_mcp_loop<R: BufRead, W: Write>(
                 let call_res = catch_unwind(AssertUnwindSafe(|| {
                     handle_tool_call(session, tool_name, args)
                 }));
-                match call_res {
+                let tool_resp = match call_res {
                     Ok((text, is_err)) => jsonrpc_ok(id_val, mcp_text_result(&text, is_err)),
                     Err(_) => {
+                        let preserved_trace = session.trace.take().or(backup.trace.clone());
                         *session = backup;
+                        session.trace = preserved_trace;
+                        if let Some(ref mut tr) = session.trace {
+                            tr.sync_final_state(&session.state);
+                            tr.emit_end(
+                                false,
+                                Some("internal panic isolated"),
+                                0,
+                                &session.state,
+                            );
+                        }
                         jsonrpc_ok(
                             id_val,
                             mcp_text_result("ERR_EVAL (rolled back) | internal panic isolated", true),
                         )
                     }
+                };
+                if matches!(tool_name, "eval" | "tx") {
+                    if let Some(ref mut tf) = trace_file {
+                        if let Some(jsonl) = session.drain_trace_jsonl() {
+                            if !jsonl.is_empty() {
+                                let _ = tf.write_all(jsonl.as_bytes());
+                                let _ = tf.flush();
+                            }
+                        }
+                    }
                 }
+                tool_resp
             }
             other => jsonrpc_error(id_val, -32601, &format!("method not found: {}", other)),
         };
@@ -476,7 +616,14 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                                 &pre_existing,
                                 &created_dirs,
                             );
+                            let mut trace = session.trace.take();
                             *session = backup;
+                            if let Some(ref mut tr) = trace {
+                                tr.emit_begin("rollback:export_failed");
+                                tr.sync_final_state(&session.state);
+                                tr.emit_end(false, Some(&e.msg), 0, &session.state);
+                            }
+                            session.trace = trace;
                             return (format!("ERR_EVAL (rolled back) | {}", e.msg), true);
                         }
                     }
@@ -497,7 +644,14 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                                 &pre_existing,
                                 &created_dirs,
                             );
+                            let mut trace = session.trace.take();
                             *session = backup;
+                            if let Some(ref mut tr) = trace {
+                                tr.emit_begin("rollback:export_failed");
+                                tr.sync_final_state(&session.state);
+                                tr.emit_end(false, Some(&e.msg), 0, &session.state);
+                            }
+                            session.trace = trace;
                             return (format!("ERR_EVAL (rolled back) | {}", e.msg), true);
                         }
                     }
@@ -736,7 +890,7 @@ mod tests {
         let mut reader = io::Cursor::new(input);
         let mut out = Vec::new();
         let mut session = Session::new(None);
-        run_mcp_loop(&mut reader, &mut out, &mut session, None).unwrap();
+        run_mcp_loop(&mut reader, &mut out, &mut session, None, None).unwrap();
         let s = String::from_utf8(out).unwrap();
         s.lines()
             .filter(|l| !l.trim().is_empty())
@@ -958,7 +1112,7 @@ mod tests {
 
         let mut session = Session::new(Some(dir.clone()));
         let mut out12 = Vec::new();
-        run_mcp_loop(&mut io::Cursor::new(wire12.as_bytes()), &mut out12, &mut session, None)
+        run_mcp_loop(&mut io::Cursor::new(wire12.as_bytes()), &mut out12, &mut session, None, None)
             .unwrap();
         let resps12: Vec<Json> = String::from_utf8(out12)
             .unwrap()
@@ -983,7 +1137,7 @@ mod tests {
         // 3. export(strict=false) honors strict=false and writes fab output
         let wire3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"board_nonstrict.zip\"],\"strict\":false}}}\n";
         let mut out3 = Vec::new();
-        run_mcp_loop(&mut io::Cursor::new(wire3.as_bytes()), &mut out3, &mut session, None)
+        run_mcp_loop(&mut io::Cursor::new(wire3.as_bytes()), &mut out3, &mut session, None, None)
             .unwrap();
         let resp3 = parse_json(String::from_utf8(out3).unwrap().trim()).unwrap();
         assert_eq!(resp3.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
@@ -992,7 +1146,7 @@ mod tests {
         // 4. export(strict=true, force_export=true) overrides strict gate
         let wire4 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"board_forced.zip\"],\"strict\":true,\"force_export\":true}}}\n";
         let mut out4 = Vec::new();
-        run_mcp_loop(&mut io::Cursor::new(wire4.as_bytes()), &mut out4, &mut session, None)
+        run_mcp_loop(&mut io::Cursor::new(wire4.as_bytes()), &mut out4, &mut session, None, None)
             .unwrap();
         let resp4 = parse_json(String::from_utf8(out4).unwrap().trim()).unwrap();
         assert_eq!(resp4.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
@@ -1005,7 +1159,7 @@ mod tests {
             dirty_code
         );
         let mut out5 = Vec::new();
-        run_mcp_loop(&mut io::Cursor::new(wire5.as_bytes()), &mut out5, &mut session2, None)
+        run_mcp_loop(&mut io::Cursor::new(wire5.as_bytes()), &mut out5, &mut session2, None, None)
             .unwrap();
         let resp5 = parse_json(String::from_utf8(out5).unwrap().trim()).unwrap();
         assert_eq!(resp5.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
@@ -1052,7 +1206,7 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
         // Traversal plugin export in eval must fail and roll back
         let wire_bad = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20,15)\",\"out\":[\"ibom:../escape\"]}}}\n";
         let mut out_bad = Vec::new();
-        run_mcp_loop(&mut io::Cursor::new(wire_bad.as_bytes()), &mut out_bad, &mut session, None)
+        run_mcp_loop(&mut io::Cursor::new(wire_bad.as_bytes()), &mut out_bad, &mut session, None, None)
             .unwrap();
         let r_bad = parse_json(String::from_utf8(out_bad).unwrap().trim()).unwrap();
         assert_eq!(r_bad.get("result").unwrap().get("isError"), Some(&Json::Bool(true)));
@@ -1065,7 +1219,7 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"ibom:../escape\"]}}}\n",
         );
         let mut out_ok = Vec::new();
-        run_mcp_loop(&mut io::Cursor::new(wire_ok.as_bytes()), &mut out_ok, &mut session, None)
+        run_mcp_loop(&mut io::Cursor::new(wire_ok.as_bytes()), &mut out_ok, &mut session, None, None)
             .unwrap();
         let resps: Vec<Json> = String::from_utf8(out_ok)
             .unwrap()
@@ -1126,12 +1280,148 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
         // P1-4: eval with valid file_out + failing plugin_out must NOT write file_out or create out_dir
         let wire = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20,15)\",\"out\":[\"partial.kicad_pcb\",\"ibom:no_plugin_dir\"]}}}\n";
         let mut out = Vec::new();
-        run_mcp_loop(&mut io::Cursor::new(wire.as_bytes()), &mut out, &mut session, None).unwrap();
+        run_mcp_loop(&mut io::Cursor::new(wire.as_bytes()), &mut out, &mut session, None, None).unwrap();
         let resp = parse_json(String::from_utf8(out).unwrap().trim()).unwrap();
         assert_eq!(resp.get("result").unwrap().get("isError"), Some(&Json::Bool(true)));
         assert!(session.state.outline.is_none(), "session must be rolled back");
         assert!(!dir.join("partial.kicad_pcb").exists(), "file_out must not be written on plugin failure");
         assert!(!dir.join("no_plugin_dir").exists(), "plugin out_dir must not be created on failure");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trace_dir_safety_and_collision_allocation() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_trace_dir_sec_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Reject .git path and regular file
+        assert!(open_safe_trace_dir_file(&dir.join(".git/traces")).is_err());
+        let reg = dir.join("not_a_dir");
+        fs::write(&reg, b"hi").unwrap();
+        assert!(open_safe_trace_dir_file(&reg).is_err());
+
+        // 2. Reject live and dangling symlinks (Unix)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_dir = dir.join("real_traces");
+            fs::create_dir_all(&real_dir).unwrap();
+            let live_link = dir.join("link_traces");
+            symlink(&real_dir, &live_link).unwrap();
+            assert!(
+                open_safe_trace_dir_file(&live_link).is_err(),
+                "symlink --trace-dir must be rejected"
+            );
+            let dangling = dir.join("dangling_traces");
+            symlink(dir.join("missing_target"), &dangling).unwrap();
+            assert!(
+                open_safe_trace_dir_file(&dangling).is_err(),
+                "dangling symlink --trace-dir must be rejected"
+            );
+        }
+
+        // 3. Creates missing nested dir & unique session files on repeated calls
+        let nested = dir.join("nested/traces");
+        let (p1, f1) = open_safe_trace_dir_file(&nested).unwrap();
+        let (p2, f2) = open_safe_trace_dir_file(&nested).unwrap();
+        drop((f1, f2));
+        assert_ne!(p1, p2);
+        assert!(p1.file_name().unwrap().to_string_lossy().starts_with("session_"));
+        assert!(p2.file_name().unwrap().to_string_lossy().starts_with("session_"));
+        assert!(p1.is_file() && p2.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mcp_trace_dir_live_flush_eval_tx_error_and_plugin_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_mcp_trace_loop_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let trace_dir = dir.join("traces");
+
+        let (trace_path, mut trace_file) = open_safe_trace_dir_file(&trace_dir).unwrap();
+        let mut session = Session::new(Some(dir.clone()));
+        session.enable_trace();
+
+        let wire = concat!(
+            // 1. Valid eval
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20, 15)\\nR1 = res(\\\"0603\\\", \\\"10k\\\") | at(6, 7.5)\\nR2 = res(\\\"0603\\\", \\\"10k\\\") | at(14, 7.5)\\nnet(\\\"S\\\", [R1.1, R2.1])\\nautoroute()\"}}}\n",
+            // 2. tx checkpoint + reset + undo
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"checkpoint\",\"tag\":\"cp1\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"reset\"}}}\n",
+            // 3. tx error (undo on empty stack after reset)
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"tx\",\"arguments\":{\"action\":\"undo\"}}}\n",
+            // 4. Failing eval (parse/runtime error)
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"definitely_not_valid((\"}}}\n",
+            // 5. Eval that succeeds then fails plugin export -> triggers *session = backup rollback
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(25, 15)\",\"out\":[\"partial.kicad_pcb\",\"ibom:no_plugin\"]}}}\n",
+            // 6. Follow-up valid eval after rollback -> trace MUST still be active!
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(30, 20)\"}}}\n",
+        );
+
+        let mut out = Vec::new();
+        run_mcp_loop(
+            &mut io::Cursor::new(wire.as_bytes()),
+            &mut out,
+            &mut session,
+            None,
+            Some(&mut trace_file),
+        )
+        .unwrap();
+        drop(trace_file);
+
+        let raw = fs::read_to_string(&trace_path).unwrap();
+        let events: Vec<Json> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| parse_json(l).expect("every trace line must be valid JSON"))
+            .collect();
+        assert!(events.len() >= 10, "expected >= 10 trace events, got {}", events.len());
+
+        // Monotonic sequence numbers n = 0, 1, 2, ...
+        for (idx, ev) in events.iter().enumerate() {
+            assert_eq!(ev.get("n"), Some(&Json::Int(idx as i64)));
+        }
+
+        let types: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e.get("t").and_then(|v| v.as_str()))
+            .collect();
+        assert!(types.contains(&"begin"));
+        assert!(types.contains(&"board"));
+        assert!(types.contains(&"part"));
+        assert!(types.contains(&"net"));
+        assert!(types.contains(&"check"));
+        assert!(types.contains(&"end"));
+
+        // Verify tx, parse error, rollback, and post-rollback eval all landed in the trace
+        assert!(raw.contains("\"tx:checkpoint:cp1\""), "missing checkpoint trace: {}", raw);
+        assert!(raw.contains("\"tx:reset\""), "missing reset trace");
+        assert!(raw.contains("\"tx:undo\""), "missing failed undo trace");
+        assert!(raw.contains("\"rollback:export_failed\""), "missing rollback trace");
+        assert!(raw.contains("board(30, 20)"), "missing post-rollback eval trace");
+
+        // Confirm at least one error end event with ok=false and error string
+        let has_err_end = events.iter().any(|e| {
+            e.get("t").and_then(|v| v.as_str()) == Some("end")
+                && e.get("ok") == Some(&Json::Bool(false))
+                && e.get("error").and_then(|v| v.as_str()).is_some()
+        });
+        assert!(has_err_end, "expected error end event in trace");
+
+        // Confirm session state reflects the final post-rollback eval (30x20), not rolled-back 25x15
+        let bb = session.state.outline.as_ref().unwrap().bbox();
+        assert_eq!(bb.width(), 30_000_000);
+        assert_eq!(bb.height(), 20_000_000);
 
         let _ = fs::remove_dir_all(&dir);
     }

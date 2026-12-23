@@ -13,14 +13,15 @@ use tracera_core::{
     Component, DesignRules, ModuleLoader, Severity, TransformOutput, MAX_EXPORT_PATHS_PER_CALL,
 };
 use tracera_core::{
-    fmt_nm_mm, BoardState, CoreError, EvalHooks, RouteConfig, StitchConfig, VerifyMode,
-    VerifyReport, MAX_CHECKPOINTS, MAX_DRC_MCP_RETURNED, MAX_UNDO_STACK,
+    fmt_nm_mm, BoardState, CoreError, EvalHooks, RouteConfig, StitchConfig, TraceRecorder,
+    VerifyMode, VerifyReport, MAX_CHECKPOINTS, MAX_DRC_MCP_RETURNED, MAX_UNDO_STACK,
 };
 #[cfg(feature = "native")]
 use tracera_export::{
     export_bom_csv, export_cpl_csv, export_excellon_npth, export_excellon_pth,
     export_excellon_span_files, export_gerber_set, export_gerber_zip, export_gltf,
-    export_kicad_pcb, export_kicad_pro, export_kicad_sch, export_spice, export_step,
+    export_gltf_parts, export_kicad_pcb, export_kicad_pro, export_kicad_sch, export_spice,
+    export_step,
 };
 use tracera_lang::{eval_script_with_forced_rules, EvalOutcome};
 #[cfg(feature = "native")]
@@ -49,8 +50,7 @@ pub struct EngineHooks<'a> {
     sandbox_root: Option<&'a Path>,
     #[cfg(feature = "native")]
     base_dir: Option<&'a Path>,
-    #[cfg(not(feature = "native"))]
-    _marker: std::marker::PhantomData<&'a ()>,
+    trace: Option<&'a mut TraceRecorder>,
 }
 
 impl<'a> EngineHooks<'a> {
@@ -61,6 +61,7 @@ impl<'a> EngineHooks<'a> {
         rules: Arc<DesignRules>,
         sandbox_root: Option<&'a Path>,
         base_dir: Option<&'a Path>,
+        trace: Option<&'a mut TraceRecorder>,
     ) -> Self {
         Self {
             loader,
@@ -68,14 +69,13 @@ impl<'a> EngineHooks<'a> {
             rules,
             sandbox_root,
             base_dir,
+            trace,
         }
     }
 
     #[cfg(not(feature = "native"))]
-    fn new_wasm() -> Self {
-        Self {
-            _marker: std::marker::PhantomData,
-        }
+    fn new_wasm(trace: Option<&'a mut TraceRecorder>) -> Self {
+        Self { trace }
     }
 }
 
@@ -206,15 +206,19 @@ fn needs_pour_materialize(state: &BoardState) -> bool {
 
 impl EvalHooks for EngineHooks<'_> {
     fn autoroute(&mut self, state: &mut BoardState, cfg: RouteConfig) -> Result<String, CoreError> {
-        tracera_route::autoroute_board(state, cfg)
+        tracera_route::autoroute_board_traced(state, cfg, self.trace.as_deref_mut())
     }
 
     fn materialize_pours(&mut self, state: &mut BoardState) -> Result<(), CoreError> {
-        tracera_route::materialize_pours(state)
+        tracera_route::materialize_pours_traced(state, self.trace.as_deref_mut())
     }
 
     fn stitch_vias(&mut self, state: &mut BoardState, cfg: StitchConfig) -> Result<usize, CoreError> {
-        tracera_route::stitch_vias(state, cfg)
+        tracera_route::stitch_vias_traced(state, cfg, self.trace.as_deref_mut())
+    }
+
+    fn trace(&mut self) -> Option<&mut TraceRecorder> {
+        self.trace.as_deref_mut()
     }
 
     fn verify(&mut self, state: &mut BoardState) -> Result<VerifyReport, CoreError> {
@@ -314,6 +318,8 @@ pub enum ExportKind {
     KicadSch,
     /// Explicitly write SPICE3 `.cir` netlist.
     Spice,
+    /// Explicitly write multi-node glTF 2.0 with separate per-part & per-layer nodes (`--gltf-parts`).
+    GltfParts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,6 +375,13 @@ impl ExportTarget {
         Self {
             path: path.into(),
             kind: ExportKind::Spice,
+        }
+    }
+
+    pub fn gltf_parts(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            kind: ExportKind::GltfParts,
         }
     }
 }
@@ -429,12 +442,32 @@ pub struct Session {
     eval_turns: u64,
     last_metrics: Option<LastMetrics>,
     exported_revs: Vec<(String, u64)>,
+    /// Optional step-by-step design trace recorder (lives outside `BoardState`).
+    pub trace: Option<TraceRecorder>,
 }
 
 impl Default for Session {
     fn default() -> Self {
         Self::new(None)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trace_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trace_elapsed_ms(t0: std::time::Instant) -> u64 {
+    t0.elapsed().as_millis() as u64
+}
+
+#[cfg(target_arch = "wasm32")]
+fn trace_now() -> () {}
+
+#[cfg(target_arch = "wasm32")]
+fn trace_elapsed_ms(_t0: ()) -> u64 {
+    0
 }
 
 impl Session {
@@ -456,6 +489,7 @@ impl Session {
             eval_turns: 0,
             last_metrics: None,
             exported_revs: Vec::new(),
+            trace: None,
         }
     }
 
@@ -480,7 +514,32 @@ impl Session {
             eval_turns: 0,
             last_metrics: None,
             exported_revs: Vec::new(),
+            trace: None,
         }
+    }
+
+    pub fn enable_trace(&mut self) {
+        if self.trace.is_none() {
+            self.trace = Some(TraceRecorder::new());
+        }
+    }
+
+    pub fn enable_trace_with_limits(&mut self, max_events: usize, max_bytes: usize) {
+        self.trace = Some(TraceRecorder::with_limits(max_events, max_bytes));
+    }
+
+    pub fn drain_trace_jsonl(&mut self) -> Option<String> {
+        self.trace.as_mut().map(TraceRecorder::drain_jsonl)
+    }
+
+    pub fn trace_jsonl(&self) -> Option<String> {
+        self.trace.as_ref().map(TraceRecorder::to_jsonl)
+    }
+
+    pub fn trace_json_array(&self) -> Option<String> {
+        self.trace
+            .as_ref()
+            .map(TraceRecorder::to_json_array_string)
     }
 
     #[cfg(feature = "native")]
@@ -565,6 +624,27 @@ impl Session {
         self.eval_targets_with_rules(src, None, strict, targets, view)
     }
 
+    fn finish_eval_trace(
+        trace_opt: &mut Option<TraceRecorder>,
+        t0_ms: u64,
+        state: &BoardState,
+        res: &Result<SessionEvalResult, CoreError>,
+    ) {
+        if let Some(ref mut tr) = trace_opt {
+            match res {
+                Ok(eval_res) => {
+                    tr.sync_final_state(state);
+                    tr.emit_check(&eval_res.report);
+                    tr.emit_end(eval_res.status == EvalStatus::Ok, None, t0_ms, state);
+                }
+                Err(err) => {
+                    tr.sync_final_state(state);
+                    tr.emit_end(false, Some(&err.msg), t0_ms, state);
+                }
+            }
+        }
+    }
+
     pub fn eval_targets_with_rules(
         &mut self,
         src: &str,
@@ -573,16 +653,52 @@ impl Session {
         targets: &[ExportTarget],
         view: RenderView,
     ) -> Result<SessionEvalResult, CoreError> {
+        let mut trace_opt = self.trace.take();
+        let t0 = trace_now();
+        if let Some(ref mut tr) = trace_opt {
+            tr.emit_begin(src);
+        }
+        let res = self.eval_targets_with_rules_inner(
+            src,
+            rules_preset,
+            strict,
+            targets,
+            view,
+            trace_opt.as_mut(),
+        );
+        Self::finish_eval_trace(&mut trace_opt, trace_elapsed_ms(t0), &self.state, &res);
+        self.trace = trace_opt;
+        res
+    }
+
+    fn eval_targets_with_rules_inner(
+        &mut self,
+        src: &str,
+        rules_preset: Option<&str>,
+        strict: bool,
+        targets: &[ExportTarget],
+        view: RenderView,
+        trace: Option<&mut TraceRecorder>,
+    ) -> Result<SessionEvalResult, CoreError> {
         let forced_rules = match rules_preset {
             Some(preset) => Some(Arc::new(tracera_core::DesignRules::from_preset(preset)?)),
             None => None,
         };
         let trimmed = src.strip_prefix('\u{FEFF}').unwrap_or(src).trim();
         if trimmed.starts_with("(kicad_pcb") {
-            return self.eval_kicad_with_dru(trimmed, None, None, rules_preset, strict, targets, view);
+            return self.eval_kicad_with_dru_inner(
+                trimmed,
+                None,
+                None,
+                rules_preset,
+                strict,
+                targets,
+                view,
+                trace,
+            );
         }
         if trimmed.starts_with("(kicad_sch") {
-            return self.eval_kicad_sch(trimmed, strict, targets, view);
+            return self.eval_kicad_sch_inner(trimmed, strict, targets, view, trace);
         }
         #[cfg(feature = "native")]
         if let Some(path_str) = parse_import_kicad_sch_file_call(trimmed) {
@@ -593,7 +709,7 @@ impl Session {
             )?;
             let ksrc = read_bounded_utf8_file(&safe, MAX_KICAD_INPUT_BYTES)
                 .map_err(|e| CoreError::fmt(format_args!("failed to read {}: {}", path_str, e.msg)))?;
-            return self.eval_kicad_sch(&ksrc, strict, targets, view);
+            return self.eval_kicad_sch_inner(&ksrc, strict, targets, view, trace);
         }
         #[cfg(feature = "native")]
         if let Some(path_str) = parse_import_kicad_file_call(trimmed) {
@@ -619,7 +735,7 @@ impl Session {
                 };
             let pro_src = read_optional_sibling(safe.with_extension("kicad_pro"), "kicad_pro")?;
             let dru_src = read_optional_sibling(safe.with_extension("kicad_dru"), "kicad_dru")?;
-            return self.eval_kicad_with_dru(
+            return self.eval_kicad_with_dru_inner(
                 &ksrc,
                 pro_src.as_deref(),
                 dru_src.as_deref(),
@@ -627,6 +743,7 @@ impl Session {
                 strict,
                 targets,
                 view,
+                trace,
             );
         }
 
@@ -641,9 +758,10 @@ impl Session {
             forced_rules.clone().unwrap_or_else(|| candidate.rules.clone()),
             self.sandbox_root.as_deref(),
             self.base_dir.as_deref(),
+            trace,
         );
         #[cfg(not(feature = "native"))]
-        let mut hooks = EngineHooks::new_wasm();
+        let mut hooks = EngineHooks::new_wasm(trace);
 
         let mut outcome =
             eval_script_with_forced_rules(&mut candidate, src, &mut hooks, forced_rules.clone())?;
@@ -694,6 +812,38 @@ impl Session {
         targets: &[ExportTarget],
         view: RenderView,
     ) -> Result<SessionEvalResult, CoreError> {
+        let mut trace_opt = self.trace.take();
+        let t0 = trace_now();
+        if let Some(ref mut tr) = trace_opt {
+            tr.emit_begin(kicad_src);
+        }
+        let res = self.eval_kicad_with_dru_inner(
+            kicad_src,
+            pro_src,
+            dru_src,
+            rules_preset,
+            strict,
+            targets,
+            view,
+            trace_opt.as_mut(),
+        );
+        Self::finish_eval_trace(&mut trace_opt, trace_elapsed_ms(t0), &self.state, &res);
+        self.trace = trace_opt;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_kicad_with_dru_inner(
+        &mut self,
+        kicad_src: &str,
+        pro_src: Option<&str>,
+        dru_src: Option<&str>,
+        rules_preset: Option<&str>,
+        strict: bool,
+        targets: &[ExportTarget],
+        view: RenderView,
+        trace: Option<&mut TraceRecorder>,
+    ) -> Result<SessionEvalResult, CoreError> {
         let prev = self.state.clone();
         let explicit_rules = rules_preset.is_some();
         let base_rules = match rules_preset {
@@ -724,9 +874,10 @@ impl Session {
             candidate.rules.clone(),
             self.sandbox_root.as_deref(),
             self.base_dir.as_deref(),
+            trace,
         );
         #[cfg(not(feature = "native"))]
-        let mut hooks = EngineHooks::new_wasm();
+        let mut hooks = EngineHooks::new_wasm(trace);
         let report = hooks.verify(&mut candidate)?;
         let outcome = EvalOutcome {
             moved: Vec::new(),
@@ -744,6 +895,25 @@ impl Session {
         strict: bool,
         targets: &[ExportTarget],
         view: RenderView,
+    ) -> Result<SessionEvalResult, CoreError> {
+        let mut trace_opt = self.trace.take();
+        let t0 = trace_now();
+        if let Some(ref mut tr) = trace_opt {
+            tr.emit_begin(sch_src);
+        }
+        let res = self.eval_kicad_sch_inner(sch_src, strict, targets, view, trace_opt.as_mut());
+        Self::finish_eval_trace(&mut trace_opt, trace_elapsed_ms(t0), &self.state, &res);
+        self.trace = trace_opt;
+        res
+    }
+
+    fn eval_kicad_sch_inner(
+        &mut self,
+        sch_src: &str,
+        strict: bool,
+        targets: &[ExportTarget],
+        view: RenderView,
+        trace: Option<&mut TraceRecorder>,
     ) -> Result<SessionEvalResult, CoreError> {
         let prev = self.state.clone();
         let mut candidate = self.state.clone();
@@ -766,9 +936,10 @@ impl Session {
             candidate.rules.clone(),
             self.sandbox_root.as_deref(),
             self.base_dir.as_deref(),
+            trace,
         );
         #[cfg(not(feature = "native"))]
-        let mut hooks = EngineHooks::new_wasm();
+        let mut hooks = EngineHooks::new_wasm(trace);
         let report = hooks.verify(&mut candidate)?;
         let outcome = EvalOutcome {
             moved: Vec::new(),
@@ -909,6 +1080,18 @@ impl Session {
         out_dir: &Path,
         strict: bool,
     ) -> Result<ExportBatchResult, CoreError> {
+        self.export_plugin_format_with_options(format, out_dir, strict, None)
+    }
+
+    #[cfg(feature = "native")]
+    #[inline(never)]
+    pub fn export_plugin_format_with_options(
+        &mut self,
+        format: &str,
+        out_dir: &Path,
+        strict: bool,
+        options_json: Option<&str>,
+    ) -> Result<ExportBatchResult, CoreError> {
         if self.state.outline.is_none() {
             return Err(CoreError::from_str("board(...) required for plugin export"));
         }
@@ -928,11 +1111,12 @@ impl Session {
                 format
             ))
         })?;
-        let paths = host.run_export_plugin(
+        let paths = host.run_export_plugin_with_options(
             &self.state,
             format,
             out_dir,
             self.sandbox_root.as_deref(),
+            options_json,
         )?;
         let mut res = ExportBatchResult::default();
         for p in paths {
@@ -1017,6 +1201,7 @@ impl Session {
             BoardPng,
             BoardSvg,
             Gltf,
+            GltfParts,
             Step,
             KicadPcb,
             KicadPro,
@@ -1045,6 +1230,7 @@ impl Session {
                 ExportKind::SchematicPng => ResolvedExport::SchematicPng,
                 ExportKind::KicadSch => ResolvedExport::KicadSch,
                 ExportKind::Spice => ResolvedExport::Spice,
+                ExportKind::GltfParts => ResolvedExport::GltfParts,
                 ExportKind::Bom => ResolvedExport::BomCsv,
                 ExportKind::Cpl => ResolvedExport::CplCsv,
                 ExportKind::Auto => {
@@ -1134,6 +1320,7 @@ impl Session {
                 | ResolvedExport::BoardPng
                 | ResolvedExport::BoardSvg
                 | ResolvedExport::Gltf
+                | ResolvedExport::GltfParts
                 | ResolvedExport::Step
                 | ResolvedExport::KicadPcb
                 | ResolvedExport::KicadPro => false,
@@ -1197,6 +1384,10 @@ impl Session {
                 }
                 ResolvedExport::Gltf => {
                     let gltf = export_gltf(export_state)?;
+                    write_atomic(&safe, gltf.as_bytes())?;
+                }
+                ResolvedExport::GltfParts => {
+                    let gltf = export_gltf_parts(export_state)?;
                     write_atomic(&safe, gltf.as_bytes())?;
                 }
                 ResolvedExport::Step => {
@@ -1277,6 +1468,33 @@ impl Session {
     }
 
     pub fn tx(&mut self, action: &str, tag: Option<&str>) -> Result<String, CoreError> {
+        let mut trace_opt = self.trace.take();
+        let t0 = trace_now();
+        if let Some(ref mut tr) = trace_opt {
+            let label = match tag {
+                Some(t) => format!("tx:{}:{}", action, t),
+                None => format!("tx:{}", action),
+            };
+            tr.emit_begin(&label);
+        }
+        let res = self.tx_inner(action, tag);
+        if let Some(ref mut tr) = trace_opt {
+            let ms = trace_elapsed_ms(t0);
+            match &res {
+                Ok(_) => {
+                    tr.sync_final_state(&self.state);
+                    tr.emit_end(true, None, ms, &self.state);
+                }
+                Err(err) => {
+                    tr.emit_end(false, Some(&err.msg), ms, &self.state);
+                }
+            }
+        }
+        self.trace = trace_opt;
+        res
+    }
+
+    fn tx_inner(&mut self, action: &str, tag: Option<&str>) -> Result<String, CoreError> {
         match action {
             "checkpoint" => {
                 let name = match tag {

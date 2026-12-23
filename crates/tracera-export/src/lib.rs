@@ -18,7 +18,7 @@ pub use excellon::{
 pub use gerber::export_gerber_set;
 pub use kicad::{export_kicad_pcb, export_kicad_pro};
 pub use kicad_sch::export_kicad_sch;
-pub use model3d::{export_gltf, export_step};
+pub use model3d::{export_gltf, export_gltf_parts, export_step};
 pub use spice::export_spice;
 pub use tracera_core::expand_panel;
 pub use zip::export_gerber_zip;

@@ -20,7 +20,8 @@ use tracera_core::{
     point_to_segment_dist_sq, polygon_area_2x, polygon_bbox, segment_to_oriented_roundrect_dist,
     segment_to_segment_dist_sq, BoardOutline, BoardState, CopperOrigin, CopperPour, CoreError,
     HoleType, KeepoutShape, Layer, OrientedRoundRect, PlaneIntent, PourShape, Pt, RectNm,
-    StitchConfig, ThermalSpoke, TrackSegment, Via, MAX_STITCH_VIAS, POUR_GUARD_BAND_NM,
+    StitchConfig, ThermalSpoke, TraceRecorder, TrackSegment, Via, MAX_STITCH_VIAS,
+    POUR_GUARD_BAND_NM,
 };
 
 /// Scale factor: 1 i_overlay unit = 10 nm (safe i32 range = +/- 10.7 m >> +/- 1 m board limit).
@@ -361,6 +362,14 @@ fn point_clears_pour_shape(p: Pt, shape: &PourShape, clear_nm: i64) -> bool {
 /// Materialize all declared `PlaneIntent`s into exact `CopperPour` polygons & thermal spokes.
 /// Also refreshes `state.teardrops` if `state.teardrops_cfg.is_some()` so standalone pour calls stay consistent.
 pub fn materialize_pours(state: &mut BoardState) -> Result<(), CoreError> {
+    materialize_pours_traced(state, None)
+}
+
+/// Traced variant of [`materialize_pours`] that emits a `pour` event for each materialized pour.
+pub fn materialize_pours_traced(
+    state: &mut BoardState,
+    trace: Option<&mut TraceRecorder>,
+) -> Result<(), CoreError> {
     if state.teardrops_cfg.is_some() || !state.teardrops.is_empty() {
         crate::teardrops::materialize_teardrops(state);
     }
@@ -383,7 +392,37 @@ pub fn materialize_pours(state: &mut BoardState) -> Result<(), CoreError> {
     }
     *Arc::make_mut(&mut state.pours) = out_pours;
     state.pours_dirty = false;
+    if let Some(tr) = trace {
+        trace_pours(tr, state);
+    }
     Ok(())
+}
+
+#[inline(never)]
+pub(crate) fn trace_pours(tr: &mut TraceRecorder, state: &BoardState) {
+    for p in state.pours.iter() {
+        tr.emit_pour(p);
+    }
+}
+
+#[inline(never)]
+fn trace_stitch_vias(tr: &mut TraceRecorder, state: &BoardState, net: &str) {
+    let tracks: Vec<TrackSegment> = state
+        .tracks
+        .iter()
+        .filter(|t| t.net == net)
+        .cloned()
+        .collect();
+    let vias: Vec<Via> = state
+        .vias
+        .iter()
+        .filter(|v| v.net == net)
+        .cloned()
+        .collect();
+    tr.emit_commit(net, &tracks, &vias);
+    for p in state.pours.iter() {
+        tr.emit_pour(p);
+    }
 }
 
 /// Subtract panel-added NPTH drills (`PANEL_*`, e.g., MouseBite perforations & rail tooling holes)
@@ -1102,6 +1141,15 @@ fn via_site_clear(
 
 /// Insert a deterministic grid of stitching vias connecting pours of `cfg.net` across any `>= 2` poured layers.
 pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, CoreError> {
+    stitch_vias_traced(state, cfg, None)
+}
+
+/// Traced variant of [`stitch_vias`] that emits updated `commit` and `pour` events when vias are added.
+pub fn stitch_vias_traced(
+    state: &mut BoardState,
+    cfg: StitchConfig,
+    trace: Option<&mut TraceRecorder>,
+) -> Result<usize, CoreError> {
     if cfg.pitch_nm <= 0 {
         return Err(CoreError::fmt(format_args!(
             "stitch_vias(\"{}\") requires positive pitch_nm (got {})",
@@ -1150,6 +1198,9 @@ pub fn stitch_vias(state: &mut BoardState, cfg: StitchConfig) -> Result<usize, C
         state.pours_dirty = true;
         if !state.plane_intents.is_empty() {
             materialize_pours(state)?;
+        }
+        if let Some(tr) = trace {
+            trace_stitch_vias(tr, state, &cfg.net);
         }
     }
     Ok(count)

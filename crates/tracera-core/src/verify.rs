@@ -322,6 +322,11 @@ pub trait EvalHooks {
         Err(CoreError::from_str("kicad_mod_file loader not enabled"))
     }
 
+    /// Optional active step-by-step trace recorder (always `None` when recording is off).
+    fn trace(&mut self) -> Option<&mut crate::trace::TraceRecorder> {
+        None
+    }
+
     /// Resolve a component footprint via a registered `FootprintProvider` plugin (`part(...)`).
     fn resolve_part(&mut self, _uri: &str, _params: &Json) -> Result<Component, CoreError> {
         Err(CoreError::from_str("no part plugin registered"))

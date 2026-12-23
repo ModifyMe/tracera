@@ -81,6 +81,37 @@ export interface WasmEvalResult {
   nets: WasmNet[];
 }
 
+export type WasmTraceEventKind =
+  | "begin"
+  | "board"
+  | "part"
+  | "move"
+  | "gone"
+  | "net"
+  | "pass"
+  | "rip"
+  | "route"
+  | "commit"
+  | "unrouted"
+  | "pour"
+  | "check"
+  | "cut"
+  | "end";
+
+export interface WasmTraceEvent {
+  n: number;
+  t: WasmTraceEventKind | (string & {});
+  line?: number;
+  v?: number;
+  rev?: number;
+  source?: string;
+  ok?: boolean;
+  error?: string | null;
+  ms?: number;
+  board?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface TraceraWasmExports extends WebAssembly.Exports {
   memory: WebAssembly.Memory;
   tracera_alloc: (len: number) => number;
@@ -103,10 +134,12 @@ export interface TraceraWasmExports extends WebAssembly.Exports {
   tracera_export_kicad_sch?: (srcPtr: number, srcLen: number) => bigint;
   tracera_export_spice?: (srcPtr: number, srcLen: number) => bigint;
   tracera_lint_kicad_sch_json?: (schPtr: number, schLen: number) => bigint;
+  tracera_trace_json?: (srcPtr: number, srcLen: number) => bigint;
 }
 
 export interface TraceraWasm {
   evalJson(src: string): WasmEvalResult;
+  traceJson(src: string): WasmTraceEvent[];
   lintKicadJson(kicadPcb: string, kicadPro?: string): WasmEvalResult;
   lintKicadSch(schSrc: string): WasmEvalResult;
   renderPng(src: string, view?: RenderView): Uint8Array;
