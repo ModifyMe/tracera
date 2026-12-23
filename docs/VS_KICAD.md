@@ -11,7 +11,7 @@ All Tracera measurements below are reproducible on your own machine via [`script
 | Scenario | Best Choice | Why |
 |---|---|---|
 | **LLM / coding-agent PCB generation & iteration** | **Tracera** | **37–53× fewer tokens** than KiCad S-expressions, unambiguous GBNF grammar, `15–175 ms` route+DRC turn latency on standard 2L–4L boards (`~0.5–6 s` on dense 50+ part 4L/6L flight controllers), `Arc`-CoW rollback via 4-tool MCP server. |
-| **CI/CD headless fab verification, BOM/CPL/Gerber/iBOM generation** | **Tracera** (optionally gated by `kicad-cli`) | Single **`< 5.0 MiB`** zero-GPU binary (`opt-level = 2`, `panic = "unwind"`, `~17 MiB` peak RSS) runs natively in Linux/macOS/Windows/WASM without Docker or X11. |
+| **CI/CD headless fab verification, BOM/CPL/Gerber/iBOM generation** | **Tracera** (optionally gated by `kicad-cli`) | Single **`< 5.0 MiB`** zero-GPU binary (`opt-level = 3`, `panic = "unwind"`, `~17 MiB` peak RSS) runs natively in Linux/macOS/Windows/WASM without Docker or X11. |
 | **Rapid 2L–8L breakout, sensor hub, power/DAQ, or MCU carrier boards** | **Tracera → KiCad 8/9** | Author & autoroute declaratively in Tracera, then inspect in KiCad 8/9 (`Alt+3` 3D viewer, `kicad-cli --schematic-parity`) or browser (`board_ibom.html`). |
 | **Manual high-density push-and-shove routing & ergonomic fine-tuning** | **KiCad** | KiCad's interactive PNS router, length-tuning drag tools, and live ratsnest manipulation have no headless substitute. |
 | **Multi-sheet hierarchical schematic authoring & SPICE waveform probing** | **KiCad** | Full interactive schematic editor, bus/hierarchical sheet UX, and ngspice GUI waveform plotting. |
@@ -110,7 +110,7 @@ Measured inside the official `kicad/kicad:8.0` container on Ubuntu 26.04 AWS `us
 
 ### Table 2D: Binary & Distribution Footprint
 
-Tracera `v2.7.0` builds with `opt-level = 2`, LTO, `strip = true`, and `panic = "unwind"` (so MCP `catch_unwind` panic isolation works in release builds) under a **`< 5.00 MiB`** CI binary budget (zero proc-macros, 9 pure-Rust crates in `Cargo.lock`). Historical size baselines below were measured on GitHub Release `v2.0.0` / `v2.1` (`opt-level = "z"`, `panic = "abort"`):
+Tracera `v2.7.0` builds with `opt-level = 3`, LTO, `strip = true`, and `panic = "unwind"` (so MCP `catch_unwind` panic isolation works in release builds) under a **`< 5.00 MiB`** CI binary budget (zero proc-macros, 9 pure-Rust crates in `Cargo.lock`). Historical size baselines below were measured on GitHub Release `v2.0.0` / `v2.1` (`opt-level = "z"`, `panic = "abort"`):
 
 | Distribution Target | Download / Package Size | Installed / Raw Size | Runtime Dependencies |
 |---|---:|---:|---|

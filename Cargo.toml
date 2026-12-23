@@ -33,8 +33,22 @@ tracera-render = { path = "crates/tracera-render" }
 tracera-mcp = { path = "crates/tracera-mcp" }
 
 [profile.release]
-opt-level = 2
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+# Keep hot compute crates (router, DRC, pours, lang, core, fp, i_overlay) at full opt-level = 3,
+# while sizing cold I/O / formatting wrappers at "z" to stay comfortably under the 5.0 MiB budget.
+[profile.release.package.tracera-export]
+opt-level = "z"
+
+[profile.release.package.tracera-render]
+opt-level = "z"
+
+[profile.release.package.tracera-mcp]
+opt-level = "z"
+
+[profile.release.package.tracera-cli]
+opt-level = "z"

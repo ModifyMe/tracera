@@ -47,7 +47,9 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
             mask_expansion_nm: None,
             paste_apertures: vec![RectNm::from_center_size(Pt::new(0, 0), w, pad_h)],
             pin_type: pt,
-            thermal_relief: true,
+            // Power/GND pads (A1B12/B1A12/A4B9/B4A9) sit tightly between SH3/SH4 and fine-pitch signal pads,
+            // so solid zone connect avoids starved_thermal (<2 spokes) on top-layer GND pours in KiCad 8.
+            thermal_relief: pt != PinType::PwrOut,
             fine_pitch: fine,
         });
     };
