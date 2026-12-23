@@ -5886,6 +5886,15 @@ impl<'a> Evaluator<'a> {
                             format_available_pads(comp)
                         )));
                     }
+                    for &i in &idxs {
+                        let pad = &comp.pads[i];
+                        if is_power_or_ground_pad(comp, pad) || is_critical_control_pad(comp, pad) {
+                            return Err(CoreError::fmt(format_args!(
+                                "line {}: cannot mark critical power/ground/control pin '{}' (pad {}) on '{}' as nc()",
+                                line, key, pad.id, comp.footprint_name
+                            )));
+                        }
+                    }
                     for i in idxs {
                         comp.nc_pads.insert(comp.pads[i].id.clone());
                         comp.pads[i].pin_type = PinType::Nc;
@@ -5911,10 +5920,32 @@ impl<'a> Evaluator<'a> {
                         "waive(...) expects one or more check code strings",
                     ));
                 }
+                const VALID_WAIVER_CODES: &[&str] = &[
+                    "usb_cc",
+                    "led_resistor",
+                    "led_polarity",
+                    "i2c_pullup",
+                    "xtal_caps",
+                    "voltage_derating",
+                    "ic_decoupling",
+                    "diff_pair",
+                    "lcsc",
+                    "switch_short",
+                    "gnd_return",
+                    "all",
+                ];
                 for item in list {
                     let code = item.as_str(line, "waive")?.trim().to_ascii_lowercase();
                     if code.is_empty() {
                         return Err(line_err(line, "waive() check code cannot be empty"));
+                    }
+                    if !VALID_WAIVER_CODES.contains(&code.as_str()) {
+                        return Err(CoreError::fmt(format_args!(
+                            "line {}: unknown waive() check code '{}' (valid codes: {})",
+                            line,
+                            code,
+                            VALID_WAIVER_CODES.join(", ")
+                        )));
                     }
                     comp.waived_checks.insert(code);
                 }
@@ -10370,5 +10401,63 @@ net("GND", [U1.VSS, U2.GND, D1.K])
                 "critical/power pad {pid} must NEVER be auto-NC'd"
             );
         }
+    }
+
+    #[test]
+    fn test_hostile_b_p0_waive_validation_and_explicit_nc_guard() {
+        // 1. Unknown/typo waive() code must return a clear CoreError
+        let mut st = BoardState::new();
+        let err = eval_script(
+            &mut st,
+            "D1 = led(\"0603\", \"red\") | waive(\"led_resistors\")\n",
+            &mut NoopHooks,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown waive() check code"),
+            "expected unknown waive() code error, got: {err}"
+        );
+
+        // 2. Valid switch_short and gnd_return codes accepted
+        let mut st_ok = BoardState::new();
+        eval_script(
+            &mut st_ok,
+            "SW1 = tact_switch() | waive(\"switch_short\", \"gnd_return\")\n",
+            &mut NoopHooks,
+        )
+        .unwrap();
+        assert!(st_ok.components["SW1"].waived_checks.contains("switch_short"));
+        assert!(st_ok.components["SW1"].waived_checks.contains("gnd_return"));
+
+        // 3. Explicit | nc(...) on power/ground/reset/boot/vcap/vref/epad/SWD pads MUST be rejected!
+        for bad_line in [
+            "J1 = usb_c(\"16p_m12\") | nc([\"VBUS\"])\n",
+            "J1 = usb_c(\"16p_m12\") | nc([\"GND\"])\n",
+            "U1 = qfn(16, pitch=0.5, body=3.0, epad=1.6) | pins(1=\"VDD\", 2=\"NRST\", 3=\"BOOT0\", 4=\"SWDIO\", epad=\"GND\") | nc([\"VDD\"])\n",
+            "U1 = qfn(16, pitch=0.5, body=3.0, epad=1.6) | pins(1=\"VDD\", 2=\"NRST\", 3=\"BOOT0\", 4=\"SWDIO\", epad=\"GND\") | nc([\"NRST\"])\n",
+            "U1 = qfn(16, pitch=0.5, body=3.0, epad=1.6) | pins(1=\"VDD\", 2=\"NRST\", 3=\"BOOT0\", 4=\"SWDIO\", epad=\"GND\") | nc([\"BOOT0\"])\n",
+            "U1 = qfn(16, pitch=0.5, body=3.0, epad=1.6) | pins(1=\"VDD\", 2=\"NRST\", 3=\"BOOT0\", 4=\"SWDIO\", epad=\"GND\") | nc([\"SWDIO\"])\n",
+            "U1 = qfn(16, pitch=0.5, body=3.0, epad=1.6) | pins(1=\"VDD\", 2=\"NRST\", 3=\"BOOT0\", 4=\"SWDIO\", epad=\"GND\") | nc([\"epad\"])\n",
+        ] {
+            let mut st_nc = BoardState::new();
+            let err_nc = eval_script(&mut st_nc, bad_line, &mut NoopHooks).unwrap_err();
+            assert!(
+                err_nc
+                    .to_string()
+                    .contains("cannot mark critical power/ground/control pin"),
+                "expected nc() guard error for `{bad_line}`, got: {err_nc}"
+            );
+        }
+
+        // 4. Explicit | nc(["SBU1", "SBU2"]) on USB-C remains allowed
+        let mut st_sbu = BoardState::new();
+        eval_script(
+            &mut st_sbu,
+            "J1 = usb_c(\"16p_m12\") | nc([\"SBU1\", \"SBU2\"])\n",
+            &mut NoopHooks,
+        )
+        .unwrap();
+        assert!(st_sbu.components["J1"].nc_pads.contains("A8"));
+        assert!(st_sbu.components["J1"].nc_pads.contains("B8"));
     }
 }

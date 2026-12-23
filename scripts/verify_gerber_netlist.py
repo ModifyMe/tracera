@@ -16,6 +16,7 @@ Uses ONLY Python 3 standard library (no pcbnew, no shapely, no external deps).
 from __future__ import annotations
 
 import argparse
+import bisect
 import io
 import json
 import math
@@ -209,6 +210,200 @@ def point_strictly_inside_poly(p: Pt, poly: Sequence[Pt], bbox: BBox, margin: fl
     return dist_point_to_poly_edges(p, poly) > margin
 
 
+def _convex_hull(points: Sequence[Pt]) -> List[Pt]:
+    """Andrew's monotone chain 2D convex hull (CCW, no duplicate closing vertex)."""
+    pts = sorted({(round(p[0], 9), round(p[1], 9)): p for p in points}.values(), key=lambda p: (p[0], p[1]))
+    if len(pts) <= 2:
+        return list(pts)
+
+    def cross(o: Pt, a: Pt, b: Pt) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: List[Pt] = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 1e-12:
+            lower.pop()
+        lower.append(p)
+    upper: List[Pt] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 1e-12:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _poly_scanline_intervals(poly: Sequence[Pt], y: float) -> List[Tuple[float, float]]:
+    """Return sorted disjoint X-intervals [x0, x1] where horizontal line `y` lies inside `poly`."""
+    n = len(poly)
+    if n < 3:
+        return []
+    xs: List[float] = []
+    x1, y1 = poly[-1]
+    for x2, y2 in poly:
+        if (y1 > y) != (y2 > y):
+            xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+        x1, y1 = x2, y2
+    if len(xs) < 2:
+        return []
+    xs.sort()
+    out: List[Tuple[float, float]] = []
+    for i in range(0, len(xs) - 1, 2):
+        if xs[i + 1] > xs[i] + 1e-12:
+            out.append((xs[i], xs[i + 1]))
+    return out
+
+
+def _capsule_scanline_interval(a: Pt, b: Pt, r: float, y: float) -> Optional[Tuple[float, float]]:
+    """Exact X-interval [x0, x1] of capsule (segment a..b, radius r) intersected with horizontal line y."""
+    ax, ay = a
+    bx, by = b
+    if ay > by:
+        ax, ay, bx, by = bx, by, ax, ay
+    if y < ay - r - 1e-12 or y > by + r + 1e-12:
+        return None
+    dx = bx - ax
+    dy = by - ay
+    if dy <= 1e-12:
+        rem = r * r - (y - ay) * (y - ay)
+        if rem < 0.0:
+            return None
+        hx = math.sqrt(rem)
+        return (min(ax, bx) - hx, max(ax, bx) + hx)
+
+    t_lo = max(0.0, (y - r - ay) / dy)
+    t_hi = min(1.0, (y + r - ay) / dy)
+    if t_lo > t_hi + 1e-12:
+        return None
+    if t_lo > t_hi:
+        t_lo = t_hi = 0.5 * (t_lo + t_hi)
+
+    seg_len = math.hypot(dx, dy)
+    cand_ts = [t_lo, t_hi]
+    if seg_len > 1e-12:
+        shift = dx * r / seg_len
+        t_c1 = (y - ay + shift) / dy
+        t_c2 = (y - ay - shift) / dy
+        if t_lo < t_c1 < t_hi:
+            cand_ts.append(t_c1)
+        if t_lo < t_c2 < t_hi:
+            cand_ts.append(t_c2)
+
+    x_min = float("inf")
+    x_max = float("-inf")
+    r2 = r * r
+    for t in cand_ts:
+        px = ax + t * dx
+        py = ay + t * dy
+        rem = r2 - (y - py) * (y - py)
+        hx = math.sqrt(rem) if rem > 0.0 else 0.0
+        if px - hx < x_min:
+            x_min = px - hx
+        if px + hx > x_max:
+            x_max = px + hx
+    if x_max < x_min:
+        return None
+    return (x_min, x_max)
+
+
+def _subtract_intervals(
+    base: Sequence[Tuple[float, float]],
+    cuts: Sequence[Tuple[float, float]],
+    min_width: float = 1e-7,
+) -> List[Tuple[float, float]]:
+    """Subtract a list of X-intervals `cuts` from sorted disjoint X-intervals `base`."""
+    if not base:
+        return []
+    if not cuts:
+        return [(a, b) for a, b in base if b - a > min_width]
+    sc = sorted(cuts)
+    merged: List[Tuple[float, float]] = [sc[0]]
+    for c0, c1 in sc[1:]:
+        p0, p1 = merged[-1]
+        if c0 <= p1 + 1e-12:
+            if c1 > p1:
+                merged[-1] = (p0, c1)
+        else:
+            merged.append((c0, c1))
+
+    out: List[Tuple[float, float]] = []
+    ci = 0
+    nm = len(merged)
+    for b0, b1 in base:
+        cur = b0
+        while ci < nm and merged[ci][1] <= cur:
+            ci += 1
+        j = ci
+        while j < nm and merged[j][0] < b1:
+            c0, c1 = merged[j]
+            if c0 > cur + min_width:
+                out.append((cur, c0))
+            if c1 > cur:
+                cur = c1
+            if cur >= b1:
+                break
+            j += 1
+        if b1 > cur + min_width:
+            out.append((cur, b1))
+    return out
+
+
+def _poly_band_x_cuts(poly: Sequence[Pt], y0: float, y1: float) -> List[Tuple[float, float]]:
+    """X-intervals where a vertical segment (x, y0)->(x, y1) enters polygon `poly`."""
+    cuts: List[Tuple[float, float]] = []
+    cuts.extend(_poly_scanline_intervals(poly, y0))
+    cuts.extend(_poly_scanline_intervals(poly, y1))
+    cuts.extend(_poly_scanline_intervals(poly, 0.5 * (y0 + y1)))
+    n = len(poly)
+    for i in range(n):
+        x1, py1 = poly[i]
+        x2, py2 = poly[(i + 1) % n]
+        if max(py1, py2) < y0 or min(py1, py2) > y1:
+            continue
+        dy = py2 - py1
+        if abs(dy) <= 1e-12:
+            if y0 <= py1 <= y1:
+                cuts.append((min(x1, x2), max(x1, x2)))
+        else:
+            t0 = (y0 - py1) / dy
+            t1 = (y1 - py1) / dy
+            if t0 > t1:
+                t0, t1 = t1, t0
+            tc0 = max(0.0, t0)
+            tc1 = min(1.0, t1)
+            if tc0 <= tc1:
+                xa = x1 + tc0 * (x2 - x1)
+                xb = x1 + tc1 * (x2 - x1)
+                cuts.append((min(xa, xb), max(xa, xb)))
+    return cuts
+
+
+def _capsule_band_x_cut(a: Pt, b: Pt, r: float, y0: float, y1: float) -> Optional[Tuple[float, float]]:
+    """Exact X-shadow [x_min, x_max] of capsule (a, b, r) clipped to Y-band [y0, y1]."""
+    sample_ys = [y0, y1]
+    for ey in (a[1], b[1]):
+        if y0 < ey < y1:
+            sample_ys.append(ey)
+    x_min = float("inf")
+    x_max = float("-inf")
+    for sy in sample_ys:
+        iv = _capsule_scanline_interval(a, b, r, sy)
+        if iv is not None:
+            if iv[0] < x_min:
+                x_min = iv[0]
+            if iv[1] > x_max:
+                x_max = iv[1]
+    if x_max < x_min:
+        return None
+    return (x_min, x_max)
+
+
+def _circle_poly(cx: float, cy: float, r: float, n: int = 24) -> List[Pt]:
+    return [
+        (cx + r * math.cos(2.0 * math.pi * k / n), cy + r * math.sin(2.0 * math.pi * k / n))
+        for k in range(n)
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Copper Shape Representations & Spatial Indexes
 # ---------------------------------------------------------------------------
@@ -217,7 +412,7 @@ def point_strictly_inside_poly(p: Pt, poly: Sequence[Pt], bbox: BBox, margin: fl
 class Prim:
     """A single positive copper primitive belonging to a Union-Find node."""
 
-    __slots__ = ("kind", "node", "a", "b", "r", "pts", "bbox")
+    __slots__ = ("kind", "node", "a", "b", "r", "pts", "bbox", "seq")
 
     def __init__(
         self,
@@ -228,6 +423,7 @@ class Prim:
         b: Pt = (0.0, 0.0),
         r: float = 0.0,
         pts: Optional[List[Pt]] = None,
+        seq: int = 0,
     ) -> None:
         self.kind = kind  # "capsule" or "poly"
         self.node = node
@@ -236,6 +432,44 @@ class Prim:
         self.r = r
         self.pts = pts or []
         self.bbox = bbox
+        self.seq = seq
+
+
+class ClearShape:
+    """A negative (%LPC) Gerber draw, flash, or G36 region with its draw-order ordinal `seq`."""
+
+    __slots__ = ("kind", "seq", "a", "b", "r", "pts", "bbox")
+
+    def __init__(
+        self,
+        kind: str,
+        seq: int,
+        bbox: BBox,
+        a: Pt = (0.0, 0.0),
+        b: Pt = (0.0, 0.0),
+        r: float = 0.0,
+        pts: Optional[List[Pt]] = None,
+    ) -> None:
+        self.kind = kind  # "capsule" or "poly"
+        self.seq = seq
+        self.a = a
+        self.b = b
+        self.r = r
+        self.pts = pts or []
+        self.bbox = bbox
+
+    def contains_point(self, p: Pt, margin: float = 0.0) -> bool:
+        if p[0] < self.bbox[0] + margin or p[0] > self.bbox[2] - margin or p[1] < self.bbox[1] + margin or p[1] > self.bbox[3] - margin:
+            return False
+        if self.kind == "capsule":
+            r_eff = self.r - margin
+            if r_eff <= 0.0:
+                return False
+            d2, _ = dist_pt_seg_sq(p, self.a, self.b)
+            return d2 < r_eff * r_eff if margin > 0.0 else d2 <= r_eff * r_eff + 1e-12
+        if margin > 0.0:
+            return point_strictly_inside_poly(p, self.pts, self.bbox, margin)
+        return point_in_poly_or_within(p, self.pts, self.bbox, 1e-9)
 
 
 def prims_touch(p1: Prim, p2: Prim, eps: float) -> bool:
@@ -294,25 +528,56 @@ def _poly_touches_poly(p1: Sequence[Pt], bb1: BBox, p2: Sequence[Pt], bb2: BBox,
 
 
 class PourRegion:
-    """A dark (%LPD) copper polygon with any subsequently carved (%LPC) holes."""
+    """A dark (%LPD) copper polygon with any subsequently carved (%LPC) cutouts.
 
-    def __init__(self, node: int, outer: List[Pt]) -> None:
+    When cutouts (%LPC G36 holes, D01 draws, or D03 flashes) exist after this pour,
+    `build_islands(uf)` decomposes the carved copper into exact connected islands via
+    horizontal scanline interval sweep with inter-row cutout X-shadow checking, giving
+    each disconnected copper island its own Union-Find node.
+    """
+
+    def __init__(self, node: int, outer: List[Pt], seq: int = 0) -> None:
         self.node = node
+        self.seq = seq
         self.outer = outer
         self.outer_bbox = poly_bbox(outer)
         self.holes: List[Tuple[List[Pt], BBox]] = []
+        self.clear_capsules: List[Tuple[Pt, Pt, float, BBox]] = []
         # Built lazily before queries
         self._indexed = False
         # Edge list: (is_outer, hole_idx, e0, e1, edge_bbox)
         self._edges: List[Tuple[bool, int, Pt, Pt, BBox]] = []
         self._edge_grid: Dict[Tuple[int, int], List[int]] = defaultdict(list)
         self._hole_grid: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        # Carved island scanline decomposition
+        self._islands_built = False
+        self._carved = False
+        self._scan_ys: List[float] = []
+        self._scan_runs: List[List[Tuple[float, float, int]]] = []
+        self._band_holes: List[List[int]] = []
+        self._band_caps: List[List[int]] = []
 
     def add_hole(self, hole: List[Pt]) -> None:
         hb = poly_bbox(hole)
         if bbox_intersects(self.outer_bbox, hb, EPS_MM):
             self.holes.append((hole, hb))
             self._indexed = False
+            self._islands_built = False
+
+    def add_clear_capsule(self, a: Pt, b: Pt, r: float, cbb: Optional[BBox] = None) -> None:
+        bb = cbb if cbb is not None else capsule_bbox(a, b, r)
+        if bbox_intersects(self.outer_bbox, bb, EPS_MM):
+            self.clear_capsules.append((a, b, r, bb))
+            self._indexed = False
+            self._islands_built = False
+
+    def add_clear_shape(self, c: ClearShape) -> None:
+        if c.seq <= self.seq or not bbox_intersects(self.outer_bbox, c.bbox, EPS_MM):
+            return
+        if c.kind == "poly":
+            self.add_hole(c.pts)
+        else:
+            self.add_clear_capsule(c.a, c.b, c.r, c.bbox)
 
     def ensure_index(self) -> None:
         if self._indexed:
@@ -369,14 +634,23 @@ class PourRegion:
         return out
 
     def point_in_eff(self, p: Pt, eps: float = 0.0) -> bool:
-        """True if point p lies inside outer (within eps) and NOT strictly inside any %LPC hole."""
+        """True if point p lies inside outer (within eps) and NOT strictly inside any %LPC cutout."""
         self.ensure_index()
         if not point_in_poly_or_within(p, self.outer, self.outer_bbox, eps):
             return False
+        margin = max(eps, EDGE_STRICT_MARGIN)
         for hi in self._candidate_holes_for_point(p):
             hpoly, hb = self.holes[hi]
-            if point_strictly_inside_poly(p, hpoly, hb, max(eps, EDGE_STRICT_MARGIN)):
+            if point_strictly_inside_poly(p, hpoly, hb, margin):
                 return False
+        for ca, cb, cr, cbb in self.clear_capsules:
+            if p[0] < cbb[0] or p[0] > cbb[2] or p[1] < cbb[1] or p[1] > cbb[3]:
+                continue
+            r_eff = cr - margin
+            if r_eff > 0.0:
+                d2, _ = dist_pt_seg_sq(p, ca, cb)
+                if d2 < r_eff * r_eff:
+                    return False
         return True
 
     def _edge_point_on_eff(self, q: Pt, is_outer: bool, hole_idx: int) -> bool:
@@ -389,7 +663,225 @@ class PourRegion:
             hpoly, hb = self.holes[hi]
             if point_strictly_inside_poly(q, hpoly, hb, EDGE_STRICT_MARGIN):
                 return False
+        for ca, cb, cr, cbb in self.clear_capsules:
+            if q[0] < cbb[0] or q[0] > cbb[2] or q[1] < cbb[1] or q[1] > cbb[3]:
+                continue
+            r_eff = cr - EDGE_STRICT_MARGIN
+            if r_eff > 0.0:
+                d2, _ = dist_pt_seg_sq(q, ca, cb)
+                if d2 < r_eff * r_eff:
+                    return False
         return True
+
+    def build_islands(self, uf: UnionFind) -> None:
+        """Decompose a carved pour into disconnected copper islands via scanline interval sweep."""
+        if self._islands_built:
+            return
+        self._islands_built = True
+        if not self.holes and not self.clear_capsules:
+            self._carved = False
+            return
+        self._carved = True
+        self.ensure_index()
+
+        y_min = self.outer_bbox[1]
+        y_max = self.outer_bbox[3]
+        h = y_max - y_min
+        if h <= 1e-9:
+            self._scan_ys = []
+            self._scan_runs = []
+            self._band_holes = []
+            self._band_caps = []
+            return
+
+        dy = max(0.08, h / 600.0)
+        if h < 0.64:
+            dy = max(0.01, h / 12.0)
+        n_uni = max(2, int(math.ceil(h / dy)))
+        dy = h / n_uni
+        raw_ys: List[float] = [y_min + (k + 0.5) * dy for k in range(n_uni)]
+
+        # Inject mid-Y scanlines for any thin horizontal cutouts so they never slip between rows
+        for _, hb in self.holes:
+            if hb[3] - hb[1] < 2.0 * dy:
+                ym = 0.5 * (hb[1] + hb[3])
+                if y_min < ym < y_max:
+                    raw_ys.append(ym)
+        for ca, cb, cr, cbb in self.clear_capsules:
+            if cbb[3] - cbb[1] < 2.0 * dy:
+                ym = 0.5 * (cbb[1] + cbb[3])
+                if y_min < ym < y_max:
+                    raw_ys.append(ym)
+
+        raw_ys.sort()
+        ys: List[float] = []
+        for y in raw_ys:
+            if not ys or y - ys[-1] > 1e-6:
+                ys.append(y)
+
+        n_rows = len(ys)
+        # Bucket outer edges, holes, and clear_capsules by scanline row index
+        outer_edges: List[Tuple[float, float, float, float]] = []
+        outer_row_edges: List[List[int]] = [[] for _ in range(n_rows)]
+        n_o = len(self.outer)
+        for i in range(n_o):
+            x1, py1 = self.outer[i]
+            x2, py2 = self.outer[(i + 1) % n_o]
+            ylo = py1 if py1 < py2 else py2
+            yhi = py2 if py1 < py2 else py1
+            if yhi - ylo <= 1e-12:
+                continue
+            eid = len(outer_edges)
+            outer_edges.append((x1, py1, x2, py2))
+            k0 = bisect.bisect_left(ys, ylo)
+            k1 = bisect.bisect_right(ys, yhi)
+            for k in range(k0, k1):
+                outer_row_edges[k].append(eid)
+
+        row_holes: List[List[int]] = [[] for _ in range(n_rows)]
+        band_holes: List[List[int]] = [[] for _ in range(max(0, n_rows - 1))]
+        for hi, (_, hb) in enumerate(self.holes):
+            k0 = bisect.bisect_left(ys, hb[1] - 1e-9)
+            k1 = bisect.bisect_right(ys, hb[3] + 1e-9)
+            for k in range(k0, k1):
+                row_holes[k].append(hi)
+            b0 = max(0, k0 - 1)
+            b1 = min(n_rows - 1, k1)
+            for b in range(b0, b1):
+                if ys[b + 1] >= hb[1] - 1e-9 and ys[b] <= hb[3] + 1e-9:
+                    band_holes[b].append(hi)
+
+        row_caps: List[List[int]] = [[] for _ in range(n_rows)]
+        band_caps: List[List[int]] = [[] for _ in range(max(0, n_rows - 1))]
+        for ci, (_, _, _, cbb) in enumerate(self.clear_capsules):
+            k0 = bisect.bisect_left(ys, cbb[1] - 1e-9)
+            k1 = bisect.bisect_right(ys, cbb[3] + 1e-9)
+            for k in range(k0, k1):
+                row_caps[k].append(ci)
+            b0 = max(0, k0 - 1)
+            b1 = min(n_rows - 1, k1)
+            for b in range(b0, b1):
+                if ys[b + 1] >= cbb[1] - 1e-9 and ys[b] <= cbb[3] + 1e-9:
+                    band_caps[b].append(ci)
+
+        runs: List[List[Tuple[float, float, int]]] = []
+        for k in range(n_rows):
+            y = ys[k]
+            xs: List[float] = []
+            for eid in outer_row_edges[k]:
+                x1, py1, x2, py2 = outer_edges[eid]
+                if (py1 > y) != (py2 > y):
+                    xs.append(x1 + (y - py1) * (x2 - x1) / (py2 - py1))
+            if len(xs) < 2:
+                runs.append([])
+                continue
+            xs.sort()
+            base: List[Tuple[float, float]] = []
+            for i in range(0, len(xs) - 1, 2):
+                if xs[i + 1] > xs[i] + 1e-7:
+                    base.append((xs[i], xs[i + 1]))
+            if not base:
+                runs.append([])
+                continue
+
+            cuts: List[Tuple[float, float]] = []
+            for hi in row_holes[k]:
+                cuts.extend(_poly_scanline_intervals(self.holes[hi][0], y))
+            for ci in row_caps[k]:
+                ca, cb, cr, _ = self.clear_capsules[ci]
+                iv = _capsule_scanline_interval(ca, cb, cr, y)
+                if iv is not None:
+                    cuts.append(iv)
+
+            eff = _subtract_intervals(base, cuts)
+            runs.append([(x0, x1, uf.add()) for x0, x1 in eff])
+
+        # Connect overlapping copper runs across adjacent scanlines, checking inter-row cutout shadows
+        for k in range(n_rows - 1):
+            r_lo = runs[k]
+            r_hi = runs[k + 1]
+            if not r_lo or not r_hi:
+                continue
+            y0, y1 = ys[k], ys[k + 1]
+            bholes = band_holes[k]
+            bcaps = band_caps[k]
+            i = 0
+            j = 0
+            n_lo = len(r_lo)
+            n_hi = len(r_hi)
+            while i < n_lo and j < n_hi:
+                a0, a1, na = r_lo[i]
+                b0, b1, nb = r_hi[j]
+                ov0 = a0 if a0 > b0 else b0
+                ov1 = a1 if a1 < b1 else b1
+                if ov1 > ov0 + 1e-7 and uf.find(na) != uf.find(nb):
+                    # Fast path: no cutouts overlap [ov0, ov1] in this band
+                    bcuts: List[Tuple[float, float]] = []
+                    for hi in bholes:
+                        hpoly, hb = self.holes[hi]
+                        if hb[0] <= ov1 and hb[2] >= ov0:
+                            bcuts.extend(_poly_band_x_cuts(hpoly, y0, y1))
+                    for ci in bcaps:
+                        ca, cb, cr, cbb = self.clear_capsules[ci]
+                        if cbb[0] <= ov1 and cbb[2] >= ov0:
+                            iv = _capsule_band_x_cut(ca, cb, cr, y0, y1)
+                            if iv is not None:
+                                bcuts.append(iv)
+                    if not bcuts:
+                        uf.union(na, nb)
+                    else:
+                        rem = _subtract_intervals([(ov0, ov1)], bcuts)
+                        if rem:
+                            uf.union(na, nb)
+                if a1 < b1:
+                    i += 1
+                else:
+                    j += 1
+
+        self._scan_ys = ys
+        self._scan_runs = runs
+        self._band_holes = band_holes
+        self._band_caps = band_caps
+
+    def _vertical_segment_clear(self, x: float, y_a: float, y_b: float, band_idx: int) -> bool:
+        """True if vertical segment (x, min(y_a,y_b)) -> (x, max(y_a,y_b)) does not hit any cutout."""
+        ylo, yhi = (y_a, y_b) if y_a <= y_b else (y_b, y_a)
+        if 0 <= band_idx < len(self._band_holes):
+            for hi in self._band_holes[band_idx]:
+                hpoly, hb = self.holes[hi]
+                if hb[0] <= x <= hb[2] and hb[1] <= yhi and hb[3] >= ylo:
+                    for c0, c1 in _poly_band_x_cuts(hpoly, ylo, yhi):
+                        if c0 + EDGE_STRICT_MARGIN < x < c1 - EDGE_STRICT_MARGIN:
+                            return False
+        if 0 <= band_idx < len(self._band_caps):
+            for ci in self._band_caps[band_idx]:
+                ca, cb, cr, cbb = self.clear_capsules[ci]
+                if cbb[0] <= x <= cbb[2] and cbb[1] <= yhi and cbb[3] >= ylo:
+                    iv = _capsule_band_x_cut(ca, cb, cr, ylo, yhi)
+                    if iv is not None and iv[0] + EDGE_STRICT_MARGIN < x < iv[1] - EDGE_STRICT_MARGIN:
+                        return False
+        return True
+
+    def _island_nodes_near_point(self, pt: Pt, r_pad: float) -> Set[int]:
+        """For a point already known to satisfy `point_in_eff(pt, eps)`, find its island node(s)."""
+        hits: Set[int] = set()
+        if not self._scan_ys:
+            return hits
+        px, py = pt
+        idx = bisect.bisect_left(self._scan_ys, py)
+        cand_rows: List[Tuple[int, int]] = []
+        if idx > 0:
+            cand_rows.append((idx - 1, idx - 1))
+        if idx < len(self._scan_ys):
+            cand_rows.append((idx, max(0, idx - 1)))
+        for row_k, band_k in cand_rows:
+            ry = self._scan_ys[row_k]
+            for rx0, rx1, rnode in self._scan_runs[row_k]:
+                if rx0 - r_pad <= px <= rx1 + r_pad:
+                    qx = min(rx1, max(rx0, px))
+                    if self._vertical_segment_clear(qx, py, ry, band_k):
+                        hits.add(rnode)
+        return hits
 
     def touches_capsule(self, a: Pt, b: Pt, r: float, eps: float) -> bool:
         self.ensure_index()
@@ -444,10 +936,74 @@ class PourRegion:
                 return True
         return False
 
-    def touches_prim(self, prim: Prim, eps: float) -> bool:
+    def nodes_touching_capsule(self, a: Pt, b: Pt, r: float, eps: float) -> Set[int]:
+        cbb = capsule_bbox(a, b, r)
+        if not bbox_intersects(self.outer_bbox, cbb, eps):
+            return set()
+        if not self._carved:
+            return {self.node} if self.touches_capsule(a, b, r, eps) else set()
+        if not self._scan_ys:
+            return set()
+        hits: Set[int] = set()
+        r_eff = r + eps
+        k0 = bisect.bisect_left(self._scan_ys, cbb[1] - eps)
+        k1 = bisect.bisect_right(self._scan_ys, cbb[3] + eps)
+        for k in range(k0, k1):
+            iv = _capsule_scanline_interval(a, b, r_eff, self._scan_ys[k])
+            if iv is None:
+                continue
+            cx0, cx1 = iv
+            for rx0, rx1, rnode in self._scan_runs[k]:
+                if rx0 > cx1 + 1e-9:
+                    break
+                if rx1 >= cx0 - 1e-9:
+                    hits.add(rnode)
+        # Sub-scanline fallback for tiny probes (e.g. pad-center point lookup) or thin horizontal traces
+        if not hits or k0 == k1 or r <= 0.05:
+            pts_check: List[Pt] = [a]
+            if abs(a[0] - b[0]) > 1e-9 or abs(a[1] - b[1]) > 1e-9:
+                pts_check.append(b)
+                pts_check.append((0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])))
+            for pt in pts_check:
+                if self.point_in_eff(pt, eps):
+                    hits.update(self._island_nodes_near_point(pt, max(r_eff, 0.05)))
+        return hits
+
+    def nodes_touching_poly(self, pts: Sequence[Pt], pbb: BBox, eps: float) -> Set[int]:
+        if not bbox_intersects(self.outer_bbox, pbb, eps):
+            return set()
+        if not self._carved:
+            return {self.node} if self.touches_poly(pts, pbb, eps) else set()
+        if not self._scan_ys:
+            return set()
+        hits: Set[int] = set()
+        k0 = bisect.bisect_left(self._scan_ys, pbb[1] - eps)
+        k1 = bisect.bisect_right(self._scan_ys, pbb[3] + eps)
+        for k in range(k0, k1):
+            pivs = _poly_scanline_intervals(pts, self._scan_ys[k])
+            if not pivs:
+                continue
+            row = self._scan_runs[k]
+            for px0, px1 in pivs:
+                qx0, qx1 = px0 - eps, px1 + eps
+                for rx0, rx1, rnode in row:
+                    if rx0 > qx1 + 1e-9:
+                        break
+                    if rx1 >= qx0 - 1e-9:
+                        hits.add(rnode)
+        # Vertex / thin-edge fallback
+        for v in pts:
+            if self.point_in_eff(v, eps):
+                hits.update(self._island_nodes_near_point(v, max(eps, 0.05)))
+        return hits
+
+    def nodes_touching_prim(self, prim: Prim, eps: float) -> Set[int]:
         if prim.kind == "capsule":
-            return self.touches_capsule(prim.a, prim.b, prim.r, eps)
-        return self.touches_poly(prim.pts, prim.bbox, eps)
+            return self.nodes_touching_capsule(prim.a, prim.b, prim.r, eps)
+        return self.nodes_touching_poly(prim.pts, prim.bbox, eps)
+
+    def touches_prim(self, prim: Prim, eps: float) -> bool:
+        return bool(self.nodes_touching_prim(prim, eps))
 
     def touches_pour(self, other: "PourRegion", eps: float) -> bool:
         self.ensure_index()
@@ -475,6 +1031,61 @@ class PourRegion:
                     if d <= eps and p_dst._edge_point_on_eff(q, is_outer, hi) and p_src.point_in_eff(q, eps):
                         return True
         return False
+
+    def _effective_runs_at_y(self, y: float) -> List[Tuple[float, float, int]]:
+        """Return effective copper (x0, x1, node) intervals of this pour at scanline y."""
+        if not self._carved:
+            return [(x0, x1, self.node) for x0, x1 in _poly_scanline_intervals(self.outer, y)]
+        if not self._scan_ys:
+            return []
+        idx = bisect.bisect_left(self._scan_ys, y)
+        best_k = -1
+        best_dy = float("inf")
+        for k in (idx - 1, idx):
+            if 0 <= k < len(self._scan_ys):
+                d = abs(self._scan_ys[k] - y)
+                if d < best_dy:
+                    best_dy = d
+                    best_k = k
+        if best_k < 0 or best_dy > 0.12:
+            return []
+        return self._scan_runs[best_k]
+
+    def union_touching_pour(self, other: "PourRegion", uf: UnionFind, eps: float) -> None:
+        if not bbox_intersects(self.outer_bbox, other.outer_bbox, eps):
+            return
+        if not self._carved and not other._carved:
+            if uf.find(self.node) != uf.find(other.node) and self.touches_pour(other, eps):
+                uf.union(self.node, other.node)
+            return
+        ylo = max(self.outer_bbox[1], other.outer_bbox[1]) - eps
+        yhi = min(self.outer_bbox[3], other.outer_bbox[3]) + eps
+        if yhi < ylo:
+            return
+        src = self if self._carved else other
+        dst = other if self._carved else self
+        k0 = bisect.bisect_left(src._scan_ys, ylo)
+        k1 = bisect.bisect_right(src._scan_ys, yhi)
+        for k in range(k0, k1):
+            y = src._scan_ys[k]
+            s_runs = src._scan_runs[k]
+            if not s_runs:
+                continue
+            d_runs = dst._effective_runs_at_y(y)
+            if not d_runs:
+                continue
+            i = 0
+            j = 0
+            while i < len(s_runs) and j < len(d_runs):
+                a0, a1, na = s_runs[i]
+                b0, b1, nb = d_runs[j]
+                if a0 <= b1 + eps and b0 <= a1 + eps:
+                    if uf.find(na) != uf.find(nb):
+                        uf.union(na, nb)
+                if a1 < b1:
+                    i += 1
+                else:
+                    j += 1
 
 
 # ---------------------------------------------------------------------------
@@ -608,6 +1219,213 @@ def parse_gerber_layer_index(text: str, filename: str, total_layers: int) -> Opt
     return None
 
 
+def _sweep_aperture_shapes(
+    ashapes: Sequence[Tuple[str, Any]], a_pt: Pt, b_pt: Pt
+) -> List[Tuple[str, Any]]:
+    """Sweep ALL shapes in an aperture linearly from a_pt to b_pt (for Gerber D01 draws)."""
+    out: List[Tuple[str, Any]] = []
+    same = abs(b_pt[0] - a_pt[0]) <= 1e-9 and abs(b_pt[1] - a_pt[1]) <= 1e-9
+    for shp in ashapes:
+        if shp[0] == "capsule":
+            sa, sb, sr = shp[1], shp[2], shp[3]
+            if abs(sb[0] - sa[0]) <= 1e-9 and abs(sb[1] - sa[1]) <= 1e-9:
+                # Circular aperture/primitive swept linearly -> exact capsule
+                pa = (a_pt[0] + sa[0], a_pt[1] + sa[1])
+                pb = (b_pt[0] + sa[0], b_pt[1] + sa[1])
+                out.append(("capsule", pa, pb, sr))
+            elif same:
+                pa = (a_pt[0] + sa[0], a_pt[1] + sa[1])
+                pb = (a_pt[0] + sb[0], a_pt[1] + sb[1])
+                out.append(("capsule", pa, pb, sr))
+            else:
+                # Obround / vector-line macro primitive swept along a_pt -> b_pt -> convex hull of offset endcaps
+                hull_pts: List[Pt] = []
+                for base in ((a_pt[0] + sa[0], a_pt[1] + sa[1]),
+                             (a_pt[0] + sb[0], a_pt[1] + sb[1]),
+                             (b_pt[0] + sa[0], b_pt[1] + sa[1]),
+                             (b_pt[0] + sb[0], b_pt[1] + sb[1])):
+                    if sr > 1e-9:
+                        for k in range(12):
+                            ang = 2.0 * math.pi * k / 12.0
+                            hull_pts.append((base[0] + sr * math.cos(ang), base[1] + sr * math.sin(ang)))
+                    else:
+                        hull_pts.append(base)
+                h = _convex_hull(hull_pts)
+                if len(h) >= 3:
+                    out.append(("poly", h))
+        elif shp[0] == "poly":
+            local_pts: Sequence[Pt] = shp[1]
+            if len(local_pts) < 3:
+                continue
+            pts_a = [(a_pt[0] + px, a_pt[1] + py) for px, py in local_pts]
+            if same:
+                out.append(("poly", pts_a))
+            else:
+                pts_b = [(b_pt[0] + px, b_pt[1] + py) for px, py in local_pts]
+                h = _convex_hull(pts_a + pts_b)
+                if len(h) >= 3:
+                    out.append(("poly", h))
+    return out
+
+
+def _apply_clears_to_prims(
+    raw_prims: List[Prim],
+    clears: List[ClearShape],
+    pours: List[PourRegion],
+    uf: UnionFind,
+) -> List[Prim]:
+    """Subtract any later (%LPC, clear.seq > prim.seq) cutouts from earlier positive primitives.
+
+    - Capsules severed/trimmed by later %LPC shapes are split into flat-ended oriented
+      rectangle sub-pieces, each with its own fresh Union-Find node (never falsely bridging
+      across a narrow %LPC gap with circular endcaps!).
+    - Poly primitives or zero-length circular flashes overlapped by later %LPC shapes are
+      promoted to carved PourRegions so the exact scanline island decomposition handles them.
+    """
+    if not clears:
+        return raw_prims
+
+    inv = 1.0 / GRID_CELL_MM
+    cgrid: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for ci, c in enumerate(clears):
+        cx0 = math.floor(c.bbox[0] * inv)
+        cx1 = math.floor(c.bbox[2] * inv)
+        cy0 = math.floor(c.bbox[1] * inv)
+        cy1 = math.floor(c.bbox[3] * inv)
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                cgrid[(cx, cy)].append(ci)
+
+    out_prims: List[Prim] = []
+    for p in raw_prims:
+        cx0 = math.floor((p.bbox[0] - EPS_MM) * inv)
+        cx1 = math.floor((p.bbox[2] + EPS_MM) * inv)
+        cy0 = math.floor((p.bbox[1] - EPS_MM) * inv)
+        cy1 = math.floor((p.bbox[3] + EPS_MM) * inv)
+        cand_ids: Set[int] = set()
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                cell = cgrid.get((cx, cy))
+                if cell:
+                    cand_ids.update(cell)
+        later = [
+            clears[ci]
+            for ci in cand_ids
+            if clears[ci].seq > p.seq and bbox_intersects(p.bbox, clears[ci].bbox, EPS_MM)
+        ]
+        if not later:
+            out_prims.append(p)
+            continue
+
+        if p.kind == "poly":
+            pr = PourRegion(uf.add(), list(p.pts), seq=p.seq)
+            for c in later:
+                pr.add_clear_shape(c)
+            pours.append(pr)
+            continue
+
+        # Capsule primitive
+        ax, ay = p.a
+        bx, by = p.b
+        dx = bx - ax
+        dy = by - ay
+        seg_len = math.hypot(dx, dy)
+        if seg_len <= 1e-6:
+            # Zero-length circular flash: promote to 24-gon carved PourRegion
+            if p.r <= 1e-6:
+                if not any(c.contains_point(p.a, 0.0) for c in later):
+                    out_prims.append(p)
+            else:
+                pr = PourRegion(uf.add(), _circle_poly(ax, ay, p.r, 24), seq=p.seq)
+                for c in later:
+                    pr.add_clear_shape(c)
+                pours.append(pr)
+            continue
+
+        ux = dx / seg_len
+        uy = dy / seg_len
+        nx = -uy
+        ny = ux
+
+        def _point_cleared(pt: Pt) -> bool:
+            for c in later:
+                if c.contains_point(pt, 0.0):
+                    return True
+            return False
+
+        def _cross_section_severed(t: float) -> bool:
+            cx = ax + t * dx
+            cy = ay + t * dy
+            if p.r <= 1e-9:
+                return _point_cleared((cx, cy))
+            for frac in (-0.95, -0.475, 0.0, 0.475, 0.95):
+                if not _point_cleared((cx + frac * p.r * nx, cy + frac * p.r * ny)):
+                    return False
+            return True
+
+        # Build dense + analytical sample points along [0, 1]
+        n_uni = min(400, max(20, int(math.ceil(seg_len / 0.02))))
+        ts_raw: List[float] = [i / n_uni for i in range(n_uni + 1)]
+        for c in later:
+            if c.kind == "poly":
+                n_v = len(c.pts)
+                for i in range(n_v):
+                    e0, e1 = c.pts[i], c.pts[(i + 1) % n_v]
+                    for frac in (-0.95, 0.0, 0.95):
+                        oa = (ax + frac * p.r * nx, ay + frac * p.r * ny)
+                        ob = (bx + frac * p.r * nx, by + frac * p.r * ny)
+                        hit = seg_intersect_param(oa, ob, e0, e1)
+                        if hit is not None:
+                            ts_raw.append(hit[0])
+            else:
+                # Project clear capsule endpoints onto a->b
+                for ep in (c.a, c.b):
+                    t_proj = ((ep[0] - ax) * dx + (ep[1] - ay) * dy) / (seg_len * seg_len)
+                    for delta_t in (-c.r / seg_len, 0.0, c.r / seg_len):
+                        tt = t_proj + delta_t
+                        if 0.0 < tt < 1.0:
+                            ts_raw.append(tt)
+
+        ts_raw.sort()
+        ts: List[float] = [0.0]
+        for t in ts_raw:
+            if 0.0 < t < 1.0 and t - ts[-1] > 1e-6:
+                ts.append(t)
+        if 1.0 - ts[-1] > 1e-6:
+            ts.append(1.0)
+        else:
+            ts[-1] = 1.0
+
+        runs: List[Tuple[float, float]] = []
+        for i in range(len(ts) - 1):
+            t0, t1 = ts[i], ts[i + 1]
+            if not _cross_section_severed(0.5 * (t0 + t1)):
+                if runs and abs(runs[-1][1] - t0) <= 1e-9:
+                    runs[-1] = (runs[-1][0], t1)
+                else:
+                    runs.append((t0, t1))
+
+        if len(runs) == 1 and runs[0][0] <= 1e-9 and runs[0][1] >= 1.0 - 1e-9:
+            out_prims.append(p)
+        else:
+            hw = max(p.r, 1e-4)
+            for s0, s1 in runs:
+                if (s1 - s0) * seg_len <= 1e-6:
+                    continue
+                sub_node = uf.add()
+                pa = (ax + s0 * dx, ay + s0 * dy)
+                pb = (ax + s1 * dx, ay + s1 * dy)
+                rect_pts = [
+                    (pa[0] + hw * nx, pa[1] + hw * ny),
+                    (pb[0] + hw * nx, pb[1] + hw * ny),
+                    (pb[0] - hw * nx, pb[1] - hw * ny),
+                    (pa[0] - hw * nx, pa[1] - hw * ny),
+                ]
+                out_prims.append(Prim("poly", sub_node, poly_bbox(rect_pts), pts=rect_pts, seq=p.seq))
+
+    return out_prims
+
+
 def parse_gerber_copper(
     text: str, uf: UnionFind
 ) -> Tuple[List[Prim], List[PourRegion]]:
@@ -619,8 +1437,10 @@ def parse_gerber_copper(
     # aperture id -> list of ("capsule", a, b, r) | ("poly", pts)
     apertures: Dict[int, List[Tuple[str, Any]]] = {}
 
-    prims: List[Prim] = []
+    raw_prims: List[Prim] = []
     pours: List[PourRegion] = []
+    clears: List[ClearShape] = []
+    seq = 0
 
     polarity = "D"  # "D" dark, "C" clear
     in_region = False
@@ -631,18 +1451,22 @@ def parse_gerber_copper(
     modal_d_op = 1
 
     def emit_region(poly: List[Pt]) -> None:
+        nonlocal seq
         pts = list(poly)
         while len(pts) >= 2 and abs(pts[0][0] - pts[-1][0]) < 1e-9 and abs(pts[0][1] - pts[-1][1]) < 1e-9:
             pts.pop()
         if len(pts) < 3:
             return
+        seq += 1
         if polarity == "D":
             node = uf.add()
-            pours.append(PourRegion(node, pts))
+            pours.append(PourRegion(node, pts, seq=seq))
         else:
+            cs = ClearShape("poly", seq, poly_bbox(pts), pts=pts)
+            clears.append(cs)
             # %LPC clear region carves a hole out of all preceding overlapping %LPD pours
             for pr in pours:
-                pr.add_hole(pts)
+                pr.add_clear_shape(cs)
 
     # Tokenize into extended parameter blocks (%...%) and normal command streams
     pos = 0
@@ -780,34 +1604,65 @@ def parse_gerber_copper(
                 if abs(nx - region_poly[-1][0]) > 1e-9 or abs(ny - region_poly[-1][1]) > 1e-9:
                     region_poly.append((nx, ny))
         else:
-            if op == 1 and polarity == "D":
-                r = 0.0
-                if cur_d is not None and cur_d in apertures:
-                    ashapes = apertures[cur_d]
-                    if ashapes and ashapes[0][0] == "capsule":
-                        r = ashapes[0][3]
-                    elif ashapes and ashapes[0][0] == "poly":
-                        bb = poly_bbox(ashapes[0][1])
-                        r = 0.5 * max(bb[2] - bb[0], bb[3] - bb[1])
-                node = uf.add()
+            if op == 1:
                 a_pt = (cur_x, cur_y)
                 b_pt = (nx, ny)
-                prims.append(Prim("capsule", node, capsule_bbox(a_pt, b_pt, r), a=a_pt, b=b_pt, r=r))
-            elif op == 3 and polarity == "D":
-                if cur_d is not None and cur_d in apertures:
+                ashapes = apertures.get(cur_d, []) if cur_d is not None else []
+                swept = _sweep_aperture_shapes(ashapes, a_pt, b_pt) if ashapes else [("capsule", a_pt, b_pt, 0.0)]
+                seq += 1
+                if polarity == "D":
                     node = uf.add()
-                    for shp in apertures[cur_d]:
+                    for shp in swept:
                         if shp[0] == "capsule":
-                            a_pt = (nx + shp[1][0], ny + shp[1][1])
-                            b_pt = (nx + shp[2][0], ny + shp[2][1])
-                            r = shp[3]
-                            prims.append(Prim("capsule", node, capsule_bbox(a_pt, b_pt, r), a=a_pt, b=b_pt, r=r))
+                            raw_prims.append(
+                                Prim("capsule", node, capsule_bbox(shp[1], shp[2], shp[3]), a=shp[1], b=shp[2], r=shp[3], seq=seq)
+                            )
                         elif shp[0] == "poly":
-                            pts = [(nx + px, ny + py) for px, py in shp[1]]
-                            prims.append(Prim("poly", node, poly_bbox(pts), pts=pts))
+                            raw_prims.append(Prim("poly", node, poly_bbox(shp[1]), pts=shp[1], seq=seq))
+                else:
+                    for shp in swept:
+                        if shp[0] == "capsule":
+                            cs = ClearShape("capsule", seq, capsule_bbox(shp[1], shp[2], shp[3]), a=shp[1], b=shp[2], r=shp[3])
+                        else:
+                            cs = ClearShape("poly", seq, poly_bbox(shp[1]), pts=shp[1])
+                        clears.append(cs)
+                        for pr in pours:
+                            pr.add_clear_shape(cs)
+            elif op == 3:
+                if cur_d is not None and cur_d in apertures:
+                    seq += 1
+                    if polarity == "D":
+                        node = uf.add()
+                        for shp in apertures[cur_d]:
+                            if shp[0] == "capsule":
+                                a_pt = (nx + shp[1][0], ny + shp[1][1])
+                                b_pt = (nx + shp[2][0], ny + shp[2][1])
+                                r = shp[3]
+                                raw_prims.append(
+                                    Prim("capsule", node, capsule_bbox(a_pt, b_pt, r), a=a_pt, b=b_pt, r=r, seq=seq)
+                                )
+                            elif shp[0] == "poly":
+                                pts = [(nx + px, ny + py) for px, py in shp[1]]
+                                raw_prims.append(Prim("poly", node, poly_bbox(pts), pts=pts, seq=seq))
+                    else:
+                        for shp in apertures[cur_d]:
+                            if shp[0] == "capsule":
+                                a_pt = (nx + shp[1][0], ny + shp[1][1])
+                                b_pt = (nx + shp[2][0], ny + shp[2][1])
+                                r = shp[3]
+                                cs = ClearShape("capsule", seq, capsule_bbox(a_pt, b_pt, r), a=a_pt, b=b_pt, r=r)
+                            else:
+                                pts = [(nx + px, ny + py) for px, py in shp[1]]
+                                cs = ClearShape("poly", seq, poly_bbox(pts), pts=pts)
+                            clears.append(cs)
+                            for pr in pours:
+                                pr.add_clear_shape(cs)
 
         cur_x, cur_y = nx, ny
 
+    prims = _apply_clears_to_prims(raw_prims, clears, pours, uf)
+    for pr in pours:
+        pr.build_islands(uf)
     return prims, pours
 
 
@@ -821,17 +1676,22 @@ def parse_excellon_plated(
 ) -> List[Tuple[Pt, Pt, float, int, int]]:
     """Return list of plated drill capsules: (p0, p1, radius_mm, span_lo, span_hi)."""
     upper = filename.upper()
-    if upper.endswith("-NPTH.DRL") or "NONPLATED" in text.upper() or ",NPTH" in text.upper():
-        return []
-
     span_lo, span_hi = 1, total_layers
-    m_tf = re.search(r"TF\.FileFunction,(Plated|NonPlated),(\d+),(\d+),(PTH|NPTH|Blind|Buried)", text)
+    # Check explicit Gerber X2 / Excellon TF.FileFunction FIRST so comments like
+    # `; NonPlated holes: none` never falsely skip an explicitly Plated drill file!
+    m_tf = re.search(
+        r"TF\.FileFunction,(Plated|NonPlated),(\d+),(\d+),(PTH|NPTH|Blind|Buried)",
+        text,
+        flags=re.I,
+    )
     if m_tf:
-        if m_tf.group(1) == "NonPlated" or m_tf.group(4) == "NPTH":
+        if m_tf.group(1).lower() == "nonplated" or m_tf.group(4).upper() == "NPTH":
             return []
         span_lo = int(m_tf.group(2))
         span_hi = int(m_tf.group(3))
     else:
+        if upper.endswith("-NPTH.DRL") or "NONPLATED" in text.upper() or ",NPTH" in text.upper():
+            return []
         m_sp = re.search(r"-L(\d+)_L(\d+)\.drl$", filename, flags=re.I)
         if m_sp:
             span_lo = int(m_sp.group(1))
@@ -979,26 +1839,23 @@ class LayerGeometry:
                 if prims_touch(p1, p2, eps):
                     uf.union(p1.node, p2.node)
 
-        # 2. Primitive-to-pour connectivity
+        # 2. Primitive-to-pour connectivity (attaches to specific carved island(s)!)
         for pour in self.pours:
             pour.ensure_index()
+            pour.build_islands(uf)
             for idx in self.query_prim_indices(pour.outer_bbox, eps):
                 p = self.prims[idx]
-                if uf.find(p.node) == uf.find(pour.node):
-                    continue
-                if pour.touches_prim(p, eps):
-                    uf.union(p.node, pour.node)
+                for inode in pour.nodes_touching_prim(p, eps):
+                    if uf.find(p.node) != uf.find(inode):
+                        uf.union(p.node, inode)
 
-        # 3. Pour-to-pour connectivity (e.g. teardrop to pour, or accidental pour bridge)
+        # 3. Pour-to-pour connectivity (island-aware!)
         n_pours = len(self.pours)
         for i in range(n_pours):
             pi = self.pours[i]
             for j in range(i + 1, n_pours):
                 pj = self.pours[j]
-                if uf.find(pi.node) == uf.find(pj.node):
-                    continue
-                if pi.touches_pour(pj, eps):
-                    uf.union(pi.node, pj.node)
+                pi.union_touching_pour(pj, uf, eps)
 
     def nodes_touching_capsule(self, a: Pt, b: Pt, r: float, eps: float) -> Set[int]:
         probe = Prim("capsule", -1, capsule_bbox(a, b, r), a=a, b=b, r=r)
@@ -1008,8 +1865,7 @@ class LayerGeometry:
             if prims_touch(probe, p, eps):
                 hits.add(p.node)
         for pour in self.pours:
-            if pour.touches_capsule(a, b, r, eps):
-                hits.add(pour.node)
+            hits.update(pour.nodes_touching_capsule(a, b, r, eps))
         return hits
 
 
@@ -1021,8 +1877,19 @@ def verify_gerber_zip_against_ir(
     errors: List[str] = []
     names = zf.namelist()
 
-    # Determine copper layer count from Gerber archive
-    inner_nums = [k for k in range(1, 7) if any(n.upper().endswith(f".G{k}L") for n in names)]
+    # Determine copper layer count from Gerber archive and enforce contiguous inner layers
+    inner_set: Set[int] = set()
+    for n in names:
+        m_inr = re.search(r"\.G(\d+)L$", n.upper())
+        if m_inr:
+            inner_set.add(int(m_inr.group(1)))
+    inner_nums = sorted(inner_set)
+    if inner_nums and inner_nums != list(range(1, len(inner_nums) + 1)):
+        errors.append(
+            f"non-contiguous inner copper layers in Gerber ZIP: {inner_nums} "
+            f"(expected {list(range(1, len(inner_nums) + 1))})"
+        )
+        return False, errors, {}
     n_layers = len(inner_nums) + 2
 
     uf = UnionFind()
@@ -1032,12 +1899,25 @@ def verify_gerber_zip_against_ir(
 
     for fname in names:
         upper = fname.upper()
-        if not (upper.endswith(".GTL") or upper.endswith(".GBL") or re.search(r"\.G[1-6]L$", upper)):
+        if not (upper.endswith(".GTL") or upper.endswith(".GBL") or re.search(r"\.G\d+L$", upper)):
             continue
         txt = zf.read(fname).decode("utf-8")
+        if upper.endswith(".GBL"):
+            m_bot = re.search(r"%TF\.FileFunction,Copper,L(\d+),Bot\*%", txt)
+            if m_bot:
+                bot_l = int(m_bot.group(1))
+                if bot_l != n_layers:
+                    errors.append(
+                        f"bottom copper layer {fname} declares L{bot_l} in TF.FileFunction, "
+                        f"but archive has {n_layers} copper layers (inner={inner_nums})"
+                    )
+                    return False, errors, {}
         lidx = parse_gerber_layer_index(txt, fname, n_layers)
         if lidx is None:
             errors.append(f"could not determine copper layer index for {fname}")
+            continue
+        if lidx in layers:
+            errors.append(f"duplicate copper layer index L{lidx} ({fname})")
             continue
         prims, pours = parse_gerber_copper(txt, uf)
         lg = LayerGeometry(prims, pours)
@@ -1046,8 +1926,12 @@ def verify_gerber_zip_against_ir(
         total_prims += len(prims)
         total_pours += len(pours)
 
-    if 1 not in layers or n_layers not in layers:
-        errors.append(f"missing outer copper layers in Gerber ZIP (parsed layers={sorted(layers.keys())})")
+    expected_layers = set(range(1, n_layers + 1))
+    if set(layers.keys()) != expected_layers:
+        errors.append(
+            f"missing or mismatched copper layers in Gerber ZIP "
+            f"(parsed layers={sorted(layers.keys())}, expected={sorted(expected_layers)})"
+        )
         return False, errors, {}
 
     # Parse plated Excellon drill files and union layers across each drill's physical span
@@ -1069,6 +1953,7 @@ def verify_gerber_zip_against_ir(
     # Map every copper pad in board_ir_v1 to its connected copper component root
     net_pads: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
     unnetted_pads: List[Tuple[str, int]] = []
+    pad_net_map: Dict[Tuple[str, str], str] = {}
     # Also track any declared internal_groups so internally-shorted pads are recognized
     internal_group_map: Dict[Tuple[str, str], Set[Tuple[str, str]]] = {}
     for comp in board.get("components", []):
@@ -1077,6 +1962,10 @@ def verify_gerber_zip_against_ir(
             gset = {(refdes, pid) for pid in grp}
             for item in gset:
                 internal_group_map[item] = gset
+        for pad in comp.get("pads", []):
+            pnet = pad.get("net")
+            if pnet:
+                pad_net_map[(refdes, pad["id"])] = pnet
 
     pad_count = 0
     for comp in board.get("components", []):
@@ -1153,11 +2042,17 @@ def verify_gerber_zip_against_ir(
         if r in root_to_nets:
             refdes, pid = lbl.split(".", 1)
             grp = internal_group_map.get((refdes, pid), set())
-            # Allow only if connected solely via a declared internal group
-            other_nets = sorted(root_to_nets[r].keys())
-            if not grp:
+            # Allow ONLY nets carried by OTHER pads in the SAME declared internal_group
+            allowed_nets = {
+                pad_net_map[member]
+                for member in grp
+                if member != (refdes, pid) and member in pad_net_map
+            }
+            actual_nets = set(root_to_nets[r].keys())
+            illegal_nets = sorted(actual_nets - allowed_nets)
+            if illegal_nets:
                 errors.append(
-                    f"SHORT_UNNETTED: unnetted pad {lbl} is electrically shorted to net(s) {', '.join(other_nets)}"
+                    f"SHORT_UNNETTED: unnetted pad {lbl} is electrically shorted to net(s) {', '.join(illegal_nets)}"
                 )
 
     stats = {
@@ -1179,10 +2074,15 @@ def verify_gerber_zip_against_ir(
 def _make_synthetic_zip(
     gtl_extra: str = "",
     gbl_extra: str = "",
+    gbl_after_pour: str = "",
     include_sig_track: bool = True,
     include_gbl_pour_hole: bool = True,
     include_gnd_spoke: bool = True,
     include_pth_via: bool = True,
+    drl_extra_header: str = "",
+    extra_files: Optional[Dict[str, str]] = None,
+    gbl_layer_num: int = 2,
+    extra_components: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[zipfile.ZipFile, Dict[str, Any]]:
     """Build a synthetic 2L Gerber+Excellon ZIP and matching board_ir_v1 dict."""
     # Board: 20x10 mm
@@ -1238,7 +2138,7 @@ def _make_synthetic_zip(
     gbl_lines = [
         "G04 Synthetic Bottom Copper*",
         "%TF.GenerationSoftware,Tracera,tracera,self-test*%",
-        "%TF.FileFunction,Copper,L2,Bot*%",
+        f"%TF.FileFunction,Copper,L{gbl_layer_num},Bot*%",
         "%TF.FilePolarity,Positive*%",
         "%FSLAX46Y46*%",
         "%MOMM*%",
@@ -1253,6 +2153,7 @@ def _make_synthetic_zip(
         "%ADD11C,0.2500*%",
         "%ADD12C,0.6000*%",
         "%ADD13C,1.2000*%",
+        "%ADD14C,2.4000*%",  # Wide moat aperture for %LPC flash tests
         # Full bottom GND pour (0.5..19.5, 0.5..9.5)
         "%LPD*%",
         "G36*",
@@ -1287,6 +2188,9 @@ def _make_synthetic_zip(
     else:
         gbl_lines.append("%LPD*%")
 
+    if gbl_after_pour:
+        gbl_lines.append(gbl_after_pour)
+
     if include_gnd_spoke:
         # Thermal spoke from R1.2 (5,2) across thermal hole edge at x=6.0 into GND pour at (6.3,2)
         gbl_lines.extend([
@@ -1315,6 +2219,10 @@ def _make_synthetic_zip(
     drl_lines = [
         "M48",
         ";#@! TF.FileFunction,Plated,1,2,PTH",
+    ]
+    if drl_extra_header:
+        drl_lines.append(drl_extra_header)
+    drl_lines.extend([
         "FMAT,2",
         ";FILE_FORMAT=3:3",
         "METRIC",
@@ -1323,7 +2231,7 @@ def _make_synthetic_zip(
         "%",
         "G90",
         "G05",
-    ]
+    ])
     if include_pth_via:
         drl_lines.extend(["T01", "X10.000Y5.000"])
     drl_lines.extend(["T02", "X5.000Y2.000", "X15.000Y2.000", "T00", "M30"])
@@ -1333,33 +2241,43 @@ def _make_synthetic_zip(
         zout.writestr("board.GTL", "\n".join(gtl_lines) + "\n")
         zout.writestr("board.GBL", "\n".join(gbl_lines) + "\n")
         zout.writestr("board-PTH.drl", "\n".join(drl_lines) + "\n")
+        if extra_files:
+            for k, v in extra_files.items():
+                zout.writestr(k, v)
     buf.seek(0)
+
+    comps: List[Dict[str, Any]] = [
+        {
+            "refdes": "R1",
+            "side": "top",
+            "pads": [
+                {"id": "1", "world_pos": [nm(5), nm(5)], "size": [nm(1), nm(1)], "hole_type": "none", "net": "SIG"},
+                {"id": "2", "world_pos": [nm(5), nm(2)], "size": [nm(1.2), nm(1.2)], "hole_type": "pth", "net": "GND"},
+            ],
+        },
+        {
+            "refdes": "R2",
+            "side": "bottom",
+            "pads": [
+                {"id": "1", "world_pos": [nm(15), nm(5)], "size": [nm(1.2), nm(0.8)], "hole_type": "none", "net": "SIG"},
+                {"id": "2", "world_pos": [nm(15), nm(2)], "size": [nm(1.2), nm(1.2)], "hole_type": "pth", "net": "GND"},
+            ],
+        },
+    ]
+    if extra_components:
+        comps.extend(extra_components)
 
     board = {
         "ir_version": 1,
-        "components": [
-            {
-                "refdes": "R1",
-                "side": "top",
-                "pads": [
-                    {"id": "1", "world_pos": [nm(5), nm(5)], "size": [nm(1), nm(1)], "hole_type": "none", "net": "SIG"},
-                    {"id": "2", "world_pos": [nm(5), nm(2)], "size": [nm(1.2), nm(1.2)], "hole_type": "pth", "net": "GND"},
-                ],
-            },
-            {
-                "refdes": "R2",
-                "side": "bottom",
-                "pads": [
-                    {"id": "1", "world_pos": [nm(15), nm(5)], "size": [nm(1.2), nm(0.8)], "hole_type": "none", "net": "SIG"},
-                    {"id": "2", "world_pos": [nm(15), nm(2)], "size": [nm(1.2), nm(1.2)], "hole_type": "pth", "net": "GND"},
-                ],
-            },
-        ],
+        "components": comps,
     }
     return zipfile.ZipFile(buf, "r"), board
 
 
 def run_self_test() -> int:
+    def nm(mm: float) -> int:
+        return int(round(mm * 1_000_000))
+
     # 1. Clean board (tests macros TRR/TOB, PTH via, %LPD/%LPC pour hole + thermal spoke)
     zf, board = _make_synthetic_zip()
     ok, errs, stats = verify_gerber_zip_against_ir(zf, board)
@@ -1379,6 +2297,65 @@ def run_self_test() -> int:
     ok_spoke, errs_spoke, _ = verify_gerber_zip_against_ir(zf_spoke, board)
     if ok_spoke or not any("OPEN net 'GND'" in e for e in errs_spoke):
         print(f"SELF-TEST FAIL (missed deliberate missing thermal spoke open): ok={ok_spoke} errs={errs_spoke}", file=sys.stderr)
+        return 1
+
+    # 3a. %LPC D01 draw cuts GND pour completely in half -> MUST FAIL with OPEN
+    lpc_draw_cut = "\n".join([
+        "%LPC*%",
+        "D11*",
+        f"X{nm(8.0)}Y{nm(0.0)}D02*",
+        f"X{nm(8.0)}Y{nm(10.0)}D01*",
+        "%LPD*%",
+    ])
+    zf_3a, board = _make_synthetic_zip(gbl_after_pour=lpc_draw_cut)
+    ok_3a, errs_3a, _ = verify_gerber_zip_against_ir(zf_3a, board)
+    if ok_3a or not any("OPEN net 'GND'" in e for e in errs_3a):
+        print(f"SELF-TEST FAIL (3a_LPC_draw_cut_pour_in_half): ok={ok_3a} errs={errs_3a}", file=sys.stderr)
+        return 1
+
+    # 3b. %LPC D03 flash moat isolates pad R2.2 inside GND pour -> MUST FAIL with OPEN
+    lpc_flash_moat = "\n".join([
+        "%LPC*%",
+        "D14*",
+        f"X{nm(15.0)}Y{nm(2.0)}D03*",
+        "%LPD*%",
+    ])
+    zf_3b, board = _make_synthetic_zip(gbl_after_pour=lpc_flash_moat)
+    ok_3b, errs_3b, _ = verify_gerber_zip_against_ir(zf_3b, board)
+    if ok_3b or not any("OPEN net 'GND'" in e for e in errs_3b):
+        print(f"SELF-TEST FAIL (3b_LPC_flash_isolate_pad_in_pour): ok={ok_3b} errs={errs_3b}", file=sys.stderr)
+        return 1
+
+    # 3c. %LPC G36 region slices single GND pour completely in half -> MUST FAIL with OPEN
+    lpc_g36_slice = "\n".join([
+        "%LPC*%",
+        "G36*",
+        f"X{nm(7.8)}Y{nm(0.0)}D02*",
+        f"X{nm(8.2)}Y{nm(0.0)}D01*",
+        f"X{nm(8.2)}Y{nm(10.0)}D01*",
+        f"X{nm(7.8)}Y{nm(10.0)}D01*",
+        f"X{nm(7.8)}Y{nm(0.0)}D01*",
+        "G37*",
+        "%LPD*%",
+    ])
+    zf_3c, board = _make_synthetic_zip(gbl_after_pour=lpc_g36_slice)
+    ok_3c, errs_3c, _ = verify_gerber_zip_against_ir(zf_3c, board)
+    if ok_3c or not any("OPEN net 'GND'" in e for e in errs_3c):
+        print(f"SELF-TEST FAIL (3c_LPC_G36_slice_single_pour_in_half): ok={ok_3c} errs={errs_3c}", file=sys.stderr)
+        return 1
+
+    # 18a. Later %LPC draw/region cuts earlier %LPD thermal spoke primitive -> MUST FAIL with OPEN
+    lpc_cut_spoke = "\n".join([
+        "%LPC*%",
+        "D11*",
+        f"X{nm(5.6)}Y{nm(1.2)}D02*",
+        f"X{nm(5.6)}Y{nm(2.8)}D01*",
+        "%LPD*%",
+    ])
+    zf_18a, board = _make_synthetic_zip(gbl_extra=lpc_cut_spoke)
+    ok_18a, errs_18a, _ = verify_gerber_zip_against_ir(zf_18a, board)
+    if ok_18a or not any("OPEN net 'GND'" in e for e in errs_18a):
+        print(f"SELF-TEST FAIL (18a_LPC_cuts_earlier_spoke_primitive): ok={ok_18a} errs={errs_18a}", file=sys.stderr)
         return 1
 
     # 4. Synthetic deliberate OPEN (missing PTH via drill between Top and Bottom)
@@ -1403,10 +2380,113 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL (missed deliberate pour-to-trace short): ok={ok_ps} errs={errs_ps}", file=sys.stderr)
         return 1
 
+    # 7. internal_groups unnetted pad exemption:
+    #    SW1.1=SIG, SW1.2=unnetted, internal_groups=[["1","2"]].
+    #    - SW1.2 touching SIG -> ALLOWED
+    #    - SW1.2 shorted to unrelated GND -> MUST FAIL with SHORT_UNNETTED
+    sw_comp = {
+        "refdes": "SW1",
+        "side": "top",
+        "internal_groups": [["1", "2"]],
+        "pads": [
+            {"id": "1", "world_pos": [nm(8), nm(5)], "size": [nm(1), nm(1)], "hole_type": "none", "net": "SIG"},
+            {"id": "2", "world_pos": [nm(8), nm(8)], "size": [nm(1), nm(1)], "hole_type": "none", "net": None},
+        ],
+    }
+    sw_gtl_ok = "\n".join([
+        "D10*",
+        f"X{nm(8)}Y{nm(5)}D03*",
+        f"X{nm(8)}Y{nm(8)}D03*",
+        "D11*",
+        f"X{nm(8)}Y{nm(5)}D02*",
+        f"X{nm(8)}Y{nm(8)}D01*",  # SW1.2 touches SIG (same internal_group as SW1.1)
+    ])
+    zf_ig_ok, board_ig_ok = _make_synthetic_zip(gtl_extra=sw_gtl_ok, extra_components=[sw_comp])
+    ok_ig, errs_ig, _ = verify_gerber_zip_against_ir(zf_ig_ok, board_ig_ok)
+    if not ok_ig:
+        print(f"SELF-TEST FAIL (legal internal_group unnetted pad rejected): {errs_ig}", file=sys.stderr)
+        return 1
+
+    sw_gtl_bad = "\n".join([
+        "D10*",
+        f"X{nm(8)}Y{nm(5)}D03*",
+        f"X{nm(8)}Y{nm(8)}D03*",
+        "D11*",
+        f"X{nm(5)}Y{nm(2)}D02*",
+        f"X{nm(8)}Y{nm(8)}D01*",  # SW1.2 shorted to GND (NOT in SW1's internal_group!)
+    ])
+    zf_ig_bad, board_ig_bad = _make_synthetic_zip(gtl_extra=sw_gtl_bad, extra_components=[sw_comp])
+    ok_ig_bad, errs_ig_bad, _ = verify_gerber_zip_against_ir(zf_ig_bad, board_ig_bad)
+    if ok_ig_bad or not any("SHORT_UNNETTED" in e and "SW1.2" in e and "GND" in e for e in errs_ig_bad):
+        print(f"SELF-TEST FAIL (internal_group unnetted pad shorted to foreign net missed): ok={ok_ig_bad} errs={errs_ig_bad}", file=sys.stderr)
+        return 1
+
+    # 8. Contiguous inner copper layers & .GBL TF.FileFunction layer count checks
+    g2l_dummy = "%TF.FileFunction,Copper,L3,Inr*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\nM02*\n"
+    zf_gap, board_gap = _make_synthetic_zip(extra_files={"board.G2L": g2l_dummy})
+    ok_gap, errs_gap, _ = verify_gerber_zip_against_ir(zf_gap, board_gap)
+    if ok_gap or not any("non-contiguous" in e for e in errs_gap):
+        print(f"SELF-TEST FAIL (non-contiguous inner layers missed): ok={ok_gap} errs={errs_gap}", file=sys.stderr)
+        return 1
+
+    zf_bot_mm, board_bm = _make_synthetic_zip(gbl_layer_num=4)
+    ok_bm, errs_bm, _ = verify_gerber_zip_against_ir(zf_bot_mm, board_bm)
+    if ok_bm or not any("declares L4" in e for e in errs_bm):
+        print(f"SELF-TEST FAIL (GBL TF.FileFunction layer mismatch missed): ok={ok_bm} errs={errs_bm}", file=sys.stderr)
+        return 1
+
+    # 9. Plated Excellon file with `; NonPlated holes: none` comment must NOT be skipped
+    zf_drl_cmt, board_dc = _make_synthetic_zip(drl_extra_header="; NonPlated holes: none")
+    ok_dc, errs_dc, _ = verify_gerber_zip_against_ir(zf_drl_cmt, board_dc)
+    if not ok_dc:
+        print(f"SELF-TEST FAIL (plated Excellon with NonPlated comment falsely skipped): {errs_dc}", file=sys.stderr)
+        return 1
+
+    # 10. Narrow rectangular D01 draw (0.10 x 2.00 mm) must NOT inflate radius to max(w,h)/2 = 1.0 mm
+    rect_draw_gtl = "\n".join([
+        "%ADD20R,0.1000X2.0000*%",
+        "D20*",
+        f"X{nm(1.5)}Y{nm(4.0)}D02*",
+        f"X{nm(1.5)}Y{nm(8.0)}D01*",  # x in [1.45, 1.55], y in [3.0, 9.0] -> 0.325 mm clear of x=1.0 trace
+        "D11*",
+        f"X{nm(1.5)}Y{nm(5.0)}D02*",
+        f"X{nm(5.0)}Y{nm(5.0)}D01*",  # connect rect draw to SIG (R1.1 at 5,5)
+        f"X{nm(1.0)}Y{nm(2.0)}D02*",
+        f"X{nm(1.0)}Y{nm(8.0)}D01*",  # parallel GND trace at x=1.0 (x in [0.875, 1.125])
+        f"X{nm(1.0)}Y{nm(2.0)}D02*",
+        f"X{nm(5.0)}Y{nm(2.0)}D01*",  # connect parallel trace to GND (R1.2 at 5,2)
+    ])
+    zf_rd, board_rd = _make_synthetic_zip(gtl_extra=rect_draw_gtl)
+    ok_rd, errs_rd, _ = verify_gerber_zip_against_ir(zf_rd, board_rd)
+    if not ok_rd:
+        print(f"SELF-TEST FAIL (narrow rect D01 draw falsely inflated into short): {errs_rd}", file=sys.stderr)
+        return 1
+
+    # 11. Multi-primitive macro D01 draw must sweep ALL primitives in macro (not just ashapes[0])
+    #     Use a 2-circle macro offset at (0, 0) and (0, +2.0); draw at y=3.0 so ONLY the 2nd primitive
+    #     sweeps y=5.0 from x=5.0 to x=10.0 to connect SIG (R1.1 to via at 10,5)!
+    macro_draw_gtl = "\n".join([
+        "%AMDUAL21*",
+        "1,1,0.250000,0.000000,0.000000*",
+        "1,1,0.250000,0.000000,2.000000*%",
+        "%ADD21DUAL21*%",
+        "D21*",
+        f"X{nm(5.0)}Y{nm(3.0)}D02*",
+        f"X{nm(10.0)}Y{nm(3.0)}D01*",
+    ])
+    zf_md, board_md = _make_synthetic_zip(include_sig_track=False, gtl_extra=macro_draw_gtl)
+    ok_md, errs_md, _ = verify_gerber_zip_against_ir(zf_md, board_md)
+    if not ok_md:
+        print(f"SELF-TEST FAIL (multi-primitive macro D01 draw ignored ashapes[1]): {errs_md}", file=sys.stderr)
+        return 1
+
     print(
         "PASS [verify_gerber_netlist --self-test] "
         f"clean=OK (layers={stats['layers']} prims={stats['prims']} pours={stats['pours']} drills={stats['drills']}) | "
-        "caught: track-open, spoke-open, missing-via-open, trace-bridge-short, pour-short"
+        "caught: track-open, spoke-open, 3a-LPC-draw-cut, 3b-LPC-flash-moat, 3c-LPC-G36-slice, "
+        "18a-LPC-cut-spoke, missing-via-open, trace-bridge-short, pour-short, "
+        "internal-group-foreign-short, non-contiguous-inner, gbl-layer-mismatch | "
+        "verified: plated-drl-comment, narrow-rect-D01, multi-prim-macro-D01"
     )
     return 0
 

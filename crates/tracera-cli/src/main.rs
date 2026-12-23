@@ -440,33 +440,29 @@ fn validate_safe_trace_path(p: &Path) -> Result<(), String> {
     if has_git_component(p) {
         return Err("refusing to write --trace inside .git/".to_string());
     }
+    let mut prefix = PathBuf::new();
+    for comp in p.components() {
+        prefix.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&prefix) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink component '{}' in --trace path",
+                    prefix.display()
+                ));
+            }
+            if let Ok(canon) = fs::canonicalize(&prefix) {
+                if has_git_component(&canon) {
+                    return Err("refusing to write --trace inside .git/".to_string());
+                }
+            }
+        }
+    }
     if let Ok(meta) = fs::symlink_metadata(p) {
         if meta.file_type().is_symlink() {
             return Err("refusing symlink target for --trace".to_string());
         }
         if meta.is_dir() {
             return Err("--trace target is an existing directory".to_string());
-        }
-    }
-    let mut cur = p;
-    while !cur.as_os_str().is_empty() {
-        if let Ok(meta) = fs::symlink_metadata(cur) {
-            match fs::canonicalize(cur) {
-                Ok(canon) => {
-                    if has_git_component(&canon) {
-                        return Err("refusing to write --trace inside .git/".to_string());
-                    }
-                }
-                Err(_) if meta.file_type().is_symlink() => {
-                    return Err("refusing dangling symlink in --trace path".to_string());
-                }
-                Err(_) => {}
-            }
-            break;
-        }
-        match cur.parent() {
-            Some(parent) => cur = parent,
-            None => break,
         }
     }
     Ok(())
@@ -741,7 +737,19 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
                         "--kicad" => validate_export_ext(&p, &["kicad_pcb"], flag)?,
                         "--render" => validate_export_ext(&p, &["png", "svg"], flag)?,
                         "--draw" => validate_export_ext(&p, &["svg", "png"], flag)?,
-                        "--gltf" => validate_export_ext(&p, &["gltf", "glb"], flag)?,
+                        "--gltf" => {
+                            if Path::new(&p)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("glb"))
+                            {
+                                return Err(
+                                    "--gltf writes glTF 2.0 JSON (.gltf); binary .glb is not supported"
+                                        .to_string(),
+                                );
+                            }
+                            validate_export_ext(&p, &["gltf"], flag)?;
+                        }
                         "--step" => validate_export_ext(&p, &["step", "stp"], flag)?,
                         _ => {}
                     }
@@ -1523,6 +1531,27 @@ route("B", layer="top", width=0.25, pts=[R1.2, (10, 7.5), R2.2])
                 ok_trc.to_str().unwrap(),
             ]))
             .is_err());
+
+            // Symlink parent directory component (<symlink_dir>/sub/t.jsonl and existing subdir)
+            let real_dir = dir.join("real_dir");
+            fs::create_dir_all(real_dir.join("existing_sub")).unwrap();
+            let link_dir = dir.join("link_dir");
+            symlink(&real_dir, &link_dir).unwrap();
+            assert!(
+                validate_safe_trace_path(&link_dir.join("sub/t.jsonl")).is_err(),
+                "<symlink_dir>/sub/t.jsonl must be rejected"
+            );
+            assert!(
+                validate_safe_trace_path(&link_dir.join("existing_sub/t.jsonl")).is_err(),
+                "<symlink_dir>/existing_sub/t.jsonl must be rejected"
+            );
+            assert!(run_with_args(os_args(&[
+                "eval",
+                "--trace",
+                link_dir.join("sub/t.jsonl").to_str().unwrap(),
+                ok_trc.to_str().unwrap(),
+            ]))
+            .is_err());
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -1573,6 +1602,31 @@ route("B", layer="top", width=0.25, pts=[R1.2, (10, 7.5), R2.2])
         );
         let parts_txt = fs::read_to_string(&gltf_parts).unwrap();
         assert!(parts_txt.contains("\"R1\"") && parts_txt.contains("\"R2\""));
+
+        // Reject binary .glb extension on --gltf (with or without --gltf-parts)
+        let bad_glb = dir.join("out.glb");
+        let err_glb = run_with_args(os_args(&[
+            "eval",
+            "--gltf",
+            bad_glb.to_str().unwrap(),
+            "--gltf-parts",
+            trc_s,
+        ]))
+        .expect_err("--gltf out.glb --gltf-parts must be rejected");
+        assert!(
+            err_glb.contains("--gltf writes glTF 2.0 JSON (.gltf); binary .glb is not supported"),
+            "unexpected .glb error: {}",
+            err_glb
+        );
+        assert!(!bad_glb.exists(), "out.glb must never be created");
+        let bad_glb_upper = dir.join("OUT.GLB");
+        assert!(run_with_args(os_args(&[
+            "eval",
+            "--gltf",
+            bad_glb_upper.to_str().unwrap(),
+            trc_s,
+        ]))
+        .is_err());
 
         #[cfg(unix)]
         {

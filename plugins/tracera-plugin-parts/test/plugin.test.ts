@@ -675,6 +675,10 @@ describe("Tier 1 .trc reusable modules", () => {
     const pTxt = readFileSync(power, "utf8");
     expect(pTxt).toContain("def ldo_3v3(");
     expect(pTxt).toContain("def buck_5v_input(");
+    expect(pTxt).toContain('value("SY8113BADC")');
+    expect(pTxt).toContain('pins(1="BS", 2="GND", 3="FB", 4="EN", 5="IN", 6="LX")');
+    expect(pTxt).toContain("Inductor_SMD_0630");
+    expect(pTxt).toContain('ref("C_" + prefix + "_BS")');
 
     const uTxt = readFileSync(usbc, "utf8");
     expect(uTxt).toContain("def usbc_port(");
@@ -1176,13 +1180,17 @@ describe("Hostile review hardening fixes (USB-C C165948 & USBLC6 C7519)", () => 
         expect(Math.abs(padY - pad("SH3").pos[1] - 915_000)).toBeLessThanOrEqual(15_000);
         expect(pad("SH3").slot_nm).toEqual([600_000, 1_700_000]);
         expect(pad("SH4").slot_nm).toEqual([600_000, 1_700_000]);
-        // Alignment pegs: x = +/-2.89 mm, 1.25 mm toward mouth, 0.65 mm drill
+        // Alignment pegs: x = +/-2.89 mm, 1.445 mm toward mouth (y = 4.855 mm), 0.65 mm drill
         const pegs = spec.pads.filter((p) => p.hole_type === "npth");
         expect(pegs.length).toBe(2);
         for (const peg of pegs) {
           expect(Math.abs(Math.abs(peg.pos[0]) - 2_890_000)).toBeLessThanOrEqual(15_000);
-          expect(Math.abs(padY - peg.pos[1] - 1_250_000)).toBeLessThanOrEqual(15_000);
+          expect(Math.abs(padY - peg.pos[1] - 1_445_000)).toBeLessThanOrEqual(15_000);
           expect(peg.drill_nm).toBe(650_000);
+        }
+        expect(spec.pin_aliases.DM).toEqual(["A7", "B7"]);
+        for (const pid of ["A1B12", "B1A12", "A4B9", "B4A9"]) {
+          expect(pad(pid).thermal_relief).toBe(false);
         }
         expect(spec.internal_groups).toEqual([
           ["A1B12", "B1A12"],
@@ -1194,6 +1202,18 @@ describe("Hostile review hardening fixes (USB-C C165948 & USBLC6 C7519)", () => 
       if (prevOffline === undefined) delete process.env.TRACERA_OFFLINE;
       else process.env.TRACERA_OFFLINE = prevOffline;
     }
+  });
+
+  test("AMS1117 internal_groups and CH340C pin 7 NC align with presets.rs", () => {
+    for (const uri of ["basic:ic:ams1117-3.3", "basic:ic:ams1117-5.0"]) {
+      const ldo = resolvePartUri(uri);
+      validateComponentSpec(ldo);
+      expect(ldo.internal_groups).toEqual([["2", "4"]]);
+    }
+    const ch = resolvePartUri("basic:ic:ch340c");
+    validateComponentSpec(ch);
+    const p7 = ch.pads.find((p) => p.id === "7")!;
+    expect(p7.pin_type).toBe("nc");
   });
 
   test("USBLC6-2SC6 exposes IO1=[1,6], IO2=[3,4], and internal_groups across basic:, pkg:, and lcsc:", () => {

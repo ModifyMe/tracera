@@ -1545,7 +1545,7 @@ export function exportGltfDetailed(
 
   const outline = board.outline;
   const thicknessNm = Math.max(100_000, Math.round(outline.thickness_nm || 1_600_000));
-  const halfT = Math.round(thicknessNm / 2);
+  const halfT = Math.trunc(thicknessNm / 2);
   const zTopCu = halfT + COPPER_THICKNESS_NM;
   const zBotCu = -halfT - COPPER_THICKNESS_NM;
 
@@ -2550,7 +2550,7 @@ function exportGltfDetailedParts(
   const includeTracks = options.include_tracks ?? true;
 
   const thicknessNm = Math.max(100_000, Math.round(outline.thickness_nm || 1_600_000));
-  const halfT = Math.round(thicknessNm / 2);
+  const halfT = Math.trunc(thicknessNm / 2);
   const zTopCu = halfT + COPPER_THICKNESS_NM;
   const zBotCu = -halfT - COPPER_THICKNESS_NM;
 

@@ -269,7 +269,7 @@ jobs:
         shell: sh
         run: |
           set -eu
-          python3 ci-kicad-artifacts/verify_kicad_footprints.py ci-kicad-artifacts/_preset_probe.kicad_pcb
+          python3 ci-kicad-artifacts/verify_kicad_footprints.py --require-lib ci-kicad-artifacts/_preset_probe.kicad_pcb
 
       - name: Upload KiCad ERC/DRC reports on failure
         if: failure()

@@ -733,7 +733,12 @@ describe("tracera-plugin-3d", () => {
     expect(diskManifest.protocol).toBe("jsonrpc-2.0-stdio");
     expect(diskManifest.command).toEqual(["bun", "run", "src/index.ts"]);
     expect(diskManifest.capabilities).toEqual(["export", "model3d"]);
-    expect(diskManifest.export_formats).toEqual(["gltf-detailed", "step-detailed", "3d-html"]);
+    expect(diskManifest.export_formats).toEqual([
+      "gltf-detailed",
+      "gltf-detailed-parts",
+      "step-detailed",
+      "3d-html",
+    ]);
     expect(diskManifest.timeout_ms).toBe(10000);
     expect(diskManifest.permissions).toEqual({ network: false, offline_cache: true });
     expect(diskManifest).toEqual(PLUGIN_MANIFEST);
@@ -968,7 +973,12 @@ describe("tracera-plugin-3d", () => {
     const r3 = JSON.parse(lines[3]);
     expect(r0.id).toBe("info-1");
     expect(r0.result.name).toBe("3d");
-    expect(r0.result.export_formats).toEqual(["gltf-detailed", "step-detailed", "3d-html"]);
+    expect(r0.result.export_formats).toEqual([
+      "gltf-detailed",
+      "gltf-detailed-parts",
+      "step-detailed",
+      "3d-html",
+    ]);
     expect(r1.id).toBe("batch-1");
     expect(r1.result.summary.component_count).toBe(17);
     expect(r2.id).toBe("step-1");

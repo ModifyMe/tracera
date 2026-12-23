@@ -72,6 +72,7 @@ pub struct TraceRecorder {
     eval_events: usize,
     eval_bytes: usize,
     cut: bool,
+    in_revision: bool,
     events: Vec<String>,
     // Mirror of last-emitted board state so multi-turn sessions emit deltas only
     // and final sync guarantees replay parity with `end.board`.
@@ -79,7 +80,7 @@ pub struct TraceRecorder {
     emitted_parts: BTreeMap<String, Component>,
     emitted_nets: BTreeMap<String, Net>,
     emitted_commits: BTreeMap<String, (Vec<TrackSegment>, Vec<Via>)>,
-    emitted_pours: BTreeMap<(Layer, String), CopperPour>,
+    emitted_pours: BTreeMap<(Layer, String, i64), CopperPour>,
 }
 
 impl Default for TraceRecorder {
@@ -103,6 +104,7 @@ impl TraceRecorder {
             eval_events: 0,
             eval_bytes: 0,
             cut: false,
+            in_revision: false,
             events: Vec::new(),
             emitted_outline: None,
             emitted_parts: BTreeMap::new(),
@@ -129,6 +131,11 @@ impl TraceRecorder {
     /// Whether the current eval hit the event/byte cap and emitted `{"t":"cut"}`.
     pub fn is_cut(&self) -> bool {
         self.cut
+    }
+
+    /// Whether a `begin` event is currently open without a matching `end`.
+    pub fn in_revision(&self) -> bool {
+        self.in_revision
     }
 
     /// Set the active DSL source line (1-indexed; `None` clears it).
@@ -229,6 +236,7 @@ impl TraceRecorder {
         self.eval_events = 0;
         self.eval_bytes = 0;
         self.cut = false;
+        self.in_revision = true;
         self.current_line = None;
         let rev = self.rev;
         let mut w = self.start_event("begin", false);
@@ -261,6 +269,16 @@ impl TraceRecorder {
         }
         w.raw("]");
         self.push_event(w);
+    }
+
+    /// Emit `board` clear event (`outline: null`) when a previously emitted board outline is removed
+    /// (e.g. Turn-1 runtime error rollback or `tx(reset)`).
+    #[inline(never)]
+    fn emit_board_cleared(&mut self) {
+        let mut w = self.start_event("board", true);
+        w.raw(",\"outline\":null,\"layers\":0,\"thickness_nm\":0,\"holes\":[]");
+        self.push_event(w);
+        self.emitted_outline = None;
     }
 
     /// Emit `part` with full `board_ir_v1` Component fields when a part appears or structurally changes.
@@ -439,12 +457,14 @@ impl TraceRecorder {
     /// Emit `pour` with polygons (with holes) and thermal spokes. Always emitted even after `cut`.
     #[inline(never)]
     pub fn emit_pour(&mut self, pour: &CopperPour) {
-        let key = (pour.layer, pour.net.clone());
+        let key = (pour.layer, pour.net.clone(), pour.clearance_nm);
         if self.emitted_pours.get(&key) == Some(pour) {
             return;
         }
         if pour.shapes.is_empty() && pour.spokes.is_empty() {
-            self.emitted_pours.remove(&key);
+            if self.emitted_pours.remove(&key).is_none() {
+                return;
+            }
         } else {
             self.emitted_pours.insert(key, pour.clone());
         }
@@ -459,14 +479,15 @@ impl TraceRecorder {
         self.push_event(w);
     }
 
-    /// Emit an empty `pour` clearing a previously emitted `(layer, net)` pour.
+    /// Emit an empty `pour` clearing a previously emitted `(layer, net, clearance_nm)` pour.
     #[inline(never)]
-    fn emit_pour_cleared(&mut self, layer: Layer, net: &str) {
-        self.emitted_pours.remove(&(layer, net.to_string()));
+    fn emit_pour_cleared(&mut self, layer: Layer, net: &str, clearance_nm: i64) {
+        self.emitted_pours
+            .remove(&(layer, net.to_string(), clearance_nm));
         let mut w = self.start_event("pour", true);
         w.kv_str(true, "layer", layer.as_str());
         w.kv_str(true, "net", net);
-        w.kv_i64(true, "clearance_nm", 0);
+        w.kv_i64(true, "clearance_nm", clearance_nm);
         w.raw(",\"polygons\":[],\"spokes\":[]");
         self.push_event(w);
     }
@@ -488,6 +509,7 @@ impl TraceRecorder {
     #[inline(never)]
     pub fn emit_end(&mut self, ok: bool, error: Option<&str>, ms: u64, state: &BoardState) {
         self.current_line = None;
+        self.in_revision = false;
         let board_json = board_to_ir_json_string(state, false);
         let mut w = self.start_event("end", false);
         w.kv_bool(true, "ok", ok);
@@ -511,8 +533,8 @@ impl TraceRecorder {
         // 1. Board outline
         if state.outline.is_some() {
             self.emit_board(state);
-        } else {
-            self.emitted_outline = None;
+        } else if self.emitted_outline.is_some() {
+            self.emit_board_cleared();
         }
 
         // 2. Removed components -> `gone`
@@ -584,10 +606,10 @@ impl TraceRecorder {
             }
         }
 
-        // 6. Final pours -> `pour` (only for (layer, net) pours that changed or were cleared!)
-        let mut cur_pours: BTreeMap<(Layer, String), CopperPour> = BTreeMap::new();
+        // 6. Final pours -> `pour` (only for (layer, net, clearance_nm) pours that changed or were cleared!)
+        let mut cur_pours: BTreeMap<(Layer, String, i64), CopperPour> = BTreeMap::new();
         for p in state.pours.iter() {
-            let key = (p.layer, p.net.clone());
+            let key = (p.layer, p.net.clone(), p.clearance_nm);
             match cur_pours.get_mut(&key) {
                 Some(existing) => {
                     existing.shapes.extend(p.shapes.iter().cloned());
@@ -598,14 +620,14 @@ impl TraceRecorder {
                 }
             }
         }
-        let cleared_pours: Vec<(Layer, String)> = self
+        let cleared_pours: Vec<(Layer, String, i64)> = self
             .emitted_pours
             .keys()
             .filter(|k| !cur_pours.contains_key(*k))
             .cloned()
             .collect();
-        for (layer, net) in cleared_pours {
-            self.emit_pour_cleared(layer, &net);
+        for (layer, net, clearance_nm) in cleared_pours {
+            self.emit_pour_cleared(layer, &net, clearance_nm);
         }
         for p in cur_pours.values() {
             self.emit_pour(p);
@@ -662,7 +684,14 @@ mod tests {
             net: "GND".into(),
             layer: Layer::Bottom,
             clearance_nm: 200_000,
-            shapes: Vec::new(),
+            shapes: vec![crate::board::PourShape {
+                outer: vec![
+                    Pt::new(0, 0),
+                    Pt::new(1_000_000, 0),
+                    Pt::new(1_000_000, 1_000_000),
+                ],
+                holes: Vec::new(),
+            }],
             spokes: Vec::new(),
         });
         tr.emit_check(&VerifyReport::default());
@@ -678,6 +707,7 @@ mod tests {
             .collect();
         assert_eq!(types.first().map(|s| s.as_str()), Some("begin"));
         assert_eq!(types.iter().filter(|t| *t == "cut").count(), 1);
+        assert!(types.contains(&"pour".to_string()));
         assert!(types.contains(&"check".to_string()));
         assert_eq!(types.last().map(|s| s.as_str()), Some("end"));
         // Verify monotonically increasing n from 0
@@ -685,5 +715,156 @@ mod tests {
             let j = parse_json(line).unwrap();
             assert_eq!(j.get("n").unwrap().as_i64().unwrap(), idx as i64);
         }
+    }
+
+    #[test]
+    fn test_sync_final_state_emits_board_clear_on_outline_removal() {
+        use std::sync::Arc;
+        let mut tr = TraceRecorder::new();
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(20_000_000, 15_000_000, 1_600_000, 1)));
+
+        tr.emit_begin("board(20, 15)");
+        tr.emit_board(&st);
+        tr.emit_end(true, None, 1, &st);
+        let _ = tr.drain_jsonl();
+
+        // Simulate Turn-1 rollback or tx(reset) where outline becomes None
+        let empty = BoardState::new();
+        tr.emit_begin("tx:reset");
+        tr.sync_final_state(&empty);
+        tr.emit_end(true, None, 0, &empty);
+        let reset_jsonl = tr.drain_jsonl();
+
+        let evs: Vec<_> = reset_jsonl
+            .lines()
+            .map(|l| parse_json(l).expect("valid json"))
+            .collect();
+        let board_ev = evs
+            .iter()
+            .find(|e| e.get("t").and_then(|v| v.as_str()) == Some("board"))
+            .expect("expected board clear event on outline removal");
+        assert_eq!(board_ev.get("outline"), Some(&crate::json::Json::Null));
+        assert_eq!(board_ev.get("layers").unwrap().as_i64(), Some(0));
+        assert_eq!(board_ev.get("thickness_nm").unwrap().as_i64(), Some(0));
+        assert_eq!(board_ev.get("holes").unwrap().as_arr().unwrap().len(), 0);
+
+        // Calling sync_final_state again on empty state must NOT re-emit board clear
+        tr.emit_begin("tx:reset");
+        tr.sync_final_state(&empty);
+        tr.emit_end(true, None, 0, &empty);
+        let second_jsonl = tr.drain_jsonl();
+        assert!(
+            !second_jsonl.contains("\"t\":\"board\""),
+            "must not double-emit board clear: {}",
+            second_jsonl
+        );
+    }
+
+    #[test]
+    fn test_split_pours_different_clearances_and_no_double_empty_pour() {
+        use std::sync::Arc;
+        use crate::board::PourShape;
+
+        let shape_a = PourShape {
+            outer: vec![
+                Pt::new(0, 0),
+                Pt::new(5_000_000, 0),
+                Pt::new(5_000_000, 5_000_000),
+            ],
+            holes: Vec::new(),
+        };
+        let shape_b = PourShape {
+            outer: vec![
+                Pt::new(10_000_000, 0),
+                Pt::new(15_000_000, 0),
+                Pt::new(15_000_000, 5_000_000),
+            ],
+            holes: Vec::new(),
+        };
+        let p_200 = CopperPour {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 200_000,
+            shapes: vec![shape_a],
+            spokes: Vec::new(),
+        };
+        let p_500 = CopperPour {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 500_000,
+            shapes: vec![shape_b],
+            spokes: Vec::new(),
+        };
+        let p_empty = CopperPour {
+            net: "VCC".into(),
+            layer: Layer::Top,
+            clearance_nm: 250_000,
+            shapes: Vec::new(),
+            spokes: Vec::new(),
+        };
+
+        let mut st = BoardState::new();
+        st.pours = Arc::new(vec![p_200.clone(), p_500.clone(), p_empty.clone()]);
+
+        let mut tr = TraceRecorder::new();
+        tr.emit_begin("pours");
+        // Emitting an empty pour that was never previously emitted should be skipped
+        tr.emit_pour(&p_empty);
+        tr.sync_final_state(&st);
+        tr.emit_end(true, None, 1, &st);
+
+        let evs: Vec<_> = tr
+            .drain_jsonl()
+            .lines()
+            .map(|l| parse_json(l).unwrap())
+            .collect();
+        let pour_evs: Vec<_> = evs
+            .iter()
+            .filter(|e| e.get("t").and_then(|v| v.as_str()) == Some("pour"))
+            .collect();
+        // Both distinct clearances on (Bottom, GND) are preserved; empty VCC pour is not emitted
+        assert_eq!(pour_evs.len(), 2, "expected 2 pour events, got {:?}", pour_evs);
+        let clearances: Vec<i64> = pour_evs
+            .iter()
+            .map(|e| e.get("clearance_nm").unwrap().as_i64().unwrap())
+            .collect();
+        assert_eq!(clearances, vec![200_000, 500_000]);
+
+        // Clearing p_500 only emits a single clear event for clearance 500_000 (not 200_000)
+        // and subsequent sync_final_state does not double-emit the clear
+        let p_500_empty = CopperPour {
+            shapes: Vec::new(),
+            spokes: Vec::new(),
+            ..p_500.clone()
+        };
+        st.pours = Arc::new(vec![p_200.clone(), p_500_empty.clone()]);
+        tr.emit_begin("clear_500");
+        tr.emit_pour(&p_500_empty);
+        tr.sync_final_state(&st);
+        tr.emit_end(true, None, 1, &st);
+        let evs2: Vec<_> = tr
+            .drain_jsonl()
+            .lines()
+            .map(|l| parse_json(l).unwrap())
+            .collect();
+        let pour_evs2: Vec<_> = evs2
+            .iter()
+            .filter(|e| e.get("t").and_then(|v| v.as_str()) == Some("pour"))
+            .collect();
+        assert_eq!(
+            pour_evs2.len(),
+            1,
+            "empty pour clear must be emitted exactly once: {:?}",
+            pour_evs2
+        );
+        assert_eq!(
+            pour_evs2[0].get("clearance_nm").unwrap().as_i64(),
+            Some(500_000)
+        );
+        assert_eq!(
+            pour_evs2[0].get("polygons").unwrap().as_arr().unwrap().len(),
+            0
+        );
     }
 }

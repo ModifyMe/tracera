@@ -19,7 +19,7 @@ J_PWR = screw_terminal(2, pitch=5.08)
 
 D_PROT = diode("SMA", "SS34") | lcsc("C8678") | at(23.5, 32.0)
 U_5V   = dpak() | value("LM7805_DPAK") | pins(1="VIN", 2="GND", 3="VOUT") | at(34.5, 30.0) | rot(270)
-C_24V  = cap("1206", "10uF_50V") | lcsc("C13585") | at(28.0, 27.5) | rot(90)
+C_24V  = cap("1206", "10uF_50V") | at(28.0, 27.5) | rot(90)
 C_5V   = cap("0805", "10uF") | lcsc("C15850") | at(41.5, 30.5) | rot(90)
 
 # 5V -> 3.3V clean analog/digital LDO (North-East)
@@ -84,7 +84,7 @@ J_I2C = jst_sh(4) | at(55.5, 10.0) | rot(90) | lock()
 R_SDA = res("0603", "4.7k") | lcsc("C23162") | at(48.5, 12.0)
 R_SCL = res("0603", "4.7k") | lcsc("C23162") | at(48.5, 9.0)
 
-# 4-pin SWD Debug Header (South) + Status LED + 50R Clock Term
+# 4-pin SWD Debug Header (South) + Status LED + 10k Clock Pulldown
 J_SWD = header(1, 4, pitch=2.54)
   | pins(1="SWDIO", 2="SWCLK", 3="GND", 4="3V3")
   | dnp()
@@ -92,7 +92,7 @@ J_SWD = header(1, 4, pitch=2.54)
 
 R_LED = res("0603", "1k") | lcsc("C21190") | at(37.5, 22.0) | rot(90)
 D_LED = led("0603", "green") | lcsc("C72043") | at(34.5, 22.0) | rot(90)
-R_50R = res("0603", "47R") | lcsc("C23182") | at(42.5, 9.0)
+R_50R = res("0603", "10k") | lcsc("C25804") | at(42.5, 9.0)
 
 # 3 Asymmetric Global Fiducials (>= 4.5mm from edges)
 F1 = fiducial(at=(6.0, 26.0))
@@ -104,7 +104,7 @@ net("VIN_24V", [J_PWR.VIN_24V, D_PROT.A]) | class(current=2.0, voltage=24) | pow
 net("V_PROT",  [D_PROT.K, U_5V.VIN, C_24V.1]) | class(current=2.0, voltage=24) | power_source()
 net("VBUS",    [J_USB.VBUS, U_ESD.VBUS, C_VBUS.1]) | class(current=1.0) | power_source()
 net("5V",      [U_5V.VOUT, C_5V.1, U_3V3.VIN]) | class(current=0.15) | power_source()
-net("3V3",     [U_3V3.VOUT, C_3V3.1, U1.VDD1, U1.VDD2, U1.VDD3, C_DEC1.1, C_DEC2.1, C_DEC3.1, R_RST.1, U_ADC.VDD, C_ADC.1, J_AIN["3V3"], J_I2C["3V3"], R_SDA.1, R_SCL.1, J_SWD["3V3"]]) | class(current=1.0) | power_source()
+net("3V3",     [U_3V3.VOUT, C_3V3.1, U1.VDD1, U1.VDD2, U1.VDD3, C_DEC1.1, C_DEC2.1, C_DEC3.1, R_RST.1, U_ADC.VDD, C_ADC.1, J_AIN["3V3"], J_I2C["3V3"], R_SDA.1, R_SCL.1, J_SWD["3V3"]]) | class(current=0.15) | power_source()
 net("GND",     [J_PWR.GND, U_5V.GND, C_24V.2, C_5V.2, U_3V3.GND, C_3V3.2, J_USB.GND, J_USB.SHIELD, R_CC1.2, R_CC2.2, U_ESD.GND, C_VBUS.2, U1.GND1, U1.GND2, C_DEC1.2, C_DEC2.2, C_DEC3.2, Y1.GND, C_X1.2, C_X2.2, SW_RST.B, U_ADC.GND, C_ADC.2, J_AIN.GND, J_I2C.GND, J_SWD.GND, D_LED.K, R_50R.2])
 
 net("CC1",      [J_USB.CC1, R_CC1.1])

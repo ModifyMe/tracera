@@ -243,6 +243,7 @@ export function buildSot223Spec(meta?: {
   height_nm?: number;
   pin_aliases?: Record<string, string[]>;
   pin_types?: Record<string, PinType>;
+  internal_groups?: string[][];
 }): ComponentSpec {
   const pitch = 2_300_000;
   const body = rectFromCenterSize(0, 0, 6_500_000, 3_500_000);
@@ -345,8 +346,8 @@ export function buildUsbc16pSpec(): ComponentSpec {
   const padY = 6_300_000;
   const padH = 1_150_000;
   const pads: PadSpec[] = [
-    smdPad("A1B12", -3_200_000, padY, 600_000, padH, { radius_nm: 60_000, pin_type: "pwr_out" }),
-    smdPad("A4B9", -2_400_000, padY, 550_000, padH, { radius_nm: 60_000, pin_type: "pwr_out" }),
+    smdPad("A1B12", -3_200_000, padY, 600_000, padH, { radius_nm: 60_000, pin_type: "pwr_out", thermal_relief: false }),
+    smdPad("A4B9", -2_400_000, padY, 550_000, padH, { radius_nm: 60_000, pin_type: "pwr_out", thermal_relief: false }),
     smdPad("B8", -1_750_000, padY, 280_000, padH, { radius_nm: 60_000, fine_pitch: true, pin_type: "bidir" }),
     smdPad("A5", -1_250_000, padY, 280_000, padH, { radius_nm: 60_000, fine_pitch: true, pin_type: "bidir" }),
     smdPad("B7", -750_000, padY, 280_000, padH, { radius_nm: 60_000, fine_pitch: true, pin_type: "bidir" }),
@@ -355,14 +356,14 @@ export function buildUsbc16pSpec(): ComponentSpec {
     smdPad("B6", 750_000, padY, 280_000, padH, { radius_nm: 60_000, fine_pitch: true, pin_type: "bidir" }),
     smdPad("A8", 1_250_000, padY, 280_000, padH, { radius_nm: 60_000, fine_pitch: true, pin_type: "bidir" }),
     smdPad("B5", 1_750_000, padY, 280_000, padH, { radius_nm: 60_000, fine_pitch: true, pin_type: "bidir" }),
-    smdPad("B4A9", 2_400_000, padY, 550_000, padH, { radius_nm: 60_000, pin_type: "pwr_out" }),
-    smdPad("B1A12", 3_200_000, padY, 600_000, padH, { radius_nm: 60_000, pin_type: "pwr_out" }),
+    smdPad("B4A9", 2_400_000, padY, 550_000, padH, { radius_nm: 60_000, pin_type: "pwr_out", thermal_relief: false }),
+    smdPad("B1A12", 3_200_000, padY, 600_000, padH, { radius_nm: 60_000, pin_type: "pwr_out", thermal_relief: false }),
     slotPad("SH1", -4_320_000, padY - 5_095_000, 1_000_000, 1_600_000, 600_000, 1_200_000),
     slotPad("SH2", 4_320_000, padY - 5_095_000, 1_000_000, 1_600_000, 600_000, 1_200_000),
     slotPad("SH3", -4_320_000, padY - 915_000, 1_000_000, 2_100_000, 600_000, 1_700_000),
     slotPad("SH4", 4_320_000, padY - 915_000, 1_000_000, 2_100_000, 600_000, 1_700_000),
-    npthHole("PEG1", -2_890_000, padY - 1_250_000, 650_000),
-    npthHole("PEG2", 2_890_000, padY - 1_250_000, 650_000),
+    npthHole("PEG1", -2_890_000, padY - 1_445_000, 650_000),
+    npthHole("PEG2", 2_890_000, padY - 1_445_000, 650_000),
   ];
 
   const body: RectNm = [-4_470_000, -700_000, 4_470_000, 6_650_000];
@@ -390,6 +391,7 @@ export function buildUsbc16pSpec(): ComponentSpec {
       VBUS: ["A4B9", "B4A9"],
       DP: ["A6", "B6"],
       DN: ["A7", "B7"],
+      DM: ["A7", "B7"],
       CC1: ["A5"],
       CC2: ["B5"],
       SBU1: ["A8"],

@@ -1750,8 +1750,7 @@ impl Session {
                 s.push_str(&format!(" | top: {}", top.join("; ")));
             }
         }
-        if critique && !res.report.lint_warnings.is_empty() {
-            const MAX_WARN_SHOW: usize = 5;
+        if !res.report.lint_warnings.is_empty() {
             let mut sorted: Vec<&tracera_core::DrcViolation> =
                 res.report.lint_warnings.iter().collect();
             sorted.sort_by(|a, b| {
@@ -1760,23 +1759,46 @@ impl Session {
                     .then_with(|| a.kind.cmp(&b.kind))
                     .then_with(|| a.message.cmp(&b.message))
             });
-            let total = sorted.len();
-            let warns: Vec<&str> = sorted
-                .iter()
-                .take(MAX_WARN_SHOW)
-                .map(|w| w.message.as_str())
-                .collect();
-            let extra = if total > MAX_WARN_SHOW {
-                format!(" (+{} more)", total - MAX_WARN_SHOW)
+            if critique {
+                const MAX_WARN_SHOW: usize = 5;
+                let total = sorted.len();
+                let warns: Vec<&str> = sorted
+                    .iter()
+                    .take(MAX_WARN_SHOW)
+                    .map(|w| w.message.as_str())
+                    .collect();
+                let extra = if total > MAX_WARN_SHOW {
+                    format!(" (+{} more)", total - MAX_WARN_SHOW)
+                } else {
+                    String::new()
+                };
+                s.push_str(&format!(
+                    " | warnings({}): {}{}",
+                    total,
+                    warns.join("; "),
+                    extra
+                ));
             } else {
-                String::new()
-            };
-            s.push_str(&format!(
-                " | warnings({}): {}{}",
-                total,
-                warns.join("; "),
-                extra
-            ));
+                let high_prio: Vec<&tracera_core::DrcViolation> = sorted
+                    .into_iter()
+                    .filter(|w| tracera_drc::warning_priority(w.kind) <= 1)
+                    .collect();
+                if !high_prio.is_empty() {
+                    const MAX_INLINE_WARN: usize = 2;
+                    let total_hi = high_prio.len();
+                    let warns: Vec<&str> = high_prio
+                        .iter()
+                        .take(MAX_INLINE_WARN)
+                        .map(|w| w.message.as_str())
+                        .collect();
+                    let extra = if total_hi > MAX_INLINE_WARN {
+                        format!(" (+{} more)", total_hi - MAX_INLINE_WARN)
+                    } else {
+                        String::new()
+                    };
+                    s.push_str(&format!(" | warn: {}{}", warns.join("; "), extra));
+                }
+            }
         }
         s
     }
@@ -3801,5 +3823,17 @@ net("GND", [J1.GND, J1.SHIELD, D1.A])
         let p_dp = summary.find("DIFF_PAIR_ISSUE").expect("diff pair warning must be shown");
         let p_silk = summary.find("silkscreen note").expect("5th slot should show 1st silkscreen");
         assert!(p_cc < p_silk && p_lcsc < p_silk && p_pwr < p_silk && p_dp < p_silk, "electrical warnings must precede silkscreen: {summary}");
+
+        // 4. B-P1 #15: Even with critique == false, top 2 priority <= 1 warnings MUST appear inline!
+        let compact = s_sum.format_eval_summary(&res, false);
+        assert!(compact.contains(" | warn: "), "high-priority warnings must appear inline when critique=false: {compact}");
+        assert!(compact.contains("CIRCUIT_USB_CC_ISSUE"), "priority-0 warning must appear inline: {compact}");
+        assert!(compact.contains("(+2 more)"), "expected (+2 more) for 4 high-prio warnings: {compact}");
+        assert!(!compact.contains("silkscreen note"), "low-priority silkscreen must not bloat compact summary: {compact}");
+
+        // Low-priority-only warnings stay quiet when critique == false
+        res.report.lint_warnings.retain(|w| tracera_drc::warning_priority(w.kind) > 1);
+        let quiet = s_sum.format_eval_summary(&res, false);
+        assert!(!quiet.contains(" | warn: "), "low-priority-only warnings must not emit inline warn: {quiet}");
     }
 }

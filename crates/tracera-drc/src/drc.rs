@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use tracera_core::{
     cross128, dist_sq128, fmt_nm_mm, ipc2152_width_nm, isqrt128, label_ink_bbox, local_to_board,
     oriented_roundrect_dist, point_in_polygon, point_to_oriented_roundrect_dist,
-    point_to_segment_dist_sq, polygon_bbox, segment_to_oriented_roundrect_dist,
+    point_to_segment_dist_sq, polygon_area_2x, polygon_bbox, segment_to_oriented_roundrect_dist,
     segment_to_segment_dist_sq, segments_intersect, BoardState, CopperOrigin, DrcViolation,
     HoleType, KeepoutLayers, KeepoutShape, Layer, MountType, Net, OrientedRoundRect, PadShape,
     PinType, PourShape, Pt, RectNm, Severity, SilkPrimitive, SpatialHash, VerifyMode,
@@ -4074,14 +4074,62 @@ fn check_thin_ground_return(state: &BoardState, rep: &mut VerifyReport) {
     let Some((w_req, cur_ma, pwr_name)) = max_pwr_req else {
         return;
     };
-    let has_gnd_pour = state
-        .pours
-        .iter()
-        .any(|p| BoardState::is_ground_net_name(&p.net) && !p.shapes.is_empty())
-        || state
-            .plane_intents
+    let board_area_2x: i128 = state
+        .outline
+        .as_ref()
+        .map(|o| {
+            let outer = polygon_area_2x(&o.outer).abs();
+            let cuts: i128 = o.cutouts.iter().map(|c| polygon_area_2x(c).abs()).sum();
+            (outer - cuts).max(0)
+        })
+        .unwrap_or(0);
+    let has_gnd_pour = if board_area_2x <= 0 {
+        state
+            .pours
             .iter()
-            .any(|pi| BoardState::is_ground_net_name(&pi.net));
+            .any(|p| BoardState::is_ground_net_name(&p.net) && !p.shapes.is_empty())
+            || state
+                .plane_intents
+                .iter()
+                .any(|pi| BoardState::is_ground_net_name(&pi.net))
+    } else {
+        let materialized_ok = state.pours.iter().any(|p| {
+            if !BoardState::is_ground_net_name(&p.net) || p.shapes.is_empty() {
+                return false;
+            }
+            let area_2x: i128 = p
+                .shapes
+                .iter()
+                .map(|sh| {
+                    let outer = polygon_area_2x(&sh.outer).abs();
+                    let holes: i128 = sh.holes.iter().map(|h| polygon_area_2x(h).abs()).sum();
+                    (outer - holes).max(0)
+                })
+                .sum();
+            area_2x * 4 >= board_area_2x
+        });
+        let unmaterialized_intent_ok = state.plane_intents.iter().any(|pi| {
+            if !BoardState::is_ground_net_name(&pi.net) {
+                return false;
+            }
+            if state
+                .pours
+                .iter()
+                .any(|p| p.layer == pi.layer && p.net == pi.net)
+            {
+                return false;
+            }
+            if pi.polygon.len() >= 3 {
+                polygon_area_2x(&pi.polygon).abs() * 4 >= board_area_2x
+            } else if let Some(b) = pi.bounds {
+                let rect_2x = (b.width().max(0) as i128) * (b.height().max(0) as i128) * 2;
+                rect_2x * 4 >= board_area_2x
+            } else {
+                true
+            }
+        });
+        materialized_ok || unmaterialized_intent_ok
+    };
     if has_gnd_pour {
         return;
     }
@@ -8779,6 +8827,33 @@ mod tests {
                 .any(|w| w.message.contains("undersized ground return")),
             "GND plane intent must clear thin ground-return warning: {:?}",
             rep3.lint_warnings
+        );
+
+        // Case 4 (B-P1 #13): Tiny 3x3mm GND corner pour (< 25% of 30x20mm board) MUST NOT silence thin GND return!
+        let mut st_tiny_pour = st.clone();
+        Arc::make_mut(&mut st_tiny_pour.pours).push(tracera_core::CopperPour {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            shapes: vec![PourShape {
+                outer: vec![
+                    Pt::new(1_000_000, 1_000_000),
+                    Pt::new(4_000_000, 1_000_000),
+                    Pt::new(4_000_000, 4_000_000),
+                    Pt::new(1_000_000, 4_000_000),
+                ],
+                holes: vec![],
+            }],
+            spokes: vec![],
+        });
+        let rep4 = verify_board(&st_tiny_pour);
+        assert!(
+            rep4.lint_warnings.iter().any(|w| {
+                w.kind == ViolationKind::LintPowerNeckdown
+                    && w.message.contains("undersized ground return")
+            }),
+            "tiny 3x3mm corner GND pour (<25% board area) must NOT silence thin ground return: {:?}",
+            rep4.lint_warnings
         );
     }
 }

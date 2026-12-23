@@ -24,9 +24,28 @@ const PLUGIN_EXPORT_FORMATS: &[&str] = &[
     "fab-drawing",
     "assembly-drawing",
     "gltf-detailed",
+    "gltf-detailed-parts",
     "step-detailed",
     "specctra-dsn",
 ];
+
+fn dispatch_plugin_export(
+    session: &mut Session,
+    fmt: &str,
+    out_dir: &Path,
+    gate_fab: bool,
+) -> Result<crate::session::ExportBatchResult, tracera_core::CoreError> {
+    if fmt.eq_ignore_ascii_case("gltf-detailed-parts") {
+        session.export_plugin_format_with_options(
+            "gltf-detailed",
+            out_dir,
+            gate_fab,
+            Some("{\"gltf_parts\":true}"),
+        )
+    } else {
+        session.export_plugin_format(fmt, out_dir, gate_fab)
+    }
+}
 
 type SplitExports = (Vec<String>, Vec<(String, PathBuf)>);
 
@@ -177,6 +196,29 @@ fn open_safe_trace_dir_file(dir: &Path) -> io::Result<(PathBuf, File)> {
             "refusing to write --trace-dir inside .git/",
         ));
     }
+    let mut prefix = PathBuf::new();
+    for comp in dir.components() {
+        prefix.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&prefix) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing symlink component '{}' in --trace-dir path",
+                        prefix.display()
+                    ),
+                ));
+            }
+            if let Ok(canon) = fs::canonicalize(&prefix) {
+                if crate::sandbox::has_git_component(&canon) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing to write --trace-dir inside .git/",
+                    ));
+                }
+            }
+        }
+    }
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -189,33 +231,6 @@ fn open_safe_trace_dir_file(dir: &Path) -> io::Result<(PathBuf, File)> {
                 io::ErrorKind::InvalidInput,
                 "--trace-dir must be a directory",
             ));
-        }
-    }
-    let mut cur = dir;
-    while !cur.as_os_str().is_empty() {
-        if let Ok(meta) = fs::symlink_metadata(cur) {
-            match fs::canonicalize(cur) {
-                Ok(canon) => {
-                    if crate::sandbox::has_git_component(&canon) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "refusing to write --trace-dir inside .git/",
-                        ));
-                    }
-                }
-                Err(_) if meta.file_type().is_symlink() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "refusing dangling symlink in --trace-dir path",
-                    ));
-                }
-                Err(_) => {}
-            }
-            break;
-        }
-        match cur.parent() {
-            Some(parent) => cur = parent,
-            None => break,
         }
     }
     fs::create_dir_all(dir)?;
@@ -436,10 +451,11 @@ fn run_mcp_loop<R: BufRead, W: Write>(
                     continue;
                 };
                 let args = p_obj.get("arguments");
-                let tool_resp = execute_tool_call_isolated(session, id_val, |s| {
-                    handle_tool_call(s, tool_name, args)
-                });
-                if matches!(tool_name, "eval" | "tx") {
+                let (tool_resp, panicked) =
+                    execute_tool_call_isolated(session, id_val, tool_name, |s| {
+                        handle_tool_call(s, tool_name, args)
+                    });
+                if matches!(tool_name, "eval" | "tx") || panicked {
                     if let Some(ref mut tf) = trace_file {
                         if let Some(jsonl) = session.drain_trace_jsonl() {
                             if !jsonl.is_empty() {
@@ -469,25 +485,36 @@ fn run_mcp_loop<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn execute_tool_call_isolated<F>(session: &mut Session, id_val: Json, f: F) -> Json
+fn execute_tool_call_isolated<F>(
+    session: &mut Session,
+    id_val: Json,
+    tool_name: &str,
+    f: F,
+) -> (Json, bool)
 where
     F: FnOnce(&mut Session) -> (String, bool),
 {
     let backup = session.clone();
     let call_res = catch_unwind(AssertUnwindSafe(|| f(session)));
     match call_res {
-        Ok((text, is_err)) => jsonrpc_ok(id_val, mcp_text_result(&text, is_err)),
+        Ok((text, is_err)) => (jsonrpc_ok(id_val, mcp_text_result(&text, is_err)), false),
         Err(_) => {
             let preserved_trace = session.trace.take().or(backup.trace.clone());
             *session = backup;
             session.trace = preserved_trace;
             if let Some(ref mut tr) = session.trace {
+                if !tr.in_revision() {
+                    tr.emit_begin(&format!("panic:{}", tool_name));
+                }
                 tr.sync_final_state(&session.state);
                 tr.emit_end(false, Some("internal panic isolated"), 0, &session.state);
             }
-            jsonrpc_ok(
-                id_val,
-                mcp_text_result("ERR_EVAL (rolled back) | internal panic isolated", true),
+            (
+                jsonrpc_ok(
+                    id_val,
+                    mcp_text_result("ERR_EVAL (rolled back) | internal panic isolated", true),
+                ),
+                true,
             )
         }
     }
@@ -604,7 +631,7 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                 }
                 let mut new_plugin_paths = Vec::new();
                 for (fmt, out_dir) in plugin_outs {
-                    match session.export_plugin_format(&fmt, &out_dir, gate_fab) {
+                    match dispatch_plugin_export(session, &fmt, &out_dir, gate_fab) {
                         Ok(pe) => {
                             for w in &pe.wrote {
                                 new_plugin_paths.push(PathBuf::from(w));
@@ -747,7 +774,7 @@ fn handle_tool_call(session: &mut Session, name: &str, args: Option<&Json>) -> (
                 }
             }
             for (fmt, out_dir) in plugin_exports {
-                match session.export_plugin_format(&fmt, &out_dir, gate_fab) {
+                match dispatch_plugin_export(session, &fmt, &out_dir, gate_fab) {
                     Ok(pe) => {
                         wrote.extend(pe.wrote);
                         refused.extend(pe.refused);
@@ -1325,6 +1352,18 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
                 open_safe_trace_dir_file(&dangling).is_err(),
                 "dangling symlink --trace-dir must be rejected"
             );
+            // Symlink ancestor component (<symlink_dir>/td and <symlink_dir>/sub/td) must be rejected
+            let nested_under_link = live_link.join("td");
+            assert!(
+                open_safe_trace_dir_file(&nested_under_link).is_err(),
+                "<symlink_dir>/td must be rejected"
+            );
+            let existing_sub = real_dir.join("existing_sub");
+            fs::create_dir_all(&existing_sub).unwrap();
+            assert!(
+                open_safe_trace_dir_file(&live_link.join("existing_sub")).is_err(),
+                "<symlink_dir>/existing_sub must be rejected"
+            );
         }
 
         // 3. Creates missing nested dir & unique session files on repeated calls
@@ -1454,11 +1493,16 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
         let _ = session.drain_trace_jsonl();
 
         // 2. Trigger a real panic inside the isolated tool-call boundary (proves panic = "unwind"
-        //    actually unwinds and rolls back under both debug and --release profiles!)
-        let resp = execute_tool_call_isolated(&mut session, Json::Int(42), |s| {
-            s.state = Default::default();
-            panic!("synthetic internal panic for catch_unwind release verification");
-        });
+        //    actually unwinds and rolls back under both debug and --release profiles!),
+        //    including when session.trace was lost inside the panicking call!
+        let rev_before = session.trace.as_ref().unwrap().rev();
+        let (resp, panicked) =
+            execute_tool_call_isolated(&mut session, Json::Int(42), "inspect", |s| {
+                s.state = Default::default();
+                s.trace = None;
+                panic!("synthetic internal panic for catch_unwind release verification");
+            });
+        assert!(panicked);
         assert_eq!(resp.get("id"), Some(&Json::Int(42)));
         let res_obj = resp.get("result").expect("panic must return JSON-RPC result");
         assert_eq!(res_obj.get("isError"), Some(&Json::Bool(true)));
@@ -1477,7 +1521,7 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
             msg
         );
 
-        // 3. Session state must be fully rolled back and trace must record panic isolation
+        // 3. Session state must be fully rolled back and trace must emit matching begin + end
         let bb = session
             .state
             .outline
@@ -1487,11 +1531,38 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
         assert_eq!(bb.width(), 25_000_000);
         assert_eq!(bb.height(), 18_000_000);
         assert!(session.state.components.contains_key("R1"));
+        assert_eq!(session.trace.as_ref().unwrap().rev(), rev_before + 1);
         let trace_after = session.drain_trace_jsonl().unwrap_or_default();
+        let panic_evs: Vec<Json> = trace_after
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| parse_json(l).unwrap())
+            .collect();
         assert!(
-            trace_after.contains("internal panic isolated"),
-            "trace must record isolated panic event: {}",
+            panic_evs.len() >= 2,
+            "expected begin + end in panic trace: {}",
             trace_after
+        );
+        assert_eq!(
+            panic_evs.first().unwrap().get("t").and_then(|v| v.as_str()),
+            Some("begin"),
+            "begin must precede end in panic trace: {}",
+            trace_after
+        );
+        assert_eq!(
+            panic_evs.first().unwrap().get("source").and_then(|v| v.as_str()),
+            Some("panic:inspect")
+        );
+        assert_eq!(
+            panic_evs.first().unwrap().get("rev"),
+            Some(&Json::Int((rev_before + 1) as i64))
+        );
+        let panic_end = panic_evs.last().unwrap();
+        assert_eq!(panic_end.get("t").and_then(|v| v.as_str()), Some("end"));
+        assert_eq!(panic_end.get("ok"), Some(&Json::Bool(false)));
+        assert_eq!(
+            panic_end.get("error").and_then(|v| v.as_str()),
+            Some("internal panic isolated")
         );
 
         // 4. Server loop must remain healthy and serve follow-up requests on the same session
@@ -1534,5 +1605,101 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
             .as_str()
             .unwrap();
         assert!(parts_txt.contains("R1"), "post-panic inspect must see R1: {}", parts_txt);
+    }
+
+    #[test]
+    fn test_mcp_gltf_detailed_parts_format_parsing_and_dispatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracera_mcp_gltf_parts_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (files, plugins) = split_export_entries(
+            &[
+                "preview.png".into(),
+                "gltf-detailed-parts:out_3d".into(),
+                "GLTF-DETAILED-PARTS:out_3d_upper".into(),
+            ],
+            Some(&dir),
+        )
+        .expect("gltf-detailed-parts must be accepted by MCP format parsing");
+        assert_eq!(files, vec!["preview.png".to_string()]);
+        assert_eq!(
+            plugins,
+            vec![
+                ("gltf-detailed-parts".to_string(), PathBuf::from("out_3d")),
+                (
+                    "gltf-detailed-parts".to_string(),
+                    PathBuf::from("out_3d_upper")
+                ),
+            ]
+        );
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(dir.join("plugs/mock3d")).unwrap();
+            fs::write(
+                dir.join("plugs/mock3d/run.py"),
+                r#"import sys, json, base64
+req = json.loads(sys.stdin.readline())
+m = req["method"]
+if m == "export/generate":
+    payload = json.dumps({"format": req["params"]["format"], "options": req["params"].get("options", {})}).encode()
+    res = {"files": [{"rel_path": "opts.json", "content_b64": base64.b64encode(payload).decode()}]}
+else:
+    res = {"ok": True}
+print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
+"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("plugs/mock3d/tracera-plugin.json"),
+                r#"{"schema_version":1,"name":"mock3d","command":["python3","run.py"],"capabilities":["export"],"export_formats":["gltf-detailed","gltf-detailed-parts"]}"#,
+            )
+            .unwrap();
+
+            let cfg = PluginHostConfig {
+                allow_plugins: vec!["mock3d".into()],
+                plugin_dirs: vec![dir.join("plugs")],
+                ..Default::default()
+            };
+            let mut session = Session::with_plugins(Some(dir.clone()), Some(dir.clone()), cfg);
+            let wire = concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(20,15)\",\"out\":[\"gltf-detailed-parts:out_eval\"]}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"export\",\"arguments\":{\"paths\":[\"gltf-detailed-parts:out_exp\"]}}}\n",
+            );
+            let mut out = Vec::new();
+            run_mcp_loop(
+                &mut io::Cursor::new(wire.as_bytes()),
+                &mut out,
+                &mut session,
+                None,
+                None,
+            )
+            .unwrap();
+            let resps: Vec<Json> = String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| parse_json(l).unwrap())
+                .collect();
+            assert_eq!(resps.len(), 2);
+            assert_eq!(resps[0].get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
+            assert_eq!(resps[1].get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
+
+            for sub in ["out_eval", "out_exp"] {
+                let j = parse_json(&fs::read_to_string(dir.join(sub).join("opts.json")).unwrap())
+                    .unwrap();
+                assert_eq!(j.get("format").and_then(|v| v.as_str()), Some("gltf-detailed"));
+                assert_eq!(
+                    j.get("options").and_then(|o| o.get("gltf_parts")),
+                    Some(&Json::Bool(true))
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

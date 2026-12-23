@@ -1345,13 +1345,35 @@ fn touch(a: &G<'_>, b: &G<'_>) -> bool {
     }
 }
 
-/// Pads of components that terminate a real power path (connectors, inductors, fuses, relays,
-/// FET drain/source, series diodes, IC power tabs >= 2 mm^2). Caps, resistors, LEDs, TVS/zener
-/// clamps (named, or shunting to GND), FET/BJT control pins and small IC pins are NOT
-/// terminals: copper feeding only them carries a fraction of the net current.
+/// Pads of components that terminate a real power path (connectors, THT power parts, inductors,
+/// fuses, relays, FET drain/source, series diodes, IC power tabs >= 2 mm^2, or non-shunt pads on
+/// `>= 1 A` power nets). Caps, resistors, LEDs, TVS/zener clamps (named, or shunting to GND),
+/// FET/BJT control pins and small IC pins are NOT terminals: copper feeding only them carries a
+/// fraction of the net current.
 #[inline(never)]
-fn is_heavy(t: &[P<'_>], e: &P<'_>) -> bool {
+fn is_heavy(t: &[P<'_>], e: &P<'_>, cur_ma: i64) -> bool {
     let (c, pad) = (e.c, e.p);
+    let is_conn_fp = has_any(
+        &c.footprint_name,
+        "HEADER|CONN|TERMINAL|USB|JST|MOLEX|XT30|XT60|SCREW",
+        false,
+    );
+    if is_conn_fp {
+        return true;
+    }
+    let is_passive_shunt = has_any(&c.refdes, "TP", true)
+        || has_any(
+            &c.footprint_name,
+            "TESTPOINT|TP_|CAP_|C_|CP_|RES_|R_|LED_",
+            true,
+        )
+        || has_any(&c.value, "LED|TVS|ESD|SMBJ|SMAJ|SMCJ|SMDJ|ZENER|BZT", false);
+    if is_passive_shunt {
+        return false;
+    }
+    if c.mount_type == tracera_core::MountType::Tht && !is_shunt(c) {
+        return true;
+    }
     match c.refdes.as_bytes().first() {
         Some(b'J' | b'L' | b'F' | b'K') => true,
         // gate / base: pad 1 of a <= 4-pad SOT-23/DPAK/TO-220/SOT-223 package (gate nets of
@@ -1363,7 +1385,7 @@ fn is_heavy(t: &[P<'_>], e: &P<'_>) -> bool {
                 && sib(t, e, true, &[]).is_none()
         }
         Some(b'U') => (pad.size.0 as i128) * (pad.size.1 as i128) >= 2 * sq(MM),
-        _ => false,
+        _ => cur_ma >= 1_000 && !is_shunt(c),
     }
 }
 
@@ -1648,7 +1670,7 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
         // (e.g. battery connector feeding 2+ buck inductors / MOSFETs) are checked too.
         let mut xy: Vec<&Component> = Vec::new();
         for e in t {
-            if e.net == net_name && is_heavy(t, e) && !xy.iter().any(|c| ptr::eq(*c, e.c)) {
+            if e.net == net_name && is_heavy(t, e, cur_ma) && !xy.iter().any(|c| ptr::eq(*c, e.c)) {
                 xy.push(e.c);
             }
         }
@@ -1669,7 +1691,7 @@ fn check_current_paths(state: &BoardState, t: &[P<'_>], rep: &mut VerifyReport) 
         let mut nodes: Vec<Node<'_>> = Vec::new();
         for e in t {
             if e.net == net_name {
-                let hc = if is_heavy(t, e) {
+                let hc = if is_heavy(t, e, cur_ma) {
                     xy.iter()
                         .position(|c| ptr::eq(*c, e.c))
                         .map_or(0, |k| k + 1)
@@ -4151,5 +4173,148 @@ mod tests {
             &[p(20.0, 100.0), p(180.0, 100.0)],
         );
         assert!(w_split.is_none_or(|w| w <= 25_000), "split pour must fail closed: {w_split:?}");
+    }
+
+    #[test]
+    fn test_hostile_b_p1_11_non_j_refdes_connectors_trigger_via_ampacity() {
+        // CON1 -> CON2 (Header_1x02, THT) AND MOD1 -> MOD2 (custom SMD) on 3A nets changing layer
+        // through a single 0.3 mm via MUST trigger LintViaAmpacity (cannot bypass via refdes rename!).
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(40 * MM, 30 * MM, 1_600_000, 1)));
+        for (refdes, fp, mount, side, x, y, net) in [
+            ("CON1", "Header_1x02_P2.54mm", MountType::Tht, Layer::Top, 6 * MM, 10 * MM, "PWR_CON"),
+            ("CON2", "Header_1x02_P2.54mm", MountType::Tht, Layer::Top, 34 * MM, 10 * MM, "PWR_CON"),
+            ("MOD1", "CUSTOM_PWR_MOD", MountType::Smd, Layer::Top, 6 * MM, 22 * MM, "PWR_MOD"),
+            ("MOD2", "CUSTOM_PWR_MOD", MountType::Smd, Layer::Bottom, 34 * MM, 22 * MM, "PWR_MOD"),
+        ] {
+            let pad = if mount == MountType::Tht {
+                Pad {
+                    id: "1".into(),
+                    pos: Pt::new(0, 0),
+                    size: (1_700_000, 1_700_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Circle,
+                    hole_type: HoleType::Pth,
+                    drill_nm: 1_000_000,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                }
+            } else {
+                Pad {
+                    id: "1".into(),
+                    pos: Pt::new(0, 0),
+                    size: (1_500_000, 1_500_000),
+                    rot_mdeg: 0,
+                    shape: PadShape::Rect,
+                    hole_type: HoleType::None,
+                    drill_nm: 0,
+                    slot_nm: None,
+                    mask_expansion_nm: None,
+                    paste_apertures: vec![],
+                    pin_type: PinType::Passive,
+                    thermal_relief: true,
+                    fine_pitch: false,
+                }
+            };
+            let comp = Component {
+                refdes: refdes.into(),
+                footprint_name: fp.into(),
+                value: fp.into(),
+                lcsc: None,
+                mpn: None,
+                voltage_rating_mv: None,
+                power_rating_mw: None,
+                sch_group: None,
+                mount_type: mount,
+                dnp: false,
+                side,
+                pos: Pt::new(x, y),
+                rot_mdeg: 0,
+                locked: false,
+                allow_edge_overhang: false,
+                edge_datum_local: Pt::new(0, 0),
+                cpl_rot_offset_mdeg: 0,
+                cpl_xy_offset_nm: Pt::new(0, 0),
+                height_nm: None,
+                model3d: None,
+                courtyard: RectNm::new(-MM, -MM, MM, MM),
+                body: RectNm::new(-MM, -MM, MM, MM),
+                pads: vec![pad],
+                pin_aliases: Default::default(),
+                nc_pads: Default::default(),
+                internal_groups: vec![],
+                waived_checks: Default::default(),
+                silk: vec![],
+                courtyard_extra: vec![],
+                thermal_vias: vec![],
+            };
+            Arc::make_mut(&mut st.components).insert(refdes.into(), comp);
+            let entry = Arc::make_mut(&mut st.nets)
+                .entry(net.into())
+                .or_insert_with(|| Net {
+                    name: net.into(),
+                    pads: vec![],
+                    class: NetClass {
+                        current_ma: Some(3_000),
+                        ..Default::default()
+                    },
+                    power_source: true,
+                });
+            entry.pads.push(PadRef {
+                refdes: refdes.into(),
+                pad_id: "1".into(),
+            });
+        }
+        // Route each 3A net Top -> single 0.3mm via -> Bottom
+        for (net, y) in [("PWR_CON", 10 * MM), ("PWR_MOD", 22 * MM)] {
+            Arc::make_mut(&mut st.tracks).push(TrackSegment {
+                net: net.into(),
+                layer: Layer::Top,
+                a: Pt::new(6 * MM, y),
+                b: Pt::new(20 * MM, y),
+                width_nm: 1_500_000,
+                origin: CopperOrigin::Manual(None),
+                locked: false,
+            });
+            Arc::make_mut(&mut st.vias).push(Via {
+                net: net.into(),
+                pos: Pt::new(20 * MM, y),
+                drill_nm: 300_000,
+                outer_dia_nm: 600_000,
+                kind: tracera_core::ViaKind::Through,
+                start_layer: Layer::Top,
+                end_layer: Layer::Bottom,
+                tented_top: true,
+                tented_bottom: true,
+                filled_capped: false,
+                origin: CopperOrigin::Manual(None),
+                locked: false,
+            });
+            Arc::make_mut(&mut st.tracks).push(TrackSegment {
+                net: net.into(),
+                layer: Layer::Bottom,
+                a: Pt::new(20 * MM, y),
+                b: Pt::new(34 * MM, y),
+                width_nm: 1_500_000,
+                origin: CopperOrigin::Manual(None),
+                locked: false,
+            });
+        }
+        let mut rep = VerifyReport::default();
+        run_ee_opt_lints(&st, &mut rep);
+        assert!(
+            rep.drc_errors.iter().any(|e| e.kind == ViolationKind::LintViaAmpacity && e.net.as_deref() == Some("PWR_CON")),
+            "CON1/CON2 3A net through 1 via must trigger LintViaAmpacity error: drc={:?} warn={:?}",
+            rep.drc_errors, rep.lint_warnings
+        );
+        assert!(
+            rep.drc_errors.iter().any(|e| e.kind == ViolationKind::LintViaAmpacity && e.net.as_deref() == Some("PWR_MOD")),
+            "MOD1/MOD2 3A SMD net through 1 via must trigger LintViaAmpacity error: drc={:?} warn={:?}",
+            rep.drc_errors, rep.lint_warnings
+        );
     }
 }

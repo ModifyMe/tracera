@@ -38,7 +38,7 @@ export const PLUGIN_MANIFEST = {
   protocol: "jsonrpc-2.0-stdio",
   command: ["bun", "run", "src/index.ts"],
   capabilities: ["export", "model3d"],
-  export_formats: ["gltf-detailed", "step-detailed", "3d-html"],
+  export_formats: ["gltf-detailed", "gltf-detailed-parts", "step-detailed", "3d-html"],
   timeout_ms: 10000,
   persistent: true,
   permissions: {
@@ -383,7 +383,7 @@ export function handleExportGenerate(params: Record<string, unknown>): unknown {
   }
 
   throw new Error(
-    `unsupported export format '${rawFormat}' (expected 'gltf-detailed', 'step-detailed', or '3d-html')`,
+    `unsupported export format '${rawFormat}' (expected 'gltf-detailed', 'gltf-detailed-parts', 'step-detailed', or '3d-html')`,
   );
 }
 

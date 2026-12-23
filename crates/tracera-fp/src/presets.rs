@@ -95,11 +95,11 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
     add_slot(&mut pads, "SH3", -4_320_000, pad_y - 915_000, 600_000, 1_700_000);
     add_slot(&mut pads, "SH4", 4_320_000, pad_y - 915_000, 600_000, 1_700_000);
 
-    // 2x NPTH plastic alignment pegs (0.65 mm dia at x = +/-2.89 mm, 1.25 mm toward mouth from signal pads)
+    // 2x NPTH plastic alignment pegs (0.65 mm dia at x = +/-2.89 mm, 1.445 mm toward mouth from signal pads)
     for (id, x) in [("PEG1", -2_890_000), ("PEG2", 2_890_000)] {
         pads.push(Pad {
             id: id.into(),
-            pos: Pt::new(x, pad_y - 1_250_000),
+            pos: Pt::new(x, pad_y - 1_445_000),
             size: (650_000, 650_000),
             rot_mdeg: 0,
             shape: PadShape::Circle,
@@ -346,6 +346,7 @@ pub fn ams1117(rules: &DesignRules) -> Component {
             p.pin_type = pt;
         }
     }
+    c.internal_groups = vec![vec!["2".into(), "4".into()]];
     c
 }
 
@@ -442,6 +443,7 @@ pub fn xtal_3225(rules: &DesignRules) -> Component {
     comp.pin_aliases.insert("GND2".into(), vec!["4".into()]);
     comp.pin_aliases
         .insert("GND".into(), vec!["2".into(), "4".into()]);
+    comp.internal_groups = vec![vec!["2".into(), "4".into()]];
     comp
 }
 
@@ -670,9 +672,10 @@ mod tests {
         assert_eq!(pad("SH3").slot_nm, Some((600_000, 1_700_000)));
         assert_eq!(pad("SH4").slot_nm, Some((600_000, 1_700_000)));
 
-        // Alignment pegs (PEG1/PEG2): x = +/-2.89 mm, 1.25 mm toward mouth, 0.65 mm NPTH
-        assert_eq!(pad("PEG1").pos, Pt::new(-2_890_000, pad_y - 1_250_000));
-        assert_eq!(pad("PEG2").pos, Pt::new(2_890_000, pad_y - 1_250_000));
+        // Alignment pegs (PEG1/PEG2): x = +/-2.89 mm, 1.445 mm toward mouth (y = 4.855 mm), 0.65 mm NPTH
+        assert_eq!(pad("PEG1").pos, Pt::new(-2_890_000, pad_y - 1_445_000));
+        assert_eq!(pad("PEG2").pos, Pt::new(2_890_000, pad_y - 1_445_000));
+        assert_eq!(pad("PEG1").pos.y, 4_855_000);
         assert_eq!(pad("PEG1").drill_nm, 650_000);
 
         // Internal shell/GND/VBUS groups
@@ -737,8 +740,17 @@ mod tests {
         assert_eq!(c.resolve_pad_indices("X2"), vec![2]);
         assert_eq!(c.resolve_pad_indices("GND2"), vec![3]);
         assert_eq!(c.resolve_pad_indices("GND"), vec![1, 3]);
+        assert_eq!(c.internal_groups, vec![vec!["2".to_string(), "4".to_string()]]);
         assert!(min_silk_to_mask_nm(&c, &rules) >= 155_000);
         assert!(min_mask_dam_nm(&c, &rules) >= 100_000);
+    }
+
+    #[test]
+    fn test_ams1117_internal_groups() {
+        let rules = DesignRules::jlcpcb_2l();
+        let c = ams1117(&rules);
+        assert_eq!(c.resolve_pad_indices("VOUT"), vec![1, 3]);
+        assert_eq!(c.internal_groups, vec![vec!["2".to_string(), "4".to_string()]]);
     }
 
     #[test]

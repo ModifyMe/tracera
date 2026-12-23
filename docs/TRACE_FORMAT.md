@@ -131,9 +131,9 @@ Every event is a single JSON object containing:
   "holes": []
 }
 ```
-- `outline`: Full `board_ir_v1` outline object.
+- `outline`: Full `board_ir_v1` outline object, or `null` when a previously emitted board outline is removed (e.g. on Turn-1 runtime-error rollback or `tx(reset)`), in which case `layers` is `0`, `thickness_nm` is `0`, and `holes` is `[]`.
 - `layers` (`i64`), `thickness_nm` (`i64`), `holes` (`Pt[][]`, mirroring `outline.cutouts`): Top-level convenience fields.
-- Emitted only when `state.outline` is created or differs from the last emitted outline (e.g. once for `board(...)` and again if `| corner_radius(...)` or `| cutout(...)` modifies it).
+- Emitted only when `state.outline` is created, cleared to `null`, or differs from the last emitted outline (e.g. once for `board(...)`, again if `| corner_radius(...)` or `| cutout(...)` modifies it, and once with `"outline": null` on board reset/rollback).
 
 #### 3. `part`
 ```json
@@ -393,8 +393,8 @@ Every event is a single JSON object containing:
   ]
 }
 ```
-- Keyed uniquely by `(layer, net)`.
-- Empty `"polygons": [], "spokes": []` clears a previously emitted pour for `(layer, net)` (e.g. on `unpour`, `tx(undo)`, or `tx(reset)`).
+- Keyed uniquely by `(layer, net, clearance_nm)` so split pours on the same `(layer, net)` with different clearances are preserved independently.
+- Empty `"polygons": [], "spokes": []` clears a previously emitted pour for `(layer, net, clearance_nm)` (e.g. on `unpour`, `tx(undo)`, or `tx(reset)`).
 - **Schema note**: In `pour` events the polygon list is named `"polygons"`, whereas inside `end.board.pours[]` (`board_ir_v1`) the identical array is named `"shapes"`. Each element has `{"outer": Pt[], "holes": Pt[][]}`.
 - Always emitted even after `cut`.
 
@@ -463,12 +463,13 @@ In persistent MCP sessions (`tracera mcp --trace-dir <dir>`), a single `TraceRec
 
 1. **Revision numbering**: Every `eval` and `tx` call emits `begin` with `rev` incremented by 1 (`rev = 1, 2, 3, ...`), while `n` continues monotonically (`0, 1, 2, ...`) without resetting.
 2. **Delta-only emission**:
-   - Unchanged parts (matched by `refdes`), unchanged nets (matched by `name`), unchanged committed copper (matched by `net`), unchanged pours (matched by `(layer, net)`), and unchanged outlines are **never re-emitted** on subsequent turns.
+   - Unchanged parts (matched by `refdes`), unchanged nets (matched by `name`), unchanged committed copper (matched by `net`), unchanged pours (matched by `(layer, net, clearance_nm)`), and unchanged outlines are **never re-emitted** on subsequent turns.
    - If a component only changes `pos` and/or `rot_mdeg` between turns, a compact `move` (`why: "place"`) is emitted instead of a full `part`.
    - If a component changes structurally (side flip, pads, value, thermal vias, etc.), a full `part` event replaces it.
    - Removed components emit `gone`.
+   - Cleared board outlines (e.g. on Turn-1 rollback or `tx(reset)`) emit `board` with `"outline": null, "layers": 0, "thickness_nm": 0, "holes": []`.
    - Cleared nets emit `commit` with `"tracks": [], "vias": []`.
-   - Cleared pours emit `pour` with `"clearance_nm": 0, "polygons": [], "spokes": []`.
+   - Cleared pours emit `pour` with the original `"clearance_nm"` and `"polygons": [], "spokes": []`.
 3. **`tx` (`checkpoint`, `rollback`, `undo`, `reset`)**:
    - Emits `begin` with `source` set to `"tx:<action>"` (or `"tx:<action>:<tag>"`), runs `sync_final_state` to emit exact deltas between the previous mirror and the restored `BoardState`, and finishes with `end` (no `check` event).
    - `tx(checkpoint)` changes no board state, so it emits only `begin` + `end`.
@@ -508,7 +509,7 @@ interface ReplayState {
   tentativeCopper: Map<string, { tracks: TrackIr[]; vias: ViaIr[] }>;
   committedCopper: Map<string, { tracks: TrackIr[]; vias: ViaIr[] }>;
   airwires: Map<string, Array<{ from: Pt; to: Pt }>>;
-  pours: Map<string, { layer: string; net: string; clearance_nm: number; polygons: PourShapeIr[]; spokes: SpokeIr[] }>; // key = `${layer}\0${net}`
+  pours: Map<string, { layer: string; net: string; clearance_nm: number; polygons: PourShapeIr[]; spokes: SpokeIr[] }>; // key = `${layer}\0${net}\0${clearance_nm}`
   lastCheck: { erc: ViolationIr[]; drc: ViolationIr[]; lint: ViolationIr[] } | null;
 }
 
@@ -519,6 +520,7 @@ function applyEvent(st: ReplayState, ev: TraceEvent): void {
       break;
 
     case "board":
+      // `ev.outline` is `null` on board reset/rollback, clearing the outline to match `end.board.outline`.
       st.outline = ev.outline;
       break;
 
@@ -578,7 +580,7 @@ function applyEvent(st: ReplayState, ev: TraceEvent): void {
     }
 
     case "pour": {
-      const key = `${ev.layer}\0${ev.net}`;
+      const key = `${ev.layer}\0${ev.net}\0${ev.clearance_nm}`;
       if (ev.polygons.length === 0 && ev.spokes.length === 0) {
         st.pours.delete(key);
       } else {
@@ -603,10 +605,11 @@ function applyEvent(st: ReplayState, ev: TraceEvent): void {
 
     case "end":
       // Parity invariant:
-      // 1. st.parts matches ev.board.components (refdes, pos, rot_mdeg, side)
-      // 2. st.committedCopper tracks & vias (grouped by net) match ev.board.tracks & ev.board.vias
+      // 1. st.outline matches ev.board.outline (including `null` after rollback / tx(reset))
+      // 2. st.parts matches ev.board.components (refdes, pos, rot_mdeg, side)
+      // 3. st.committedCopper tracks & vias (grouped by net) match ev.board.tracks & ev.board.vias
       //    (component-local thermal vias live on each component's `thermal_vias` and are expanded in `ev.board.all_vias`)
-      // 3. st.pours (grouped by (layer, net)) match ev.board.pours (`polygons` <-> `shapes`, `spokes`, `clearance_nm`)
+      // 4. st.pours (grouped by (layer, net, clearance_nm)) match ev.board.pours (`polygons` <-> `shapes`, `spokes`, `clearance_nm`)
       st.tentativeCopper.clear();
       break;
   }
@@ -716,7 +719,7 @@ Two real recordings generated directly by `tracera eval --strict --trace` are ch
 | Sample | Source | Board | Events | Size | Verification | Highlights |
 | --- | --- | --- | ---: | ---: | --- | --- |
 | [small_board.jsonl](samples/small_board.jsonl) | [examples/sensor_breakout.trc](../examples/sensor_breakout.trc) | 25 × 20 mm, 2L (`jlcpcb_2l`), 7 parts, 4 nets | 34 | 79.7 KiB (81,656 B) | `ERC=0 DRC=0 UNROUTED=0` (`ok: true`) | QFN-16 + thermal via, 5 `move` (`place`), 1 routing `pass`, 4 `route`/`commit`, 1 bottom `GND` `pour`. |
-| [fc_36x36_4l.jsonl](samples/fc_36x36_4l.jsonl) | [fc_36x36_4l.trc](samples/fc_36x36_4l.trc) | 36 × 36 mm, 4L (`jlcpcb_4l_3313`), 36 parts, 28 nets | 582 | 1.17 MiB (1,232,006 B) | `ERC=0 DRC=0 UNROUTED=0` (`ok: true`) | 30.5 × 30.5 mm M3 FC pattern, QFN-32 MCU + DFN-8 IMU + DFN-6 Baro + USB-C (90Ω diff pair) + dual-diode OR-ing + LDO + top/bottom SMD; 53 `move` (`12 place`, `41 legalize`), 19 `pass`, 185 `rip` (`101 conflict`, `80 replaced`, `4 failed`), 213 `route`, 28 `commit`, 2 inner-plane `pour` (`in1` GND, `in2` 3V3). |
+| [fc_36x36_4l.jsonl](samples/fc_36x36_4l.jsonl) | [fc_36x36_4l.trc](samples/fc_36x36_4l.trc) | 36 × 36 mm, 4L (`jlcpcb_4l_3313`), 36 parts, 28 nets | 251 | 728.6 KiB (746,071 B) | `ERC=0 DRC=0 UNROUTED=0` (`ok: true`) | 30.5 × 30.5 mm M3 FC pattern, QFN-32 MCU + DFN-8 IMU + DFN-6 Baro + USB-C (90Ω diff pair) + dual-diode OR-ing + LDO + top/bottom SMD; 53 `move` (`12 place`, `41 legalize`), 2 `pass`, 28 `rip` (`27 replaced`, `1 failed`), 56 `route`, 28 `commit`, 2 inner-plane `pour` (`in1` GND, `in2` 3V3). |
 
 ---
 
@@ -724,7 +727,7 @@ Two real recordings generated directly by `tracera eval --strict --trace` are ch
 
 - **Flattened `part` and `net` events**: `part` flattens all `board_ir_v1` `Component` keys directly onto the event (using `"refdes"`), and `net` flattens all `Net` keys directly onto the event (using `"name"`). By contrast, `move` and `gone` identify the component via `"ref"`.
 - **Early `part.pads[].net` values**: When a `part` event is emitted during DSL evaluation prior to `net(...)` declarations, `pads[].net` may be `null`. Use `net` events (and `end.board.nets`) as the authoritative pad-to-net table.
-- **`pour.polygons` vs `end.board.pours[].shapes`**: `pour` events carry `"clearance_nm"`, `"polygons"`, and `"spokes"`. In `end.board.pours[]`, the polygon array is named `"shapes"`. Multiple pours on the same `(layer, net)` (e.g. disjoint split-plane rectangles) are merged in `sync_final_state` by `(layer, net)`.
+- **`pour.polygons` vs `end.board.pours[].shapes`**: `pour` events carry `"clearance_nm"`, `"polygons"`, and `"spokes"`. In `end.board.pours[]`, the polygon array is named `"shapes"`. Multiple pours on the same `(layer, net, clearance_nm)` (e.g. disjoint split-plane rectangles with equal clearance) are merged in `sync_final_state` by `(layer, net, clearance_nm)`, while pours with distinct clearances remain separate.
 - **Thermal vias vs routing vias**: `commit.vias` contains board-level vias (`state.vias`, matching `end.board.vias`). Component-local thermal vias live in `part.thermal_vias[]` (local coordinates) and are expanded to world coordinates in `end.board.all_vias`.
 - **`check.lint` and exact coordinates**: `check` always includes `"erc"`, `"drc"`, and `"lint"` arrays. Violation `"pos"` is `[x_nm, y_nm]` or `null` (exact integer nanometers, unlike `tracera_eval_json` which formats mm strings).
 - **WASM timing (`end.ms`)**: On `wasm32-unknown-unknown`, `end.ms` is always `0` because `std::time::Instant` is unavailable in freestanding WASM. Native CLI and MCP runs record elapsed wall-clock milliseconds.

@@ -11,7 +11,7 @@ All Tracera measurements below are reproducible on your own machine via [`script
 | Scenario | Best Choice | Why |
 |---|---|---|
 | **LLM / coding-agent PCB generation & iteration** | **Tracera** | **37–53× fewer tokens** than KiCad S-expressions, unambiguous GBNF grammar, `15–175 ms` route+DRC turn latency on standard 2L–4L boards (`~0.5–6 s` on dense 50+ part 4L/6L flight controllers), `Arc`-CoW rollback via 4-tool MCP server. |
-| **CI/CD headless fab verification, BOM/CPL/Gerber/iBOM generation** | **Tracera** (optionally gated by `kicad-cli`) | Single **`< 5.0 MiB`** zero-GPU binary (`opt-level = 3`, `panic = "unwind"`, `~17 MiB` peak RSS) runs natively in Linux/macOS/Windows/WASM without Docker or X11. |
+| **CI/CD headless fab verification, BOM/CPL/Gerber/iBOM generation** | **Tracera** (optionally gated by `kicad-cli`) | Single **`~4.43 MiB`** stripped zero-GPU binary (**`< 5.00 MiB`** budget; split release profile: `opt-level = 3` on hot compute crates `tracera-route`/`tracera-drc`/`i_overlay`, `opt-level = "z"` on cold parsing/I/O crates, `panic = "unwind"`, `~17 MiB` peak RSS) runs natively in Linux/macOS/Windows/WASM without Docker or X11. |
 | **Rapid 2L–8L breakout, sensor hub, power/DAQ, or MCU carrier boards** | **Tracera → KiCad 8/9** | Author & autoroute declaratively in Tracera, then inspect in KiCad 8/9 (`Alt+3` 3D viewer, `kicad-cli --schematic-parity`) or browser (`board_ibom.html`). |
 | **Manual high-density push-and-shove routing & ergonomic fine-tuning** | **KiCad** | KiCad's interactive PNS router, length-tuning drag tools, and live ratsnest manipulation have no headless substitute. |
 | **Multi-sheet hierarchical schematic authoring & SPICE waveform probing** | **KiCad** | Full interactive schematic editor, bus/hierarchical sheet UX, and ngspice GUI waveform plotting. |
@@ -110,16 +110,17 @@ Measured inside the official `kicad/kicad:8.0` container on Ubuntu 26.04 AWS `us
 
 ### Table 2D: Binary & Distribution Footprint
 
-Tracera `v2.7.0` builds with `opt-level = 3`, LTO, `strip = true`, and `panic = "unwind"` (so MCP `catch_unwind` panic isolation works in release builds) under a **`< 5.00 MiB`** CI binary budget (zero proc-macros, 9 pure-Rust crates in `Cargo.lock`). Historical size baselines below were measured on GitHub Release `v2.0.0` / `v2.1` (`opt-level = "z"`, `panic = "abort"`):
+Tracera `v2.7.0` uses a **split release profile** (`opt-level = 3` on hot compute crates `tracera-route`, `tracera-drc`, `i_overlay`; `opt-level = "z"` on cold parsing/I/O crates; `lto = true`, `codegen-units = 1`, `strip = true`, and `panic = "unwind"` so MCP `catch_unwind` panic isolation works in release builds), producing a **`~4.43 MiB`** stripped `linux-x64` native binary (**`< 5.00 MiB`** CI budget, zero proc-macros, 9 pure-Rust crates in `Cargo.lock`) and **`~917 KiB`** gzipped / **`~2.47 MiB`** raw `.wasm`. Cross-platform native tarball baselines below are from GitHub Release `v2.0.0` / `v2.1` (`opt-level = "z"`, `panic = "abort"`):
 
 | Distribution Target | Download / Package Size | Installed / Raw Size | Runtime Dependencies |
 |---|---:|---:|---|
-| **Tracera `linux-x64`** | `1.12 MiB` (`.tar.gz`) | **`2.43 MiB`** (`v2.1` stripped) | `glibc` only (zero GPU, zero X11) |
-| **Tracera `linux-arm64`** | `1.06 MiB` (`.tar.gz`) | `~2.4 MiB` | `glibc` only |
-| **Tracera `darwin-arm64`** | `0.97 MiB` (`.tar.gz`) | `~2.2 MiB` | macOS system libs only |
-| **Tracera `darwin-x64`** | `1.05 MiB` (`.tar.gz`) | `~2.4 MiB` | macOS system libs only |
-| **Tracera `win32-x64`** | `1.00 MiB` (`.zip`) | `~2.3 MiB` | Windows CRT only |
-| **Tracera `@tracera/wasm`** | `606 KiB` (`.tgz`) | `1.70 MiB` raw `.wasm` | Any browser / Bun / Node / edge JS runtime |
+| **Tracera `linux-x64` (`v2.7.0`)** | `~1.7 MiB` (`.tar.gz`) | **`~4.43 MiB`** (`v2.7.0` stripped, `< 5.00 MiB` budget) | `glibc` only (zero GPU, zero X11) |
+| **Tracera `linux-x64` (`v2.1` baseline)** | `1.12 MiB` (`.tar.gz`) | `2.43 MiB` (`v2.1` stripped) | `glibc` only (zero GPU, zero X11) |
+| **Tracera `linux-arm64` (`v2.1` baseline)** | `1.06 MiB` (`.tar.gz`) | `~2.4 MiB` | `glibc` only |
+| **Tracera `darwin-arm64` (`v2.1` baseline)** | `0.97 MiB` (`.tar.gz`) | `~2.2 MiB` | macOS system libs only |
+| **Tracera `darwin-x64` (`v2.1` baseline)** | `1.05 MiB` (`.tar.gz`) | `~2.4 MiB` | macOS system libs only |
+| **Tracera `win32-x64` (`v2.1` baseline)** | `1.00 MiB` (`.zip`) | `~2.3 MiB` | Windows CRT only |
+| **Tracera `@tracera/wasm` (`v2.7.0`)** | **`~917 KiB`** gzipped | **`~2.47 MiB`** raw `.wasm` | Any browser / Bun / Node / edge JS runtime |
 | **KiCad 8/9 Desktop (base + libs)** | ~`1.0–1.5 GB` installer | ~`1.5–2.5 GB` (base) / **`~6–7 GB`** with official 3D STEP/VRML libraries | wxWidgets, OpenGL/Cairo, OCCT, ngspice, Python |
 | **KiCad `kicad/kicad:8.0` Docker** | Multi-hundred-MB compressed | `> 1 GB` unpacked OCI layers | Docker / OCI runtime |
 
@@ -146,10 +147,11 @@ Tracera `v2.7.0` builds with `opt-level = 3`, LTO, `strip = true`, and `panic = 
 | **Security & Isolation** | **Opt-in trust model & protocol hardening (not an OS sandbox):** plugins are disabled by default and must be opted in by name (`--allow-plugins <csv>`, plus `--trust-workspace-plugins` for repo-local plugins). The host validates manifests against a strict executable allowlist, communicates over bounded JSON-RPC stdio, uses symlink-checked private `0700` cache dirs, enforces timeouts with **`-pgid` process-group `SIGKILL`**, and performs **host-controlled atomic output writes** inside the workspace root. Note that `--offline` sets an advisory environment flag (`TRACERA_OFFLINE=1`) rather than OS-level syscall/network containment — **allowed plugins run with the invoking user's OS process privileges**. | In-process Python plugins run with full user filesystem/network privileges and can crash or corrupt the KiCad GUI process; PCM vets community listings via repository curation rather than runtime sandboxing. |
 | **Tier 3 (Compiled-in)** | Zero-dependency Rust traits (`tracera-core/src/plugin.rs`) for embedding inside custom binaries. | C++ source patches / custom KiCad builds. |
 
-### Tracera's 4 Official First-Party Plugins (`plugins/`, 0 bytes added to core binary)
+### Tracera's 6 Official First-Party Plugins & MCPs (`plugins/`, 0 bytes added to core binary)
 
-| Plugin | Capabilities | Highlights |
+| Plugin / MCP | Capabilities | Highlights |
 |---|---|---|
+| [`tracera-mcp-datasheets`](../plugins/tracera-mcp-datasheets) | MCP (`resolve_part`, `query_datasheet`, `cache_for_tracera`) | Context7-style zero-API-key Datasheet MCP: searches JLCPCB/LCSC, EasyEDA v6 JSON, and official KiCad symbols/footprints, performs on-demand PDF BM25 RAG for pinouts/abs-max/equations, and caches validated `lcsc:Cxxxx` & `kicad:<Lib>:<Sym>` entries for Tracera. |
 | [`tracera-plugin-parts`](../plugins/tracera-plugin-parts) | `part` (`basic:`, `lcsc:`, `kicad_sym:`, `pkg:`) | ~130 curated JLCPCB Basic Parts, EasyEDA Standard v6 JSON importer (slots, heights, exact nm), streaming KiCad 6–9 `.kicad_sym` parser, 16 extended IPC-7351B packages (`to220`, `d2pak`, `microsd`, `rj45`, `dip`, etc.), a 21-part datasheet-verified catalog of common modules/MCUs/ICs (`esp32_c3_wroom_02`, `rp2040`, `stm32f103c8t6`, `tps5430ddar`, `ws2812b_5050`, ...), plus Tier-1 `.trc` power/USB-C modules. |
 | [`tracera-plugin-3d`](../plugins/tracera-plugin-3d) | `export` (`gltf-detailed`, `step-detailed`), `model3d` | Procedural watertight 2-manifold glTF 2.0 (12 PBR materials, 9 closed-solid archetypes + THT pin tails), real manufacturer model import (VRML97 `.wrl`, STL, OBJ+MTL, STEP envelope/passthrough; sandboxed `KICAD*_3DMODEL_DIR` / `TRACERA_3D_MODEL_DIRS` resolution with archetype fallback) and STEP AP214 mechanical envelope exporter. |
 | [`tracera-plugin-advanced`](../plugins/tracera-plugin-advanced) | `transform` (`bga_fanout`, `rf_via_fence`, `bus_match`, `freerouting_import`), `export` (`specctra-dsn`) | Automated BGA dogbone/POFV/microvia fanout, RF CPWG ground-via stitching fences, multi-net bus length matching, and Specctra `.dsn`/`.ses` FreeRouting bridge. |
@@ -171,7 +173,7 @@ Tracera `v2.7.0` builds with `opt-level = 3`, LTO, `strip = true`, and `panic = 
 | **3D Models & CAD Export** | Core glTF/STEP + detailed `3d` plugin + **automatic KiCad `${KICAD8_3DMODEL_DIR}` pass-through & `.model3d(...)` override** in `.kicad_pcb` | Full OpenGL 3D raytracer/viewer + massive official STEP/VRML library + native STEP/VRML export | Tracera exports ready-to-render `${KICAD8_3DMODEL_DIR}` paths so `Alt+3` in KiCad immediately shows official 3D bodies! |
 | **Interactive HTML BOM (`ibom`)** | Built-in via official plugin (`--export ibom` → self-contained `board_ibom.html` with multi-layer canvas, DFM pins & checklist) | Popular third-party community plugin (`InteractiveHtmlBom`) | Tracera generates `ibom` headlessly in CI without launching KiCad. |
 | **Manufacturing & Test Exports** | Auto-clipped Gerber X2, per-span Excellon 2 (`G85` slots), JLCPCB BOM/CPL, **IPC-D-356A** (`ipc356`), SVG fab/assembly drawings, **V-score/tab panelization** | Gerber X2, Excellon, BOM/POS, IPC-D-356, IPC-2581, ODB++ (KiCad 9); panelization via KiKit plugin | KiCad 9 adds native IPC-2581/ODB++; Tracera includes native panelization & headless DFM checks. |
-| **Zero-GPU Headless & Browser/WASM** | Native zero-GPU PNG/SVG rasterizer + `606 KiB` gzipped `@tracera/wasm` | Requires OS install or Docker container; no WASM build | Huge advantage for cloud agents, web playgrounds, and lightweight CI. |
+| **Zero-GPU Headless & Browser/WASM** | Native zero-GPU PNG/SVG rasterizer + `~917 KiB` gzipped (`~2.47 MiB` raw `.wasm`) `@tracera/wasm` | Requires OS install or Docker container; no WASM build | Huge advantage for cloud agents, web playgrounds, and lightweight CI. |
 
 ---
 

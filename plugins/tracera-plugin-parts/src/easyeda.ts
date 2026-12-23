@@ -58,6 +58,7 @@ export interface EasyEdaEnvelope {
   cpl_xy_offset_nm?: [number, number];
   pin_aliases?: Record<string, string[]>;
   internal_groups?: string[][];
+  solid_pads?: string[];
   // EasyEDA API `/api/products/<Cxxxx>/components` shapes:
   result?: {
     title?: string;
@@ -654,6 +655,16 @@ export function parseEasyEdaFootprint(
       if (dx * dx + dy * dy < threshSq) {
         pads[i].fine_pitch = true;
         break;
+      }
+    }
+  }
+
+  // Apply optional solid_pads (thermal_relief: false) from envelope
+  if (envelope.solid_pads && envelope.solid_pads.length > 0) {
+    const solidSet = new Set(envelope.solid_pads);
+    for (const p of pads) {
+      if (solidSet.has(p.id)) {
+        p.thermal_relief = false;
       }
     }
   }

@@ -11,25 +11,30 @@ def ldo_3v3(x, y, prefix="LDO") = [
   cap("0603", "100nF") | lcsc("C14663") | ref("C_" + prefix + "_HF") | at(x + 6.0, y - 3.2)
 ]
 
-# 5V -> 3.3V Buck converter stage (SOT-23-6 regulator + shielded 4.7uH inductor + input/output caps + FB divider)
-# Returns [U_BUCK, L_BUCK, C_IN, C_OUT, R_FB1, R_FB2]
+# 5V -> 3.3V Buck converter stage (SY8113BADC SOT-23-6 regulator + shielded 0630 4.7uH inductor
+# + 100nF bootstrap cap BS<->LX + input/output caps + FB divider)
+# Returns [U_BUCK, L_BUCK, C_BS, C_IN, C_OUT, R_FB1, R_FB2]
+# Wiring: VIN -> U_BUCK.IN / U_BUCK.EN / C_IN.1; U_BUCK.BS <-> C_BS.1; U_BUCK.LX <-> C_BS.2 / L_BUCK.1;
+#         VOUT -> L_BUCK.2 / C_OUT.1 / R_FB1.1; FB -> U_BUCK.FB / R_FB1.2 / R_FB2.1;
+#         GND -> U_BUCK.GND / C_IN.2 / C_OUT.2 / R_FB2.2
 def buck_5v_input(x, y, prefix="BUCK") = [
-  sot23(6) | value("SY8089A") | lcsc("C78989") | pins(1="EN", 2="GND", 3="LX", 4="IN", 5="FB", 6="NC") | nc(["NC"]) | ref("U_" + prefix) | at(x, y),
+  sot23(6) | value("SY8113BADC") | lcsc("C78989") | pins(1="BS", 2="GND", 3="FB", 4="EN", 5="IN", 6="LX") | ref("U_" + prefix) | at(x, y),
   custom_footprint(
-    "Inductor_SMD_0420",
+    "Inductor_SMD_0630",
     pads=[
-      pad("1", at=(-1.7, 0.0), size=(1.4, 2.2), shape="roundrect"),
-      pad("2", at=(1.7, 0.0), size=(1.4, 2.2), shape="roundrect")
+      pad("1", at=(-2.75, 0.0), size=(1.9, 3.4), shape="roundrect"),
+      pad("2", at=(2.75, 0.0), size=(1.9, 3.4), shape="roundrect")
     ],
-    body=(-2.1, -2.1, 2.1, 2.1),
+    body=(-3.65, -3.4, 3.65, 3.4),
     mount="smd",
     value="4.7uH",
     lcsc="C167220"
-  ) | ref("L_" + prefix) | at(x + 5.5, y),
+  ) | ref("L_" + prefix) | at(x + 7.0, y),
+  cap("0603", "100nF") | lcsc("C14663") | ref("C_" + prefix + "_BS") | at(x, y + 3.2),
   cap("0805", "10uF") | lcsc("C15850") | ref("C_" + prefix + "_IN") | at(x - 4.5, y),
-  cap("0805", "22uF") | lcsc("C45783") | ref("C_" + prefix + "_OUT") | at(x + 10.5, y),
-  res("0603", "47k") | lcsc("C25819") | ref("R_" + prefix + "_FB1") | at(x + 5.5, y - 4.2),
-  res("0603", "10k") | lcsc("C25804") | ref("R_" + prefix + "_FB2") | at(x + 8.5, y - 4.2)
+  cap("0805", "22uF") | lcsc("C45783") | ref("C_" + prefix + "_OUT") | at(x + 13.5, y),
+  res("0603", "47k") | lcsc("C25819") | ref("R_" + prefix + "_FB1") | at(x + 7.0, y - 5.2),
+  res("0603", "10k") | lcsc("C25804") | ref("R_" + prefix + "_FB2") | at(x + 10.5, y - 5.2)
 ]
 
 # Standard 100nF 0603 decoupling capacitor placed beside a target IC pin

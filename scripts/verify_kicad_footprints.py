@@ -37,6 +37,7 @@ FOOTPRINT_MAP: Dict[str, List[str]] = {
         "Connector_USB.pretty/USB_C_Receptacle_HRO_TYPE-C-31-M-12.kicad_mod",
     ],
     "SW_Tactile_SMD_TS-1187A": [
+        "Button_Switch_SMD.pretty/SW_Push_1P1T_XKB_TS-1187A.kicad_mod",
         "Button_Switch_SMD.pretty/SW_SPST_TS-1187A.kicad_mod",
         "Button_Switch_SMD.pretty/SW_Push_1P1T_NO_5.1x5.1mm_H1.5mm.kicad_mod",
     ],
@@ -200,6 +201,14 @@ class PadInfo:
         return (min(self.drill_w, self.drill_h), max(self.drill_w, self.drill_h))
 
 
+def _rotated_extents(w: float, h: float, rot_deg: float) -> Tuple[float, float]:
+    """Axis-aligned (dx, dy) bounding extents of a w x h shape rotated by rot_deg."""
+    rad = math.radians(rot_deg)
+    c = abs(math.cos(rad))
+    s = abs(math.sin(rad))
+    return (w * c + h * s, w * s + h * c)
+
+
 def extract_pads_from_footprint(fp_node: Sequence[Any]) -> Tuple[str, str, List[PadInfo]]:
     """Return (footprint_name, layer, pads) from a `(footprint ...)` or `(module ...)` S-expr."""
     raw_name = str(fp_node[1]) if len(fp_node) > 1 else ""
@@ -207,6 +216,8 @@ def extract_pads_from_footprint(fp_node: Sequence[Any]) -> Tuple[str, str, List[
     layer_node = _find_child(fp_node, "layer")
     layer = str(layer_node[1]) if layer_node and len(layer_node) > 1 else "F.Cu"
     is_bottom = layer == "B.Cu"
+    fp_at = _find_child(fp_node, "at")
+    fp_rot = float(fp_at[3]) if fp_at and len(fp_at) >= 4 else 0.0
 
     pads: List[PadInfo] = []
     for pnode in _find_children(fp_node, "pad"):
@@ -222,9 +233,13 @@ def extract_pads_from_footprint(fp_node: Sequence[Any]) -> Tuple[str, str, List[
             continue
         x = float(at[1])
         y = float(at[2])
+        raw_rot = float(at[3]) if len(at) >= 4 else 0.0
+        # In KiCad .kicad_pcb files, pad rotation is board-space (fp_rot + local_pad_rot);
+        # in .kicad_mod library files, fp_rot == 0.0 so local_rot == raw_rot.
+        rot = (raw_rot - fp_rot) % 360.0
         if is_bottom:
             x = -x  # Un-mirror bottom-side footprint local X back to top-side canonical frame
-        rot = float(at[3]) if len(at) >= 4 else 0.0
+            rot = (-rot) % 360.0
         w = float(sz[1])
         h = float(sz[2])
         layers = [str(x) for x in ly[1:]] if ly else []
@@ -393,19 +408,64 @@ def compare_footprint(
 
     # Special case 3: KiCad DPAK/TO-252-2 builds the thermal tab pad "2" out of multiple
     # overlapping copper sub-pads all named "2" (e.g., 1 main tab + 4 fillet sub-pads).
-    # Collapse overlapping same-name copper sub-pads onto the largest main pad when they
-    # represent a single composite tab.
+    # Scoped strictly to DPAK/TO-252 and requires every sub-pad's rotated bbox to overlap
+    # the main pad's rotated bbox within 0.05 mm.
     k_elec = dict(k_elec)
-    for name, plist in list(k_elec.items()):
-        if len(plist) > 1 and name in t_elec and len(t_elec[name]) == 1:
-            main = max(plist, key=lambda p: p.w * p.h)
-            # Collapse only if every sub-pad lies inside or overlaps the main pad's bounding box
-            if all(
-                abs(p.x - main.x) <= (main.w + p.w) * 0.5 + 0.1
-                and abs(p.y - main.y) <= (main.h + p.h) * 0.5 + 0.1
-                for p in plist
-            ):
-                k_elec[name] = [main]
+    if fp_name in ("DPAK", "TO-252", "TO-252-2"):
+        for name, plist in list(k_elec.items()):
+            if len(plist) > 1 and name in t_elec and len(t_elec[name]) == 1:
+                main = max(plist, key=lambda p: p.w * p.h)
+                mw, mh = _rotated_extents(main.w, main.h, main.rot)
+                mhx, mhy = 0.5 * mw, 0.5 * mh
+
+                def _sub_overlaps_main(p: PadInfo) -> bool:
+                    pw, ph = _rotated_extents(p.w, p.h, p.rot)
+                    return (
+                        abs(p.x - main.x) <= mhx + 0.5 * pw + 0.05
+                        and abs(p.y - main.y) <= mhy + 0.5 * ph + 0.05
+                    )
+
+                if all(_sub_overlaps_main(p) for p in plist):
+                    k_elec[name] = [main]
+
+    # Special case 4: KiCad's SW_Push_1P1T_XKB_TS-1187A uses duplicate pad numbers (1, 1, 2, 2),
+    # whereas Tracera's SW_Tactile_SMD_TS-1187A names the two internally-shorted pairs 1, 2 (Side A)
+    # and 3, 4 (Side B). Match Tracera {1, 2} -> KiCad's two "1" pads and {3, 4} -> KiCad's two "2"
+    # pads under the best rigid 0/90/180/270 deg rotation + centroid alignment.
+    if (
+        fp_name == "SW_Tactile_SMD_TS-1187A"
+        and set(t_elec.keys()) == {"1", "2", "3", "4"}
+        and all(len(t_elec[k]) == 1 for k in ("1", "2", "3", "4"))
+        and set(k_elec.keys()) == {"1", "2"}
+        and len(k_elec["1"]) == 2
+        and len(k_elec["2"]) == 2
+    ):
+        k1_pair = k_elec["1"]
+        k2_pair = k_elec["2"]
+        all_k = k1_pair + k2_pair
+        sw_k_cx = sum(p.x for p in all_k) / 4.0
+        sw_k_cy = sum(p.y for p in all_k) / 4.0
+        best_sw_err = float("inf")
+        best_sw_map: Optional[Dict[str, List[PadInfo]]] = None
+        for rot_k in range(4):
+            rpts = {k: _rot_90(t_elec[k][0].x, t_elec[k][0].y, rot_k) for k in ("1", "2", "3", "4")}
+            sw_t_cx = sum(p[0] for p in rpts.values()) / 4.0
+            sw_t_cy = sum(p[1] for p in rpts.values()) / 4.0
+            for a0, a1 in ((k1_pair[0], k1_pair[1]), (k1_pair[1], k1_pair[0])):
+                for b0, b1 in ((k2_pair[0], k2_pair[1]), (k2_pair[1], k2_pair[0])):
+                    cand = {"1": a0, "2": a1, "3": b0, "4": b1}
+                    err = max(
+                        math.hypot(
+                            (rpts[k][0] - sw_t_cx) - (cand[k].x - sw_k_cx),
+                            (rpts[k][1] - sw_t_cy) - (cand[k].y - sw_k_cy),
+                        )
+                        for k in ("1", "2", "3", "4")
+                    )
+                    if err < best_sw_err:
+                        best_sw_err = err
+                        best_sw_map = {k: [v] for k, v in cand.items()}
+        if best_sw_map is not None:
+            k_elec = best_sw_map
 
     # 1. Exact electrical pad name parity
     t_names = set(t_elec.keys())
@@ -456,17 +516,47 @@ def compare_footprint(
             best_pad_errs = cur_errs
             best_t_centroid = (t_cx, t_cy)
 
-    # Generic IPC-7351 gullwing/SOT packages can differ by ~0.22 mm in pad toe/heel center
-    # (e.g., SOIC-8 1.55 mm vs 1.95 mm pad length, SOT-23 2.20 vs 1.87 mm row span) while
-    # sharing exact 0.000 mm pin pitch and full lead-tip solder overlap; keep strict 0.15 mm
-    # on connectors, switches, crystals, passives, and multi-row packages.
-    eff_tol_mm = 0.25 if fp_name in ("SOIC-8", "SOT-23-3") else tol_mm
-    for name, d, tpt, kpt in best_pad_errs:
-        if d > eff_tol_mm + 1e-6:
-            errors.append(
-                f"{fp_name}: pad '{name}' delta={d:.3f} mm > {eff_tol_mm:.2f} mm "
-                f"(tracera=({tpt[0]:.3f},{tpt[1]:.3f}) vs kicad=({kpt[0]:.3f},{kpt[1]:.3f}) @ rot={best_rot*90}deg)"
-            )
+    # Generic IPC-7351 gullwing/SOT packages can differ by ~0.22 mm along the toe/heel
+    # row-span axis (X in KiCad canonical frame) while sharing exact 0.000 mm pin pitch (Y).
+    # Enforce strict <= tol_mm (0.15 mm) along the pitch axis (Y) and allow <= 0.25 mm ONLY
+    # along the row-span axis (X) for SOIC-8 & SOT-23-3; keep strict Euclidean <= tol_mm
+    # on all other footprints.
+    if fp_name in ("SOIC-8", "SOT-23-3"):
+        tol_x = max(tol_mm, 0.25)
+        tol_y = tol_mm
+        for name, d, tpt, kpt in best_pad_errs:
+            dx = abs(tpt[0] - kpt[0])
+            dy = abs(tpt[1] - kpt[1])
+            if dx > tol_x + 1e-6 or dy > tol_y + 1e-6:
+                errors.append(
+                    f"{fp_name}: pad '{name}' axis delta=(dx={dx:.3f}, dy={dy:.3f}) mm "
+                    f"exceeds (tol_x={tol_x:.2f}, tol_y={tol_y:.2f}) mm "
+                    f"(tracera=({tpt[0]:.3f},{tpt[1]:.3f}) vs kicad=({kpt[0]:.3f},{kpt[1]:.3f}) @ rot={best_rot*90}deg)"
+                )
+    else:
+        for name, d, tpt, kpt in best_pad_errs:
+            if d > tol_mm + 1e-6:
+                errors.append(
+                    f"{fp_name}: pad '{name}' delta={d:.3f} mm > {tol_mm:.2f} mm "
+                    f"(tracera=({tpt[0]:.3f},{tpt[1]:.3f}) vs kicad=({kpt[0]:.3f},{kpt[1]:.3f}) @ rot={best_rot*90}deg)"
+                )
+
+    # 2b. Basic pad size sanity check on electrical pads (0.50 <= t_dim / k_dim <= 2.00)
+    for name in common_names:
+        tp = t_elec[name][0]
+        kp = k_elec[name][0]
+        if tp.shape == "custom" or kp.shape == "custom":
+            continue
+        t_dx, t_dy = _rotated_extents(tp.w, tp.h, tp.rot + best_rot * 90.0)
+        k_dx, k_dy = _rotated_extents(kp.w, kp.h, kp.rot)
+        for axis, td, kd in (("X", t_dx, k_dx), ("Y", t_dy, k_dy)):
+            if kd > 1e-6:
+                ratio = td / kd
+                if ratio < 0.50 or ratio > 2.00:
+                    errors.append(
+                        f"{fp_name}: pad '{name}' size {axis} ratio out of range [0.50, 2.00] "
+                        f"(tracera={td:.3f} mm vs kicad={kd:.3f} mm, ratio={ratio:.2f})"
+                    )
 
     # 3. Mechanical / shield / NPTH pads alignment (using the SAME rigid transform from electrical pads!)
     slot_max_err = 0.0
@@ -490,15 +580,16 @@ def compare_footprint(
                     errors.append(
                         f"{fp_name}: shield slot '{sp.num}' center delta={d:.3f} mm > {tol_mm:.2f} mm"
                     )
-                t_min, t_maj = sp.slot_dims
-                k_min, k_maj = kp.slot_dims
-                dw = abs(t_min - k_min)
-                dl = abs(t_maj - k_maj)
-                slot_len_max_err = max(slot_len_max_err, dw, dl)
-                if dw > tol_mm + 1e-6 or dl > tol_mm + 1e-6:
+                # Compare rotated slot (dx, dy) orientation in KiCad canonical frame!
+                t_dx, t_dy = _rotated_extents(sp.drill_w, sp.drill_h, sp.rot + best_rot * 90.0)
+                k_dx, k_dy = _rotated_extents(kp.drill_w, kp.drill_h, kp.rot)
+                ex = abs(t_dx - k_dx)
+                ey = abs(t_dy - k_dy)
+                slot_len_max_err = max(slot_len_max_err, ex, ey)
+                if ex > tol_mm + 1e-6 or ey > tol_mm + 1e-6:
                     errors.append(
-                        f"{fp_name}: shield slot '{sp.num}' drill size mismatch "
-                        f"(tracera={t_min:.3f}x{t_maj:.3f} vs kicad={k_min:.3f}x{k_maj:.3f} mm, tol={tol_mm:.2f} mm)"
+                        f"{fp_name}: shield slot '{sp.num}' drill size/orientation mismatch "
+                        f"(tracera={t_dx:.3f}x{t_dy:.3f} vs kicad={k_dx:.3f}x{k_dy:.3f} mm, tol={tol_mm:.2f} mm)"
                     )
 
             # Specifically check front-to-rear shield slot Y-span for USB-C HRO TYPE-C-31-M-12
@@ -515,25 +606,35 @@ def compare_footprint(
                         f"(tracera={t_span:.3f} mm vs kicad={k_span:.3f} mm, delta={span_err:.3f} mm > {tol_mm:.2f} mm)"
                     )
 
-    # SMD mechanical mount pads (e.g. JST-SH MP1/MP2 vs MP)
+    # SMD mechanical mount pads (e.g. JST-SH MP1/MP2 vs MP) — NEVER silently skip count mismatches!
     t_smd_m = [(*to_aligned(p), p) for p in t_mech if not p.is_pth_slot and not p.is_npth]
     k_smd_m = [(p.x - k_cx, p.y - k_cy, p) for p in k_mech if not p.is_pth_slot and not p.is_npth]
-    if k_smd_m and len(t_smd_m) == len(k_smd_m):
-        for sp, kp, d in _match_nearest(t_smd_m, k_smd_m):
-            if d > tol_mm + 1e-6:
-                errors.append(
-                    f"{fp_name}: mount pad '{sp.num}' delta={d:.3f} mm > {tol_mm:.2f} mm"
-                )
+    if k_smd_m or t_smd_m:
+        if len(t_smd_m) != len(k_smd_m):
+            errors.append(
+                f"{fp_name}: mount pad count mismatch (tracera={len(t_smd_m)} vs kicad={len(k_smd_m)})"
+            )
+        else:
+            for sp, kp, d in _match_nearest(t_smd_m, k_smd_m):
+                if d > tol_mm + 1e-6:
+                    errors.append(
+                        f"{fp_name}: mount pad '{sp.num}' delta={d:.3f} mm > {tol_mm:.2f} mm"
+                    )
 
-    # NPTH alignment pegs (e.g. USB-C PEG1/PEG2)
+    # NPTH alignment pegs (e.g. USB-C PEG1/PEG2) — NEVER silently skip count mismatches!
     t_npth = [(*to_aligned(p), p) for p in t_mech if p.is_npth]
     k_npth = [(p.x - k_cx, p.y - k_cy, p) for p in k_mech if p.is_npth]
-    if k_npth and len(t_npth) == len(k_npth):
-        for sp, kp, d in _match_nearest(t_npth, k_npth):
-            if d > tol_mm + 1e-6:
-                errors.append(
-                    f"{fp_name}: NPTH peg '{sp.num or 'NPTH'}' delta={d:.3f} mm > {tol_mm:.2f} mm"
-                )
+    if k_npth or t_npth:
+        if len(t_npth) != len(k_npth):
+            errors.append(
+                f"{fp_name}: NPTH alignment peg count mismatch (tracera={len(t_npth)} vs kicad={len(k_npth)})"
+            )
+        else:
+            for sp, kp, d in _match_nearest(t_npth, k_npth):
+                if d > tol_mm + 1e-6:
+                    errors.append(
+                        f"{fp_name}: NPTH peg '{sp.num or 'NPTH'}' delta={d:.3f} mm > {tol_mm:.2f} mm"
+                    )
 
     extra_info = ""
     if k_slots:
@@ -572,12 +673,21 @@ def resolve_kicad_mod(lib_dir: str, fp_name: str) -> Optional[str]:
 
 def run_self_test() -> int:
     # Synthetic USB-C footprint (exact KiCad HRO TYPE-C-31-M-12 geometry: A8=+1.25, B5=+1.75)
-    def mk_usbc(swap_a8_b5: bool = False, bad_slot_len: bool = False, rot90: bool = False) -> str:
+    def mk_usbc(
+        swap_a8_b5: bool = False,
+        bad_slot_len: bool = False,
+        rot_slot_90: bool = False,
+        rot90: bool = False,
+        tiny_pad: bool = False,
+        drop_npth: bool = False,
+    ) -> str:
         a8_x = 1.75 if swap_a8_b5 else 1.25
         b5_x = 1.25 if swap_a8_b5 else 1.75
         sl_front = 1.80 if bad_slot_len else 1.20
+        sh1_drill = f"(drill oval {sl_front} 0.6)" if rot_slot_90 else f"(drill oval 0.6 {sl_front})"
+        a1_sz = (0.01, 0.01) if tiny_pad else (0.60, 1.15)
         raw_pads = [
-            ("A1B12", "smd", "roundrect", -3.20, -6.30, 0.60, 1.15, ""),
+            ("A1B12", "smd", "roundrect", -3.20, -6.30, a1_sz[0], a1_sz[1], ""),
             ("A4B9", "smd", "roundrect", -2.40, -6.30, 0.55, 1.15, ""),
             ("B8", "smd", "roundrect", -1.75, -6.30, 0.28, 1.15, ""),
             ("A5", "smd", "roundrect", -1.25, -6.30, 0.28, 1.15, ""),
@@ -589,17 +699,27 @@ def run_self_test() -> int:
             ("B5", "smd", "roundrect", b5_x, -6.30, 0.28, 1.15, ""),
             ("B4A9", "smd", "roundrect", 2.40, -6.30, 0.55, 1.15, ""),
             ("B1A12", "smd", "roundrect", 3.20, -6.30, 0.60, 1.15, ""),
-            ("SH1", "thru_hole", "oval", -4.32, -1.205, 1.00, sl_front + 0.4, f"(drill oval 0.6 {sl_front})"),
+            ("SH1", "thru_hole", "oval", -4.32, -1.205, 1.00, sl_front + 0.4, sh1_drill),
             ("SH2", "thru_hole", "oval", 4.32, -1.205, 1.00, sl_front + 0.4, f"(drill oval 0.6 {sl_front})"),
             ("SH3", "thru_hole", "oval", -4.32, -5.385, 1.00, 2.10, "(drill oval 0.6 1.7)"),
             ("SH4", "thru_hole", "oval", 4.32, -5.385, 1.00, 2.10, "(drill oval 0.6 1.7)"),
+            ("", "np_thru_hole", "circle", -2.89, -5.05, 0.65, 0.65, "(drill 0.65)"),
         ]
+        if not drop_npth:
+            raw_pads.append(("", "np_thru_hole", "circle", 2.89, -5.05, 0.65, 0.65, "(drill 0.65)"))
         lines = ['(footprint "tracera:USB_C_Receptacle_HRO_TYPE-C-31-M-12" (layer "F.Cu")']
         for num, pt, sh, x, y, w, h, dr in raw_pads:
+            rot_str = ""
             if rot90:
                 x, y = -y + 10.0, x - 5.0
-            ly = '"*.Cu" "*.Mask"' if pt == "thru_hole" else '"F.Cu" "F.Paste" "F.Mask"'
-            lines.append(f'  (pad "{num}" {pt} {sh} (at {x} {y}) (size {w} {h}) {dr} (layers {ly}))')
+                rot_str = " 90"
+            if pt == "np_thru_hole":
+                ly = '"*.Cu" "*.Mask"'
+            elif pt == "thru_hole":
+                ly = '"*.Cu" "*.Mask"'
+            else:
+                ly = '"F.Cu" "F.Paste" "F.Mask"'
+            lines.append(f'  (pad "{num}" {pt} {sh} (at {x} {y}{rot_str}) (size {w} {h}) {dr} (layers {ly}))')
         lines.append(")")
         return "\n".join(lines)
 
@@ -626,11 +746,151 @@ def run_self_test() -> int:
     # 3. Wrong shield slot length MUST FAIL
     _, _, t_slot_pads = extract_pads_from_footprint(parse_sexpr(mk_usbc(bad_slot_len=True)))
     ok_sl, errs_sl, _ = compare_footprint("USB_C_Receptacle_HRO_TYPE-C-31-M-12", t_slot_pads, k_pads)
-    if ok_sl or not any("drill size mismatch" in e for e in errs_sl):
+    if ok_sl or not any("drill size/orientation mismatch" in e for e in errs_sl):
         print(f"SELF-TEST FAIL (wrong shield slot length NOT caught): ok={ok_sl} errs={errs_sl}", file=sys.stderr)
         return 1
 
-    print(f"PASS [verify_kicad_footprints --self-test] {summary} | caught: A8/B5-swap, slot-length-mismatch")
+    # 4. 90-deg rotated shield slot (1.2x0.6 vs 0.6x1.2) MUST FAIL
+    _, _, t_rslot = extract_pads_from_footprint(parse_sexpr(mk_usbc(rot_slot_90=True)))
+    ok_rs, errs_rs, _ = compare_footprint("USB_C_Receptacle_HRO_TYPE-C-31-M-12", t_rslot, k_pads)
+    if ok_rs or not any("drill size/orientation mismatch" in e for e in errs_rs):
+        print(f"SELF-TEST FAIL (90-deg rotated slot NOT caught): ok={ok_rs} errs={errs_rs}", file=sys.stderr)
+        return 1
+
+    # 5. Bogus 0.01x0.01 mm electrical pad MUST FAIL
+    _, _, t_tiny = extract_pads_from_footprint(parse_sexpr(mk_usbc(tiny_pad=True)))
+    ok_tn, errs_tn, _ = compare_footprint("USB_C_Receptacle_HRO_TYPE-C-31-M-12", t_tiny, k_pads)
+    if ok_tn or not any("size" in e and "ratio out of range" in e for e in errs_tn):
+        print(f"SELF-TEST FAIL (bogus 0.01x0.01 pad NOT caught): ok={ok_tn} errs={errs_tn}", file=sys.stderr)
+        return 1
+
+    # 6. Missing NPTH alignment peg count mismatch MUST FAIL
+    _, _, t_npth_m = extract_pads_from_footprint(parse_sexpr(mk_usbc(drop_npth=True)))
+    ok_np, errs_np, _ = compare_footprint("USB_C_Receptacle_HRO_TYPE-C-31-M-12", t_npth_m, k_pads)
+    if ok_np or not any("NPTH alignment peg count mismatch" in e for e in errs_np):
+        print(f"SELF-TEST FAIL (NPTH count mismatch NOT caught): ok={ok_np} errs={errs_np}", file=sys.stderr)
+        return 1
+
+    # 7. SMD mount pad count mismatch (JST-SH missing MP2) MUST FAIL
+    def mk_jst(n_mp: int) -> List[PadInfo]:
+        pads = [
+            PadInfo(str(i + 1), "smd", "roundrect", -1.5 + i * 1.0, -2.0, 0.0, 0.6, 1.55, False, 0.0, 0.0, ["F.Cu"])
+            for i in range(4)
+        ]
+        if n_mp >= 1:
+            pads.append(PadInfo("MP1", "smd", "roundrect", -2.8, 1.875, 0.0, 1.2, 1.8, False, 0.0, 0.0, ["F.Cu"]))
+        if n_mp >= 2:
+            pads.append(PadInfo("MP2", "smd", "roundrect", 2.8, 1.875, 0.0, 1.2, 1.8, False, 0.0, 0.0, ["F.Cu"]))
+        return pads
+
+    ok_mp, errs_mp, _ = compare_footprint("JST_SH_SM04B-SRSS-TB", mk_jst(1), mk_jst(2))
+    if ok_mp or not any("mount pad count mismatch" in e for e in errs_mp):
+        print(f"SELF-TEST FAIL (mount pad count mismatch NOT caught): ok={ok_mp} errs={errs_mp}", file=sys.stderr)
+        return 1
+
+    # 8. Special case 3 scoping: ONLY DPAK/TO-252 and overlapping within 0.05 mm
+    dpak_t = [
+        PadInfo("1", "smd", "roundrect", -2.286, 4.0, 0.0, 1.6, 3.0, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("2", "smd", "rect", 0.0, -2.4, 0.0, 6.6, 6.2, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("3", "smd", "roundrect", 2.286, 4.0, 0.0, 1.6, 3.0, False, 0.0, 0.0, ["F.Cu"]),
+    ]
+    dpak_k_ok = list(dpak_t) + [
+        PadInfo("2", "smd", "rect", 0.0, -5.0, 0.0, 2.0, 1.0, False, 0.0, 0.0, ["F.Cu"]),  # overlaps within 0.05 mm
+    ]
+    ok_dp, errs_dp, _ = compare_footprint("DPAK", dpak_t, dpak_k_ok)
+    if not ok_dp:
+        print(f"SELF-TEST FAIL (valid DPAK composite tab rejected): {errs_dp}", file=sys.stderr)
+        return 1
+    dpak_k_far = list(dpak_t) + [
+        PadInfo("2", "smd", "rect", 0.0, -9.8, 0.0, 1.0, 1.0, False, 0.0, 0.0, ["F.Cu"]),  # 3.8 mm outside main!
+    ]
+    ok_df, errs_df, _ = compare_footprint("DPAK", dpak_t, dpak_k_far)
+    if ok_df or not any("multiplicity mismatch" in e for e in errs_df):
+        print(f"SELF-TEST FAIL (distant DPAK sub-pad falsely collapsed): ok={ok_df} errs={errs_df}", file=sys.stderr)
+        return 1
+    ok_non_dpak, errs_nd, _ = compare_footprint("SOT-23-3", dpak_t, dpak_k_ok)
+    if ok_non_dpak or not any("multiplicity mismatch" in e for e in errs_nd):
+        print(f"SELF-TEST FAIL (non-DPAK duplicate pad falsely collapsed): ok={ok_non_dpak} errs={errs_nd}", file=sys.stderr)
+        return 1
+
+    # 9. Axis-specific tolerance for SOIC-8 & SOT-23-3:
+    #    Allow <= 0.25 mm along row-span X, keep strict <= 0.15 mm along pitch Y!
+    def mk_soic(x_half: float, y_shift_p1: float = 0.0) -> List[PadInfo]:
+        ys = [-1.905, -0.635, 0.635, 1.905]
+        pads = [
+            PadInfo(str(i + 1), "smd", "roundrect", -x_half, ys[i] + (y_shift_p1 if i == 0 else 0.0), 0.0, 1.6, 0.6, False, 0.0, 0.0, ["F.Cu"])
+            for i in range(4)
+        ]
+        for i in range(4):
+            pads.append(PadInfo(str(5 + i), "smd", "roundrect", x_half, ys[3 - i], 0.0, 1.6, 0.6, False, 0.0, 0.0, ["F.Cu"]))
+        return pads
+
+    ok_s8_x, errs_s8_x, _ = compare_footprint("SOIC-8", mk_soic(2.70), mk_soic(2.475))
+    if not ok_s8_x:
+        print(f"SELF-TEST FAIL (SOIC-8 legal 0.225mm X row-span delta rejected): {errs_s8_x}", file=sys.stderr)
+        return 1
+    ok_s8_y, errs_s8_y, _ = compare_footprint("SOIC-8", mk_soic(2.475, y_shift_p1=0.20), mk_soic(2.475))
+    if ok_s8_y or not any("axis delta" in e for e in errs_s8_y):
+        print(f"SELF-TEST FAIL (SOIC-8 0.20mm Y pitch-axis error NOT caught): ok={ok_s8_y} errs={errs_s8_y}", file=sys.stderr)
+        return 1
+
+    sot23_k = [
+        PadInfo("1", "smd", "roundrect", -0.9375, -0.95, 0.0, 1.475, 0.6, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("2", "smd", "roundrect", -0.9375, 0.95, 0.0, 1.475, 0.6, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("3", "smd", "roundrect", 0.9375, 0.0, 0.0, 1.475, 0.6, False, 0.0, 0.0, ["F.Cu"]),
+    ]
+    sot23_t_ok = [
+        PadInfo("1", "smd", "roundrect", -0.95, 1.10, 0.0, 0.6, 1.1, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("2", "smd", "roundrect", 0.95, 1.10, 0.0, 0.6, 1.1, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("3", "smd", "roundrect", 0.0, -1.10, 0.0, 0.6, 1.1, False, 0.0, 0.0, ["F.Cu"]),
+    ]
+    ok_s23_x, errs_s23_x, _ = compare_footprint("SOT-23-3", sot23_t_ok, sot23_k)
+    if not ok_s23_x:
+        print(f"SELF-TEST FAIL (SOT-23-3 legal X row-span delta rejected): {errs_s23_x}", file=sys.stderr)
+        return 1
+    sot23_t_bad_y = [
+        PadInfo("1", "smd", "roundrect", -1.15, 1.10, 0.0, 0.6, 1.1, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("2", "smd", "roundrect", 1.15, 1.10, 0.0, 0.6, 1.1, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("3", "smd", "roundrect", 0.0, -1.10, 0.0, 0.6, 1.1, False, 0.0, 0.0, ["F.Cu"]),
+    ]
+    ok_s23_y, errs_s23_y, _ = compare_footprint("SOT-23-3", sot23_t_bad_y, sot23_k)
+    if ok_s23_y or not any("axis delta" in e for e in errs_s23_y):
+        print(f"SELF-TEST FAIL (SOT-23-3 Y pitch-axis error NOT caught): ok={ok_s23_y} errs={errs_s23_y}", file=sys.stderr)
+        return 1
+
+    # 10. SW_Tactile_SMD_TS-1187A duplicate pad matching (Tracera 1,2,3,4 vs KiCad 1,1,2,2)
+    sw_kicad = [
+        PadInfo("1", "smd", "rect", -3.0, -1.875, 0.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("1", "smd", "rect", 3.0, -1.875, 0.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("2", "smd", "rect", -3.0, 1.875, 0.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("2", "smd", "rect", 3.0, 1.875, 0.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+    ]
+    sw_tracera_ok = [
+        PadInfo("1", "smd", "roundrect", -1.875, -3.0, 90.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("2", "smd", "roundrect", -1.875, 3.0, 90.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("3", "smd", "roundrect", 1.875, -3.0, 90.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("4", "smd", "roundrect", 1.875, 3.0, 90.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+    ]
+    ok_sw_t, errs_sw_t, _ = compare_footprint("SW_Tactile_SMD_TS-1187A", sw_tracera_ok, sw_kicad)
+    if not ok_sw_t:
+        print(f"SELF-TEST FAIL (clean rotated TS-1187A rejected): {errs_sw_t}", file=sys.stderr)
+        return 1
+    sw_tracera_bad = [
+        PadInfo("1", "smd", "roundrect", -3.0, -1.875, 0.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("2", "smd", "roundrect", 3.0, 1.875, 0.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),  # diagonal swap!
+        PadInfo("3", "smd", "roundrect", -3.0, 1.875, 0.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+        PadInfo("4", "smd", "roundrect", 3.0, -1.875, 0.0, 1.4, 1.0, False, 0.0, 0.0, ["F.Cu"]),
+    ]
+    ok_sw_b, errs_sw_b, _ = compare_footprint("SW_Tactile_SMD_TS-1187A", sw_tracera_bad, sw_kicad)
+    if ok_sw_b:
+        print(f"SELF-TEST FAIL (swapped TS-1187A pairs NOT caught): errs={errs_sw_b}", file=sys.stderr)
+        return 1
+
+    print(
+        f"PASS [verify_kicad_footprints --self-test] {summary} | "
+        "caught: A8/B5-swap, slot-len, slot-90deg-rot, tiny-pad-size, NPTH-count, MP-count, "
+        "DPAK-scope, SOIC-8-Y-pitch, TS-1187A-pair-swap"
+    )
     return 0
 
 
@@ -663,26 +923,27 @@ def main(argv: Sequence[str]) -> int:
     print(f"[verify_kicad_footprints] Comparing against KiCad library: {lib_dir} (tol={args.tol:.2f} mm)")
     all_errors: List[str] = []
     compared = 0
-    seen_fps: set[str] = set()
+    seen_fps: set[Tuple[str, str]] = set()
 
     for pcb_path in args.kicad_pcb:
         fps = load_pcb_footprints(pcb_path)
-        for refdes, fp_name, _layer, t_pads in fps:
-            if fp_name not in FOOTPRINT_MAP or fp_name in seen_fps:
+        for refdes, fp_name, layer, t_pads in fps:
+            fp_key = (fp_name, layer)
+            if fp_name not in FOOTPRINT_MAP or fp_key in seen_fps:
                 continue
             mod_path = resolve_kicad_mod(lib_dir, fp_name)
             if mod_path is None:
                 print(f"  SKIP [{refdes} {fp_name}]: no matching .kicad_mod found in {lib_dir}")
                 continue
-            seen_fps.add(fp_name)
+            seen_fps.add(fp_key)
             compared += 1
             _, k_pads = load_kicad_mod(mod_path)
             ok, errs, summary = compare_footprint(fp_name, t_pads, k_pads, tol_mm=args.tol)
             rel_mod = os.path.relpath(mod_path, lib_dir)
             if ok:
-                print(f"  PASS [{refdes}] {summary} (vs {rel_mod})")
+                print(f"  PASS [{refdes} {layer}] {summary} (vs {rel_mod})")
             else:
-                print(f"  FAIL [{refdes}] {fp_name} (vs {rel_mod}):", file=sys.stderr)
+                print(f"  FAIL [{refdes} {layer}] {fp_name} (vs {rel_mod}):", file=sys.stderr)
                 for e in errs:
                     print(f"    - {e}", file=sys.stderr)
                 all_errors.extend(errs)

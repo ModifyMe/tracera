@@ -415,6 +415,7 @@ function buildCuratedTable(): BasicPartEntry[] {
           height_nm: 1_800_000,
           pin_aliases: { GND: ["1"], VOUT: ["2", "4"], VIN: ["3"] },
           pin_types: { "1": "pwr_in", "2": "pwr_out", "3": "pwr_in", "4": "pwr_out" },
+          internal_groups: [["2", "4"]],
         }),
     },
     {
@@ -436,6 +437,7 @@ function buildCuratedTable(): BasicPartEntry[] {
           height_nm: 1_800_000,
           pin_aliases: { GND: ["1"], VOUT: ["2", "4"], VIN: ["3"] },
           pin_types: { "1": "pwr_in", "2": "pwr_out", "3": "pwr_in", "4": "pwr_out" },
+          internal_groups: [["2", "4"]],
         }),
     },
     {
@@ -508,7 +510,7 @@ function buildCuratedTable(): BasicPartEntry[] {
           "4": "pwr_in",
           "5": "bidir",
           "6": "bidir",
-          "7": "in",
+          "7": "nc",
           "8": "out",
           "9": "in",
           "10": "in",

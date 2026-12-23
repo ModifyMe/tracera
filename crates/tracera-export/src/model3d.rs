@@ -77,15 +77,38 @@ fn is_physical_component(comp: &Component) -> bool {
         || fp.starts_with("testpoint"))
 }
 
+/// Strip leading panelization prefix `P<digits>x<digits>_` (case-insensitive `P`/`x`)
+/// without disturbing underscored component refdes names such as `C_IN`, `C_OUT`, `L_1`, or `SW_1`.
+fn strip_panel_prefix(refdes: &str) -> &str {
+    let bytes = refdes.as_bytes();
+    if !matches!(bytes.first(), Some(b'P' | b'p')) {
+        return refdes;
+    }
+    let mut i = 1;
+    let d1_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == d1_start || i >= bytes.len() || !matches!(bytes[i], b'x' | b'X') {
+        return refdes;
+    }
+    i += 1;
+    let d2_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == d2_start || i + 1 >= bytes.len() || bytes[i] != b'_' {
+        return refdes;
+    }
+    &refdes[i + 1..]
+}
+
 /// Package-type 3D height heuristic (nm) and glTF PBR material index.
 fn component_height_and_material(comp: &Component) -> (i64, usize) {
     let fp = comp.footprint_name.to_ascii_lowercase();
     let ref_up = comp.refdes.to_ascii_uppercase();
-    // Strip panel prefix `P1x1_` if present to inspect base refdes prefix
-    let base_ref = ref_up
-        .rsplit_once('_')
-        .map(|(_, tail)| tail)
-        .unwrap_or(ref_up.as_str());
+    // Strip panel prefix `P<r>x<c>_` if present to inspect base refdes prefix
+    let base_ref = strip_panel_prefix(&ref_up);
 
     let (default_h, mat) = if fp.contains("usb") {
         (3_200_000, MAT_CONN_SILVER)
@@ -1220,8 +1243,18 @@ pub fn export_gltf_parts(state: &BoardState) -> Result<String, CoreError> {
     let mut gltf_meshes: Vec<MeshEntry> = Vec::new();
     let mut nodes: Vec<NodeEntry> = Vec::new();
 
+    let comp_names: std::collections::BTreeSet<&str> =
+        st.components.keys().map(|s| s.as_str()).collect();
+    let mut used_layer_names: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
     let mut push_layer_node =
-        |name: String, prim_mesh: &PrimMesh, mat_idx: usize| {
+        |base_name: String, prim_mesh: &PrimMesh, mat_idx: usize| {
+            let mut name = base_name;
+            while comp_names.contains(name.as_str()) || used_layer_names.contains(&name) {
+                name = format!("Layer_{}", name);
+            }
+            used_layer_names.insert(name.clone());
             let mesh_idx = pack_prim_mesh(prim_mesh, mat_idx, &mut bin, &mut views, &mut accessors)
                 .map(|prim| {
                     let idx = gltf_meshes.len();
@@ -2528,6 +2561,130 @@ mod tests {
                 .unwrap()
                 .len(),
             16
+        );
+    }
+
+    #[test]
+    fn test_strip_panel_prefix_material_classification_and_layer_node_collision() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        use tracera_core::{
+            json::{parse_json_with_limit, Json},
+            BoardOutline, BoardState, Component, Layer, MountType, Pt, RectNm, NM_PER_MM,
+        };
+
+        // 1. Unit checks for strip_panel_prefix
+        assert_eq!(strip_panel_prefix("P1x1_C_IN"), "C_IN");
+        assert_eq!(strip_panel_prefix("P1X1_C_IN"), "C_IN");
+        assert_eq!(strip_panel_prefix("C_IN"), "C_IN");
+        assert_eq!(strip_panel_prefix("P2x3_R1"), "R1");
+        assert_eq!(strip_panel_prefix("P12x34_SW_1"), "SW_1");
+        assert_eq!(strip_panel_prefix("L_1"), "L_1");
+        assert_eq!(strip_panel_prefix("P_1"), "P_1");
+        assert_eq!(strip_panel_prefix("P1_C1"), "P1_C1");
+        assert_eq!(strip_panel_prefix("P1x1_"), "P1x1_");
+
+        let mk_0603 = |refdes: &str, x_mm: i64| Component {
+            refdes: refdes.into(),
+            footprint_name: "0603".into(),
+            value: "100n".into(),
+            lcsc: None,
+            mpn: None,
+            voltage_rating_mv: None,
+            power_rating_mw: None,
+            sch_group: None,
+            mount_type: MountType::Smd,
+            dnp: false,
+            side: Layer::Top,
+            pos: Pt::new(x_mm * NM_PER_MM, 10 * NM_PER_MM),
+            rot_mdeg: 0,
+            locked: false,
+            allow_edge_overhang: false,
+            edge_datum_local: Pt::default(),
+            cpl_rot_offset_mdeg: 0,
+            cpl_xy_offset_nm: Pt::default(),
+            height_nm: None,
+            model3d: None,
+            courtyard: RectNm::new(-1_000_000, -500_000, 1_000_000, 500_000),
+            courtyard_extra: vec![],
+            body: RectNm::new(-800_000, -400_000, 800_000, 400_000),
+            pads: vec![],
+            pin_aliases: BTreeMap::new(),
+            nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: BTreeSet::new(),
+            silk: vec![],
+            thermal_vias: vec![],
+        };
+
+        let c_in = mk_0603("C_IN", 4);
+        let p_c_in = mk_0603("P1x1_C_IN", 8);
+        let c1 = mk_0603("C1", 12);
+        let c_a = mk_0603("C_A", 16);
+        let r_a = mk_0603("R_A", 20);
+        let sw_1 = mk_0603("SW_1", 24);
+        let l_1 = mk_0603("L_1", 28);
+        // Component whose refdes collides with reserved layer node name "Board_FR4"
+        let colliding = mk_0603("Board_FR4", 32);
+
+        // 2. Underscored caps/inductors/switches keep their proper material & height
+        assert_eq!(component_height_and_material(&c_in).1, MAT_CAP_TAN);
+        assert_eq!(component_height_and_material(&p_c_in).1, MAT_CAP_TAN);
+        assert_eq!(component_height_and_material(&c1).1, MAT_CAP_TAN);
+        assert_eq!(component_height_and_material(&c_a).1, MAT_CAP_TAN);
+        assert_eq!(component_height_and_material(&l_1).1, MAT_CAP_TAN);
+        assert_eq!(component_height_and_material(&r_a).1, MAT_IC_DARK);
+        assert_eq!(component_height_and_material(&sw_1), (2_500_000, MAT_CONN_SILVER));
+
+        // 3. In export_gltf_parts: C_IN, P1x1_C_IN, C1, C_A all share the cap mesh,
+        //    R_A uses a distinct resistor mesh, and colliding refdes "Board_FR4" keeps
+        //    its exact refdes while the substrate node is disambiguated to "Layer_Board_FR4".
+        let mut st = BoardState::new();
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            40 * NM_PER_MM,
+            20 * NM_PER_MM,
+            1_600_000,
+            1,
+        )));
+        let mut comps = BTreeMap::new();
+        for c in [c_in, p_c_in, c1, c_a, r_a, sw_1, l_1, colliding] {
+            comps.insert(c.refdes.clone(), c);
+        }
+        st.components = Arc::new(comps);
+
+        let gltf = export_gltf_parts(&st).unwrap();
+        let doc: Json = parse_json_with_limit(&gltf, 16 * 1024 * 1024).unwrap();
+        let nodes = doc.get("nodes").unwrap().as_arr().unwrap();
+
+        let mut node_by_name: BTreeMap<String, &Json> = BTreeMap::new();
+        for n in nodes {
+            let name = n.get("name").unwrap().as_str().unwrap().to_string();
+            assert!(
+                node_by_name.insert(name.clone(), n).is_none(),
+                "duplicate glTF node name '{}'",
+                name
+            );
+        }
+
+        let m_c_in = node_by_name["C_IN"].get("mesh").unwrap().as_i64().unwrap();
+        let m_p_c_in = node_by_name["P1x1_C_IN"].get("mesh").unwrap().as_i64().unwrap();
+        let m_c1 = node_by_name["C1"].get("mesh").unwrap().as_i64().unwrap();
+        let m_c_a = node_by_name["C_A"].get("mesh").unwrap().as_i64().unwrap();
+        let m_r_a = node_by_name["R_A"].get("mesh").unwrap().as_i64().unwrap();
+        assert_eq!(m_c_in, m_p_c_in);
+        assert_eq!(m_c_in, m_c1);
+        assert_eq!(m_c_in, m_c_a);
+        assert_ne!(m_r_a, m_c_a, "R_A must not share a mesh with C_A");
+
+        // Layer node disambiguation on refdes collision
+        assert!(
+            node_by_name.contains_key("Layer_Board_FR4"),
+            "FR-4 substrate node should be disambiguated to Layer_Board_FR4"
+        );
+        let comp_node = node_by_name["Board_FR4"];
+        assert!(
+            comp_node.get("translation").is_some() && comp_node.get("rotation").is_some(),
+            "component node 'Board_FR4' must retain its refdes and transform"
         );
     }
 }

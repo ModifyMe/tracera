@@ -1,5 +1,5 @@
 # Release-size: let LLD fold byte-identical functions / read-only data (generic monomorphizations,
-# std + i_overlay sort instantiations, drop glue). Saves ~62 KiB of the 2.5 MiB CI budget with no
+# std + i_overlay sort instantiations, drop glue). Saves ~62 KiB of the 5.0 MiB CI budget with no
 # behaviour change (Rust guarantees nothing about function-pointer / vtable address uniqueness).
 # Scoped to x86_64 Linux, where stable rustc (>= 1.90) links with its bundled `rust-lld`; the
 # aarch64 cross build (gcc / GNU ld) and macOS / Windows targets are unaffected.
