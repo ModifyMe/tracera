@@ -147,6 +147,7 @@ enum Val {
         custom_ref: Option<String>,
         unused_nc: bool,
         explicit_rot: bool,
+        user_named_pads: BTreeSet<String>,
     },
     CompRef(String),
     PadRefs(Vec<PadRef>),
@@ -723,6 +724,7 @@ fn make_comp_draft(comp: Component, unused_nc: bool) -> Val {
         custom_ref: None,
         unused_nc,
         explicit_rot: false,
+        user_named_pads: BTreeSet::new(),
     }
 }
 
@@ -890,6 +892,7 @@ pub fn eval_script_with_forced_rules(
         in_trc_delta: false,
         in_top_level_stmt: false,
         auto_unused_nc_comps: BTreeSet::new(),
+        user_named_pads: BTreeMap::new(),
         module_nets: Vec::new(),
         clusters: Vec::new(),
         outcome: EvalOutcome::default(),
@@ -981,6 +984,8 @@ struct Evaluator<'a> {
     in_trc_delta: bool,
     in_top_level_stmt: bool,
     auto_unused_nc_comps: BTreeSet<String>,
+    /// Physical pad IDs explicitly named by the user via `| pins(...)`, keyed by refdes.
+    user_named_pads: BTreeMap<String, BTreeSet<String>>,
     module_nets: Vec<String>,
     /// Script-local `cluster([...])` groups pulled together by `autoplace()`.
     clusters: Vec<Vec<String>>,
@@ -1136,6 +1141,68 @@ fn is_power_or_ground_pad(comp: &Component, pad: &Pad) -> bool {
     comp.pin_aliases
         .iter()
         .any(|(alias, ids)| ids.iter().any(|id| id == &pad.id) && is_power_or_ground_pin_name(alias))
+}
+
+fn is_critical_control_atom(up: &str) -> bool {
+    if up.is_empty() {
+        return false;
+    }
+    let s = up.trim_start_matches(['/', '~', '!']);
+    if matches!(
+        s,
+        "NRST"
+            | "RST"
+            | "RSTN"
+            | "RESET"
+            | "NRESET"
+            | "RESETN"
+            | "BOOT"
+            | "BOOT0"
+            | "BOOT1"
+            | "VCAP"
+            | "VCAP1"
+            | "VCAP2"
+            | "VREF"
+            | "VREF+"
+            | "VREF-"
+            | "VREFP"
+            | "VREFN"
+            | "EN"
+            | "ENABLE"
+            | "SWDIO"
+            | "SWCLK"
+    ) {
+        return true;
+    }
+    for pfx in ["BOOT", "VCAP", "VREF"] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if a pin name or alias represents a critical reset/boot/vcap/vref/enable/debug pin
+/// that `unused_nc()` must NEVER auto-mark as NC.
+fn is_critical_control_pin_name(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    if is_critical_control_atom(&up) {
+        return true;
+    }
+    up.split(|c: char| matches!(c, '_' | '-' | '/' | '.' | ':') || c.is_ascii_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .any(is_critical_control_atom)
+}
+
+fn is_critical_control_pad(comp: &Component, pad: &Pad) -> bool {
+    if is_critical_control_pin_name(&pad.id) {
+        return true;
+    }
+    comp.pin_aliases.iter().any(|(alias, ids)| {
+        ids.iter().any(|id| id == &pad.id) && is_critical_control_pin_name(alias)
+    })
 }
 
 fn is_rect_outline(outline: &BoardOutline) -> bool {
@@ -1345,10 +1412,16 @@ impl<'a> Evaluator<'a> {
                 {
                     continue;
                 }
+                let user_named = self.user_named_pads.get(refdes);
                 for pad in &comp.pads {
                     if pad.has_copper() {
                         if connected.binary_search(&(refdes.as_str(), pad.id.as_str())).is_err() {
-                            if !is_power_or_ground_pad(comp, pad) {
+                            let is_user_named =
+                                user_named.is_some_and(|set| set.contains(&pad.id));
+                            if !is_power_or_ground_pad(comp, pad)
+                                && !is_critical_control_pad(comp, pad)
+                                && !is_user_named
+                            {
                                 comp.nc_pads.insert(pad.id.clone());
                             }
                         } else if pad.pin_type != PinType::Nc {
@@ -1513,6 +1586,7 @@ impl<'a> Evaluator<'a> {
                     custom_ref,
                     unused_nc,
                     explicit_rot,
+                    user_named_pads,
                 } = val
                 {
                     if comp.mount_type == MountType::Mech {
@@ -1538,6 +1612,7 @@ impl<'a> Evaluator<'a> {
                             constraint,
                             unused_nc,
                             explicit_rot,
+                            user_named_pads,
                             *line,
                         );
                     }
@@ -1557,6 +1632,7 @@ impl<'a> Evaluator<'a> {
                 custom_ref,
                 unused_nc,
                 explicit_rot,
+                user_named_pads,
             } => {
                 let refdes = custom_ref.unwrap_or_else(|| name.to_string());
                 self.commit_component(
@@ -1565,6 +1641,7 @@ impl<'a> Evaluator<'a> {
                     constraint,
                     unused_nc,
                     explicit_rot,
+                    user_named_pads,
                     line,
                 )?;
                 if name != refdes {
@@ -1589,6 +1666,7 @@ impl<'a> Evaluator<'a> {
                         custom_ref,
                         unused_nc,
                         explicit_rot,
+                        user_named_pads,
                     } = item
                     {
                         let refdes = custom_ref.unwrap_or_else(|| format!("{}_{}", name, idx));
@@ -1598,6 +1676,7 @@ impl<'a> Evaluator<'a> {
                             constraint,
                             unused_nc,
                             explicit_rot,
+                            user_named_pads,
                             line,
                         )?;
                         refs.push(ScalarValue::CompRef(refdes));
@@ -1663,6 +1742,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn commit_component(
         &mut self,
@@ -1671,6 +1751,7 @@ impl<'a> Evaluator<'a> {
         constraint: Option<PlacementConstraint>,
         unused_nc: bool,
         explicit_rot: bool,
+        user_named_pads: BTreeSet<String>,
         line: usize,
     ) -> Result<(), CoreError> {
         if refdes.trim().is_empty() {
@@ -1696,6 +1777,12 @@ impl<'a> Evaluator<'a> {
         }
         if unused_nc {
             self.auto_unused_nc_comps.insert(refdes.clone());
+        }
+        if !user_named_pads.is_empty() {
+            self.user_named_pads
+                .entry(refdes.clone())
+                .or_default()
+                .extend(user_named_pads);
         }
         comp.refdes = refdes.clone();
         Arc::make_mut(&mut self.state.components).insert(refdes.clone(), comp);
@@ -2519,6 +2606,7 @@ impl<'a> Evaluator<'a> {
                     custom_ref: None,
                     unused_nc: false,
                     explicit_rot: false,
+                    user_named_pads: BTreeSet::new(),
                 })
             }
             "hole" => {
@@ -3455,6 +3543,7 @@ impl<'a> Evaluator<'a> {
         Arc::make_mut(&mut self.state.placement_dag).remove(&refdes);
         Arc::make_mut(&mut self.state.placement_dirty).remove(&refdes);
         self.auto_unused_nc_comps.remove(&refdes);
+        self.user_named_pads.remove(&refdes);
         self.state.explicit_rot_refs.remove(&refdes);
         Arc::make_mut(&mut self.state.keepouts)
             .retain(|ko| ko.owner_ref.as_deref() != Some(refdes.as_str()));
@@ -5013,6 +5102,7 @@ impl<'a> Evaluator<'a> {
                 mut custom_ref,
                 mut unused_nc,
                 mut explicit_rot,
+                mut user_named_pads,
             } => {
                 if op == "unused_nc" {
                     reject_unknown_kwargs(&kw, &[], "unused_nc", line)?;
@@ -5030,6 +5120,11 @@ impl<'a> Evaluator<'a> {
                         &kw,
                         line,
                     )?;
+                    if op == "pins" {
+                        for (pad_key, _) in &kw.0 {
+                            user_named_pads.insert(pad_key.clone());
+                        }
+                    }
                     if op == "rot" {
                         explicit_rot = true;
                     }
@@ -5040,6 +5135,7 @@ impl<'a> Evaluator<'a> {
                     custom_ref,
                     unused_nc,
                     explicit_rot,
+                    user_named_pads,
                 })
             }
             Val::CompRef(refdes) => {
@@ -5083,6 +5179,12 @@ impl<'a> Evaluator<'a> {
                     &kw,
                     line,
                 )?;
+                if op == "pins" {
+                    let entry = self.user_named_pads.entry(refdes.clone()).or_default();
+                    for (pad_key, _) in &kw.0 {
+                        entry.insert(pad_key.clone());
+                    }
+                }
                 // Allow Turn-2 auto-orient passive to re-evaluate when a passive's `near()` constraint changes
                 if op == "near"
                     && comp.pads.len() == 2
@@ -5112,7 +5214,7 @@ impl<'a> Evaluator<'a> {
                 if geometry_changed {
                     Arc::make_mut(&mut self.state.placement_dirty).insert(refdes.clone());
                 }
-                if !matches!(op, "rating" | "group" | "height" | "model3d") {
+                if !matches!(op, "rating" | "group" | "height" | "model3d" | "waive") {
                     self.state.pours_dirty = true;
                 }
                 if let Some(ref prev) = prev_comp {
@@ -5158,6 +5260,9 @@ impl<'a> Evaluator<'a> {
         comps.insert(new_ref.to_string(), comp);
         if self.auto_unused_nc_comps.remove(old_ref) {
             self.auto_unused_nc_comps.insert(new_ref.to_string());
+        }
+        if let Some(pads) = self.user_named_pads.remove(old_ref) {
+            self.user_named_pads.insert(new_ref.to_string(), pads);
         }
         if self.state.explicit_rot_refs.remove(old_ref) {
             self.state.explicit_rot_refs.insert(new_ref.to_string());
@@ -5785,6 +5890,33 @@ impl<'a> Evaluator<'a> {
                         comp.nc_pads.insert(comp.pads[i].id.clone());
                         comp.pads[i].pin_type = PinType::Nc;
                     }
+                }
+                Ok(())
+            }
+            "waive" => {
+                reject_unknown_kwargs(kw, &[], "waive", line)?;
+                let list: &[Val] = match pos {
+                    [Val::List(xs)] => xs.as_slice(),
+                    [] => {
+                        return Err(line_err(
+                            line,
+                            "waive(...) expects one or more check code strings (e.g. \"usb_cc\", \"led_resistor\")",
+                        ))
+                    }
+                    _ => pos,
+                };
+                if list.is_empty() {
+                    return Err(line_err(
+                        line,
+                        "waive(...) expects one or more check code strings",
+                    ));
+                }
+                for item in list {
+                    let code = item.as_str(line, "waive")?.trim().to_ascii_lowercase();
+                    if code.is_empty() {
+                        return Err(line_err(line, "waive() check code cannot be empty"));
+                    }
+                    comp.waived_checks.insert(code);
                 }
                 Ok(())
             }
@@ -9350,6 +9482,7 @@ U_CUSTOM_PWR = custom_footprint("REG_V", [
   pad("V_OUT", (-1, 0), (0.8, 0.8)),
   pad("BATT+", (0, 0), (0.8, 0.8)),
   pad("EN", (1, 0), (0.8, 0.8)),
+  pad("STAT", (2, 0), (0.8, 0.8)),
 ]) | at(40, 28) | unused_nc()
 net("SIG1", [U_SOIC_UNPWR.1, R1.1])
 net("SIG2", [U_QFN_UNPWR.1, R1.2])
@@ -9378,11 +9511,11 @@ net("GND", [U_SOIC_PWR.4])
         assert!(st.components["U_SOIC_PWR"].nc_pads.contains("1"));
         assert!(!st.components["U_SOIC_PWR"].nc_pads.contains("4"));
         assert!(!st.components["U_SOIC_PWR"].nc_pads.contains("8"));
-        // Custom footprint with V_IN / V_OUT / BATT+: EN auto-NC'd, power pins NEVER auto-NC'd
+        // Custom footprint with V_IN / V_OUT / BATT+ / EN / STAT: STAT auto-NC'd; power & critical EN pins NEVER auto-NC'd
         let ucp = &st.components["U_CUSTOM_PWR"];
-        assert!(ucp.nc_pads.contains("EN"));
-        for pid in ["V_IN", "V_OUT", "BATT+"] {
-            assert!(!ucp.nc_pads.contains(pid), "power pin {pid} must NOT be auto-NC'd");
+        assert!(ucp.nc_pads.contains("STAT"));
+        for pid in ["V_IN", "V_OUT", "BATT+", "EN"] {
+            assert!(!ucp.nc_pads.contains(pid), "power/control pin {pid} must NOT be auto-NC'd");
         }
 
         // 3. Stmt::Assign rejected inside plugin trc_delta (cannot overwrite global scalars or rebind refdes)
@@ -10180,5 +10313,62 @@ net(\"N1\", [U1.1, R1.1, R2.1])
                 && e.get("refdes").and_then(Json::as_str) == Some("R10")
                 && e.get("line").and_then(Json::as_i64) == Some(1)
         }));
+    }
+
+    #[test]
+    fn test_finding3_waive_pipe_and_tightened_unused_nc() {
+        let src = r#"
+board(50, 30)
+D1 = led("0603", "red") | waive("led_resistor", "LED_POLARITY") | at(8, 8)
+U1 = qfn(16, pitch=0.5, body=3.0, epad=1.6, unused="nc")
+  | pins(1="VDD", 2="VSS", 3="NRST", 4="BOOT0", 5="USB_DP", 6="VDDA", 7="VCAP1", 8="SWDIO", 9="SWCLK")
+  | at(25, 15)
+U2 = custom_footprint("CTRL_IC", [
+  pad("VDD", (-3, 0), (0.6, 0.6)),
+  pad("GND", (-2, 0), (0.6, 0.6)),
+  pad("NRST", (-1, 0), (0.6, 0.6)),
+  pad("BOOT0", (0, 0), (0.6, 0.6)),
+  pad("VCAP", (1, 0), (0.6, 0.6)),
+  pad("SWDIO", (2, 0), (0.6, 0.6)),
+  pad("GPIO1", (3, 0), (0.6, 0.6)),
+]) | at(40, 15) | unused_nc()
+net("3V3", [U1.VDD, U2.VDD, D1.A]) | power_source()
+net("GND", [U1.VSS, U2.GND, D1.K])
+"#;
+        let mut st = BoardState::new();
+        eval_script(&mut st, src, &mut NoopHooks).unwrap();
+
+        // 1. | waive(...) stores lowercased check codes
+        let d1 = &st.components["D1"];
+        assert!(d1.waived_checks.contains("led_resistor"));
+        assert!(d1.waived_checks.contains("led_polarity"));
+
+        // 2. QFN with explicit | pins(...): NONE of user-named pads 1..=9 nor epad may be auto-NC'd,
+        //    while unnamed numeric pads 10..=16 ARE auto-NC'd!
+        let u1 = &st.components["U1"];
+        for pid in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "epad"] {
+            assert!(
+                !u1.nc_pads.contains(pid),
+                "user-named/critical/power pad {pid} must NEVER be auto-NC'd: {:?}",
+                u1.nc_pads
+            );
+        }
+        for pid in ["10", "11", "12", "13", "14", "15", "16"] {
+            assert!(
+                u1.nc_pads.contains(pid),
+                "unnamed numeric pad {pid} should be auto-NC'd: {:?}",
+                u1.nc_pads
+            );
+        }
+
+        // 3. Custom footprint: critical control pins (NRST, BOOT0, VCAP, SWDIO) NEVER auto-NC'd; GPIO1 IS!
+        let u2 = &st.components["U2"];
+        assert!(u2.nc_pads.contains("GPIO1"));
+        for pid in ["VDD", "GND", "NRST", "BOOT0", "VCAP", "SWDIO"] {
+            assert!(
+                !u2.nc_pads.contains(pid),
+                "critical/power pad {pid} must NEVER be auto-NC'd"
+            );
+        }
     }
 }

@@ -16,11 +16,7 @@ def usbc_cc_pulldowns(x, y, prefix="CC") = [
 ]
 
 # USBLC6-2SC6 SOT-23-6 low-capacitance USB 2.0 ESD protection array
-def usb_esd(x, y) = sot23(6)
-  | value("USBLC6-2SC6")
-  | lcsc("C7519")
-  | mpn("USBLC6-2SC6")
-  | pins(1="IO1_A", 2="GND", 3="IO2_A", 4="IO2_B", 5="VBUS", 6="IO1_B")
+def usb_esd(x, y) = usblc6()
   | at(x, y)
 
 # CH340C USB-to-UART bridge with unused modem handshake pins marked NC

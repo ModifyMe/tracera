@@ -5643,6 +5643,7 @@ fn is_schematic_relevant_violation(kind: ViolationKind) -> bool {
             | ViolationKind::CircuitIcDecouplingPresence
             | ViolationKind::CircuitSwitchRailShort
             | ViolationKind::CircuitRegulatorBypass
+            | ViolationKind::CircuitLcscConflict
     )
 }
 
@@ -6784,6 +6785,8 @@ mod tests {
             pads,
             pin_aliases,
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: Vec::new(),
             courtyard_extra: Vec::new(),
             thermal_vias: Vec::new(),

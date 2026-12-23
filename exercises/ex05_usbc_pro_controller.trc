@@ -36,8 +36,7 @@ C4 = cap("0603", "100nF") | lcsc("C14663") | at(21.2, 19.5) | rot(270)
 
 # 2-sided DFN-8 SPI NOR Flash (W25Q32) with 1x1 thermal via inside 1.6mm ePad + local 100nF cap < 4mm
 U3 = dfn(8, pitch=0.5, body=3.0, epad=1.6, unused="nc")
-  | value("W25Q32")
-  | lcsc("C179173")
+  | value("W25Q32_DFN8")
   | pins(
       1="SPI_CS", 2="SPI_MISO", 4="GND",
       5="SPI_MOSI", 6="SPI_CLK", 8="VCC",

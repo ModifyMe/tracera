@@ -1,6 +1,6 @@
 # AGENTS.md — Tracera Coding-Agent & Contributor Guide
 
-This file is the authoritative engineering manual for AI coding agents and human contributors modifying Tracera (`v2.6.0`). Read this before editing any crate or plugin.
+This file is the authoritative engineering manual for AI coding agents and human contributors modifying Tracera (`v2.7.0`). Read this before editing any crate or plugin.
 For *using* Tracera to design PCBs, read [SKILL.md](SKILL.md) and [llms.txt](llms.txt) (or run `tracera spec --topic workflow`).
 
 ---
@@ -16,7 +16,8 @@ For *using* Tracera to design PCBs, read [SKILL.md](SKILL.md) and [llms.txt](llm
    - `tracera-mcp` wires `EngineHooks` + `Session` + Tier-2 plugin host + 4-tool JSON-RPC; `tracera-cli` is a thin wrapper.
 2. **Zero Core Bloat & Plugin-First Architecture:**
    - External crates in `Cargo.lock` must stay minimal (`miniz_oxide`, `i_overlay` + transitive `i_*`/`libm`/`adler2`, `pico-args`). **Do NOT add `serde`, `clap`, `geo`, `regex`, `zip`, `syn`, `proc-macro2`, or `wasm-bindgen` to default workspace members.**
-   - **Hard CI budget:** stripped release binary **`< 3.00 MiB` (`3,145,728 B`, currently `~2.63 MiB` via `.cargo/config.toml` LLD ICF + type-erased `tracera_core::compact_sort`)**. Always use `tracera_core::compact_sort` / `compact_sort_by` (NEVER `Vec::sort_unstable` / `sort_by` on new types!) and `#[inline(never)]` on cold paths.
+   - **Hard CI budget:** stripped release binary **`< 5.00 MiB` (`5,242,880 B`, built with `opt-level = 2`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "unwind"` for real MCP `catch_unwind` isolation, plus `.cargo/config.toml` LLD ICF & type-erased `tracera_core::compact_sort`)**. Always use `tracera_core::compact_sort` / `compact_sort_by` (NEVER `Vec::sort_unstable` / `sort_by` on new types!) and `#[inline(never)]` on cold paths.
+   - **Performance envelope:** `15–175 ms` on standard 2L–4L boards; `~0.5–6 s` on dense 50+ part 4L/6L flight controllers.
    - Put part catalogs, 3D model loaders, SPICE simulation, interactive HTML viewers, and datasheet MCPs in `plugins/` (**`0 B` in Rust core!**).
 3. **Token Budgets:**
    - `core_spec_text()` (`crates/tracera-mcp/src/session.rs`): **`< 2,200 bytes` (`< 750 o200k tokens`)**. Offload detailed reference docs to `try_topic_spec_text(topic)` (`workflow|footprints|routing|assembly|rules|schematic|plugins`).
@@ -79,7 +80,7 @@ Run before every commit or PR:
 cargo test --workspace --release
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. Build release binary & check size (< 3.00 MiB = 3,145,728 B) + core spec (< 2,200 B)
+# 2. Build release binary & check size (< 5.00 MiB = 5,242,880 B) + core spec (< 2,200 B)
 cargo build --release
 ls -la target/release/tracera
 ./target/release/tracera spec | wc -c

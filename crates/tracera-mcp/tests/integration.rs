@@ -200,7 +200,7 @@ fn test_v21_dfn_teardrops_ipc2152_e2e_exports() {
 board(30, 20) | corner_radius(2.0) | teardrops()
 J1 = header(1, 3) | pins(1="VIN", 2="GND", 3="OUT") | dnp() | edge("west", inset=3.0)
 U1 = dfn(8, pitch=0.5, body=3.0, epad=1.6, unused="nc") | pins(1="VIN", 2="GND", 5="OUT", epad="GND") | thermal_vias(grid=(1,1), drill=0.3, net="GND") | at("center")
-C1 = cap("0805", "10uF") | lcsc("C15850") | near(U1.VIN, gap=1.2, side="north")
+C1 = cap("1206", "10uF_50V") | lcsc("C13585") | near(U1.VIN, gap=1.2, side="north")
 R1 = res("0603", "10k") | lcsc("C25804") | near(U1.OUT, gap=1.2, side="east")
 net("VIN", [J1.VIN, U1.VIN, C1.1]) | class(current=2.0, voltage=24) | power_source()
 net("OUT", [U1.OUT, R1.1, J1.OUT]) | class(current=1.0)
@@ -331,7 +331,7 @@ fn test_incremental_autoroute_rips_up_only_the_blocking_net() {
     let ex03 = include_str!("../../../exercises/ex03_qwiic_i2c_eeprom.trc");
     let ring = "(21.53, 11.82), (23.07, 11.82), (23.07, 10.18), (21.53, 10.18)";
     let wall = format!(
-        "route(\"3V3\", layer=\"top\", width=0.25, pts=[R1.1, (21.53, 11.0), {ring}, (21.53, 11.0), R1.1, (20.7, 12.7), via(20.7, 12.7, to=\"bottom\"), {ring}, (21.53, 11.82)], lock=false)\n"
+        "route(\"3V3\", layer=\"top\", width=0.35, pts=[R1.1, (21.53, 11.0), {ring}, (21.53, 11.0), R1.1, (20.7, 12.7), via(20.7, 12.7, to=\"bottom\"), {ring}, (21.53, 11.82)], lock=false)\n"
     );
     let base_src = ex03.replace("autoroute(ripup=25, via_cost=8)\n", &(wall + "autoroute(ripup=25, via_cost=8)\n"));
     assert_ne!(base_src, ex03);

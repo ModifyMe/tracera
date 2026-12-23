@@ -14,7 +14,7 @@ w_50  = imp_width(50)
 J_USB = usb_c("16p_m12") | nc(["SBU1", "SBU2"]) | edge("west", inset=0.0)
 R_CC1 = res("0603", "5.1k") | lcsc("C23186") | at(10.0, 18.5)
 R_CC2 = res("0603", "5.1k") | lcsc("C23186") | at(10.0, 9.5)
-U_ESD = usblc6() | nc(["IO3", "IO4"]) | at(11.5, 14.0)
+U_ESD = usblc6() | at(11.5, 14.0)
 
 U_LDO = ams1117() | at(15.5, 22.0) | rot(270)
 C_IN  = cap("0805", "10uF") | lcsc("C15850") | at(9.5, 22.0) | rot(90)
@@ -44,7 +44,7 @@ C_X1 = cap("0603", "18pF") | lcsc("C1647") | at(12.5, 6.0) | rot(90)
 C_X2 = cap("0603", "18pF") | lcsc("C1647") | at(20.5, 6.0) | rot(90)
 
 # Tactile BOOT button (South-East) + pull-up
-SW_BOOT = tact_switch() | value("BOOT") | nc(["3", "4"]) | at(27.5, 5.5)
+SW_BOOT = tact_switch() | value("BOOT") | at(27.5, 5.5)
 R_BOOT  = res("0603", "10k") | lcsc("C25804") | at(24.0, 9.0) | rot(90)
 
 # --- DFN-8 6-DOF IMU + DFN-6 Barometer (North-East) ---
@@ -77,12 +77,12 @@ F3 = fiducial(at=(26.0, 23.5))
 # --- Nets ---
 net("VBUS",     [J_USB.VBUS, U_ESD.VBUS, U_LDO.VIN, C_IN.1]) | class(current=1.0) | power_source()
 net("3V3",      [U_LDO.VOUT, C_OUT.1, U1.VDD1, U1.VDD2, C_B1.1, C_B2.1, R_BOOT.1, U_IMU.VDD, C_IMU.1, U_BARO.VDD, C_BARO.1, J_Q1["3V3"], J_Q2["3V3"], R_SDA.1, R_SCL.1, R_LED.1]) | class(current=0.8) | power_source()
-net("GND",      [J_USB.GND, J_USB.SHIELD, R_CC1.2, R_CC2.2, U_ESD.GND, U_LDO.GND, C_IN.2, C_OUT.2, U1.GND, U1.GND1, U1.GND2, C_B1.2, C_B2.2, Y1.GND, C_X1.2, C_X2.2, SW_BOOT["2"], U_IMU.GND, C_IMU.2, U_BARO.GND, C_BARO.2, J_Q1.GND, J_Q2.GND, D_LED.K])
+net("GND",      [J_USB.GND, J_USB.SHIELD, R_CC1.2, R_CC2.2, U_ESD.GND, U_LDO.GND, C_IN.2, C_OUT.2, U1.GND, U1.GND1, U1.GND2, C_B1.2, C_B2.2, Y1.GND, C_X1.2, C_X2.2, SW_BOOT.B, U_IMU.GND, C_IMU.2, U_BARO.GND, C_BARO.2, J_Q1.GND, J_Q2.GND, D_LED.K])
 net("CC1",      [J_USB.CC1, R_CC1.1])
 net("CC2",      [J_USB.CC2, R_CC2.1])
 net("USB_DP",   [J_USB.DP, U_ESD.IO1, U1.USB_DP]) | class(width=w_usb)
 net("USB_DN",   [J_USB.DN, U_ESD.IO2, U1.USB_DN]) | class(width=w_usb)
-net("BOOT",     [U1.BOOT, R_BOOT.2, SW_BOOT["1"]])
+net("BOOT",     [U1.BOOT, R_BOOT.2, SW_BOOT.A])
 net("OSC_IN",   [U1.OSC_IN, Y1.X1, C_X1.1])
 net("OSC_OUT",  [U1.OSC_OUT, Y1.X2, C_X2.1])
 net("SPI_CLK",  [U1.SPI_CLK, U_IMU.SPI_CLK, U_BARO.SPI_CLK]) | class(width=w_50)

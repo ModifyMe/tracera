@@ -697,7 +697,19 @@ export function buildUsblc62sc6Spec(value = "USBLC6-2SC6"): ComponentSpec {
     value,
     lcsc: "C7519",
     mpn: "USBLC6-2SC6",
-    pin_aliases: parseAliases("1:IO1/IO1A 6:IO1/IO1B 3:IO2/IO2A 4:IO2/IO2B 2:GND 5:VBUS"),
+    pin_aliases: parseAliases("1:IO1 6:IO1 3:IO2 4:IO2 2:GND 5:VBUS"),
+    pin_types: {
+      "1": "bidir",
+      "2": "pwr_in",
+      "3": "bidir",
+      "4": "bidir",
+      "5": "pwr_in",
+      "6": "bidir",
+    },
+    internal_groups: [
+      ["1", "6"],
+      ["3", "4"],
+    ],
   });
   return makeComponentSpec({ ...base, voltage_rating_mv: 5_250 });
 }

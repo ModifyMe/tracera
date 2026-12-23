@@ -480,9 +480,17 @@ fn flush_trace_file(path: &Path, session: &mut Session) -> Result<(), String> {
         .map_err(|e| format!("failed to write --trace {}: {}", path.display(), e.msg))
 }
 
+fn version_string() -> String {
+    format!("tracera {}", env!("CARGO_PKG_VERSION"))
+}
+
 fn print_usage() {
-    println!("tracera v2.7 — pure-Rust AI-native 2L-8L PCB & schematic engine, modular plugins, SPICE & KiCad oracle");
+    println!(
+        "tracera v{} — pure-Rust AI-native 2L-8L PCB & schematic engine, modular plugins, SPICE & KiCad oracle",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Usage:");
+    println!("  tracera --version | -V | version");
     println!("  tracera spec [--topic core|workflow|footprints|routing|assembly|rules|schematic|plugins] [--gbnf]");
     println!("  tracera eval [--strict] [--force-export] [--critique] [--rules <preset>] [--out board_gerbers.zip] [--kicad board.kicad_pcb]");
     println!("               # NOTE: fab outputs (.zip/.drl/Gerbers/.cpl/ipc356) are refused on failing boards unless --force-export is passed; --strict also exits non-zero on ERC/DRC/UNROUTED");
@@ -505,6 +513,11 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
     let (before_dd, mut dd) = split_dashdash(args)?;
     let mut pargs = pico_args::Arguments::from_vec(before_dd);
     let Some(sub) = pargs.subcommand().map_err(|e| e.to_string())? else {
+        if pargs.contains(["-V", "--version"]) {
+            reject_remaining_args(pargs, dd)?;
+            println!("{}", version_string());
+            return Ok(ExitCode::SUCCESS);
+        }
         if pargs.contains(["-h", "--help"]) {
             reject_remaining_args(pargs, dd)?;
             print_usage();
@@ -906,6 +919,11 @@ fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
             } else {
                 print!("{}", trc);
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        "version" | "-V" | "--version" => {
+            reject_remaining_args(pargs, dd)?;
+            println!("{}", version_string());
             Ok(ExitCode::SUCCESS)
         }
         "help" | "-h" | "--help" => {
@@ -1659,5 +1677,17 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_version_flags_and_subcommand() {
+        assert_eq!(version_string(), format!("tracera {}", env!("CARGO_PKG_VERSION")));
+        assert!(!version_string().contains("0.1.0"));
+        assert_eq!(run_with_args(os_args(&["--version"])).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_with_args(os_args(&["-V"])).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_with_args(os_args(&["version"])).unwrap(), ExitCode::SUCCESS);
+        assert!(run_with_args(os_args(&["--version", "--bogus"])).is_err());
+        assert!(run_with_args(os_args(&["-V", "--bogus"])).is_err());
+        assert!(run_with_args(os_args(&["version", "--bogus"])).is_err());
     }
 }

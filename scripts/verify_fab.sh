@@ -113,6 +113,9 @@ if [[ ${#BOARDS[@]} -eq 0 ]]; then
   exit 1
 fi
 
+echo "[verify_fab] Running independent Gerber-to-netlist verifier self-test..."
+python3 "$SCRIPT_DIR/verify_gerber_netlist.py" --self-test
+
 echo "[verify_fab] Verifying ${#BOARDS[@]} board(s)..."
 
 for trc in "${BOARDS[@]}"; do
@@ -126,7 +129,7 @@ for trc in "${BOARDS[@]}"; do
   run2="$WORK_DIR/${slug}_run2"
   mkdir -p "$run1" "$run2"
 
-  # Run 1: strict eval + full fab/KiCad/schematic/SPICE/assembly/3D exports
+  # Run 1: strict eval + full fab/KiCad/schematic/SPICE/assembly/3D exports + board IR trace
   set +e
   out1="$("$TRACERA_BIN" eval --strict \
     --out "$run1/${name}.zip" \
@@ -138,6 +141,7 @@ for trc in "${BOARDS[@]}"; do
     --cpl "$run1/cpl.csv" \
     --gltf "$run1/${name}.gltf" \
     --step "$run1/${name}.step" \
+    --trace "$run1/${name}.trace.jsonl" \
     "$trc" 2>&1)"
   rc1=$?
   set -e
@@ -579,6 +583,9 @@ if errors:
 
 print(f"  PASS [{rel}] sha256(zip)={zip_hash} | det10=OK gerberX2({n_layers}L)=OK excellon=OK kicad8=OK sch=OK spice=OK gltf=OK step=OK")
 PY
+
+  # Independent Gerber-to-netlist geometric continuity & short verification (zero external deps)
+  python3 "$SCRIPT_DIR/verify_gerber_netlist.py" "$run1/${name}.zip" "$run1/${name}.trace.jsonl"
 
   # Optional: export verified KiCad files for downstream CI jobs (e.g. kicad/kicad:8.0 container)
   if [[ -n "$EXPORT_KICAD_DIR" ]]; then

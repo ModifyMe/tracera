@@ -1508,6 +1508,30 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         }
     }
 
+    let mut internal_groups: Vec<Vec<String>> = Vec::new();
+    if let Some(ig_val) = obj.get("internal_groups") {
+        if !matches!(ig_val, Json::Null) {
+            let arr = ig_val
+                .as_arr()
+                .ok_or_else(|| CoreError::from_str("component spec 'internal_groups' must be an array"))?;
+            for g in arr {
+                let garr = g.as_arr().ok_or_else(|| {
+                    CoreError::from_str("component spec 'internal_groups' entry must be an array of pad IDs")
+                })?;
+                let mut ids = Vec::with_capacity(garr.len());
+                for item in garr {
+                    let s = item.as_str().ok_or_else(|| {
+                        CoreError::from_str("component spec 'internal_groups' pad ID must be a string")
+                    })?;
+                    ids.push(s.to_string());
+                }
+                if ids.len() >= 2 {
+                    internal_groups.push(ids);
+                }
+            }
+        }
+    }
+
     Ok(Component {
         refdes,
         footprint_name,
@@ -1534,6 +1558,8 @@ pub fn component_from_spec_json(val: &Json) -> Result<Component, CoreError> {
         pads,
         pin_aliases,
         nc_pads,
+        internal_groups,
+        waived_checks: BTreeSet::new(),
         silk,
         courtyard_extra,
         thermal_vias,
@@ -1710,6 +1736,8 @@ mod tests {
             }],
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: vec![],
             courtyard_extra: Vec::new(),
             thermal_vias: vec![LocalThermalVia {

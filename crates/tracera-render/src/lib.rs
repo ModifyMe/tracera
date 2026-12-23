@@ -83,6 +83,8 @@ mod tests {
             pads,
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: vec![],
             courtyard_extra: Vec::new(),
             thermal_vias: vec![],
@@ -1094,6 +1096,8 @@ mod tests {
             }],
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: vec![SilkPrimitive::Line {
                 a: Pt::new(-500_000, 500_000),
                 b: Pt::new(500_000, 500_000),

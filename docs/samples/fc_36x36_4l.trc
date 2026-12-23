@@ -14,10 +14,10 @@ w_50  = imp_width(50)
 J_USB = usb_c("16p_m12") | nc(["SBU1", "SBU2"]) | edge("west", inset=0.0)
 R_CC1 = res("0603", "5.1k") | lcsc("C23186") | at(9.5, 22.0)
 R_CC2 = res("0603", "5.1k") | lcsc("C23186") | at(9.5, 14.0)
-U_ESD = usblc6() | nc(["IO3", "IO4"]) | at(11.0, 18.0)
+U_ESD = usblc6() | at(11.0, 18.0)
 
 # --- 5V Power OR-ing + 3.3V LDO Regulator (North-West) ---
-D_USB = diode("SOD-123", "SS14") | lcsc("C2480") | at(8.5, 25.0)
+D_USB = diode("SOD-123", "B5819W") | lcsc("C8598") | at(8.5, 25.0)
 U_LDO = ams1117() | at(13.0, 29.0) | rot(270)
 C_IN  = cap("0805", "10uF") | lcsc("C15850") | at(8.0, 29.0) | rot(90)
 C_OUT = cap("0805", "10uF") | lcsc("C15850") | at(18.0, 29.0) | rot(90)
@@ -73,7 +73,7 @@ J_ESC = header(1, 6, pitch=2.54)
   | pins(1="5V_ESC", 2="GND", 3="M1", 4="M2", 5="M3", 6="M4")
   | dnp()
   | edge("south", inset=2.5)
-D_ESC = diode("SOD-123", "SS14") | lcsc("C2480") | at(9.5, 6.5)
+D_ESC = diode("SOD-123", "B5819W") | lcsc("C8598") | at(9.5, 6.5)
 
 # --- RC / UART Telemetry Header (East Edge) ---
 J_RC = header(1, 4, pitch=2.54)

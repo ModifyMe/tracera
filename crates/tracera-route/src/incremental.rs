@@ -191,6 +191,12 @@ pub(crate) fn autoroute_incremental_traced(
             false,
         );
         if let Err(e) = routed {
+            // Never silently degrade to an earlier attempt on an emergency wall-clock abort —
+            // propagate the error so slow/paused machines never produce nondeterministic results.
+            if e.msg.contains("emergency wall-clock timeout") {
+                *state = snapshot;
+                return Err(e);
+            }
             // Keep an admissible earlier attempt rather than losing it to a later failure.
             if best.is_some() {
                 break;

@@ -774,7 +774,10 @@ impl Session {
             }
             candidate.rules = fr;
         }
-        let report = hooks.verify(&mut candidate)?;
+        let mut report = hooks.verify(&mut candidate)?;
+        if strict {
+            tracera_drc::promote_strict_circuit_errors(&candidate, &mut report);
+        }
         self.commit_and_export(prev, candidate, outcome, report, strict, targets, view)
     }
 
@@ -878,7 +881,10 @@ impl Session {
         );
         #[cfg(not(feature = "native"))]
         let mut hooks = EngineHooks::new_wasm(trace);
-        let report = hooks.verify(&mut candidate)?;
+        let mut report = hooks.verify(&mut candidate)?;
+        if strict {
+            tracera_drc::promote_strict_circuit_errors(&candidate, &mut report);
+        }
         let outcome = EvalOutcome {
             moved: Vec::new(),
             notes,
@@ -940,7 +946,10 @@ impl Session {
         );
         #[cfg(not(feature = "native"))]
         let mut hooks = EngineHooks::new_wasm(trace);
-        let report = hooks.verify(&mut candidate)?;
+        let mut report = hooks.verify(&mut candidate)?;
+        if strict {
+            tracera_drc::promote_strict_circuit_errors(&candidate, &mut report);
+        }
         let outcome = EvalOutcome {
             moved: Vec::new(),
             notes,
@@ -1095,7 +1104,10 @@ impl Session {
         if self.state.outline.is_none() {
             return Err(CoreError::from_str("board(...) required for plugin export"));
         }
-        let report = self.verify()?;
+        let mut report = self.verify()?;
+        if strict {
+            tracera_drc::promote_strict_circuit_errors(&self.state, &mut report);
+        }
         let is_fab_fmt = format.eq_ignore_ascii_case("ipc356")
             || format.eq_ignore_ascii_case("fab-drawing")
             || format.eq_ignore_ascii_case("assembly-drawing");
@@ -1155,7 +1167,11 @@ impl Session {
                 r
             }
             None => {
-                owned_rep = self.verify()?;
+                let mut rep = self.verify()?;
+                if strict {
+                    tracera_drc::promote_strict_circuit_errors(&self.state, &mut rep);
+                }
+                owned_rep = rep;
                 &owned_rep
             }
         };
@@ -1598,8 +1614,13 @@ impl Session {
                 EvalStatus::Ok => "OK".to_string(),
                 EvalStatus::FailVerify => format!("FAIL_VERIFY (tx_undo={})", res.undo_tag),
             };
+            let warn_tag = if res.report.lint_warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" WARN={}", res.report.lint_warnings.len())
+            };
             format!(
-                "{} | {}x{}mm ({}L {}) | parts={} nets={} | ERC={} DRC={} UNROUTED={} | tracks={}mm vias={}",
+                "{} | {}x{}mm ({}L {}) | parts={} nets={} | ERC={} DRC={} UNROUTED={}{} | tracks={}mm vias={}",
                 status_head,
                 fmt_nm_mm(bb.width(), 1),
                 fmt_nm_mm(bb.height(), 1),
@@ -1610,6 +1631,7 @@ impl Session {
                 res.report.erc_count(),
                 res.report.drc_count(),
                 res.report.unrouted_count(),
+                warn_tag,
                 fmt_nm_mm(self.state.total_track_length_nm(), 1),
                 self.state.all_vias().len(),
             )
@@ -1662,8 +1684,20 @@ impl Session {
             }
         }
         if !res.outcome.notes.is_empty() {
-            let notes: Vec<&str> = res.outcome.notes.iter().take(3).map(|x| x.as_str()).collect();
-            s.push_str(&format!(" | notes: {}", notes.join("; ")));
+            const MAX_NOTES: usize = 5;
+            let notes: Vec<&str> = res
+                .outcome
+                .notes
+                .iter()
+                .take(MAX_NOTES)
+                .map(|x| x.as_str())
+                .collect();
+            let extra = if res.outcome.notes.len() > MAX_NOTES {
+                format!(" (+{} more)", res.outcome.notes.len() - MAX_NOTES)
+            } else {
+                String::new()
+            };
+            s.push_str(&format!(" | notes: {}{}", notes.join("; "), extra));
         }
         if !res.exports.wrote.is_empty() {
             s.push_str(&format!(" | wrote: {}", res.exports.wrote.join(", ")));
@@ -1679,19 +1713,24 @@ impl Session {
             s.push_str(&format!(" | sync: stale({})", stale.join(", ")));
         }
         if res.status == EvalStatus::FailVerify {
+            const MAX_TOP_ERRS: usize = 5;
+            let total_errs = res.report.erc_errors.len() + res.report.drc_errors.len();
             let mut top = Vec::new();
             for v in res
                 .report
                 .erc_errors
                 .iter()
                 .chain(res.report.drc_errors.iter())
-                .take(3)
+                .take(MAX_TOP_ERRS)
             {
                 let loc = v
                     .pos
                     .map(|p| format!(" @ {},{}", fmt_nm_mm(p.x, 1), fmt_nm_mm(p.y, 1)))
                     .unwrap_or_default();
                 top.push(format!("{}{}", v.message, loc));
+            }
+            if total_errs > MAX_TOP_ERRS {
+                top.push(format!("(+{} more errors)", total_errs - MAX_TOP_ERRS));
             }
             for aw in res.report.airwires.iter().take(2) {
                 let la = nearest_pad_tag(&self.state, &aw.net, aw.a);
@@ -1712,14 +1751,32 @@ impl Session {
             }
         }
         if critique && !res.report.lint_warnings.is_empty() {
-            let warns: Vec<String> = res
-                .report
-                .lint_warnings
+            const MAX_WARN_SHOW: usize = 5;
+            let mut sorted: Vec<&tracera_core::DrcViolation> =
+                res.report.lint_warnings.iter().collect();
+            sorted.sort_by(|a, b| {
+                tracera_drc::warning_priority(a.kind)
+                    .cmp(&tracera_drc::warning_priority(b.kind))
+                    .then_with(|| a.kind.cmp(&b.kind))
+                    .then_with(|| a.message.cmp(&b.message))
+            });
+            let total = sorted.len();
+            let warns: Vec<&str> = sorted
                 .iter()
-                .take(3)
-                .map(|w| w.message.clone())
+                .take(MAX_WARN_SHOW)
+                .map(|w| w.message.as_str())
                 .collect();
-            s.push_str(&format!(" | lint: {}", warns.join("; ")));
+            let extra = if total > MAX_WARN_SHOW {
+                format!(" (+{} more)", total - MAX_WARN_SHOW)
+            } else {
+                String::new()
+            };
+            s.push_str(&format!(
+                " | warnings({}): {}{}",
+                total,
+                warns.join("; "),
+                extra
+            ));
         }
         s
     }
@@ -2232,7 +2289,7 @@ pub fn try_topic_spec_text(topic: &str) -> Result<&'static str, CoreError> {
             - Example LGA-14 (0.5mm pitch): `U = custom_footprint(\"LGA-14\", pads=[pad(i+1, at=(-1.2, -1.5+i*0.5), size=(0.55,0.28)) for ...] + [...], body=(2.5,3.0))` (or list all pads explicitly) `| pins(1=\"SDO\", ...)`.\n\
             - Example FPC-24 (0.5mm pitch): `J = custom_footprint(\"FPC-24\", pads=[pad(1, at=(-5.75, 0), size=(0.3, 1.2)), ..., pad(\"M1\", at=(-6.8, -1.5), size=(1.2, 1.8))], body=(14.5, 4.5))`.\n\
             - Custom polygon outline: `board_poly([(0,0), (20,0), (20,8), (12,8), (12,20), (0,20)], rules=\"jlcpcb_2l\", layers=2)`.\n\
-            Pre-aliased presets (DO NOT override with | pins(...)): usb_c(\"16p_m12\") [VBUS/GND/DP/DN/DM/CC1/CC2/SBU1/SBU2/SHIELD], ams1117() [GND=1, VOUT=2/4, VIN=3; MAX VIN=15V], dpak() [1=G/GATE, 2=D/DRAIN/TAB, 3=S/SOURCE], sot23(3) [1=G/GATE, 2=S/SOURCE, 3=D/DRAIN], usblc6() [1=IO1, 2=GND, 3=IO2, 4=IO3, 5=VBUS, 6=IO4], xtal_3225() [X1=1, GND=2/4, X2=3], tact_switch() [SW1.A (1/2) & SW1.B (3/4) — tie B to GND!], ch340c() [C84681].\n\
+            Pre-aliased presets (DO NOT override with | pins(...)): usb_c(\"16p_m12\") [VBUS/GND/DP/DN/DM/CC1/CC2/SBU1/SBU2/SHIELD], ams1117() [GND=1, VOUT=2/4, VIN=3; MAX VIN=15V], dpak() [1=G/GATE, 2=D/DRAIN/TAB, 3=S/SOURCE], sot23(3) [1=G/GATE, 2=S/SOURCE, 3=D/DRAIN], usblc6() [IO1=1/6, GND=2, IO2=3/4, VBUS=5], xtal_3225() [X1=1, GND=2/4, X2=3], tact_switch() [SW1.A (1/2) & SW1.B (3/4) — tie B to GND!], ch340c() [C84681].\n\
             Plugin 80/20 verified IC catalog (--plugin-dir ./plugins --allow-plugins parts; ZERO pin guessing, pre-aliased + real voltage_rating_mv + EPAD):\n\
             - Wireless (castellated, allow_edge_overhang, 3.6V, silver 3D RF shield): pkg:esp32_s3_wroom_1, pkg:esp32_wroom_32e, pkg:esp32_c3_wroom_02, pkg:esp32_c3_mini_1, pkg:esp32_c6_wroom_1, pkg:esp32_s3_mini_1, pkg:rak3172\n\
             - Bare MCUs: pkg:rp2040 (QFN-56+EPAD), pkg:stm32f103c8t6 (LQFP-48), pkg:stm32f405rgt6 (LQFP-64), pkg:atmega328p (TQFP-32)\n\
@@ -3455,8 +3512,8 @@ net("VBUS", [J1.VBUS, U_ESD.VBUS]) | power_source()
 net("GND", [J1.GND, J1.SHIELD, U_ESD.GND, R1.2, R2.2])
 net("CC1", [J1.CC1, R1.1])
 net("CC2", [J1.CC2, R2.1])
-net("USB_DP", [J1.DP, U_ESD.IO1, U_ESD.IO4, U1.1])
-net("USB_DN", [J1.DN, U_ESD.IO2, U_ESD.IO3, U1.2])
+net("USB_DP", [J1.DP, U_ESD.IO1, U1.1])
+net("USB_DN", [J1.DN, U_ESD.IO2, U1.2])
 diff_pair("USB_DP", "USB_DN", impedance=90, gap=0.15, max_skew=1.0)
 pour("GND", layer="in1", clearance=0.2, thermal=true)
 pour("GND", layer="bottom", clearance=0.2, thermal=true)
@@ -3624,5 +3681,125 @@ autoroute()
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn test_finding2_strict_circuit_gate_waivers_and_warning_priority_summary() {
+        // 1. Missing USB-C CC pulldown + resistorless reversed LED MUST fail strict eval!
+        let bad_src = r#"
+J1 = usb_c("16p_m12") | unused_nc()
+D1 = led("0603", "red")
+net("VBUS", [J1.VBUS, D1.K]) | power_source()
+net("GND", [J1.GND, J1.SHIELD, D1.A])
+"#;
+        let mut s = Session::new(None);
+        let r_bad = s.eval(bad_src, true, &[], RenderView::Both).unwrap();
+        assert_eq!(r_bad.status, EvalStatus::FailVerify);
+        assert!(
+            r_bad
+                .report
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == tracera_core::ViolationKind::CircuitUsbCcPulldown),
+            "missing CC pulldown must fail strict eval: {:?}",
+            r_bad.report.erc_errors
+        );
+        assert!(
+            r_bad
+                .report
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == tracera_core::ViolationKind::CircuitLedCurrentLimit),
+            "resistorless LED must fail strict eval: {:?}",
+            r_bad.report.erc_errors
+        );
+        assert!(
+            r_bad
+                .report
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == tracera_core::ViolationKind::CircuitLedPolarity),
+            "reversed LED must fail strict eval: {:?}",
+            r_bad.report.erc_errors
+        );
+
+        // 2. Explicit | waive(...) lets the author intentionally waive those checks in strict mode
+        let waived_src = r#"
+J1 = usb_c("16p_m12") | unused_nc() | waive("usb_cc")
+D1 = led("0603", "red") | waive("led_resistor", "led_polarity")
+net("VBUS", [J1.VBUS, D1.K]) | power_source()
+net("GND", [J1.GND, J1.SHIELD, D1.A])
+"#;
+        let mut sw = Session::new(None);
+        let r_ok = sw.eval(waived_src, true, &[], RenderView::Both).unwrap();
+        assert_eq!(
+            r_ok.status,
+            EvalStatus::Ok,
+            "explicit waivers must allow strict eval: {:?}",
+            r_ok.report.erc_errors
+        );
+
+        // 3. Warning priority & total count display: 22 warnings (18 silk/fiducial + 4 electrical/circuit)
+        //    must show WARN=22, warnings(22):, put ALL 4 electrical warnings BEFORE silkscreen, and show (+17 more)!
+        let mut s_sum = Session::new(None);
+        let mut res = s_sum
+            .eval(
+                "board(30, 20)\nR1 = res(\"0603\", \"1k\") | at(10, 10)\nR2 = res(\"0603\", \"1k\") | at(20, 10)\nnet(\"A\", [R1.1, R2.1])\nnet(\"GND\", [R1.2, R2.2])\nautoroute()\n",
+                false,
+                &[],
+                RenderView::Both,
+            )
+            .unwrap();
+        res.report.lint_warnings.clear();
+        for i in 0..15 {
+            res.report.lint_warnings.push(tracera_core::DrcViolation::lint(
+                tracera_core::ViolationKind::DrcSilkscreen,
+                format!("silkscreen note #{i}"),
+                None,
+                None,
+            ));
+        }
+        for i in 0..3 {
+            res.report.lint_warnings.push(tracera_core::DrcViolation::lint(
+                tracera_core::ViolationKind::LintMissingFiducial,
+                format!("fiducial note #{i}"),
+                None,
+                None,
+            ));
+        }
+        res.report.lint_warnings.push(tracera_core::DrcViolation::lint(
+            tracera_core::ViolationKind::CircuitUsbCcPulldown,
+            "CIRCUIT_USB_CC_ISSUE",
+            None,
+            None,
+        ));
+        res.report.lint_warnings.push(tracera_core::DrcViolation::lint(
+            tracera_core::ViolationKind::CircuitLcscConflict,
+            "CIRCUIT_LCSC_ISSUE",
+            None,
+            None,
+        ));
+        res.report.lint_warnings.push(tracera_core::DrcViolation::lint(
+            tracera_core::ViolationKind::LintPowerNeckdown,
+            "POWER_NECKDOWN_ISSUE",
+            None,
+            None,
+        ));
+        res.report.lint_warnings.push(tracera_core::DrcViolation::lint(
+            tracera_core::ViolationKind::LintDiffPairSkew,
+            "DIFF_PAIR_ISSUE",
+            None,
+            None,
+        ));
+        let summary = s_sum.format_eval_summary(&res, true);
+        assert!(summary.contains("WARN=22"), "missing WARN=22: {summary}");
+        assert!(summary.contains("warnings(22):"), "missing warnings(22): {summary}");
+        assert!(summary.contains("(+17 more)"), "missing (+17 more): {summary}");
+        let p_cc = summary.find("CIRCUIT_USB_CC_ISSUE").expect("circuit warning must be shown");
+        let p_lcsc = summary.find("CIRCUIT_LCSC_ISSUE").expect("lcsc warning must be shown");
+        let p_pwr = summary.find("POWER_NECKDOWN_ISSUE").expect("power warning must be shown");
+        let p_dp = summary.find("DIFF_PAIR_ISSUE").expect("diff pair warning must be shown");
+        let p_silk = summary.find("silkscreen note").expect("5th slot should show 1st silkscreen");
+        assert!(p_cc < p_silk && p_lcsc < p_silk && p_pwr < p_silk && p_dp < p_silk, "electrical warnings must precede silkscreen: {summary}");
     }
 }

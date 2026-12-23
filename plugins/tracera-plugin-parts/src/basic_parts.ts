@@ -565,12 +565,10 @@ function buildCuratedTable(): BasicPartEntry[] {
           mpn: "USBLC6-2SC6",
           height_nm: 1_450_000,
           pin_aliases: {
-            IO1_A: ["1"],
+            IO1: ["1", "6"],
             GND: ["2"],
-            IO2_A: ["3"],
-            IO2_B: ["4"],
+            IO2: ["3", "4"],
             VBUS: ["5"],
-            IO1_B: ["6"],
           },
           pin_types: {
             "1": "bidir",
@@ -580,6 +578,10 @@ function buildCuratedTable(): BasicPartEntry[] {
             "5": "pwr_in",
             "6": "bidir",
           },
+          internal_groups: [
+            ["1", "6"],
+            ["3", "4"],
+          ],
         }),
     },
     {

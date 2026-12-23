@@ -46,7 +46,6 @@ C7 = cap("0603", "18pF") | lcsc("C1647") | at(22.0, 9.75) | rot(90)
 # 2-sided DFN-10 SPI Mixed-Signal ADC/Sensor with 1x1 thermal via + local 100nF cap
 U3 = dfn(10, pitch=0.5, body=3.0, epad=1.6, unused="nc")
   | value("ADC_DFN10")
-  | lcsc("C179173")
   | pins(
       1="SPI_CS", 2="SPI_MISO", 5="GND",
       6="SPI_MOSI", 7="SPI_CLK", 10="VCC",
@@ -70,7 +69,7 @@ J3 = header(1, 4, pitch=2.54)
 # Power LED (green) + 50-ohm controlled-impedance clock termination resistor
 R5 = res("0603", "1k") | lcsc("C21190") | at(41.25, 23.5) | rot(90)
 D1 = led("0603", "green") | lcsc("C72043") | at(44.0, 23.5) | rot(90)
-R6 = res("0603", "49.9") | lcsc("C23182") | at(31.5, 11.5)
+R6 = res("0603", "47R") | lcsc("C23182") | at(31.5, 11.5)
 
 # 3 Asymmetric global optical fiducials (>= 4.5mm from all board edges)
 F1 = fiducial(at=(10.5, 5.5))

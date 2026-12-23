@@ -88,6 +88,7 @@ pub enum ViolationKind {
     CircuitIcDecouplingPresence,
     CircuitSwitchRailShort,
     CircuitRegulatorBypass,
+    CircuitLcscConflict,
 }
 
 impl ViolationKind {
@@ -141,6 +142,7 @@ impl ViolationKind {
             Self::CircuitIcDecouplingPresence => "CircuitIcDecouplingPresence",
             Self::CircuitSwitchRailShort => "CircuitSwitchRailShort",
             Self::CircuitRegulatorBypass => "CircuitRegulatorBypass",
+            Self::CircuitLcscConflict => "CircuitLcscConflict",
         }
     }
 }
@@ -463,6 +465,7 @@ mod tests {
             ViolationKind::CircuitIcDecouplingPresence,
             ViolationKind::CircuitSwitchRailShort,
             ViolationKind::CircuitRegulatorBypass,
+            ViolationKind::CircuitLcscConflict,
         ];
         for k in all_kinds {
             assert_eq!(k.as_str(), format!("{:?}", k));

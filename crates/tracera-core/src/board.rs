@@ -652,6 +652,12 @@ pub struct Component {
     pub pin_aliases: BTreeMap<String, Vec<String>>,
     /// Explicitly marked NC pad IDs.
     pub nc_pads: BTreeSet<String>,
+    /// Groups of pad IDs internally shorted/connected inside the component package
+    /// (e.g., USBLC6 flow-through pins `[1, 6]` and `[3, 4]`, or tactile switch sides `[1, 2]` / `[3, 4]`).
+    /// Wiring two pads in the same group to different nets is an ERC short.
+    pub internal_groups: Vec<Vec<String>>,
+    /// Per-component waived strict circuit/lint check codes (e.g. via `| waive("led_resistor")`).
+    pub waived_checks: BTreeSet<String>,
     /// Silkscreen primitives in component-local coords.
     pub silk: Vec<SilkPrimitive>,
     /// Component-local thermal vias (e.g. QFN ePad).
@@ -1528,10 +1534,25 @@ impl BoardState {
         } else {
             200_000
         };
-        self.nets
-            .get(net_name)
-            .and_then(|n| n.class.width_nm)
-            .unwrap_or(self.rules.min_trace_nm.max(default_floor))
+        let base_min = self.rules.min_trace_nm.max(default_floor);
+        let Some(net) = self.nets.get(net_name) else {
+            return base_min;
+        };
+        let mut w = net.class.width_nm.unwrap_or(base_min);
+        if let Some(ma) = net.class.current_ma {
+            if ma > 0 {
+                let oz = self
+                    .outline
+                    .as_ref()
+                    .map(|o| o.copper_oz)
+                    .unwrap_or(1)
+                    .max(1);
+                if let Ok(ipc_w) = crate::rules::ipc2152_width_nm((ma as f64) / 1000.0, oz, 10.0) {
+                    w = w.max(ipc_w);
+                }
+            }
+        }
+        w
     }
 
     /// Effective clearance for a net.

@@ -1,11 +1,11 @@
 ---
 name: tracera
-description: Design, place, route, verify (ERC/DRC/SI/PI/SPICE), render schematics & PCBs, panelize, and export fab-ready 2L/4L/6L/8L PCBs, KiCad 8 schematics, SPICE physics reports, interactive 3D Layer Inspector HTML & iBOM, and glTF/STEP models in milliseconds using Tracera v2.7.0 (~2.84 MiB pure-Rust headless engine — CLI, 4-tool MCP server, 6 official plugins/MCPs, Bun/TS SDK, and WASM). Use whenever a task involves PCB layout, incremental routing of partially routed KiCad boards, universal KiCad .kicad_mod/.kicad_sym MCU import, on-demand schematics, Gerber X2, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6-10 import/export/decompile, behavioral SPICE verification, datasheet lookup, or zero-GPU rendering.
+description: Design, place, route, verify (ERC/DRC/SI/PI/SPICE), render schematics & PCBs, panelize, and export fab-ready 2L/4L/6L/8L PCBs, KiCad 8 schematics, SPICE physics reports, interactive 3D Layer Inspector HTML & iBOM, and glTF/STEP models in milliseconds to seconds using Tracera v2.7.0 (< 5.0 MiB pure-Rust headless engine, opt-level = 2 + panic = "unwind" — CLI, 4-tool MCP server, 6 official plugins/MCPs, Bun/TS SDK, and WASM). Use whenever a task involves PCB layout, incremental routing of partially routed KiCad boards, universal KiCad .kicad_mod/.kicad_sym MCU import, on-demand schematics, Gerber X2, Excellon G85 slots, JLCPCB BOM/CPL, KiCad 6-10 import/export/decompile, behavioral SPICE verification, datasheet lookup, or zero-GPU rendering.
 ---
 
 # Tracera v2.7.0 — Headless 2L–8L PCB, Schematic, SPICE & 3D Skill
 
-Tracera is a single-binary pure-Rust **2L / 4L / 6L / 8L PCB + on-demand schematic engine** (`~2.63 MiB`, `< 3.0 MiB` budget, zero GPU, zero external runtime dependencies) paired with **6 official zero-core-bloat plugins & MCPs** (`plugins/`).
+Tracera is a single-binary pure-Rust **2L / 4L / 6L / 8L PCB + on-demand schematic engine** (`< 5.00 MiB` release budget with `opt-level = 2` + `panic = "unwind"`, zero GPU, zero external runtime dependencies; `15–175 ms` on standard 2L–4L boards and `~0.5–6 s` on dense 50+ part 4L/6L flight controllers) paired with **6 official zero-core-bloat plugins & MCPs** (`plugins/`).
 
 Direct 1-shot PCB design stays the default. Whenever requested, Tracera also generates crisp `8.0 px/mm` zero-GPU Schematic PNGs, vector SVGs, UUID-linked KiCad 8.0 `.kicad_sch` schematics, behavioral **SPICE physics reports**, interactive **WebGL2 3D Layer Inspector HTML** (`board_3d.html`), interactive **iBOM HTML** (`board_ibom.html`), pre-filled KiCad `.kicad_pcb` + `.kicad_pro`, Gerber X2 ZIP, Excellon (`G85` slots), JLCPCB BOM/CPL, V-score/mouse-bite panels, and glTF/STEP 3D models.
 

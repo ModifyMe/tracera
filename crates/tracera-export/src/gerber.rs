@@ -249,7 +249,11 @@ fn sanitize_gerber_comment(s: &str) -> String {
 
 fn write_header(out: &mut String, file_function: &str, file_polarity: Option<&str>, comment: &str) {
     let _ = writeln!(out, "G04 {}*", sanitize_gerber_comment(comment));
-    let _ = writeln!(out, "%TF.GenerationSoftware,Tracera,tracera,0.1.0*%");
+    let _ = writeln!(
+        out,
+        "%TF.GenerationSoftware,Tracera,tracera,{}*%",
+        env!("CARGO_PKG_VERSION")
+    );
     let _ = writeln!(out, "%TF.FileFunction,{}*%", file_function);
     if let Some(pol) = file_polarity {
         let _ = writeln!(out, "%TF.FilePolarity,{}*%", pol);
@@ -1369,6 +1373,8 @@ mod tests {
             ],
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: Vec::new(),
             courtyard_extra: Vec::new(),
             thermal_vias: Vec::new(),
@@ -1439,6 +1445,8 @@ mod tests {
             pads,
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: Vec::new(),
             courtyard_extra: Vec::new(),
             thermal_vias: Vec::new(),
@@ -1526,6 +1534,28 @@ mod tests {
         assert!(
             !gbp.contains("0.0000"),
             "sealed-only bottom pads must NOT emit 0.0000 aperture in .GBP:\n{gbp}"
+        );
+    }
+
+    #[test]
+    fn test_gerber_generation_software_uses_cargo_pkg_version() {
+        let mut st = BoardState::new();
+        st.rules = Arc::new(DesignRules::jlcpcb_2l());
+        st.outline = Some(Arc::new(BoardOutline::rect(
+            20_000_000, 15_000_000, 1_600_000, 1,
+        )));
+        let gtl = export_copper(&st, Layer::Top);
+        let expected = format!(
+            "%TF.GenerationSoftware,Tracera,tracera,{}*%",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(
+            gtl.contains(&expected),
+            "Gerber header must embed CARGO_PKG_VERSION ({expected}):\n{gtl}"
+        );
+        assert!(
+            !gtl.contains("%TF.GenerationSoftware,Tracera,tracera,0.1.0*%"),
+            "Gerber header must not hardcode 0.1.0:\n{gtl}"
         );
     }
 }

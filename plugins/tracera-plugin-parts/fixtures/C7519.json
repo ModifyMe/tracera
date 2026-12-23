@@ -4,13 +4,15 @@
   "value": "USBLC6-2SC6",
   "footprint_name": "SOT-23-6_C7519",
   "pin_aliases": {
-    "IO1_A": ["1"],
+    "IO1": ["1", "6"],
     "GND": ["2"],
-    "IO2_A": ["3"],
-    "IO2_B": ["4"],
-    "VBUS": ["5"],
-    "IO1_B": ["6"]
+    "IO2": ["3", "4"],
+    "VBUS": ["5"]
   },
+  "internal_groups": [
+    ["1", "6"],
+    ["3", "4"]
+  ],
   "dataStr": {
     "head": {
       "x": 4000,

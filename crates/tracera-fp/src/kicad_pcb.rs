@@ -2034,6 +2034,8 @@ fn parse_pcb_footprint(
         pads,
         pin_aliases,
         nc_pads,
+        internal_groups: Vec::new(),
+        waived_checks: std::collections::BTreeSet::new(),
         silk,
         courtyard_extra,
         thermal_vias: Vec::new(),

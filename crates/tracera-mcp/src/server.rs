@@ -436,31 +436,9 @@ fn run_mcp_loop<R: BufRead, W: Write>(
                     continue;
                 };
                 let args = p_obj.get("arguments");
-                let backup = session.clone();
-                let call_res = catch_unwind(AssertUnwindSafe(|| {
-                    handle_tool_call(session, tool_name, args)
-                }));
-                let tool_resp = match call_res {
-                    Ok((text, is_err)) => jsonrpc_ok(id_val, mcp_text_result(&text, is_err)),
-                    Err(_) => {
-                        let preserved_trace = session.trace.take().or(backup.trace.clone());
-                        *session = backup;
-                        session.trace = preserved_trace;
-                        if let Some(ref mut tr) = session.trace {
-                            tr.sync_final_state(&session.state);
-                            tr.emit_end(
-                                false,
-                                Some("internal panic isolated"),
-                                0,
-                                &session.state,
-                            );
-                        }
-                        jsonrpc_ok(
-                            id_val,
-                            mcp_text_result("ERR_EVAL (rolled back) | internal panic isolated", true),
-                        )
-                    }
-                };
+                let tool_resp = execute_tool_call_isolated(session, id_val, |s| {
+                    handle_tool_call(s, tool_name, args)
+                });
                 if matches!(tool_name, "eval" | "tx") {
                     if let Some(ref mut tf) = trace_file {
                         if let Some(jsonl) = session.drain_trace_jsonl() {
@@ -489,6 +467,30 @@ fn run_mcp_loop<R: BufRead, W: Write>(
         out.flush()?;
     }
     Ok(())
+}
+
+fn execute_tool_call_isolated<F>(session: &mut Session, id_val: Json, f: F) -> Json
+where
+    F: FnOnce(&mut Session) -> (String, bool),
+{
+    let backup = session.clone();
+    let call_res = catch_unwind(AssertUnwindSafe(|| f(session)));
+    match call_res {
+        Ok((text, is_err)) => jsonrpc_ok(id_val, mcp_text_result(&text, is_err)),
+        Err(_) => {
+            let preserved_trace = session.trace.take().or(backup.trace.clone());
+            *session = backup;
+            session.trace = preserved_trace;
+            if let Some(ref mut tr) = session.trace {
+                tr.sync_final_state(&session.state);
+                tr.emit_end(false, Some("internal panic isolated"), 0, &session.state);
+            }
+            jsonrpc_ok(
+                id_val,
+                mcp_text_result("ERR_EVAL (rolled back) | internal panic isolated", true),
+            )
+        }
+    }
 }
 
 fn opt_bool(args: Option<&BTreeMap<String, Json>>, key: &str, default: bool) -> Result<bool, String> {
@@ -1424,5 +1426,113 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))
         assert_eq!(bb.height(), 20_000_000);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_catch_unwind_isolates_panic_and_preserves_session_in_release() {
+        let mut session = Session::new(None);
+        session.enable_trace();
+
+        // 1. Seed a valid 25x18 board via normal MCP eval
+        let seed_wire = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"board(25, 18)\\nR1 = res(\\\"0603\\\", \\\"10k\\\") | at(12.5, 9)\"}}}\n";
+        let mut seed_out = Vec::new();
+        run_mcp_loop(
+            &mut io::Cursor::new(seed_wire.as_bytes()),
+            &mut seed_out,
+            &mut session,
+            None,
+            None,
+        )
+        .unwrap();
+        let seed_resp = parse_json(String::from_utf8(seed_out).unwrap().trim()).unwrap();
+        assert_eq!(
+            seed_resp.get("result").unwrap().get("isError"),
+            Some(&Json::Bool(false))
+        );
+        assert_eq!(session.state.outline.as_ref().unwrap().bbox().width(), 25_000_000);
+        assert!(session.state.components.contains_key("R1"));
+        let _ = session.drain_trace_jsonl();
+
+        // 2. Trigger a real panic inside the isolated tool-call boundary (proves panic = "unwind"
+        //    actually unwinds and rolls back under both debug and --release profiles!)
+        let resp = execute_tool_call_isolated(&mut session, Json::Int(42), |s| {
+            s.state = Default::default();
+            panic!("synthetic internal panic for catch_unwind release verification");
+        });
+        assert_eq!(resp.get("id"), Some(&Json::Int(42)));
+        let res_obj = resp.get("result").expect("panic must return JSON-RPC result");
+        assert_eq!(res_obj.get("isError"), Some(&Json::Bool(true)));
+        let msg = res_obj
+            .get("content")
+            .unwrap()
+            .as_arr()
+            .unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(
+            msg.contains("ERR_EVAL (rolled back) | internal panic isolated"),
+            "unexpected panic response: {}",
+            msg
+        );
+
+        // 3. Session state must be fully rolled back and trace must record panic isolation
+        let bb = session
+            .state
+            .outline
+            .as_ref()
+            .expect("board outline must be preserved after rollback")
+            .bbox();
+        assert_eq!(bb.width(), 25_000_000);
+        assert_eq!(bb.height(), 18_000_000);
+        assert!(session.state.components.contains_key("R1"));
+        let trace_after = session.drain_trace_jsonl().unwrap_or_default();
+        assert!(
+            trace_after.contains("internal panic isolated"),
+            "trace must record isolated panic event: {}",
+            trace_after
+        );
+
+        // 4. Server loop must remain healthy and serve follow-up requests on the same session
+        let follow_wire = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect\",\"arguments\":{\"view\":\"parts\"}}}\n",
+        );
+        let mut follow_out = Vec::new();
+        run_mcp_loop(
+            &mut io::Cursor::new(follow_wire.as_bytes()),
+            &mut follow_out,
+            &mut session,
+            None,
+            None,
+        )
+        .unwrap();
+        let follow_resps: Vec<Json> = String::from_utf8(follow_out)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| parse_json(l).unwrap())
+            .collect();
+        assert_eq!(follow_resps.len(), 2);
+        assert_eq!(follow_resps[0].get("id"), Some(&Json::Int(43)));
+        assert!(follow_resps[0].get("result").is_some());
+        assert_eq!(follow_resps[1].get("id"), Some(&Json::Int(44)));
+        assert_eq!(
+            follow_resps[1].get("result").unwrap().get("isError"),
+            Some(&Json::Bool(false))
+        );
+        let parts_txt = follow_resps[1]
+            .get("result")
+            .unwrap()
+            .get("content")
+            .unwrap()
+            .as_arr()
+            .unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(parts_txt.contains("R1"), "post-panic inspect must see R1: {}", parts_txt);
     }
 }

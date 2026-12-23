@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use tracera_core::{
-    cross128, dist_sq128, fmt_nm_mm, isqrt128, label_ink_bbox, local_to_board,
+    cross128, dist_sq128, fmt_nm_mm, ipc2152_width_nm, isqrt128, label_ink_bbox, local_to_board,
     oriented_roundrect_dist, point_in_polygon, point_to_oriented_roundrect_dist,
     point_to_segment_dist_sq, polygon_bbox, segment_to_oriented_roundrect_dist,
     segment_to_segment_dist_sq, segments_intersect, BoardState, CopperOrigin, DrcViolation,
@@ -12,7 +12,7 @@ use tracera_core::{
     VerifyReport, ViaKind, ViolationKind, DEFAULT_CELL_NM, MAX_DRC_COLLECTED,
 };
 
-use crate::circuit_lint::run_circuit_lint;
+use crate::circuit_lint::{promote_strict_circuit_errors, run_circuit_lint};
 use crate::connectivity::{compute_airwires, net_electrical_path_length_nm};
 
 #[derive(Clone)]
@@ -431,7 +431,54 @@ fn keepout_applies_to_layer(layers: KeepoutLayers, layer: Layer) -> bool {
     layers.applies_to(layer)
 }
 
+/// Priority tier for sorting warnings so Circuit/Electrical/Power/Diff-Pair/LCSC warnings
+/// ALWAYS appear ahead of cosmetic Silkscreen/Fiducial warnings (0 = highest priority).
+#[inline(never)]
+pub fn warning_priority(kind: ViolationKind) -> u8 {
+    match kind {
+        ViolationKind::CircuitPowerDomainShort
+        | ViolationKind::CircuitUsbCcShort
+        | ViolationKind::CircuitUsbCcPulldown
+        | ViolationKind::CircuitLedCurrentLimit
+        | ViolationKind::CircuitLedPolarity
+        | ViolationKind::CircuitI2cPullup
+        | ViolationKind::CircuitXtalLoadCaps
+        | ViolationKind::CircuitVoltageDerating
+        | ViolationKind::CircuitIcDecouplingPresence
+        | ViolationKind::CircuitSwitchRailShort
+        | ViolationKind::CircuitRegulatorBypass
+        | ViolationKind::CircuitLcscConflict
+        | ViolationKind::ErcShort
+        | ViolationKind::ErcUnconnectedPin
+        | ViolationKind::ErcSinglePinNet
+        | ViolationKind::ErcPowerConflict
+        | ViolationKind::ErcMissingPowerSource
+        | ViolationKind::ErcDuplicateRefdes => 0,
+
+        ViolationKind::LintDiffPairSkew
+        | ViolationKind::LintPowerNeckdown
+        | ViolationKind::LintViaAmpacity
+        | ViolationKind::LintHighVoltageCoated
+        | ViolationKind::LintPlaneSplit
+        | ViolationKind::LintHotLoopArea
+        | ViolationKind::LintNoiseCoupling
+        | ViolationKind::LintDecouplingLoop
+        | ViolationKind::LintReturnVia
+        | ViolationKind::LintThermalAdequacy
+        | ViolationKind::LintLcscInMpn
+        | ViolationKind::Plugin => 1,
+
+        ViolationKind::DrcSilkscreen | ViolationKind::LintMissingFiducial => 3,
+
+        _ => 2,
+    }
+}
+
 pub fn verify_board(state: &BoardState) -> VerifyReport {
+    verify_board_strict(state, false)
+}
+
+pub fn verify_board_strict(state: &BoardState, strict: bool) -> VerifyReport {
     let mut rep = VerifyReport {
         mode: if state.outline.is_some() {
             VerifyMode::Board
@@ -451,6 +498,10 @@ pub fn verify_board(state: &BoardState) -> VerifyReport {
         run_lint(state, &mut rep);
     }
 
+    if strict {
+        promote_strict_circuit_errors(state, &mut rep);
+    }
+
     // Deterministic sort & cap at MAX_DRC_COLLECTED
     let cmp_viol = |a: &DrcViolation, b: &DrcViolation| {
         a.severity
@@ -460,9 +511,14 @@ pub fn verify_board(state: &BoardState) -> VerifyReport {
             .then_with(|| a.pos.map(|p| (p.x, p.y)).cmp(&b.pos.map(|p| (p.x, p.y))))
             .then_with(|| a.message.cmp(&b.message))
     };
+    let cmp_warn = |a: &DrcViolation, b: &DrcViolation| {
+        warning_priority(a.kind)
+            .cmp(&warning_priority(b.kind))
+            .then_with(|| cmp_viol(a, b))
+    };
     tracera_core::compact_sort_by(&mut rep.erc_errors, cmp_viol);
     tracera_core::compact_sort_by(&mut rep.drc_errors, cmp_viol);
-    tracera_core::compact_sort_by(&mut rep.lint_warnings, cmp_viol);
+    tracera_core::compact_sort_by(&mut rep.lint_warnings, cmp_warn);
     rep.drc_errors.truncate(MAX_DRC_COLLECTED);
     rep
 }
@@ -752,6 +808,59 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
         }
     }
 
+    // 1b. Internal package short check: pads in the same `comp.internal_groups` entry
+    //     are electrically shorted inside the package and MUST NOT be wired to different nets.
+    for comp in state.components.values() {
+        if comp.internal_groups.is_empty() {
+            continue;
+        }
+        for group in &comp.internal_groups {
+            let mut first: Option<(&str, &str)> = None;
+            let mut reported_nets: Vec<&str> = Vec::new();
+            for pad_id in group {
+                let key = (comp.refdes.as_str(), pad_id.as_str());
+                let Ok(idx) = pad_to_net.binary_search_by_key(&key, |e| e.0) else {
+                    continue;
+                };
+                let net_name = pad_to_net[idx].1;
+                match first {
+                    None => first = Some((pad_id.as_str(), net_name)),
+                    Some((first_pad, first_net)) if net_name != first_net => {
+                        if reported_nets.contains(&net_name) {
+                            continue;
+                        }
+                        reported_nets.push(net_name);
+                        let pos = if has_outline {
+                            comp.pads
+                                .iter()
+                                .find(|p| p.id == *pad_id)
+                                .or_else(|| comp.pads.iter().find(|p| p.id == first_pad))
+                                .map(|p| comp.pad_world_pos(p))
+                        } else {
+                            None
+                        };
+                        push_viol_target(
+                            &mut rep.erc_errors,
+                            Severity::Error,
+                            ViolationKind::ErcShort,
+                            if has_outline { Some(comp.side) } else { None },
+                            pos,
+                            format_args!(
+                                "internal short through {} ({}): pads {} and {} are internally connected inside the package, but wired to different nets '{}' and '{}'",
+                                comp.refdes, comp.footprint_name, first_pad, pad_id, first_net, net_name
+                            ),
+                            Some("wire internally connected pads to the same net or move the conflicting signal to a separate pin"),
+                            Some(&comp.refdes),
+                            Some(pad_id),
+                            Some(net_name),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // 2. Unconnected non-NC copper pads
     for comp in state.components.values() {
         for pad in &comp.pads {
@@ -766,20 +875,22 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                     .find(|(_, ids)| ids.iter().any(|id| id == &pad.id))
                     .map(|(a, _)| a.as_str());
                 let is_two_pin = comp.pads.len() == 2;
-                let is_pwr_or_gnd = matches!(pad.pin_type, PinType::PwrIn | PinType::PwrOut)
+                let is_pwr_or_ctrl = matches!(pad.pin_type, PinType::PwrIn | PinType::PwrOut)
                     || is_power_or_ground_pin_name(&pad.id)
+                    || is_critical_control_pin_name(&pad.id)
                     || comp.pin_aliases.iter().any(|(a, ids)| {
-                        ids.iter().any(|id| id == &pad.id) && is_power_or_ground_pin_name(a)
+                        ids.iter().any(|id| id == &pad.id)
+                            && (is_power_or_ground_pin_name(a) || is_critical_control_pin_name(a))
                     });
                 let hint = if is_two_pin {
                     format!(
                         "wire {}.{} via net_add(\"<NET>\", [{}.{}])",
                         comp.refdes, pad.id, comp.refdes, pad.id
                     )
-                } else if is_pwr_or_gnd {
+                } else if is_pwr_or_ctrl {
                     format!(
-                        "connect {}.{} to a net or add `| nc(\"{}\")`",
-                        comp.refdes, pad.id, pad.id
+                        "connect {}.{} to a power/ground/control net",
+                        comp.refdes, pad.id
                     )
                 } else {
                     format!(
@@ -811,7 +922,7 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                         Some(&pad.id),
                         None,
                     );
-                } else if is_pwr_or_gnd {
+                } else if is_pwr_or_ctrl {
                     push_viol_target(
                         &mut rep.erc_errors,
                         Severity::Error,
@@ -823,8 +934,8 @@ fn run_erc(state: &BoardState, rep: &mut VerifyReport) {
                             None
                         },
                         format_args!(
-                            "unconnected pin {}.{}{} (add | nc(\"{}\"))",
-                            comp.refdes, pad.id, msg_alias, pad.id
+                            "unconnected pin {}.{}{} (connect {}.{} to a power/ground/control net)",
+                            comp.refdes, pad.id, msg_alias, comp.refdes, pad.id
                         ),
                         Some(&hint),
                         Some(&comp.refdes),
@@ -1010,7 +1121,10 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
         }
     }
 
-    // 2. Collect tracks & check min width
+    // 2. Collect tracks & check min width (fab min_trace_nm + net class / IPC-2152 width)
+    let copper_oz = outline.copper_oz;
+    const NECKDOWN_RADIUS_NM: i64 = 2_500_000;
+    const NECKDOWN_RADIUS_SQ: i128 = (NECKDOWN_RADIUS_NM as i128) * (NECKDOWN_RADIUS_NM as i128);
     for (ti, trk) in state.tracks.iter().enumerate() {
         if trk.width_nm < rules.min_trace_nm {
             push_viol(
@@ -1027,6 +1141,49 @@ fn run_drc(state: &BoardState, rep: &mut VerifyReport) {
                 ),
                 None,
             );
+        } else if let Some(net) = state.nets.get(&trk.net) {
+            let cur_ma = net.class.current_ma.unwrap_or(0);
+            let ipc_w = if cur_ma > 0 {
+                ipc2152_width_nm(cur_ma as f64 / 1000.0, copper_oz, 10.0).unwrap_or(0)
+            } else {
+                0
+            };
+            let req_w = net.class.width_nm.unwrap_or(0).max(ipc_w);
+            if req_w > 0 && trk.width_nm < req_w {
+                // Allow short fine-pitch pad entry/exit neck-down (<= 2.5mm segment within 2.5mm
+                // of a fine-pitch pad or pad narrower than req_w on the same net).
+                let seg_len_sq = dist_sq128(trk.a, trk.b);
+                let is_fine_neckdown = seg_len_sq <= NECKDOWN_RADIUS_SQ
+                    && net.pads.iter().any(|pr| {
+                        state.resolve_pad(pr).is_some_and(|(comp, pad, ppos)| {
+                            pad.has_copper()
+                                && pad.occupies_layer(trk.layer, comp.side)
+                                && (pad.fine_pitch || pad.size.0.min(pad.size.1) < req_w)
+                                && (dist_sq128(trk.a, ppos) <= NECKDOWN_RADIUS_SQ
+                                    || dist_sq128(trk.b, ppos) <= NECKDOWN_RADIUS_SQ)
+                        })
+                    });
+                if !is_fine_neckdown {
+                    push_viol_target(
+                        &mut rep.drc_errors,
+                        Severity::Error,
+                        ViolationKind::DrcTraceWidth,
+                        Some(trk.layer),
+                        Some(Pt::new((trk.a.x + trk.b.x) / 2, (trk.a.y + trk.b.y) / 2)),
+                        format_args!(
+                            "track width {}mm on net '{}' is narrower than net class minimum {}mm (I={}mA)",
+                            NmMm(trk.width_nm, 3),
+                            trk.net,
+                            NmMm(req_w, 3),
+                            cur_ma
+                        ),
+                        Some("widen trace to meet net class / IPC-2152 minimum width"),
+                        None,
+                        None,
+                        Some(&trk.net),
+                    );
+                }
+            }
         }
         let hw = trk.width_nm / 2;
         let bbox = RectNm::new(
@@ -2827,6 +2984,57 @@ fn is_power_or_ground_pin_name(name: &str) -> bool {
         .any(is_power_or_ground_atom)
 }
 
+fn is_critical_control_atom(up: &str) -> bool {
+    if up.is_empty() {
+        return false;
+    }
+    let s = up.trim_start_matches(['/', '~', '!']);
+    if matches!(
+        s,
+        "NRST"
+            | "RST"
+            | "RSTN"
+            | "RESET"
+            | "NRESET"
+            | "RESETN"
+            | "BOOT"
+            | "BOOT0"
+            | "BOOT1"
+            | "VCAP"
+            | "VCAP1"
+            | "VCAP2"
+            | "VREF"
+            | "VREF+"
+            | "VREF-"
+            | "VREFP"
+            | "VREFN"
+            | "EN"
+            | "ENABLE"
+            | "SWDIO"
+            | "SWCLK"
+    ) {
+        return true;
+    }
+    for pfx in ["BOOT", "VCAP", "VREF"] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_critical_control_pin_name(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    if is_critical_control_atom(&up) {
+        return true;
+    }
+    up.split(|c: char| matches!(c, '_' | '-' | '/' | '.' | ':') || c.is_ascii_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .any(is_critical_control_atom)
+}
+
 pub(crate) fn is_power_rail_net(net: &Net) -> bool {
     if BoardState::is_ground_net_name(&net.name) {
         return false;
@@ -3837,10 +4045,99 @@ fn run_lint(state: &BoardState, rep: &mut VerifyReport) {
 
     // 11. Placement & functional partitioning lints (high-current co-location, USB/XTAL proximity, buck SW hot-loop)
     check_placement_spans(state, rep);
+    check_thin_ground_return(state, rep);
 
     // 12. Senior-EE power/SI/thermal lints and connector/MLCC DFM lints (Warning-only)
     crate::drc_ee_opt::run_ee_opt_lints(state, rep);
     crate::drc_dfm_opt::run_dfm_opt_lints(state, rep);
+}
+
+/// Thin ground-return warning: if any high-current (>= 1 A) power net requires width `w_req`,
+/// and GND has no copper pour while its routed tracks have avg or max width `< w_req / 2`, warn!
+#[inline(never)]
+fn check_thin_ground_return(state: &BoardState, rep: &mut VerifyReport) {
+    let copper_oz = state.outline.as_ref().map_or(1, |o| o.copper_oz);
+    let mut max_pwr_req: Option<(i64, i64, &str)> = None;
+    for net in state.nets.values() {
+        if BoardState::is_ground_net_name(&net.name) {
+            continue;
+        }
+        let Some(cur_ma) = net.class.current_ma.filter(|&ma| ma >= 1_000) else {
+            continue;
+        };
+        let ipc_w = ipc2152_width_nm(cur_ma as f64 / 1000.0, copper_oz, 10.0).unwrap_or(0);
+        let w_req = net.class.width_nm.unwrap_or(0).max(ipc_w);
+        if w_req > 0 && max_pwr_req.is_none_or(|(best_w, _, _)| w_req > best_w) {
+            max_pwr_req = Some((w_req, cur_ma, net.name.as_str()));
+        }
+    }
+    let Some((w_req, cur_ma, pwr_name)) = max_pwr_req else {
+        return;
+    };
+    let has_gnd_pour = state
+        .pours
+        .iter()
+        .any(|p| BoardState::is_ground_net_name(&p.net) && !p.shapes.is_empty())
+        || state
+            .plane_intents
+            .iter()
+            .any(|pi| BoardState::is_ground_net_name(&pi.net));
+    if has_gnd_pour {
+        return;
+    }
+    let mut sum_w_len: i128 = 0;
+    let mut sum_len: i128 = 0;
+    let mut max_w: i64 = 0;
+    let mut gnd_net_name: Option<&str> = None;
+    let mut sample_pos: Option<Pt> = None;
+    let mut sample_layer: Option<Layer> = None;
+    for trk in state.tracks.iter() {
+        if !BoardState::is_ground_net_name(&trk.net) {
+            continue;
+        }
+        let seg_len = isqrt128(dist_sq128(trk.a, trk.b)).max(1) as i128;
+        sum_w_len += seg_len * (trk.width_nm as i128);
+        sum_len += seg_len;
+        if trk.width_nm > max_w {
+            max_w = trk.width_nm;
+        }
+        if gnd_net_name.is_none() {
+            gnd_net_name = Some(trk.net.as_str());
+            sample_pos = Some(Pt::new((trk.a.x + trk.b.x) / 2, (trk.a.y + trk.b.y) / 2));
+            sample_layer = Some(trk.layer);
+        }
+    }
+    if sum_len > 0 {
+        let avg_w = (sum_w_len / sum_len) as i64;
+        if avg_w < w_req / 2 || max_w < w_req / 2 {
+            let gname = gnd_net_name.unwrap_or("GND");
+            let hint = format!(
+                "add a GND copper pour (pour(\"{}\", layer=\"bottom\")) or widen return traces to >= {}mm",
+                gname,
+                NmMm(w_req, 2)
+            );
+            push_viol_target(
+                &mut rep.lint_warnings,
+                Severity::Warning,
+                ViolationKind::LintPowerNeckdown,
+                sample_layer,
+                sample_pos,
+                format_args!(
+                    "undersized ground return on '{}' without copper pour: avg {}mm / max {}mm < half of '{}' required {}mm ({}mA)",
+                    gname,
+                    NmMm(avg_w, 3),
+                    NmMm(max_w, 3),
+                    pwr_name,
+                    NmMm(w_req, 3),
+                    cur_ma
+                ),
+                Some(&hint),
+                None,
+                None,
+                Some(gname),
+            );
+        }
+    }
 }
 
 #[inline(never)]
@@ -4524,6 +4821,8 @@ mod tests {
             pads,
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: vec![],
             courtyard_extra: Vec::new(),
             thermal_vias: vec![],
@@ -8123,13 +8422,18 @@ mod tests {
                 e.message
             );
             assert!(
-                e.message.contains(&format!("(add | nc(\"{pid}\"))")),
-                "power/VREF pin {pid} should suggest nc() only: {}",
+                !e.message.contains("| nc("),
+                "power/VREF pin {pid} must NEVER suggest | nc(): {}",
                 e.message
             );
             assert!(
-                !e.hint.as_deref().unwrap_or("").contains("unused_nc()"),
-                "hint for {pid} must omit unused_nc(): {:?}",
+                e.message.contains("power/ground/control net"),
+                "power/VREF pin {pid} should instruct connecting to a power/ground/control net: {}",
+                e.message
+            );
+            assert!(
+                !e.hint.as_deref().unwrap_or("").contains("nc("),
+                "hint for {pid} must omit nc(): {:?}",
                 e.hint
             );
         }
@@ -8182,6 +8486,299 @@ mod tests {
             1,
             "single via must emit exactly 1 copper keepout violation, got: {:?}",
             hits
+        );
+    }
+
+    #[test]
+    fn test_finding4_erc_internal_groups_short_check() {
+        let mut st = base_board(30, 20);
+        let mut u1 = make_comp(
+            "U1",
+            Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(-1_000_000, -1_000_000), 400_000, 400_000),
+                make_smd_pad("2", Pt::new(-1_000_000, 0), 400_000, 400_000),
+                make_smd_pad("3", Pt::new(-1_000_000, 1_000_000), 400_000, 400_000),
+                make_smd_pad("4", Pt::new(1_000_000, 1_000_000), 400_000, 400_000),
+                make_smd_pad("5", Pt::new(1_000_000, 0), 400_000, 400_000),
+                make_smd_pad("6", Pt::new(1_000_000, -1_000_000), 400_000, 400_000),
+            ],
+        );
+        u1.footprint_name = "SOT-23-6_USBLC6".into();
+        u1.internal_groups = vec![
+            vec!["1".into(), "6".into()],
+            vec!["3".into(), "4".into()],
+        ];
+        let mut r_aux = make_comp(
+            "R1",
+            Pt::new(5 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, 0), 500_000, 500_000),
+                make_smd_pad("2", Pt::new(1_000_000, 0), 500_000, 500_000),
+            ],
+        );
+        r_aux.footprint_name = "RES_0603".into();
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        Arc::make_mut(&mut st.components).insert("R1".into(), r_aux);
+
+        let nets = Arc::make_mut(&mut st.nets);
+        nets.insert(
+            "DP".into(),
+            Net {
+                name: "DP".into(),
+                pads: vec![PadRef::new("U1", "1"), PadRef::new("R1", "1")],
+                class: Default::default(),
+                power_source: false,
+            },
+        );
+        nets.insert(
+            "DM".into(),
+            Net {
+                name: "DM".into(),
+                pads: vec![PadRef::new("U1", "6"), PadRef::new("R1", "2")],
+                class: Default::default(),
+                power_source: false,
+            },
+        );
+        nets.insert(
+            "5V".into(),
+            Net {
+                name: "5V".into(),
+                pads: vec![PadRef::new("U1", "3"), PadRef::new("U1", "5")],
+                class: Default::default(),
+                power_source: true,
+            },
+        );
+        nets.insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("U1", "4"), PadRef::new("U1", "2")],
+                class: Default::default(),
+                power_source: false,
+            },
+        );
+
+        let rep = verify_board(&st);
+        let shorts: Vec<_> = rep
+            .erc_errors
+            .iter()
+            .filter(|e| e.kind == ViolationKind::ErcShort && e.message.contains("internal short"))
+            .collect();
+        assert_eq!(shorts.len(), 2, "expected 2 internal shorts, got: {:?}", shorts);
+        assert!(shorts.iter().any(|e| {
+            e.message.contains("U1 (SOT-23-6_USBLC6)")
+                && e.message.contains("pads 1 and 6")
+                && e.message.contains("'DP'")
+                && e.message.contains("'DM'")
+                && e.pos.is_some()
+        }));
+        assert!(shorts.iter().any(|e| {
+            e.message.contains("pads 3 and 4")
+                && e.message.contains("'5V'")
+                && e.message.contains("'GND'")
+        }));
+
+        // Wiring internally connected pads to the SAME net clears all internal shorts.
+        let mut st_ok = st.clone();
+        let nets_ok = Arc::make_mut(&mut st_ok.nets);
+        nets_ok.get_mut("DP").unwrap().pads = vec![PadRef::new("U1", "1"), PadRef::new("U1", "6")];
+        nets_ok.get_mut("DM").unwrap().pads = vec![PadRef::new("U1", "3"), PadRef::new("U1", "4")];
+        nets_ok.get_mut("5V").unwrap().pads = vec![PadRef::new("U1", "5"), PadRef::new("R1", "1")];
+        nets_ok.get_mut("GND").unwrap().pads = vec![PadRef::new("U1", "2"), PadRef::new("R1", "2")];
+        let rep_ok = verify_board(&st_ok);
+        assert!(
+            !rep_ok
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::ErcShort),
+            "same-net internal_groups must have 0 ErcShort: {:?}",
+            rep_ok.erc_errors
+        );
+    }
+
+    #[test]
+    fn test_finding3_critical_control_and_power_pin_erc_hints_never_suggest_nc() {
+        let mut st = base_board(30, 20);
+        let mut u1 = make_comp(
+            "U1",
+            Pt::new(15 * NM_PER_MM, 10 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, 0), 400_000, 400_000),
+                make_smd_pad("2", Pt::new(1_000_000, 0), 400_000, 400_000),
+                make_smd_pad("3", Pt::new(2_000_000, 0), 400_000, 400_000),
+                make_smd_pad("4", Pt::new(3_000_000, 0), 400_000, 400_000),
+                make_smd_pad("5", Pt::new(4_000_000, 0), 400_000, 400_000),
+                make_smd_pad("6", Pt::new(5_000_000, 0), 400_000, 400_000),
+                make_smd_pad("7", Pt::new(6_000_000, 0), 400_000, 400_000),
+                make_smd_pad("8", Pt::new(7_000_000, 0), 400_000, 400_000),
+            ],
+        );
+        u1.pin_aliases.insert("NRST".into(), vec!["1".into()]);
+        u1.pin_aliases.insert("BOOT0".into(), vec!["2".into()]);
+        u1.pin_aliases.insert("VCAP1".into(), vec!["3".into()]);
+        u1.pin_aliases.insert("VREF+".into(), vec!["4".into()]);
+        u1.pin_aliases.insert("EN".into(), vec!["5".into()]);
+        u1.pin_aliases.insert("SWDIO".into(), vec!["6".into()]);
+        u1.pin_aliases.insert("SWCLK".into(), vec!["7".into()]);
+        u1.pin_aliases.insert("GPIO0".into(), vec!["8".into()]);
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        let rep = verify_board(&st);
+        for pid in ["1", "2", "3", "4", "5", "6", "7"] {
+            let e = rep
+                .erc_errors
+                .iter()
+                .find(|v| v.pad_id.as_deref() == Some(pid))
+                .expect("expected ERC error for critical control pin");
+            assert!(
+                !e.message.contains("nc(") && !e.message.contains("unused_nc()"),
+                "critical pin {pid} message must NEVER suggest nc/unused_nc: {}",
+                e.message
+            );
+            assert!(
+                e.message.contains("power/ground/control net"),
+                "critical pin {pid} message must say power/ground/control net: {}",
+                e.message
+            );
+            let h = e.hint.as_deref().unwrap_or("");
+            assert!(
+                !h.contains("nc(") && !h.contains("unused_nc()") && h.contains("power/ground/control net"),
+                "critical pin {pid} hint must say power/ground/control net and never nc: {}",
+                h
+            );
+        }
+        let gpio = rep
+            .erc_errors
+            .iter()
+            .find(|v| v.pad_id.as_deref() == Some("8"))
+            .unwrap();
+        assert!(gpio.message.contains("unused_nc()"));
+    }
+
+    #[test]
+    fn test_finding9_net_class_trace_width_drc_neckdown_and_thin_gnd_return() {
+        let mut st = base_board(40, 30);
+        // Fine-pitch pad (0.30 mm) and large terminal pad (1.50 mm) on 2A power net (IPC-2152 = 0.65 mm)
+        let mut fp_pad = make_smd_pad("1", Pt::new(0, 0), 300_000, 800_000);
+        fp_pad.fine_pitch = true;
+        let u1 = make_comp(
+            "U1",
+            Pt::new(10 * NM_PER_MM, 15 * NM_PER_MM),
+            vec![fp_pad, make_smd_pad("2", Pt::new(0, 2_000_000), 500_000, 500_000)],
+        );
+        let j1 = make_comp(
+            "J1",
+            Pt::new(30 * NM_PER_MM, 15 * NM_PER_MM),
+            vec![
+                make_smd_pad("1", Pt::new(0, 0), 1_500_000, 1_500_000),
+                make_smd_pad("2", Pt::new(0, 2_000_000), 1_500_000, 1_500_000),
+            ],
+        );
+        Arc::make_mut(&mut st.components).insert("U1".into(), u1);
+        Arc::make_mut(&mut st.components).insert("J1".into(), j1);
+        Arc::make_mut(&mut st.nets).insert(
+            "5V".into(),
+            Net {
+                name: "5V".into(),
+                pads: vec![PadRef::new("U1", "1"), PadRef::new("J1", "1")],
+                class: tracera_core::NetClass {
+                    current_ma: Some(2_000),
+                    ..Default::default()
+                },
+                power_source: true,
+            },
+        );
+        Arc::make_mut(&mut st.nets).insert(
+            "GND".into(),
+            Net {
+                name: "GND".into(),
+                pads: vec![PadRef::new("U1", "2"), PadRef::new("J1", "2")],
+                class: Default::default(),
+                power_source: false,
+            },
+        );
+
+        // Case 1: Short fine-pitch neck-down (1.5 mm @ 0.25 mm) -> wide trunk (0.70 mm) passes DrcTraceWidth!
+        // Meanwhile thin GND return (0.20 mm, no pour) triggers LintPowerNeckdown Warning!
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(10 * NM_PER_MM, 15 * NM_PER_MM),
+            b: Pt::new(11_500_000, 15 * NM_PER_MM),
+            width_nm: 250_000,
+            net: "5V".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(11_500_000, 15 * NM_PER_MM),
+            b: Pt::new(30 * NM_PER_MM, 15 * NM_PER_MM),
+            width_nm: 700_000,
+            net: "5V".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+        Arc::make_mut(&mut st.tracks).push(TrackSegment {
+            layer: Layer::Top,
+            a: Pt::new(10 * NM_PER_MM, 17 * NM_PER_MM),
+            b: Pt::new(30 * NM_PER_MM, 17 * NM_PER_MM),
+            width_nm: 200_000,
+            net: "GND".into(),
+            origin: CopperOrigin::Manual(None),
+            locked: false,
+        });
+
+        let rep1 = verify_board(&st);
+        assert!(
+            !rep1
+                .drc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::DrcTraceWidth),
+            "short fine-pitch neck-down + wide trunk must pass DrcTraceWidth: {:?}",
+            rep1.drc_errors
+        );
+        assert!(
+            rep1.lint_warnings.iter().any(|w| {
+                w.kind == ViolationKind::LintPowerNeckdown
+                    && w.message.contains("undersized ground return")
+            }),
+            "thin 0.20mm GND return without pour under 2A rail must warn: {:?}",
+            rep1.lint_warnings
+        );
+
+        // Case 2: Narrowing the long 5V trunk to 0.25 mm (< 0.65 mm IPC-2152) triggers DrcTraceWidth Error!
+        let mut st_thin = st.clone();
+        Arc::make_mut(&mut st_thin.tracks)[1].width_nm = 250_000;
+        let rep2 = verify_board(&st_thin);
+        assert!(
+            rep2.drc_errors.iter().any(|e| {
+                e.kind == ViolationKind::DrcTraceWidth
+                    && e.message.contains("narrower than net class minimum")
+                    && e.message.contains("I=2000mA")
+            }),
+            "0.25mm trunk on 2A net must fail DrcTraceWidth: {:?}",
+            rep2.drc_errors
+        );
+
+        // Case 3: Adding a GND plane intent clears the thin ground-return warning!
+        let mut st_pour = st.clone();
+        Arc::make_mut(&mut st_pour.plane_intents).push(PlaneIntent {
+            net: "GND".into(),
+            layer: Layer::Bottom,
+            clearance_nm: 250_000,
+            thermal: true,
+            spoke_width_nm: 250_000,
+            bounds: None,
+            polygon: vec![],
+        });
+        let rep3 = verify_board(&st_pour);
+        assert!(
+            !rep3
+                .lint_warnings
+                .iter()
+                .any(|w| w.message.contains("undersized ground return")),
+            "GND plane intent must clear thin ground-return warning: {:?}",
+            rep3.lint_warnings
         );
     }
 }

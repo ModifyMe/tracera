@@ -34,49 +34,82 @@ use crate::teardrops::materialize_teardrops;
 /// Sentinel infinity for pure-integer `i32` squared-cell Felzenszwalb-Huttenlocher DT.
 pub(crate) const DT_INF: i32 = 100_000_000;
 
-/// WASM-safe wall-clock watchdog seam (`Instant` gated out on `wasm32`) with a per-run limit
-/// (`ROUTER_WATCHDOG_MS`, scaled for large boards or overridden by `autoroute(timeout_ms=...)`).
-struct Watchdog {
+/// Emergency-only wall-clock safety guard (native builds only; no-op on `wasm32`).
+///
+/// All normal routing limits (`pair_pop_cap`, `global_pop_limit`, `max_iters`, plane-via drop cap)
+/// are strictly deterministic integer work budgets so routing produces identical geometry and
+/// trace output across fast, slow, paused, and `wasm32` hosts.
+///
+/// This guard NEVER causes silent degradation into a partial route: if the generous emergency
+/// wall-clock ceiling is ever exceeded on a native build, routing hard-aborts with `Err(CoreError)`.
+struct EmergencyWatchdog {
     #[cfg(not(target_arch = "wasm32"))]
     start: std::time::Instant,
-    limit_ms: u64,
+    emergency_ms: u64,
 }
 
-impl Watchdog {
-    fn start(limit_ms: u64) -> Self {
+impl EmergencyWatchdog {
+    fn start(requested_timeout_ms: Option<u64>, eff_timeout_ms: u64) -> Self {
+        let emergency_ms = emergency_timeout_ms(requested_timeout_ms, eff_timeout_ms);
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             start: std::time::Instant::now(),
-            limit_ms,
+            emergency_ms,
         }
     }
 
     #[inline]
-    fn expired(&self) -> bool {
+    fn check(&self, stage: &str, total_iters: usize, global_pops: usize) -> Result<(), CoreError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.start.elapsed().as_millis() as u64 >= self.limit_ms
+            let elapsed_ms = self.start.elapsed().as_millis() as u64;
+            if elapsed_ms >= self.emergency_ms {
+                return Err(CoreError::new(format!(
+                    "autorouter emergency wall-clock timeout exceeded ({}ms >= {}ms during {}; {} iters, {} pops)",
+                    elapsed_ms, self.emergency_ms, stage, total_iters, global_pops
+                )));
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.limit_ms == 0
+            let _ = (stage, total_iters, global_pops, self.emergency_ms);
         }
+        Ok(())
     }
+}
 
-    /// Hard deadline `max(2 x limit, limit + 5 s)` that also stops the budget-exempt plane nets,
-    /// so many-pad planes cannot overrun the watchdog unboundedly. Never fires on wasm.
-    #[inline]
-    fn hard_expired(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let hard = (2 * self.limit_ms).max(self.limit_ms + 5_000);
-            self.start.elapsed().as_millis() as u64 >= hard
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
+/// Compute the emergency wall-clock hard-abort threshold (ms).
+///
+/// Normal DSL callers pass `timeout_ms` in `1_000..=600_000` (or `None`), receiving a generous
+/// ceiling `max(eff_timeout_ms * 4, 60_000)` ms so busy, slow, or paused machines complete
+/// deterministically via pop budgets rather than aborting. Explicit sub-second values (`< 1_000` ms,
+/// reachable only from Rust API / unit tests) are honored directly to exercise emergency aborts.
+#[inline]
+fn emergency_timeout_ms(requested_timeout_ms: Option<u64>, eff_timeout_ms: u64) -> u64 {
+    match requested_timeout_ms {
+        Some(ms) if ms < 1_000 => ms,
+        _ => eff_timeout_ms.saturating_mul(4).max(60_000),
     }
+}
+
+/// Deterministic hard pop limit for poured-plane nets (prio 100, routed last): always at least
+/// `2 * signal_limit` and at least `signal_limit + 100_000` so exhausted signal budgets never
+/// starve locally bounded plane-via drops.
+#[inline]
+fn plane_hard_pop_limit(signal_limit: usize) -> usize {
+    signal_limit
+        .saturating_mul(2)
+        .max(signal_limit.saturating_add(100_000))
+}
+
+/// Deterministic integer pop budgets controlling all normal routing termination.
+#[derive(Clone, Copy)]
+struct PopBudgets {
+    pair_pop_cap: usize,
+    global_pop_limit: usize,
+    pf_pop_limit: Option<usize>,
+    p3_pop_limit: Option<usize>,
+    budget_scale_pct: usize,
 }
 
 /// Deterministic `u16` net ID interner (`0` = no-net sentinel, NEVER skipped in clearance checks!).
@@ -142,7 +175,8 @@ fn lookup_net_spec<'a>(specs: &'a [NetSpecEntry], name: &str) -> &'a NetSpec {
     &specs[idx].1
 }
 
-/// Compute proportional A* pop budgets scaled by board size AND user-requested `timeout_ms` / `ripup`.
+/// Compute strictly deterministic A* pop budgets scaled by board size AND user-requested
+/// `timeout_ms` / `ripup`. Pure integer arithmetic — identical on fast, slow, paused, and `wasm32` hosts.
 fn compute_pop_budgets(
     n_components: usize,
     total_pairs: usize,
@@ -5090,12 +5124,14 @@ fn route_coupled_pairs_pass<'a>(
     global_pops: &mut usize,
     pair_pop_cap: usize,
     global_pop_limit: usize,
-    watchdog: &Watchdog,
-) -> Vec<(usize, Vec<TrackSegment>, Vec<Via>, i64)> {
+    total_iters: usize,
+    watchdog: &EmergencyWatchdog,
+) -> Result<Vec<(usize, Vec<TrackSegment>, Vec<Via>, i64)>, CoreError> {
     let lc = grid.n_layers as u8;
     let mut routed = Vec::new();
     for (net_p, net_n, gap_nm) in coupled_pairs {
-        if *global_pops >= global_pop_limit || watchdog.expired() {
+        watchdog.check("coupled-pair", total_iters, *global_pops)?;
+        if *global_pops >= global_pop_limit {
             break;
         }
         let Some(ni_p) = net_list.iter().position(|(_, _, n, _)| n == net_p) else {
@@ -5204,7 +5240,7 @@ fn route_coupled_pairs_pass<'a>(
             }
         }
     }
-    routed
+    Ok(routed)
 }
 
 #[inline(never)]
@@ -5344,14 +5380,29 @@ pub fn autoroute_board_traced(
 pub(crate) fn autoroute_board_inner(
     state: &mut BoardState,
     cfg: RouteConfig,
+    trace: Option<&mut TraceRecorder>,
+    emit_final: bool,
+) -> Result<String, CoreError> {
+    autoroute_board_with_budgets(state, cfg, trace, emit_final, None)
+}
+
+fn autoroute_board_with_budgets(
+    state: &mut BoardState,
+    cfg: RouteConfig,
     mut trace: Option<&mut TraceRecorder>,
     emit_final: bool,
+    budget_override: Option<PopBudgets>,
 ) -> Result<String, CoreError> {
     let outline = state
         .outline
         .as_ref()
         .ok_or_else(|| CoreError::from_str("board(...) required before autoroute()"))?
         .clone();
+    // Save O(1) Arc snapshots before mutating so an emergency wall-clock abort restores cleanly.
+    let pre_tracks = Arc::clone(&state.tracks);
+    let pre_vias = Arc::clone(&state.vias);
+    let pre_pours = Arc::clone(&state.pours);
+    let pre_pours_dirty = state.pours_dirty;
     let board_bb = outline.bbox();
     let rules = state.rules.clone();
     let layer_count = outline.layer_count;
@@ -5876,9 +5927,19 @@ pub(crate) fn autoroute_board_inner(
         .sum::<usize>()
         .max(1);
     let max_iters = cfg.ripup.clamp(1, 50);
-    let (eff_timeout_ms, pair_pop_cap, global_pop_limit, budget_scale_pct) =
+    let (eff_timeout_ms, def_pair_pop_cap, def_global_pop_limit, def_budget_scale_pct) =
         compute_pop_budgets(state.components.len(), total_pairs, max_iters, cfg.timeout_ms);
-    let watchdog = Watchdog::start(eff_timeout_ms);
+    let budgets = budget_override.unwrap_or(PopBudgets {
+        pair_pop_cap: def_pair_pop_cap,
+        global_pop_limit: def_global_pop_limit,
+        pf_pop_limit: None,
+        p3_pop_limit: None,
+        budget_scale_pct: def_budget_scale_pct,
+    });
+    let pair_pop_cap = budgets.pair_pop_cap;
+    let global_pop_limit = budgets.global_pop_limit;
+    let budget_scale_pct = budgets.budget_scale_pct;
+    let watchdog = EmergencyWatchdog::start(cfg.timeout_ms, eff_timeout_ms);
     let mut global_pops = 0usize;
     let mut hit_budget = false;
     let mut scratch = Scratch::new();
@@ -6160,7 +6221,22 @@ pub(crate) fn autoroute_board_inner(
     let mut prev_failed: Vec<String> = Vec::new();
     let mut prev_routed: Vec<String> = Vec::new();
 
+    macro_rules! check_emergency {
+        ($stage:expr) => {
+            if let Err(e) = watchdog.check($stage, total_iters, global_pops) {
+                state.tracks = pre_tracks;
+                state.vias = pre_vias;
+                state.pours = pre_pours;
+                state.pours_dirty = pre_pours_dirty;
+                return Err(e);
+            }
+        };
+    }
+
+    check_emergency!("init");
+
     for _heal_round in 0..MAX_SPLIT_PLANE_HEAL_ROUNDS {
+        check_emergency!("heal-round");
         let mut cur_tracks: Vec<TrackSegment> = Vec::new();
         let mut cur_vias: Vec<Via> = Vec::new();
         let mut dyn_vias: Vec<DynVia> = Vec::new();
@@ -6177,6 +6253,7 @@ pub(crate) fn autoroute_board_inner(
         let phase1_iters = if n_layers >= 4 && total_pairs > 25 { 3 } else { 6 };
         let phase1_cap = (total_iters + phase1_iters).min(max_iters);
         while total_iters < phase1_cap {
+            check_emergency!("phase1");
             total_iters += 1;
             cur_tracks.clear();
             cur_vias.clear();
@@ -6202,7 +6279,7 @@ pub(crate) fn autoroute_board_inner(
             // Coupled dual-track differential-pair pass BEFORE general single-ended net routing
             let mut coupled_done = vec![false; net_list.len()];
             if !coupled_pairs.is_empty() {
-                for (ni, segs, vias, _) in route_coupled_pairs_pass(
+                let coupled_routed = match route_coupled_pairs_pass(
                     &coupled_pairs,
                     &net_list,
                     &net_specs,
@@ -6214,8 +6291,19 @@ pub(crate) fn autoroute_board_inner(
                     &mut global_pops,
                     pair_pop_cap,
                     global_pop_limit,
+                    total_iters,
                     &watchdog,
                 ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state.tracks = pre_tracks;
+                        state.vias = pre_vias;
+                        state.pours = pre_pours;
+                        state.pours_dirty = pre_pours_dirty;
+                        return Err(e);
+                    }
+                };
+                for (ni, segs, vias, _) in coupled_routed {
                     if let Some(tr) = trace.as_deref_mut() {
                         tr.emit_route(&net_list[ni].2, total_iters as u32, &segs, &vias, true);
                         if !segs.is_empty() || !vias.is_empty() {
@@ -6232,11 +6320,12 @@ pub(crate) fn autoroute_board_inner(
                 if coupled_done[ni] {
                     continue;
                 }
+                check_emergency!("phase1");
                 let pmask = plane_mask_of(net_name);
                 // Poured-plane nets (prio 100, routed last) are not starved by the signal-net budget
-                // (each via drop is locally bounded); only the hard 2x pop / time cap stops them.
-                let hard = global_pops >= 2 * global_pop_limit || watchdog.hard_expired();
-                if hard || (pmask == 0 && (global_pops >= global_pop_limit || watchdog.expired())) {
+                // (each via drop is locally bounded); only the deterministic plane hard cap stops them.
+                let hard = global_pops >= plane_hard_pop_limit(global_pop_limit);
+                if hard || (pmask == 0 && global_pops >= global_pop_limit) {
                     hit_budget = true;
                     unrouted += terms.len().saturating_sub(1).max(1);
                     continue;
@@ -6322,17 +6411,16 @@ pub(crate) fn autoroute_board_inner(
         // Lazily allocates `grid.occ` ONLY when Phase 1 exits with `unrouted > 0`!
         // Guarantee Phase 2+3 has a dedicated pop budget even if Phase 1 saturated `global_pop_limit`.
         // =========================================================================
-        let pf_pop_limit = global_pop_limit
-            .max(global_pops + 1_600_000 * budget_scale_pct / 100)
-            .min(4_800_000 * budget_scale_pct / 100);
-        if unrouted > 0 && (global_pops >= pf_pop_limit || watchdog.expired()) {
+        check_emergency!("phase2");
+        let pf_pop_limit = budgets.pf_pop_limit.unwrap_or_else(|| {
+            global_pop_limit
+                .max(global_pops + 1_600_000 * budget_scale_pct / 100)
+                .min(4_800_000 * budget_scale_pct / 100)
+        });
+        if unrouted > 0 && global_pops >= pf_pop_limit {
             hit_budget = true;
         }
-        if unrouted > 0
-            && total_iters < max_iters
-            && global_pops < pf_pop_limit
-            && !watchdog.expired()
-        {
+        if unrouted > 0 && total_iters < max_iters && global_pops < pf_pop_limit {
             grid.ensure_occ();
             let num_nets = net_list.len();
             let mut net_routes: Vec<NetRoute> = (0..num_nets).map(|_| NetRoute::empty()).collect();
@@ -6340,7 +6428,7 @@ pub(crate) fn autoroute_board_inner(
             if !coupled_pairs.is_empty() {
                 dyn_grid.clear();
                 dyn_vias.clear();
-                for (ni, segs, vias, clr) in route_coupled_pairs_pass(
+                let coupled_routed = match route_coupled_pairs_pass(
                     &coupled_pairs,
                     &net_list,
                     &net_specs,
@@ -6352,8 +6440,19 @@ pub(crate) fn autoroute_board_inner(
                     &mut global_pops,
                     pair_pop_cap,
                     pf_pop_limit,
+                    total_iters,
                     &watchdog,
                 ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state.tracks = pre_tracks;
+                        state.vias = pre_vias;
+                        state.pours = pre_pours;
+                        state.pours_dirty = pre_pours_dirty;
+                        return Err(e);
+                    }
+                };
+                for (ni, segs, vias, clr) in coupled_routed {
                     if let Some(tr) = trace.as_deref_mut() {
                         let name = &net_list[ni].2;
                         let p2_iter = (total_iters + 1) as u32;
@@ -6382,8 +6481,8 @@ pub(crate) fn autoroute_board_inner(
             while total_iters < max_iters
                 && !ripup_set.is_empty()
                 && global_pops < pf_pop_limit
-                && !watchdog.expired()
             {
+                check_emergency!("phase2");
                 total_iters += 1;
                 pf_iter += 1;
                 let p_fac: u32 = (8 + pf_iter * 6).min(128);
@@ -6415,10 +6514,11 @@ pub(crate) fn autoroute_board_inner(
                 // Route ripped-up nets with PathFinder soft congestion pricing (`negotiate = true`)
                 let mut conflicts = vec![false; num_nets];
                 for &ni in &ripup_set {
+                    check_emergency!("phase2");
                     let (_, _, ref net_name, ref terms) = net_list[ni];
                     let pmask = plane_mask_of(net_name);
-                    let hard = global_pops >= 2 * pf_pop_limit || watchdog.hard_expired();
-                    if hard || (pmask == 0 && (global_pops >= pf_pop_limit || watchdog.expired())) {
+                    let hard = global_pops >= plane_hard_pop_limit(pf_pop_limit);
+                    if hard || (pmask == 0 && global_pops >= pf_pop_limit) {
                         hit_budget = true;
                         conflicts[ni] = true;
                         continue;
@@ -6617,9 +6717,11 @@ pub(crate) fn autoroute_board_inner(
                 }
             }
 
-            let p3_pop_limit = pf_pop_limit
-                .max(global_pops + 500_000 * budget_scale_pct / 100)
-                .min(5_400_000 * budget_scale_pct / 100);
+            let p3_pop_limit = budgets.p3_pop_limit.unwrap_or_else(|| {
+                pf_pop_limit
+                    .max(global_pops + 500_000 * budget_scale_pct / 100)
+                    .min(5_400_000 * budget_scale_pct / 100)
+            });
             let p3_iter = (total_iters + 1) as u32;
             if !dirty_nets.is_empty() {
                 if let Some(tr) = trace.as_deref_mut() {
@@ -6628,10 +6730,11 @@ pub(crate) fn autoroute_board_inner(
             }
             let mut final_unrouted = 0usize;
             for ni in dirty_nets {
+                check_emergency!("phase3");
                 let (_, _, ref net_name, ref terms) = net_list[ni];
                 let pmask = plane_mask_of(net_name);
-                let hard = global_pops >= 2 * p3_pop_limit || watchdog.hard_expired();
-                if hard || (pmask == 0 && (global_pops >= p3_pop_limit || watchdog.expired())) {
+                let hard = global_pops >= plane_hard_pop_limit(p3_pop_limit);
+                if hard || (pmask == 0 && global_pops >= p3_pop_limit) {
                     hit_budget = true;
                     final_unrouted += terms.len().saturating_sub(1).max(1);
                     continue;
@@ -6698,6 +6801,8 @@ pub(crate) fn autoroute_board_inner(
         if round_best_unrouted == usize::MAX {
             break;
         }
+
+        check_emergency!("commit");
 
         // Commit round tracks & vias while PRESERVING unselected auto-routed nets!
         commit_routed(
@@ -6931,15 +7036,14 @@ pub(crate) fn autoroute_board_inner(
             total_iters, global_pops
         ))
     } else {
-        let budget_exhausted = hit_budget || watchdog.expired() || global_pops >= global_pop_limit;
+        let budget_exhausted = hit_budget || global_pops >= global_pop_limit;
         let bneck_is_budget = last_bottleneck
             .as_deref()
             .is_some_and(|s| s.contains("budget exhausted"));
-        if budget_exhausted && (last_bottleneck.is_none() || bneck_is_budget || watchdog.expired())
-        {
+        if budget_exhausted && (last_bottleneck.is_none() || bneck_is_budget) {
             Ok(format!(
-                "partial route: {} unrouted ({} iters, {} pops; budget exhausted: timeout={}ms — try increasing timeout_ms/ripup or grid=0.25)",
-                best_unrouted, total_iters, global_pops, eff_timeout_ms
+                "partial route: {} unrouted ({} iters, {} pops; work budget exhausted: limit={} pops — try increasing timeout_ms/ripup or grid=0.25)",
+                best_unrouted, total_iters, global_pops, global_pop_limit
             ))
         } else {
             let mut bneck = last_bottleneck.unwrap_or_else(|| "congested".into());
@@ -7613,6 +7717,44 @@ impl<'a> RouteCtx<'a> {
     ) -> bool {
         self.dyn_via_is_clear(grid, pos, dyn_grid, dyn_vias, None)
             && self.static_via_is_clear(grid, pos, scratch)
+    }
+
+    /// True iff a through-via centered at `pos` would drill inside a same-net non-fine-pitch SMD pad
+    /// (causing uncapped via-in-pad solder wicking / `LintViaInPad`).
+    fn via_in_own_smd_pad(&self, pos: Pt, scratch: &mut Scratch) -> bool {
+        if self.net_id == 0 {
+            return false;
+        }
+        if self.own_fine_zone_width(Layer::Top, pos).is_some()
+            || self.own_fine_zone_width(Layer::Bottom, pos).is_some()
+        {
+            return false;
+        }
+        let dr = self.v_drill / 2;
+        let qbb = RectNm::new(pos.x - dr, pos.y - dr, pos.x + dr, pos.y + dr);
+        self.static_hash.query_unsorted(
+            qbb,
+            &mut scratch.cand,
+            &mut scratch.ep_buf,
+            &mut scratch.ep,
+        );
+        let top_bit = 1u8 << Layer::Top.idx();
+        let bot_bit = 1u8 << Layer::Bottom.idx();
+        for &oi in &scratch.cand {
+            let o = &self.static_obs[oi as usize];
+            if o.net_id != self.net_id {
+                continue;
+            }
+            if o.layer_mask != top_bit && o.layer_mask != bot_bit {
+                continue;
+            }
+            if let StaticObsKind::Pad(ref orr) = o.kind {
+                if orr.half_w.min(orr.half_h) >= 250_000 && point_to_oriented_roundrect_dist(pos, orr) < dr {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[inline]
@@ -8702,6 +8844,7 @@ fn route_reversed_multi_terminal_pass(
 
             // Through-via transitions to all other active layers `oli != li`, caching `via_is_clear` once per pop!
             let mut via_ok: Option<bool> = None;
+            let mut via_vip_pen: Option<u32> = None;
             let via_occ: u32 = if negotiate {
                 (0..grid.n_layers).map(|l| grid.occ[l][ci] as u32).sum()
             } else {
@@ -8709,17 +8852,6 @@ fn route_reversed_multi_terminal_pass(
             };
             for oli in 0..grid.n_layers {
                 if oli == li {
-                    continue;
-                }
-                let via_step = if negotiate {
-                    let bh = ctx.via_cost + grid.history[oli][ci];
-                    (((bh as u64) * (16 + (p_fac as u64) * (via_occ as u64))) >> 4).min(100_000)
-                        as u32
-                } else {
-                    ctx.via_cost + grid.history[oli][ci]
-                };
-                let ng_via = g.saturating_add(via_step);
-                if grid.epoch[oli][ci] == search_ep && ng_via >= grid.g_cost[oli][ci] {
                     continue;
                 }
                 let ok = *via_ok.get_or_insert_with(|| {
@@ -8758,6 +8890,24 @@ fn route_reversed_multi_terminal_pass(
                 });
                 if !ok {
                     break;
+                }
+                let vip_pen = *via_vip_pen.get_or_insert_with(|| {
+                    if ctx.via_in_own_smd_pad(cur_pt, scratch) {
+                        300
+                    } else {
+                        0
+                    }
+                });
+                let via_step = if negotiate {
+                    let bh = ctx.via_cost + grid.history[oli][ci] + vip_pen;
+                    (((bh as u64) * (16 + (p_fac as u64) * (via_occ as u64))) >> 4).min(100_000)
+                        as u32
+                } else {
+                    ctx.via_cost + grid.history[oli][ci] + vip_pen
+                };
+                let ng_via = g.saturating_add(via_step);
+                if grid.epoch[oli][ci] == search_ep && ng_via >= grid.g_cost[oli][ci] {
+                    continue;
                 }
                 grid.epoch[oli][ci] = search_ep;
                 grid.g_cost[oli][ci] = ng_via;
@@ -9420,6 +9570,8 @@ mod tests {
             pads,
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: vec![],
             courtyard_extra: Vec::new(),
             thermal_vias: vec![],
@@ -10747,8 +10899,8 @@ mod tests {
     #[test]
     fn test_plane_net_never_starved_by_exhausted_budget() {
         // 12 two-pad parts: pad 1 -> GND (poured Bottom plane), pad 2 -> 6 two-terminal signal nets.
-        // `timeout_ms = 0` exhausts the signal budget before the first net (deterministically),
-        // which previously also skipped the prio-100 GND plane net -> 12 starved GND pads.
+        // Exhausting the deterministic signal pop budget (`global_pop_limit = 0`) skips signal nets
+        // without starving the prio-100 GND plane net, which keeps its deterministic plane reserve.
         let mut st = base_board(40, 30);
         let mut gnd = Vec::new();
         for i in 0..12_i64 {
@@ -10796,7 +10948,25 @@ mod tests {
             bounds: None,
             polygon: Vec::new(),
         });
-        autoroute_board(&mut st, RouteConfig { timeout_ms: Some(0), ..Default::default() }).unwrap();
+        let zero_sig_budget = PopBudgets {
+            pair_pop_cap: 1,
+            global_pop_limit: 0,
+            pf_pop_limit: Some(0),
+            p3_pop_limit: Some(0),
+            budget_scale_pct: 100,
+        };
+        let summary = autoroute_board_with_budgets(
+            &mut st,
+            RouteConfig::default(),
+            None,
+            true,
+            Some(zero_sig_budget),
+        )
+        .unwrap();
+        assert!(
+            summary.contains("work budget exhausted"),
+            "expected deterministic work budget exhaustion message, got: {summary}"
+        );
         let rep = tracera_drc::verify_board(&st);
         let gnd_air = rep.airwires.iter().filter(|a| a.net == "GND").count();
         assert_eq!(gnd_air, 0, "GND starved under an exhausted budget: {:?}", rep.airwires);
@@ -12817,6 +12987,8 @@ mod tests {
             pads: qfn_pads,
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             courtyard: RectNm::new(-2_500_000, -1_000_000, 2_500_000, 1_000_000),
             courtyard_extra: Vec::new(),
             body: RectNm::new(-2_000_000, -800_000, 2_000_000, 800_000),
@@ -13690,6 +13862,8 @@ mod tests {
             ],
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: Vec::new(),
             thermal_vias: Vec::new(),
         };
@@ -14570,5 +14744,139 @@ mod tests {
             .collect();
         assert!(pour_types.iter().any(|t| t == "pour"), "expected pour events: {:?}", pour_types);
         assert!(pour_types.iter().any(|t| t == "commit"), "expected commit event after stitch_vias_traced: {:?}", pour_types);
+    }
+
+    #[test]
+    fn test_deterministic_work_budget_independent_of_wall_clock() {
+        // Build a congested 6-crossing board whose routing exercises multiple iterations.
+        let mut base = base_board(30, 20);
+        for i in 0..6_i64 {
+            let l_ref = format!("L{}", i + 1);
+            let r_ref = format!("R{}", i + 1);
+            let y = (4 + i * 2) * NM_PER_MM;
+            s1_comp(&mut base, &l_ref, Layer::Top, 5, y / NM_PER_MM, 700_000);
+            s1_comp(&mut base, &r_ref, Layer::Top, 25, y / NM_PER_MM, 700_000);
+            // Reverse order on the right side to force crossings & rip-up iterations.
+            let target = format!("R{}", 6 - i);
+            s1_net(&mut base, &format!("N{}", i + 1), &[(&l_ref, "1"), (&target, "1")], None);
+        }
+
+        // Varying valid DSL timeout_ms values that do not scale the pop budget (None, 1s, 15s)
+        // must produce byte-identical routing output and identical pop/iteration counts.
+        let mut st_none = base.clone();
+        let mut st_1s = base.clone();
+        let mut st_15s = base.clone();
+        let res_none = autoroute_board(
+            &mut st_none,
+            RouteConfig { ripup: 10, grid_nm: 250_000, timeout_ms: None, ..Default::default() },
+        )
+        .unwrap();
+        let res_1s = autoroute_board(
+            &mut st_1s,
+            RouteConfig { ripup: 10, grid_nm: 250_000, timeout_ms: Some(1_000), ..Default::default() },
+        )
+        .unwrap();
+        let res_15s = autoroute_board(
+            &mut st_15s,
+            RouteConfig { ripup: 10, grid_nm: 250_000, timeout_ms: Some(15_000), ..Default::default() },
+        )
+        .unwrap();
+
+        assert_eq!(res_none, res_1s, "1s timeout_ms must not alter deterministic pop-budget routing");
+        assert_eq!(res_none, res_15s, "15s timeout_ms must match default pop-budget routing");
+        let ir_none = tracera_core::board_to_ir_json_string(&st_none, false);
+        assert_eq!(ir_none, tracera_core::board_to_ir_json_string(&st_1s, false));
+        assert_eq!(ir_none, tracera_core::board_to_ir_json_string(&st_15s, false));
+
+        // Strict deterministic pop-budget cap must bound search reproducibly by integer counters.
+        let tight = PopBudgets {
+            pair_pop_cap: 20,
+            global_pop_limit: 40,
+            pf_pop_limit: Some(40),
+            p3_pop_limit: Some(40),
+            budget_scale_pct: 100,
+        };
+        let mut st_tight_a = base.clone();
+        let mut st_tight_b = base;
+        let res_a = autoroute_board_with_budgets(
+            &mut st_tight_a,
+            RouteConfig { ripup: 5, grid_nm: 250_000, ..Default::default() },
+            None,
+            true,
+            Some(tight),
+        )
+        .unwrap();
+        let res_b = autoroute_board_with_budgets(
+            &mut st_tight_b,
+            RouteConfig { ripup: 5, grid_nm: 250_000, ..Default::default() },
+            None,
+            true,
+            Some(tight),
+        )
+        .unwrap();
+        assert_eq!(res_a, res_b, "tight pop budget must terminate identically on repeated runs");
+        assert!(
+            res_a.contains("work budget exhausted"),
+            "tight pop cap must report deterministic work budget exhaustion, got: {res_a}"
+        );
+        assert_eq!(
+            tracera_core::board_to_ir_json_string(&st_tight_a, false),
+            tracera_core::board_to_ir_json_string(&st_tight_b, false)
+        );
+    }
+
+    #[test]
+    fn test_emergency_wall_clock_abort_returns_err_not_partial() {
+        // Normal / default timeouts get a generous emergency ceiling >= 60 s.
+        assert_eq!(emergency_timeout_ms(None, 15_000), 60_000);
+        assert_eq!(emergency_timeout_ms(Some(1_000), 1_000), 60_000);
+        assert_eq!(emergency_timeout_ms(Some(15_000), 15_000), 60_000);
+        assert_eq!(emergency_timeout_ms(Some(30_000), 30_000), 120_000);
+        // Sub-second test overrides are honored directly for deterministic abort testing.
+        assert_eq!(emergency_timeout_ms(Some(0), 0), 0);
+        assert_eq!(emergency_timeout_ms(Some(1), 1), 1);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut st = base_board(30, 20);
+            s1_comp(&mut st, "R1", Layer::Top, 5, 10, 800_000);
+            s1_comp(&mut st, "R2", Layer::Top, 25, 10, 800_000);
+            s1_net(&mut st, "SIG", &[("R1", "1"), ("R2", "1")], None);
+            let before_ir = tracera_core::board_to_ir_json_string(&st, false);
+
+            // Hitting the emergency wall-clock guard must return Err, NEVER a silently degraded Ok(partial).
+            let err = autoroute_board(
+                &mut st,
+                RouteConfig { timeout_ms: Some(0), ..Default::default() },
+            )
+            .expect_err("emergency wall-clock guard must return Err, not Ok(partial)");
+            assert!(
+                err.msg.contains("emergency wall-clock timeout exceeded"),
+                "unexpected error message: {}",
+                err.msg
+            );
+            assert_eq!(
+                tracera_core::board_to_ir_json_string(&st, false),
+                before_ir,
+                "emergency abort must leave board state cleanly restored"
+            );
+
+            // Incremental mode must also propagate emergency timeout Err (never swallow into partial Ok).
+            let inc_err = autoroute_board(
+                &mut st,
+                RouteConfig { timeout_ms: Some(0), incremental: true, ..Default::default() },
+            )
+            .expect_err("incremental autoroute must propagate emergency wall-clock Err");
+            assert!(
+                inc_err.msg.contains("emergency wall-clock timeout exceeded"),
+                "unexpected incremental error message: {}",
+                inc_err.msg
+            );
+            assert_eq!(
+                tracera_core::board_to_ir_json_string(&st, false),
+                before_ir,
+                "incremental emergency abort must leave board state cleanly restored"
+            );
+        }
     }
 }

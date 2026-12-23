@@ -1,10 +1,10 @@
 # Tracera Std Module: Low-Side SOT-23 N-MOSFET Driver Channel + Gate Resistor + Pull-Down + Flyback Diode
-# Creates: Q_M1, R_G1 (100R), R_PD1 (10k), D_FB1 (0805 flyback)
+# Creates: Q_M1, R_G1 (100R), R_PD1 (10k), D_FB1 (SMA SS14 flyback)
 # Nets added: PWM1, M1_GATE, M1_OUT, VBAT, GND
 Q_M1 = sot23(3) | value("AO3400A") | lcsc("C20917") | pins(1="G", 2="S", 3="D") | at(32.0, 16.0)
 R_G1 = res("0603", "100R") | lcsc("C22775") | near(Q_M1.G, gap=1.0, side="west")
 R_PD1 = res("0603", "10k") | lcsc("C25804") | beside(R_G1, gap=0.8, dir="south")
-D_FB1 = diode("0805", "SS14") | lcsc("C2480") | near(Q_M1.D, gap=1.2, side="north")
+D_FB1 = diode("SMA", "SS14") | lcsc("C2480") | near(Q_M1.D, gap=1.2, side="north")
 
 net_add("PWM1", [R_G1.1])
 net_add("M1_GATE", [R_G1.2, R_PD1.1, Q_M1.G])

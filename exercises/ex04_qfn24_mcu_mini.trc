@@ -5,12 +5,12 @@ board(46, 26, rules="jlcpcb_2l", thickness=1.6, copper_oz=1)
 
 # USB-C 16-pin on west edge + 5.1k CC pulldowns
 J1 = usb_c("16p_m12") | nc(["SBU1", "SBU2"]) | edge("west", inset=0.0)
-R1 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 14.5)
-R2 = res("0603", "5.1k") | lcsc("C23186") | at(10.5, 11.5)
+R1 = res("0603", "5.1k") | lcsc("C23186") | at(11.5, 14.5)
+R2 = res("0603", "5.1k") | lcsc("C23186") | at(11.5, 11.5)
 
 # 3.3V LDO + 10uF input/output caps
-U2 = ams1117() | at(16.5, 19.0)
-C1 = cap("0805", "10uF") | lcsc("C15850") | at(10.5, 19.0) | rot(90)
+U2 = ams1117() | at(17.5, 19.0)
+C1 = cap("0805", "10uF") | lcsc("C15850") | at(11.5, 19.0) | rot(90)
 C2 = cap("0805", "10uF") | lcsc("C15850") | at(23.5, 19.5) | rot(90)
 
 # QFN-24 MCU with 2x2 staggered thermal vias inside 2.4mm ePad

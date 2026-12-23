@@ -57,6 +57,7 @@ export interface EasyEdaEnvelope {
   cpl_rot_offset_mdeg?: number;
   cpl_xy_offset_nm?: [number, number];
   pin_aliases?: Record<string, string[]>;
+  internal_groups?: string[][];
   // EasyEDA API `/api/products/<Cxxxx>/components` shapes:
   result?: {
     title?: string;
@@ -732,6 +733,7 @@ export function parseEasyEdaFootprint(
     pads,
     pin_aliases: pinAliases,
     nc_pads: ncPads,
+    internal_groups: envelope.internal_groups,
     silk,
   });
 }

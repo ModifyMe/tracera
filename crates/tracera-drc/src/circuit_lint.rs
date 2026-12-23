@@ -83,6 +83,7 @@ pub fn run_circuit_lint(state: &BoardState, rep: &mut VerifyReport) {
     check_switch_rail_short(state, &pad_to_net, rep);
     check_diode_and_mosfet_rail_shorts(state, &pad_to_net, rep);
     check_regulator_bypass(state, &pad_to_net, &zero_ohm, rep);
+    check_lcsc_consistency(state, &pad_to_net, rep);
 }
 
 // ---------------------------------------------------------------------------
@@ -237,6 +238,17 @@ fn is_active_ic(c: &Component) -> bool {
     }
     let up = c.footprint_name.to_ascii_uppercase();
     if up.starts_with("FIDUCIAL") || up.starts_with("TESTPOINT") || up.starts_with("HOLE") {
+        return false;
+    }
+    // Passive ESD TVS clamp diode arrays (e.g. USBLC6-2SC6, SRV05, TPD2E/4E, PRTR5V)
+    // are diode bridges, not active switching/clocked ICs.
+    let val_up = c.value.to_ascii_uppercase();
+    let mpn_up = c.mpn.as_deref().unwrap_or("").to_ascii_uppercase();
+    const ESD_ARRAYS: &[&str] = &["USBLC6", "SRV05", "TPD2E", "TPD4E", "PRTR5V", "PESD"];
+    if ESD_ARRAYS
+        .iter()
+        .any(|k| up.contains(k) || val_up.contains(k) || mpn_up.contains(k))
+    {
         return false;
     }
     [
@@ -2018,6 +2030,7 @@ fn check_i2c_pullups(
             continue;
         };
         let mut has_pullup = false;
+        let mut pulldown_to_gnd: Option<(&str, &str)> = None;
         let mut active_ics: Vec<&str> = Vec::new();
         let mut has_ext_conn = false;
         let mut target_pr: Option<(&str, &str)> = None;
@@ -2044,10 +2057,33 @@ fn check_i2c_pullups(
                         has_pullup = true;
                         break;
                     }
+                    if BoardState::is_ground_net_name(other_net_name)
+                        && parse_resistance_ohms(&comp.value)
+                            .is_none_or(|ohms| ohms <= 100_000.0)
+                    {
+                        pulldown_to_gnd.get_or_insert((comp.refdes.as_str(), other_net_name));
+                    }
                 }
             }
         }
         if has_pullup {
+            continue;
+        }
+        if let Some((r_ref, gnd_name)) = pulldown_to_gnd {
+            push_circuit_viol(
+                state,
+                rep,
+                false,
+                ViolationKind::CircuitI2cPullup,
+                format!(
+                    "I2C net '{}' has resistor {} tied to GND ('{}') instead of a power rail (pulls I2C bus low)",
+                    net_name, r_ref, gnd_name
+                ),
+                "reconnect the I2C pull-up resistor to the logic supply rail (e.g. 3V3), not GND",
+                Some(r_ref),
+                None,
+                Some(net_name),
+            );
             continue;
         }
         // Per-net breakout exemption: <= 1 active IC on THIS net AND external connector on THIS net
@@ -2079,13 +2115,15 @@ fn check_i2c_pullups(
 // Rule 6: CircuitXtalLoadCaps (Warning)
 // ---------------------------------------------------------------------------
 
-fn find_xtal_load_cap<'a>(
+fn find_xtal_load_caps<'a>(
     state: &'a BoardState,
     pad_to_net: &PadNetMap<'_>,
     net_name: &str,
-) -> Option<(&'a Component, Option<f64>)> {
-    let net = state.nets.get(net_name)?;
-    let mut fallback: Option<(&Component, Option<f64>)> = None;
+) -> Vec<(&'a Component, Option<f64>)> {
+    let mut caps: Vec<(&'a Component, Option<f64>)> = Vec::new();
+    let Some(net) = state.nets.get(net_name) else {
+        return caps;
+    };
     for pr in &net.pads {
         let Some(c) = state.components.get(&pr.refdes) else {
             continue;
@@ -2093,17 +2131,17 @@ fn find_xtal_load_cap<'a>(
         if !is_capacitor(c) {
             continue;
         }
+        if caps.iter().any(|(prev, _)| prev.refdes == c.refdes) {
+            continue;
+        }
         if let Some(other_net) = other_two_pin_net(c, net_name, pad_to_net) {
             if BoardState::is_ground_net_name(other_net) {
                 let pf = parse_capacitance_pf(&c.value);
-                if pf.is_some_and(|v| (2.0..=100.0).contains(&v)) {
-                    return Some((c, pf));
-                }
-                fallback.get_or_insert((c, pf));
+                caps.push((c, pf));
             }
         }
     }
-    fallback
+    caps
 }
 
 #[inline(never)]
@@ -2112,6 +2150,8 @@ fn check_xtal_load_caps(
     pad_to_net: &PadNetMap<'_>,
     rep: &mut VerifyReport,
 ) {
+    const MIN_XTAL_PF: f64 = 2.0;
+    const MAX_XTAL_PF: f64 = 68.0;
     for comp in state.components.values() {
         if !is_crystal(comp) {
             continue;
@@ -2129,43 +2169,71 @@ fn check_xtal_load_caps(
             let Some(net_name) = pad_net(pad_to_net, &comp.refdes, pid) else {
                 continue;
             };
-            match find_xtal_load_cap(state, pad_to_net, net_name) {
-                None => {
-                    push_circuit_viol(
-                        state,
-                        rep,
-                        false,
-                        ViolationKind::CircuitXtalLoadCaps,
-                        format!(
-                            "crystal {} {} (net '{}') is missing a load capacitor (2–100 pF) to GND",
-                            comp.refdes, pin_lbl, net_name
-                        ),
-                        "add a matched NP0/C0G load capacitor (typically 12pF–22pF) to GND",
-                        Some(comp.refdes.as_str()),
-                        Some(pid),
-                        Some(net_name),
-                    );
+            let caps = find_xtal_load_caps(state, pad_to_net, net_name);
+            if caps.is_empty() {
+                push_circuit_viol(
+                    state,
+                    rep,
+                    false,
+                    ViolationKind::CircuitXtalLoadCaps,
+                    format!(
+                        "crystal {} {} (net '{}') is missing a load capacitor (2–68 pF) to GND",
+                        comp.refdes, pin_lbl, net_name
+                    ),
+                    "add a matched NP0/C0G load capacitor (typically 12pF–22pF) to GND",
+                    Some(comp.refdes.as_str()),
+                    Some(pid),
+                    Some(net_name),
+                );
+                continue;
+            }
+            let mut total_pf = 0.0f64;
+            let mut parsed_count = 0usize;
+            let mut any_individual_bad = false;
+            let mut first_ref: Option<&str> = None;
+            for (cap, pf_opt) in &caps {
+                if let Some(pf) = *pf_opt {
+                    parsed_count += 1;
+                    total_pf += pf;
+                    first_ref.get_or_insert(cap.refdes.as_str());
+                    if !(MIN_XTAL_PF..=MAX_XTAL_PF).contains(&pf) {
+                        any_individual_bad = true;
+                        push_circuit_viol(
+                            state,
+                            rep,
+                            false,
+                            ViolationKind::CircuitXtalLoadCaps,
+                            format!(
+                                "crystal {} {} load capacitor {} ('{}') is outside valid 2–68 pF range",
+                                comp.refdes, pin_lbl, cap.refdes, cap.value
+                            ),
+                            "use a 2–68 pF C0G/NP0 crystal load capacitor matching the crystal CL spec",
+                            Some(cap.refdes.as_str()),
+                            None,
+                            Some(net_name),
+                        );
+                    }
                 }
-                Some((cap, Some(pf))) if !(2.0..=100.0).contains(&pf) => {
-                    push_circuit_viol(
-                        state,
-                        rep,
-                        false,
-                        ViolationKind::CircuitXtalLoadCaps,
-                        format!(
-                            "crystal {} {} load capacitor {} ('{}') is outside typical 2–100 pF range",
-                            comp.refdes, pin_lbl, cap.refdes, cap.value
-                        ),
-                        "use a 2–100 pF C0G/NP0 crystal load capacitor matching the crystal CL spec",
-                        Some(cap.refdes.as_str()),
-                        None,
-                        Some(net_name),
-                    );
+            }
+            if parsed_count > 1 && !any_individual_bad && !(MIN_XTAL_PF..=MAX_XTAL_PF).contains(&total_pf) {
+                push_circuit_viol(
+                    state,
+                    rep,
+                    false,
+                    ViolationKind::CircuitXtalLoadCaps,
+                    format!(
+                        "crystal {} {} total parallel load capacitance {:.2}pF across {} capacitors is outside valid 2–68 pF range",
+                        comp.refdes, pin_lbl, total_pf, parsed_count
+                    ),
+                    "keep total load capacitance on each crystal pin within 2–68 pF",
+                    Some(comp.refdes.as_str()),
+                    Some(pid),
+                    Some(net_name),
+                );
+            } else if parsed_count > 0 && !any_individual_bad {
+                if let Some(r) = first_ref {
+                    cap_vals[idx] = Some((r, total_pf, net_name));
                 }
-                Some((cap, Some(pf))) => {
-                    cap_vals[idx] = Some((cap.refdes.as_str(), pf, net_name));
-                }
-                Some((_, None)) => {}
             }
         }
 
@@ -2812,6 +2880,620 @@ fn check_regulator_bypass(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Rule 11: CircuitLcscConflict (Rule A: duplicate-code mismatch Error;
+//          Rule B: compact known JLCPCB basic part sanity check)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum KnownLcscKind {
+    Res(f64),      // nominal Ohms
+    Cap(f64, i64), // nominal pF, rated voltage mV
+    Diode(i64),    // rated voltage mV
+    Led,
+    Ic,
+}
+
+#[derive(Clone, Copy)]
+struct KnownLcscEntry {
+    code: &'static str,
+    pkg: &'static str,
+    kind: KnownLcscKind,
+    desc: &'static str,
+}
+
+#[inline(never)]
+fn lookup_known_lcsc(code: &str) -> Option<&'static KnownLcscEntry> {
+    use KnownLcscKind::*;
+    const TABLE: &[KnownLcscEntry] = &[
+        // 0402 Resistors (JLCPCB Basic)
+        KnownLcscEntry { code: "C17168", pkg: "0402", kind: Res(0.0), desc: "0R 0402" },
+        KnownLcscEntry { code: "C25077", pkg: "0402", kind: Res(10.0), desc: "10R 0402" },
+        KnownLcscEntry { code: "C25092", pkg: "0402", kind: Res(22.0), desc: "22R 0402" },
+        KnownLcscEntry { code: "C25105", pkg: "0402", kind: Res(33.0), desc: "33R 0402" },
+        KnownLcscEntry { code: "C25118", pkg: "0402", kind: Res(47.0), desc: "47R 0402" },
+        KnownLcscEntry { code: "C25076", pkg: "0402", kind: Res(100.0), desc: "100R 0402" },
+        KnownLcscEntry { code: "C25091", pkg: "0402", kind: Res(220.0), desc: "220R 0402" },
+        KnownLcscEntry { code: "C25104", pkg: "0402", kind: Res(330.0), desc: "330R 0402" },
+        KnownLcscEntry { code: "C25117", pkg: "0402", kind: Res(470.0), desc: "470R 0402" },
+        KnownLcscEntry { code: "C11702", pkg: "0402", kind: Res(1_000.0), desc: "1k 0402" },
+        KnownLcscEntry { code: "C25879", pkg: "0402", kind: Res(2_200.0), desc: "2.2k 0402" },
+        KnownLcscEntry { code: "C25890", pkg: "0402", kind: Res(3_300.0), desc: "3.3k 0402" },
+        KnownLcscEntry { code: "C25900", pkg: "0402", kind: Res(4_700.0), desc: "4.7k 0402" },
+        KnownLcscEntry { code: "C25905", pkg: "0402", kind: Res(5_100.0), desc: "5.1k 0402" },
+        KnownLcscEntry { code: "C25744", pkg: "0402", kind: Res(10_000.0), desc: "10k 0402" },
+        KnownLcscEntry { code: "C25792", pkg: "0402", kind: Res(47_000.0), desc: "47k 0402" },
+        KnownLcscEntry { code: "C25741", pkg: "0402", kind: Res(100_000.0), desc: "100k 0402" },
+        KnownLcscEntry { code: "C26083", pkg: "0402", kind: Res(1_000_000.0), desc: "1M 0402" },
+        // 0603 Resistors (JLCPCB Basic)
+        KnownLcscEntry { code: "C21189", pkg: "0603", kind: Res(0.0), desc: "0R 0603" },
+        KnownLcscEntry { code: "C22859", pkg: "0603", kind: Res(10.0), desc: "10R 0603" },
+        KnownLcscEntry { code: "C23345", pkg: "0603", kind: Res(22.0), desc: "22R 0603" },
+        KnownLcscEntry { code: "C22966", pkg: "0603", kind: Res(27.0), desc: "27R 0603" },
+        KnownLcscEntry { code: "C23140", pkg: "0603", kind: Res(33.0), desc: "33R 0603" },
+        KnownLcscEntry { code: "C23182", pkg: "0603", kind: Res(47.0), desc: "47R 0603" },
+        KnownLcscEntry { code: "C23193", pkg: "0603", kind: Res(51.0), desc: "51R 0603" },
+        KnownLcscEntry { code: "C22775", pkg: "0603", kind: Res(100.0), desc: "100R 0603" },
+        KnownLcscEntry { code: "C22808", pkg: "0603", kind: Res(150.0), desc: "150R 0603" },
+        KnownLcscEntry { code: "C22962", pkg: "0603", kind: Res(220.0), desc: "220R 0603" },
+        KnownLcscEntry { code: "C23138", pkg: "0603", kind: Res(330.0), desc: "330R 0603" },
+        KnownLcscEntry { code: "C23179", pkg: "0603", kind: Res(470.0), desc: "470R 0603" },
+        KnownLcscEntry { code: "C23231", pkg: "0603", kind: Res(680.0), desc: "680R 0603" },
+        KnownLcscEntry { code: "C21190", pkg: "0603", kind: Res(1_000.0), desc: "1k 0603" },
+        KnownLcscEntry { code: "C22843", pkg: "0603", kind: Res(1_500.0), desc: "1.5k 0603" },
+        KnownLcscEntry { code: "C22975", pkg: "0603", kind: Res(2_000.0), desc: "2k 0603" },
+        KnownLcscEntry { code: "C4190", pkg: "0603", kind: Res(2_200.0), desc: "2.2k 0603" },
+        KnownLcscEntry { code: "C22978", pkg: "0603", kind: Res(3_300.0), desc: "3.3k 0603" },
+        KnownLcscEntry { code: "C23162", pkg: "0603", kind: Res(4_700.0), desc: "4.7k 0603" },
+        KnownLcscEntry { code: "C23186", pkg: "0603", kind: Res(5_100.0), desc: "5.1k 0603" },
+        KnownLcscEntry { code: "C25804", pkg: "0603", kind: Res(10_000.0), desc: "10k 0603" },
+        KnownLcscEntry { code: "C22809", pkg: "0603", kind: Res(15_000.0), desc: "15k 0603" },
+        KnownLcscEntry { code: "C4184", pkg: "0603", kind: Res(20_000.0), desc: "20k 0603" },
+        KnownLcscEntry { code: "C31850", pkg: "0603", kind: Res(22_000.0), desc: "22k 0603" },
+        KnownLcscEntry { code: "C4216", pkg: "0603", kind: Res(33_000.0), desc: "33k 0603" },
+        KnownLcscEntry { code: "C25819", pkg: "0603", kind: Res(47_000.0), desc: "47k 0603" },
+        KnownLcscEntry { code: "C25803", pkg: "0603", kind: Res(100_000.0), desc: "100k 0603" },
+        KnownLcscEntry { code: "C22961", pkg: "0603", kind: Res(220_000.0), desc: "220k 0603" },
+        KnownLcscEntry { code: "C23178", pkg: "0603", kind: Res(470_000.0), desc: "470k 0603" },
+        KnownLcscEntry { code: "C22935", pkg: "0603", kind: Res(1_000_000.0), desc: "1M 0603" },
+        // 0805 Resistors (JLCPCB Basic)
+        KnownLcscEntry { code: "C17477", pkg: "0805", kind: Res(0.0), desc: "0R 0805" },
+        KnownLcscEntry { code: "C17415", pkg: "0805", kind: Res(10.0), desc: "10R 0805" },
+        KnownLcscEntry { code: "C17408", pkg: "0805", kind: Res(100.0), desc: "100R 0805" },
+        KnownLcscEntry { code: "C17557", pkg: "0805", kind: Res(220.0), desc: "220R 0805" },
+        KnownLcscEntry { code: "C17630", pkg: "0805", kind: Res(330.0), desc: "330R 0805" },
+        KnownLcscEntry { code: "C17710", pkg: "0805", kind: Res(470.0), desc: "470R 0805" },
+        KnownLcscEntry { code: "C17513", pkg: "0805", kind: Res(1_000.0), desc: "1k 0805" },
+        KnownLcscEntry { code: "C17520", pkg: "0805", kind: Res(2_200.0), desc: "2.2k 0805" },
+        KnownLcscEntry { code: "C17673", pkg: "0805", kind: Res(4_700.0), desc: "4.7k 0805" },
+        KnownLcscEntry { code: "C27834", pkg: "0805", kind: Res(5_100.0), desc: "5.1k 0805" },
+        KnownLcscEntry { code: "C17414", pkg: "0805", kind: Res(10_000.0), desc: "10k 0805" },
+        KnownLcscEntry { code: "C17713", pkg: "0805", kind: Res(47_000.0), desc: "47k 0805" },
+        KnownLcscEntry { code: "C149504", pkg: "0805", kind: Res(100_000.0), desc: "100k 0805" },
+        KnownLcscEntry { code: "C17514", pkg: "0805", kind: Res(1_000_000.0), desc: "1M 0805" },
+        // 0402 Capacitors
+        KnownLcscEntry { code: "C32949", pkg: "0402", kind: Cap(10.0, 50_000), desc: "10pF 50V 0402" },
+        KnownLcscEntry { code: "C1552", pkg: "0402", kind: Cap(18.0, 50_000), desc: "18pF 50V 0402" },
+        KnownLcscEntry { code: "C1555", pkg: "0402", kind: Cap(22.0, 50_000), desc: "22pF 50V 0402" },
+        KnownLcscEntry { code: "C1546", pkg: "0402", kind: Cap(100.0, 50_000), desc: "100pF 50V 0402" },
+        KnownLcscEntry { code: "C1523", pkg: "0402", kind: Cap(1_000.0, 50_000), desc: "1nF 50V 0402" },
+        KnownLcscEntry { code: "C15195", pkg: "0402", kind: Cap(10_000.0, 50_000), desc: "10nF 50V 0402" },
+        KnownLcscEntry { code: "C1525", pkg: "0402", kind: Cap(100_000.0, 16_000), desc: "100nF 16V 0402" },
+        KnownLcscEntry { code: "C52923", pkg: "0402", kind: Cap(1_000_000.0, 25_000), desc: "1uF 25V 0402" },
+        KnownLcscEntry { code: "C12530", pkg: "0402", kind: Cap(2_200_000.0, 10_000), desc: "2.2uF 10V 0402" },
+        KnownLcscEntry { code: "C23733", pkg: "0402", kind: Cap(4_700_000.0, 10_000), desc: "4.7uF 10V 0402" },
+        KnownLcscEntry { code: "C15525", pkg: "0402", kind: Cap(10_000_000.0, 6_300), desc: "10uF 6.3V 0402" },
+        // 0603 Capacitors
+        KnownLcscEntry { code: "C1644", pkg: "0603", kind: Cap(10.0, 50_000), desc: "10pF 50V 0603" },
+        KnownLcscEntry { code: "C1647", pkg: "0603", kind: Cap(18.0, 50_000), desc: "18pF 50V 0603" },
+        KnownLcscEntry { code: "C1648", pkg: "0603", kind: Cap(20.0, 50_000), desc: "20pF 50V 0603" },
+        KnownLcscEntry { code: "C1653", pkg: "0603", kind: Cap(22.0, 50_000), desc: "22pF 50V 0603" },
+        KnownLcscEntry { code: "C14858", pkg: "0603", kind: Cap(100.0, 50_000), desc: "100pF 50V 0603" },
+        KnownLcscEntry { code: "C1588", pkg: "0603", kind: Cap(1_000.0, 50_000), desc: "1nF 50V 0603" },
+        KnownLcscEntry { code: "C57112", pkg: "0603", kind: Cap(10_000.0, 50_000), desc: "10nF 50V 0603" },
+        KnownLcscEntry { code: "C14663", pkg: "0603", kind: Cap(100_000.0, 50_000), desc: "100nF 50V 0603" },
+        KnownLcscEntry { code: "C21120", pkg: "0603", kind: Cap(220_000.0, 25_000), desc: "220nF 25V 0603" },
+        KnownLcscEntry { code: "C1623", pkg: "0603", kind: Cap(470_000.0, 25_000), desc: "470nF 25V 0603" },
+        KnownLcscEntry { code: "C15849", pkg: "0603", kind: Cap(1_000_000.0, 50_000), desc: "1uF 50V 0603" },
+        KnownLcscEntry { code: "C23630", pkg: "0603", kind: Cap(2_200_000.0, 16_000), desc: "2.2uF 16V 0603" },
+        KnownLcscEntry { code: "C19666", pkg: "0603", kind: Cap(4_700_000.0, 16_000), desc: "4.7uF 16V 0603" },
+        KnownLcscEntry { code: "C19702", pkg: "0603", kind: Cap(10_000_000.0, 10_000), desc: "10uF 10V 0603" },
+        // 0805 Capacitors
+        KnownLcscEntry { code: "C49678", pkg: "0805", kind: Cap(100_000.0, 50_000), desc: "100nF 50V 0805" },
+        KnownLcscEntry { code: "C28323", pkg: "0805", kind: Cap(1_000_000.0, 50_000), desc: "1uF 50V 0805" },
+        KnownLcscEntry { code: "C49257", pkg: "0805", kind: Cap(2_200_000.0, 25_000), desc: "2.2uF 25V 0805" },
+        KnownLcscEntry { code: "C1779", pkg: "0805", kind: Cap(4_700_000.0, 25_000), desc: "4.7uF 25V 0805" },
+        KnownLcscEntry { code: "C15850", pkg: "0805", kind: Cap(10_000_000.0, 25_000), desc: "10uF 25V 0805" },
+        KnownLcscEntry { code: "C45783", pkg: "0805", kind: Cap(22_000_000.0, 25_000), desc: "22uF 25V 0805" },
+        KnownLcscEntry { code: "C16780", pkg: "0805", kind: Cap(47_000_000.0, 10_000), desc: "47uF 10V 0805" },
+        // LEDs
+        KnownLcscEntry { code: "C2286", pkg: "0603", kind: Led, desc: "Red LED 0603" },
+        KnownLcscEntry { code: "C72043", pkg: "0603", kind: Led, desc: "Green LED 0603" },
+        KnownLcscEntry { code: "C72041", pkg: "0603", kind: Led, desc: "Blue LED 0603" },
+        KnownLcscEntry { code: "C72038", pkg: "0603", kind: Led, desc: "Yellow LED 0603" },
+        KnownLcscEntry { code: "C2290", pkg: "0603", kind: Led, desc: "White LED 0603" },
+        KnownLcscEntry { code: "C2297", pkg: "0805", kind: Led, desc: "Green LED 0805" },
+        // Diodes
+        KnownLcscEntry { code: "C2128", pkg: "SOD-323", kind: Diode(75_000), desc: "1N4148WS SOD-323 75V" },
+        KnownLcscEntry { code: "C191023", pkg: "SOD-323", kind: Diode(40_000), desc: "1N5819WS SOD-323 40V" },
+        KnownLcscEntry { code: "C8598", pkg: "SOD-123", kind: Diode(40_000), desc: "B5819W SOD-123 40V" },
+        KnownLcscEntry { code: "C2480", pkg: "SMA", kind: Diode(40_000), desc: "SS14 SMA 40V" },
+        KnownLcscEntry { code: "C8678", pkg: "SMA", kind: Diode(40_000), desc: "SS34 SMA 40V" },
+        // Staple ICs / Connectors
+        KnownLcscEntry { code: "C6186", pkg: "SOT-223", kind: Ic, desc: "AMS1117-3.3 SOT-223" },
+        KnownLcscEntry { code: "C6187", pkg: "SOT-223", kind: Ic, desc: "AMS1117-5.0 SOT-223" },
+        KnownLcscEntry { code: "C5446", pkg: "SOT-23", kind: Ic, desc: "XC6206-3.3 SOT-23" },
+        KnownLcscEntry { code: "C82942", pkg: "SOT-23-5", kind: Ic, desc: "ME6211-3.3 SOT-23-5" },
+        KnownLcscEntry { code: "C7519", pkg: "SOT-23-6", kind: Ic, desc: "USBLC6-2SC6 SOT-23-6" },
+        KnownLcscEntry { code: "C165948", pkg: "USBC", kind: Ic, desc: "USB-C 16P receptacle" },
+    ];
+    TABLE.iter().find(|e| e.code == code)
+}
+
+#[inline(never)]
+fn footprint_matches_pkg(comp: &Component, expected_pkg: &str) -> bool {
+    let fp_up = comp.footprint_name.to_ascii_uppercase();
+    match expected_pkg {
+        "0402" | "0603" | "0805" | "1206" => fp_up.contains(expected_pkg),
+        "SMA" => {
+            fp_up == "SMA"
+                || fp_up.contains("_SMA")
+                || fp_up.contains("-SMA")
+                || fp_up.contains("DO-214AC")
+                || fp_up.contains("DO214AC")
+        }
+        "SOD-123" => {
+            fp_up.contains("SOD123") || fp_up.contains("SOD-123") || fp_up.contains("SOD_123")
+        }
+        "SOD-323" => {
+            fp_up.contains("SOD323") || fp_up.contains("SOD-323") || fp_up.contains("SOD_323")
+        }
+        "SOT-223" => {
+            fp_up.contains("SOT223") || fp_up.contains("SOT-223") || fp_up.contains("SOT_223")
+        }
+        "SOT-23-5" => {
+            fp_up.contains("SOT-23-5") || fp_up.contains("SOT23-5") || fp_up.contains("SOT235")
+        }
+        "SOT-23-6" => {
+            fp_up.contains("SOT-23-6") || fp_up.contains("SOT23-6") || fp_up.contains("SOT236")
+        }
+        "SOT-23" => {
+            (fp_up.contains("SOT-23") || fp_up.contains("SOT23"))
+                && !fp_up.contains("23-5")
+                && !fp_up.contains("23-6")
+                && !fp_up.contains("235")
+                && !fp_up.contains("236")
+        }
+        "USBC" => is_usb_c(comp),
+        _ => true,
+    }
+}
+
+#[inline(never)]
+fn normalize_lcsc_value_key(comp: &Component) -> Option<String> {
+    let raw = comp.value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if is_resistor(comp) {
+        if let Some(ohms) = parse_resistance_ohms(raw) {
+            return Some(format!("R:{:.3e}", ohms));
+        }
+    } else if is_capacitor(comp) {
+        if let Some(pf) = parse_capacitance_pf(raw) {
+            return Some(format!("C:{:.3e}", pf));
+        }
+    }
+    let norm: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if norm.is_empty() {
+        None
+    } else {
+        Some(format!("V:{}", norm))
+    }
+}
+
+#[inline(never)]
+fn applied_component_voltage_mv<'a>(
+    state: &'a BoardState,
+    pad_to_net: &PadNetMap<'a>,
+    comp: &Component,
+) -> Option<(i64, &'a str)> {
+    let mut known_pads: Vec<(i64, &'a str)> = Vec::new();
+    for pad in &comp.pads {
+        if !pad.has_copper() {
+            continue;
+        }
+        if let Some(net_name) = pad_net(pad_to_net, &comp.refdes, &pad.id) {
+            if let Some(net) = state.nets.get(net_name) {
+                if let Some(mv) = infer_net_voltage_mv(net) {
+                    known_pads.push((mv, net_name));
+                }
+            }
+        }
+    }
+    if known_pads.is_empty() {
+        return None;
+    }
+    let copper_count = comp.pads.iter().filter(|p| p.has_copper()).count();
+    let (applied_mv, off_net) = if is_passive(comp) && copper_count == 2 && known_pads.len() == 2 {
+        let diff = (known_pads[0].0 - known_pads[1].0).abs();
+        let hi = if known_pads[0].0.abs() >= known_pads[1].0.abs() {
+            known_pads[0]
+        } else {
+            known_pads[1]
+        };
+        (diff, hi.1)
+    } else {
+        let hi = known_pads
+            .iter()
+            .copied()
+            .max_by_key(|&(mv, _)| mv.abs())
+            .unwrap();
+        (hi.0.abs(), hi.1)
+    };
+    if applied_mv > 0 {
+        Some((applied_mv, off_net))
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn check_lcsc_consistency(
+    state: &BoardState,
+    pad_to_net: &PadNetMap<'_>,
+    rep: &mut VerifyReport,
+) {
+    // Rule A (Zero-table, 100% certain hard Error): same LCSC assigned to two different values.
+    type LcscGroup<'a> = (String, Vec<(&'a Component, Option<String>)>);
+    let mut by_lcsc: Vec<LcscGroup<'_>> = Vec::new();
+    for comp in state.components.values() {
+        if comp.dnp {
+            continue;
+        }
+        let Some(ref raw_lcsc) = comp.lcsc else {
+            continue;
+        };
+        let code = raw_lcsc.trim().to_ascii_uppercase();
+        if code.is_empty() {
+            continue;
+        }
+        let val_key = normalize_lcsc_value_key(comp);
+        if let Some((_, list)) = by_lcsc.iter_mut().find(|(k, _)| *k == code) {
+            list.push((comp, val_key));
+        } else {
+            by_lcsc.push((code, vec![(comp, val_key)]));
+        }
+    }
+
+    for (code, entries) in &by_lcsc {
+        let mut first: Option<(&Component, &str)> = None;
+        for (comp, vk_opt) in entries {
+            let Some(vk) = vk_opt.as_deref() else {
+                continue;
+            };
+            match first {
+                None => first = Some((comp, vk)),
+                Some((first_comp, first_vk)) if first_vk != vk => {
+                    push_circuit_viol(
+                        state,
+                        rep,
+                        true,
+                        ViolationKind::CircuitLcscConflict,
+                        format!(
+                            "LCSC {} assigned to conflicting values: {} ('{}') vs {} ('{}')",
+                            code, first_comp.refdes, first_comp.value, comp.refdes, comp.value
+                        ),
+                        "assign distinct LCSC part numbers for different component values",
+                        Some(comp.refdes.as_str()),
+                        None,
+                        None,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Rule B (Compact known-JLCPCB basic part sanity check: Warning, promoted to Error under strict).
+    for (code, entries) in &by_lcsc {
+        let Some(known) = lookup_known_lcsc(code) else {
+            continue;
+        };
+        for &(comp, _) in entries {
+            // 1. Package mismatch
+            if !footprint_matches_pkg(comp, known.pkg) {
+                push_circuit_viol(
+                    state,
+                    rep,
+                    false,
+                    ViolationKind::CircuitLcscConflict,
+                    format!(
+                        "{}: LCSC {} ({}) conflicts with footprint '{}'",
+                        comp.refdes, code, known.desc, comp.footprint_name
+                    ),
+                    "match the component footprint package to the LCSC part or choose an LCSC part in the right package",
+                    Some(comp.refdes.as_str()),
+                    None,
+                    None,
+                );
+            }
+
+            // 2. Kind, value & voltage rating mismatch
+            match known.kind {
+                KnownLcscKind::Res(exp_ohms) => {
+                    if !is_resistor(comp) {
+                        push_circuit_viol(
+                            state,
+                            rep,
+                            false,
+                            ViolationKind::CircuitLcscConflict,
+                            format!(
+                                "{}: LCSC {} ({}) is a resistor, not '{}'",
+                                comp.refdes, code, known.desc, comp.footprint_name
+                            ),
+                            "use an LCSC code matching the component type",
+                            Some(comp.refdes.as_str()),
+                            None,
+                            None,
+                        );
+                    } else if let Some(actual) = parse_resistance_ohms(&comp.value) {
+                        let mismatch = if exp_ohms == 0.0 {
+                            actual > 0.1
+                        } else {
+                            (actual - exp_ohms).abs() > exp_ohms * 0.03 + 1e-6
+                        };
+                        if mismatch {
+                            push_circuit_viol(
+                                state,
+                                rep,
+                                false,
+                                ViolationKind::CircuitLcscConflict,
+                                format!(
+                                    "{}: LCSC {} ({}) conflicts with resistor value '{}'",
+                                    comp.refdes, code, known.desc, comp.value
+                                ),
+                                "fix the LCSC code or resistor value so BOM and schematic agree",
+                                Some(comp.refdes.as_str()),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
+                KnownLcscKind::Cap(exp_pf, rated_mv) => {
+                    if !is_capacitor(comp) {
+                        push_circuit_viol(
+                            state,
+                            rep,
+                            false,
+                            ViolationKind::CircuitLcscConflict,
+                            format!(
+                                "{}: LCSC {} ({}) is a capacitor, not '{}'",
+                                comp.refdes, code, known.desc, comp.footprint_name
+                            ),
+                            "use an LCSC code matching the component type",
+                            Some(comp.refdes.as_str()),
+                            None,
+                            None,
+                        );
+                    } else {
+                        if let Some(actual_pf) = parse_capacitance_pf(&comp.value) {
+                            if (actual_pf - exp_pf).abs() > exp_pf * 0.05 + 1e-6 {
+                                push_circuit_viol(
+                                    state,
+                                    rep,
+                                    false,
+                                    ViolationKind::CircuitLcscConflict,
+                                    format!(
+                                        "{}: LCSC {} ({}) conflicts with capacitor value '{}'",
+                                        comp.refdes, code, known.desc, comp.value
+                                    ),
+                                    "fix the LCSC code or capacitor value so BOM and schematic agree",
+                                    Some(comp.refdes.as_str()),
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                        // Claimed voltage rating higher than actual LCSC part rating
+                        let claimed_mv = comp
+                            .voltage_rating_mv
+                            .or_else(|| parse_passive_voltage_rating_mv(&comp.value));
+                        if let Some(cmv) = claimed_mv {
+                            if cmv > rated_mv {
+                                push_circuit_viol(
+                                    state,
+                                    rep,
+                                    false,
+                                    ViolationKind::CircuitLcscConflict,
+                                    format!(
+                                        "{}: LCSC {} ({}) is rated {:.1}V, below claimed {:.1}V rating",
+                                        comp.refdes,
+                                        code,
+                                        known.desc,
+                                        rated_mv as f64 / 1000.0,
+                                        cmv as f64 / 1000.0
+                                    ),
+                                    "select a higher voltage-rated LCSC capacitor",
+                                    Some(comp.refdes.as_str()),
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                        // Applied rail voltage vs actual LCSC capacitor rating (1.5x MLCC derating)
+                        if let Some((applied_mv, off_net)) =
+                            applied_component_voltage_mv(state, pad_to_net, comp)
+                        {
+                            if (rated_mv as i128) * 2 < (applied_mv as i128) * 3 {
+                                let req_mv = (applied_mv * 3 + 1) / 2;
+                                push_circuit_viol(
+                                    state,
+                                    rep,
+                                    false,
+                                    ViolationKind::CircuitLcscConflict,
+                                    format!(
+                                        "{}: LCSC {} ({}) rated {:.1}V on '{}' ({:.1}V) fails 1.5x MLCC voltage derating (recommend >= {:.1}V)",
+                                        comp.refdes,
+                                        code,
+                                        known.desc,
+                                        rated_mv as f64 / 1000.0,
+                                        off_net,
+                                        applied_mv as f64 / 1000.0,
+                                        req_mv as f64 / 1000.0,
+                                    ),
+                                    "select a higher voltage-rated LCSC capacitor (e.g. 50V 1206 for 24V rails)",
+                                    Some(comp.refdes.as_str()),
+                                    None,
+                                    Some(off_net),
+                                );
+                            }
+                        }
+                    }
+                }
+                KnownLcscKind::Diode(rated_mv) => {
+                    if !is_diode(comp) {
+                        push_circuit_viol(
+                            state,
+                            rep,
+                            false,
+                            ViolationKind::CircuitLcscConflict,
+                            format!(
+                                "{}: LCSC {} ({}) is a diode, not '{}'",
+                                comp.refdes, code, known.desc, comp.footprint_name
+                            ),
+                            "use an LCSC code matching the component type",
+                            Some(comp.refdes.as_str()),
+                            None,
+                            None,
+                        );
+                    } else if rated_mv > 0 {
+                        if let Some((applied_mv, off_net)) =
+                            applied_component_voltage_mv(state, pad_to_net, comp)
+                        {
+                            if rated_mv < applied_mv {
+                                push_circuit_viol(
+                                    state,
+                                    rep,
+                                    false,
+                                    ViolationKind::CircuitLcscConflict,
+                                    format!(
+                                        "{}: LCSC {} ({}) rated {:.1}V is exceeded by net '{}' ({:.1}V)",
+                                        comp.refdes,
+                                        code,
+                                        known.desc,
+                                        rated_mv as f64 / 1000.0,
+                                        off_net,
+                                        applied_mv as f64 / 1000.0,
+                                    ),
+                                    "select a diode with reverse voltage rating above the rail voltage",
+                                    Some(comp.refdes.as_str()),
+                                    None,
+                                    Some(off_net),
+                                );
+                            }
+                        }
+                    }
+                }
+                KnownLcscKind::Led => {
+                    if !is_led(comp) {
+                        push_circuit_viol(
+                            state,
+                            rep,
+                            false,
+                            ViolationKind::CircuitLcscConflict,
+                            format!(
+                                "{}: LCSC {} ({}) is an LED, not '{}'",
+                                comp.refdes, code, known.desc, comp.footprint_name
+                            ),
+                            "use an LCSC code matching the component type",
+                            Some(comp.refdes.as_str()),
+                            None,
+                            None,
+                        );
+                    }
+                }
+                KnownLcscKind::Ic => {}
+            }
+        }
+    }
+}
+
+/// Waiver code for critical circuit/electrical checks promoted in `--strict` mode.
+#[inline(never)]
+pub(crate) fn strict_waiver_code(kind: ViolationKind) -> Option<&'static str> {
+    match kind {
+        ViolationKind::CircuitUsbCcPulldown => Some("usb_cc"),
+        ViolationKind::CircuitLedCurrentLimit => Some("led_resistor"),
+        ViolationKind::CircuitLedPolarity => Some("led_polarity"),
+        ViolationKind::CircuitI2cPullup => Some("i2c_pullup"),
+        ViolationKind::CircuitXtalLoadCaps => Some("xtal_caps"),
+        ViolationKind::CircuitVoltageDerating => Some("voltage_derating"),
+        ViolationKind::CircuitIcDecouplingPresence => Some("ic_decoupling"),
+        ViolationKind::CircuitLcscConflict => Some("lcsc"),
+        ViolationKind::LintDiffPairSkew => Some("diff_pair"),
+        _ => None,
+    }
+}
+
+fn is_check_waived(state: &BoardState, v: &DrcViolation, code: &str) -> bool {
+    let comp_waives = |c: &Component| {
+        c.waived_checks.contains(code) || c.waived_checks.contains("all")
+    };
+    if let Some(ref r) = v.refdes {
+        if state.components.get(r).is_some_and(comp_waives) {
+            return true;
+        }
+    }
+    if let Some(ref net_name) = v.net {
+        if let Some(net) = state.nets.get(net_name) {
+            if net
+                .pads
+                .iter()
+                .any(|pr| state.components.get(&pr.refdes).is_some_and(comp_waives))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Promote critical electrical/circuit warnings in `rep.lint_warnings` to `rep.erc_errors`
+/// (with `Severity::Error`) when `strict == true`, unless explicitly waived via `| waive("<code>")`.
+#[inline(never)]
+pub fn promote_strict_circuit_errors(state: &BoardState, rep: &mut VerifyReport) {
+    let mut kept = Vec::with_capacity(rep.lint_warnings.len());
+    let mut promoted_any = false;
+    for mut v in rep.lint_warnings.drain(..) {
+        if let Some(code) = strict_waiver_code(v.kind) {
+            if !is_check_waived(state, &v, code) {
+                v.severity = tracera_core::Severity::Error;
+                rep.erc_errors.push(v);
+                promoted_any = true;
+                continue;
+            }
+        }
+        kept.push(v);
+    }
+    rep.lint_warnings = kept;
+    if promoted_any {
+        tracera_core::compact_sort_by(&mut rep.erc_errors, |a, b| {
+            a.severity
+                .cmp(&b.severity)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.layer.cmp(&b.layer))
+                .then_with(|| a.pos.map(|p| (p.x, p.y)).cmp(&b.pos.map(|p| (p.x, p.y))))
+                .then_with(|| a.message.cmp(&b.message))
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2866,6 +3548,8 @@ mod tests {
             pads: pad_ids.iter().map(|id| smd_pad(id)).collect(),
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: vec![],
             courtyard_extra: Vec::new(),
             thermal_vias: vec![],
@@ -4527,6 +5211,172 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == ViolationKind::CircuitPowerDomainShort),
             "2.1R 50-branch mesh (0.084R) attached to 80-node 100R graph must fail CircuitPowerDomainShort"
+        );
+    }
+
+    #[test]
+    fn test_finding2_xtal_scans_all_caps_and_i2c_gnd_pulldown() {
+        // 1. 18pF next to 100nF on the SAME crystal pin must NOT hide the 100nF cap!
+        let mut st = BoardState::new();
+        let y1 = comp("Y1", "Crystal_3225", "16MHz", &["1", "2", "3", "4"]);
+        let c1 = comp("C1", "CAP_0603", "18pF", &["1", "2"]);
+        let c_bad = comp("C_BAD", "CAP_0603", "100nF", &["1", "2"]);
+        let c2 = comp("C2", "CAP_0603", "18pF", &["1", "2"]);
+        add_comp(&mut st, y1);
+        add_comp(&mut st, c1);
+        add_comp(&mut st, c_bad);
+        add_comp(&mut st, c2);
+        add_net(&mut st, "X1", &[("Y1", "1"), ("C1", "1"), ("C_BAD", "1")], false, None);
+        add_net(&mut st, "X2", &[("Y1", "3"), ("C2", "1")], false, None);
+        add_net(
+            &mut st,
+            "GND",
+            &[("Y1", "2"), ("Y1", "4"), ("C1", "2"), ("C_BAD", "2"), ("C2", "2")],
+            false,
+            None,
+        );
+        let rep = crate::verify_board(&st);
+        assert!(
+            rep.lint_warnings.iter().any(|w| {
+                w.kind == ViolationKind::CircuitXtalLoadCaps
+                    && w.refdes.as_deref() == Some("C_BAD")
+                    && w.message.contains("100nF")
+            }),
+            "18pF must NOT hide 100nF on same crystal pin: {:?}",
+            rep.lint_warnings
+        );
+        // Under strict mode, CircuitXtalLoadCaps promotes to Error unless waived!
+        let rep_strict = crate::verify_board_strict(&st, true);
+        assert!(
+            rep_strict
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitXtalLoadCaps),
+            "strict mode must promote bad xtal cap to Error"
+        );
+        // Two parallel 47pF caps (94pF > 68pF) must also trigger CircuitXtalLoadCaps!
+        let mut st_par = st.clone();
+        Arc::make_mut(&mut st_par.components).get_mut("C1").unwrap().value = "47pF".into();
+        Arc::make_mut(&mut st_par.components).get_mut("C_BAD").unwrap().value = "47pF".into();
+        let rep_par = crate::verify_board(&st_par);
+        assert!(
+            rep_par.lint_warnings.iter().any(|w| {
+                w.kind == ViolationKind::CircuitXtalLoadCaps && w.message.contains("total parallel")
+            }),
+            "parallel 47pF + 47pF = 94pF > 68pF must warn: {:?}",
+            rep_par.lint_warnings
+        );
+
+        // 2. Breakout board with I2C resistor tied to GND (pull-DOWN!) must NOT get breakout exemption!
+        let mut st_i2c = BoardState::new();
+        add_comp(&mut st_i2c, comp("U1", "QFN-16", "SENSOR", &["1", "2", "3", "4"]));
+        add_comp(&mut st_i2c, comp("J1", "JST_SH_4P", "QWIIC", &["1", "2", "3", "4"]));
+        add_comp(&mut st_i2c, comp("R_BAD", "RES_0603", "4.7k", &["1", "2"]));
+        add_comp(&mut st_i2c, comp("C1", "CAP_0603", "100nF", &["1", "2"]));
+        add_net(&mut st_i2c, "3V3", &[("U1", "1"), ("J1", "1"), ("C1", "1")], true, None);
+        add_net(
+            &mut st_i2c,
+            "GND",
+            &[("U1", "2"), ("J1", "2"), ("C1", "2"), ("R_BAD", "2")],
+            false,
+            None,
+        );
+        add_net(&mut st_i2c, "SDA", &[("U1", "3"), ("J1", "3"), ("R_BAD", "1")], false, None);
+        add_net(&mut st_i2c, "SCL", &[("U1", "4"), ("J1", "4")], false, None);
+        let rep_i2c = crate::verify_board_strict(&st_i2c, true);
+        assert!(
+            rep_i2c.erc_errors.iter().any(|e| {
+                e.kind == ViolationKind::CircuitI2cPullup && e.message.contains("tied to GND")
+            }),
+            "I2C resistor tied to GND on breakout must fail strict verify: {:?}",
+            rep_i2c.erc_errors
+        );
+    }
+
+    #[test]
+    fn test_finding10_lcsc_rule_a_and_rule_b_and_strict_waivers() {
+        // Rule A: duplicate unknown LCSC code "C2113" assigned to two conflicting values ("18pF" vs "5.1k")
+        // -> hard Error EVEN WITHOUT strict mode!
+        let mut st_a = BoardState::new();
+        let mut c1 = comp("C1", "CAP_0603", "18pF", &["1", "2"]);
+        c1.lcsc = Some("C2113".into());
+        let mut r1 = comp("R1", "RES_0603", "5.1k", &["1", "2"]);
+        r1.lcsc = Some("c2113".into()); // case-insensitive match!
+        let mut r2 = comp("R2", "RES_0603", "4.7k", &["1", "2"]);
+        r2.lcsc = Some("C23162".into());
+        let mut r3 = comp("R3", "RES_0603", "4k7", &["1", "2"]);
+        r3.lcsc = Some("C23162".into());
+        add_comp(&mut st_a, c1);
+        add_comp(&mut st_a, r1);
+        add_comp(&mut st_a, r2);
+        add_comp(&mut st_a, r3);
+        add_net(&mut st_a, "A", &[("C1", "1"), ("R1", "1"), ("R2", "1"), ("R3", "1")], false, None);
+        add_net(&mut st_a, "GND", &[("C1", "2"), ("R1", "2"), ("R2", "2"), ("R3", "2")], false, None);
+
+        let rep_a = crate::verify_board(&st_a);
+        let lcsc_errs: Vec<_> = rep_a
+            .erc_errors
+            .iter()
+            .filter(|e| e.kind == ViolationKind::CircuitLcscConflict)
+            .collect();
+        assert_eq!(lcsc_errs.len(), 1, "expected exactly 1 Rule A conflict: {:?}", lcsc_errs);
+        assert!(lcsc_errs[0].message.contains("C2113"));
+        // 4.7k and 4k7 on C23162 must NOT conflict!
+        assert!(!lcsc_errs[0].message.contains("C23162"));
+
+        // Rule B: known JLCPCB part conflicts (package mismatch C2480 SMA on 0805, value mismatch C23182 47R on 4.7k,
+        // voltage derating C15850 25V on 24V rail)
+        let mut st_b = BoardState::new();
+        let mut d1 = comp("D1", "DIODE_0805", "SS14", &["1", "2"]);
+        d1.lcsc = Some("C2480".into()); // SS14 is SMA, NOT 0805!
+        let mut r_bad = comp("R_BAD", "RES_0603", "4.7k", &["1", "2"]);
+        r_bad.lcsc = Some("C23182".into()); // C23182 is 47R, NOT 4.7k!
+        let mut c_24v = comp("C_24V", "CAP_0805", "10uF", &["1", "2"]);
+        c_24v.lcsc = Some("C15850".into()); // 10uF 25V 0805 on 24V rail fails 1.5x derating!
+        let mut c_5v = comp("C_5V", "CAP_0805", "10uF", &["1", "2"]);
+        c_5v.lcsc = Some("C15850".into()); // 10uF 25V 0805 on 5V rail is totally fine!
+        add_comp(&mut st_b, d1);
+        add_comp(&mut st_b, r_bad);
+        add_comp(&mut st_b, c_24v);
+        add_comp(&mut st_b, c_5v);
+        add_net(&mut st_b, "24V", &[("D1", "1"), ("C_24V", "1")], true, Some(24_000));
+        add_net(&mut st_b, "5V", &[("R_BAD", "1"), ("C_5V", "1")], true, Some(5_000));
+        add_net(
+            &mut st_b,
+            "GND",
+            &[("D1", "2"), ("R_BAD", "2"), ("C_24V", "2"), ("C_5V", "2")],
+            false,
+            None,
+        );
+
+        let rep_b_strict = crate::verify_board_strict(&st_b, true);
+        let b_errs: Vec<_> = rep_b_strict
+            .erc_errors
+            .iter()
+            .filter(|e| e.kind == ViolationKind::CircuitLcscConflict)
+            .collect();
+        assert!(b_errs.iter().any(|e| e.refdes.as_deref() == Some("D1") && e.message.contains("C2480")));
+        assert!(b_errs.iter().any(|e| e.refdes.as_deref() == Some("R_BAD") && e.message.contains("C23182")));
+        assert!(b_errs.iter().any(|e| e.refdes.as_deref() == Some("C_24V") && e.message.contains("C15850")));
+        assert!(!b_errs.iter().any(|e| e.refdes.as_deref() == Some("C_5V")));
+
+        // Waiving "lcsc" on D1, R_BAD, C_24V prevents strict promotion!
+        let mut st_waived = st_b.clone();
+        for r in ["D1", "R_BAD", "C_24V"] {
+            Arc::make_mut(&mut st_waived.components)
+                .get_mut(r)
+                .unwrap()
+                .waived_checks
+                .insert("lcsc".into());
+        }
+        let rep_w = crate::verify_board_strict(&st_waived, true);
+        assert!(
+            !rep_w
+                .erc_errors
+                .iter()
+                .any(|e| e.kind == ViolationKind::CircuitLcscConflict),
+            "waive(\"lcsc\") must suppress strict promotion: {:?}",
+            rep_w.erc_errors
         );
     }
 }

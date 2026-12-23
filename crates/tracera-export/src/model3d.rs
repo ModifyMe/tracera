@@ -2148,6 +2148,8 @@ mod tests {
             pads: vec![mk_pad("1", -750_000, 0), mk_pad("2", 750_000, 0)],
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: vec![],
             thermal_vias: vec![],
         };

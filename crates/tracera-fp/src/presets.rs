@@ -29,7 +29,9 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
         )));
     }
     let mut pads = Vec::new();
-    let pad_y = 5_600_000; // Single SMD row 5.60 mm behind PCB edge datum
+    // KiCad USB_C_Receptacle_HRO_TYPE-C-31-M-12 geometry (mouth pointing -Y, PCB-edge datum at y = 0):
+    // Signal pad row at y = 6.30 mm keeps front shield slot bottom copper at y = 0.405 mm (>= 0.35 mm edge margin).
+    let pad_y = 6_300_000;
     let pad_h = 1_150_000;
 
     let mut add_smd = |id: &str, x: i64, w: i64, fine: bool, pt: PinType| {
@@ -59,13 +61,16 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
     add_smd("A6", -250_000, 280_000, true, PinType::Bidir);
     add_smd("A7", 250_000, 280_000, true, PinType::Bidir);
     add_smd("B6", 750_000, 280_000, true, PinType::Bidir);
-    add_smd("B5", 1_250_000, 280_000, true, PinType::Bidir);
-    add_smd("A8", 1_750_000, 280_000, true, PinType::Bidir);
+    add_smd("A8", 1_250_000, 280_000, true, PinType::Bidir);
+    add_smd("B5", 1_750_000, 280_000, true, PinType::Bidir);
     add_smd("B4A9", 2_400_000, 550_000, false, PinType::PwrOut);
     add_smd("B1A12", 3_200_000, 600_000, false, PinType::PwrOut);
 
-    // 4x plated shield slots (Excellon G85; 0.20 mm annular ring/side >= 0.13 mm JLCPCB min,
-    // SH1/SH2 at y=1.50 mm gives 0.40 mm copper-to-edge >= 0.30 mm KiCad 8 / JLCPCB edge rule)
+    // 4x plated shield slots matching KiCad USB_C_Receptacle_HRO_TYPE-C-31-M-12:
+    // - Front slots (SH1/SH2): 5.095 mm toward mouth from signal pads (y = 1.205 mm), 0.60 x 1.20 mm slot,
+    //   1.00 x 1.60 mm copper pad (0.20 mm annular ring/side; bottom copper at y = 0.405 mm >= 0.35 mm edge margin)
+    // - Rear slots  (SH3/SH4): 0.915 mm toward mouth from signal pads (y = 5.385 mm), 0.60 x 1.70 mm slot,
+    //   1.00 x 2.10 mm copper pad (0.20 mm annular ring/side; 0.32 mm gap to A1B12/B1A12)
     let add_slot = |pads: &mut Vec<Pad>, id: &str, x: i64, y: i64, sl_w: i64, sl_l: i64| {
         pads.push(Pad {
             id: id.into(),
@@ -83,16 +88,16 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
             fine_pitch: false,
         });
     };
-    add_slot(&mut pads, "SH1", -4_320_000, 1_500_000, 600_000, 1_800_000);
-    add_slot(&mut pads, "SH2", 4_320_000, 1_500_000, 600_000, 1_800_000);
-    add_slot(&mut pads, "SH3", -4_320_000, 5_150_000, 600_000, 1_600_000);
-    add_slot(&mut pads, "SH4", 4_320_000, 5_150_000, 600_000, 1_600_000);
+    add_slot(&mut pads, "SH1", -4_320_000, pad_y - 5_095_000, 600_000, 1_200_000);
+    add_slot(&mut pads, "SH2", 4_320_000, pad_y - 5_095_000, 600_000, 1_200_000);
+    add_slot(&mut pads, "SH3", -4_320_000, pad_y - 915_000, 600_000, 1_700_000);
+    add_slot(&mut pads, "SH4", 4_320_000, pad_y - 915_000, 600_000, 1_700_000);
 
-    // 2x NPTH plastic alignment pegs (0.65 mm)
+    // 2x NPTH plastic alignment pegs (0.65 mm dia at x = +/-2.89 mm, 1.25 mm toward mouth from signal pads)
     for (id, x) in [("PEG1", -2_890_000), ("PEG2", 2_890_000)] {
         pads.push(Pad {
             id: id.into(),
-            pos: Pt::new(x, 4_100_000),
+            pos: Pt::new(x, pad_y - 1_250_000),
             size: (650_000, 650_000),
             rot_mdeg: 0,
             shape: PadShape::Circle,
@@ -128,19 +133,19 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
     nc.insert("PEG1".into());
     nc.insert("PEG2".into());
 
-    // Metal shell overhangs -Y by 1.40 mm past PCB-edge datum (y = 0)
-    let body = RectNm::new(-4_470_000, -1_400_000, 4_470_000, 5_950_000);
-    let courtyard = RectNm::new(-5_150_000, -1_600_000, 5_150_000, 6_450_000);
+    // Metal shell (8.94 x 7.35 mm) overhangs -Y by 0.70 mm past PCB-edge datum (y = 0)
+    let body = RectNm::new(-4_470_000, -700_000, 4_470_000, 6_650_000);
+    let courtyard = RectNm::new(-5_150_000, -1_000_000, 5_150_000, 7_150_000);
     let silk = vec![
-        // Side body markers clear of SH1..SH4 mask openings (>= 0.160 mm) and Edge.Cuts
+        // Side body markers clear of SH1..SH4 mask openings (>= 0.37 mm) and Edge.Cuts
         SilkPrimitive::Line {
-            a: Pt::new(-3_800_000, 2_920_000),
-            b: Pt::new(-3_800_000, 3_600_000),
+            a: Pt::new(-3_800_000, 2_500_000),
+            b: Pt::new(-3_800_000, 3_800_000),
             width_nm: SILK_W,
         },
         SilkPrimitive::Line {
-            a: Pt::new(3_800_000, 2_920_000),
-            b: Pt::new(3_800_000, 3_600_000),
+            a: Pt::new(3_800_000, 2_500_000),
+            b: Pt::new(3_800_000, 3_800_000),
             width_nm: SILK_W,
         },
     ];
@@ -162,9 +167,9 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
         locked: false,
         allow_edge_overhang: true,
         edge_datum_local: Pt::new(0, 0),
-        // EasyEDA/JLCPCB pick-and-place centroid sits over the flat metal shell (~y=+2.5 mm)
+        // EasyEDA/JLCPCB pick-and-place centroid sits over the flat metal shell (~y=+3.0 mm)
         cpl_rot_offset_mdeg: 180_000,
-        cpl_xy_offset_nm: Pt::new(0, 2_500_000),
+        cpl_xy_offset_nm: Pt::new(0, 3_000_000),
         height_nm: None,
         model3d: None,
         courtyard,
@@ -172,6 +177,12 @@ pub fn usb_c(variant: &str, rules: &DesignRules) -> Result<Component, CoreError>
         pads,
         pin_aliases: aliases,
         nc_pads: nc,
+        internal_groups: vec![
+            vec!["A1B12".into(), "B1A12".into()],
+            vec!["A4B9".into(), "B4A9".into()],
+            vec!["SH1".into(), "SH2".into(), "SH3".into(), "SH4".into()],
+        ],
+        waived_checks: std::collections::BTreeSet::new(),
         silk,
         courtyard_extra: Vec::new(),
         thermal_vias: Vec::new(),
@@ -205,11 +216,13 @@ pub fn jst_sh(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> 
             fine_pitch: false,
         });
     }
+    // KiCad JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal (C160404):
+    // Mounting pads MP1/MP2 sit 3.875 mm toward mouth from the signal pin row (y = +2.00 -> -1.875 mm).
     let mp_x = span_half + 1_300_000;
     for (id, x) in [("MP1", -mp_x), ("MP2", mp_x)] {
         pads.push(Pad {
             id: id.into(),
-            pos: Pt::new(x, -950_000),
+            pos: Pt::new(x, -1_875_000),
             size: (1_200_000, 1_800_000),
             rot_mdeg: 0,
             shape: PadShape::RoundedRect { radius_nm: 100_000 },
@@ -225,8 +238,8 @@ pub fn jst_sh(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> 
     }
     apply_adaptive_mask_clamping(&mut pads, rules);
     let bw = (pins as i64 - 1) * pitch + 3_000_000;
-    let body = RectNm::new(-bw / 2, -2_150_000, bw / 2, 2_150_000);
-    let courtyard = RectNm::new(-mp_x - 850_000, -2_400_000, mp_x + 850_000, 3_050_000);
+    let body = RectNm::new(-bw / 2, -2_350_000, bw / 2, 1_900_000);
+    let courtyard = RectNm::new(-mp_x - 850_000, -3_050_000, mp_x + 850_000, 3_050_000);
     let mut nc = BTreeSet::new();
     nc.insert("MP1".into());
     nc.insert("MP2".into());
@@ -237,6 +250,7 @@ pub fn jst_sh(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> 
         aliases.insert("SDA".into(), vec!["3".into()]);
         aliases.insert("SCL".into(), vec!["4".into()]);
     }
+    let silk_hx = mp_x - 920_000; // >= 0.195 mm clear of MP1/MP2 solder mask edges
     Ok(Component {
         refdes: String::new(),
         footprint_name: format!("JST_SH_SM0{}B-SRSS-TB", pins),
@@ -253,7 +267,7 @@ pub fn jst_sh(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> 
         rot_mdeg: 0,
         locked: false,
         allow_edge_overhang: false,
-        edge_datum_local: Pt::new(0, -2_150_000),
+        edge_datum_local: Pt::new(0, -2_350_000),
         cpl_rot_offset_mdeg: 0,
         cpl_xy_offset_nm: Pt::new(0, 0),
         height_nm: None,
@@ -263,9 +277,11 @@ pub fn jst_sh(pins: usize, rules: &DesignRules) -> Result<Component, CoreError> 
         pads,
         pin_aliases: aliases,
         nc_pads: nc,
+        internal_groups: Vec::new(),
+        waived_checks: std::collections::BTreeSet::new(),
         silk: vec![SilkPrimitive::Line {
-            a: Pt::new(-bw / 2, -2_150_000),
-            b: Pt::new(bw / 2, -2_150_000),
+            a: Pt::new(-silk_hx, -2_150_000),
+            b: Pt::new(silk_hx, -2_150_000),
             width_nm: SILK_W,
         }],
         courtyard_extra: Vec::new(),
@@ -331,33 +347,40 @@ pub fn ams1117(rules: &DesignRules) -> Component {
     c
 }
 
-/// STMicroelectronics USBLC6-2SC6 USB 2.0 ESD protection array (SOT-23-6, LCSC C7519).
-/// Datasheet flow-through pinout (CCW from Pin 1):
-/// - Pin 1 = `IO1` (Channel 1 in, opposite Pin 6 `IO4`)
+/// STMicroelectronics USBLC6-2SC6 USB 2.0 2-channel flow-through ESD protection array
+/// (SOT-23-6, LCSC C7519).
+/// Datasheet pinout (CCW from Pin 1):
+/// - Pin 1 & Pin 6 = `IO1` (Channel 1 flow-through, internally shorted)
 /// - Pin 2 = `GND`
-/// - Pin 3 = `IO2` (Channel 2 in, opposite Pin 4 `IO3`)
-/// - Pin 4 = `IO3` (Channel 2 flow-through)
+/// - Pin 3 & Pin 4 = `IO2` (Channel 2 flow-through, internally shorted)
 /// - Pin 5 = `VBUS`
-/// - Pin 6 = `IO4` (Channel 1 flow-through)
 pub fn usblc6(rules: &DesignRules) -> Component {
     let mut c = sot23(6, rules).unwrap();
     c.value = "USBLC6-2SC6".into();
     c.lcsc = Some("C7519".into());
     c.mpn = Some("USBLC6-2SC6".into());
-    let pin_map = [
-        ("1", "IO1", PinType::Bidir),
-        ("2", "GND", PinType::PwrIn),
-        ("3", "IO2", PinType::Bidir),
-        ("4", "IO3", PinType::Bidir),
-        ("5", "VBUS", PinType::PwrIn),
-        ("6", "IO4", PinType::Bidir),
-    ];
-    for (num, alias, pt) in pin_map {
-        c.pin_aliases.insert(alias.into(), vec![num.into()]);
+    c.pin_aliases
+        .insert("IO1".into(), vec!["1".into(), "6".into()]);
+    c.pin_aliases.insert("GND".into(), vec!["2".into()]);
+    c.pin_aliases
+        .insert("IO2".into(), vec!["3".into(), "4".into()]);
+    c.pin_aliases.insert("VBUS".into(), vec!["5".into()]);
+    for (num, pt) in [
+        ("1", PinType::Bidir),
+        ("2", PinType::PwrIn),
+        ("3", PinType::Bidir),
+        ("4", PinType::Bidir),
+        ("5", PinType::PwrIn),
+        ("6", PinType::Bidir),
+    ] {
         if let Some(p) = c.pads.iter_mut().find(|p| p.id == num) {
             p.pin_type = pt;
         }
     }
+    c.internal_groups = vec![
+        vec!["1".into(), "6".into()],
+        vec!["3".into(), "4".into()],
+    ];
     c
 }
 
@@ -420,15 +443,16 @@ pub fn xtal_3225(rules: &DesignRules) -> Component {
     comp
 }
 
-/// 4-pin 3 x 4 mm SMD tactile switch (e.g. TS-1187A / LCSC C318884).
-/// Pins `1, 2` form Side A (north); pins `3, 4` form Side B (south).
+/// 4-pin 5.1 x 5.1 mm SMD tactile switch (TS-1187A / KiCad SW_SPST_TS-1187A / LCSC C318884).
+/// Pads sit at `x = +/-3.00 mm`, `y = +/-1.875 mm` (6.00 mm lead span, 3.75 mm row pitch).
+/// Pins `1, 2` are internally shorted (Side A, north); pins `3, 4` are internally shorted (Side B, south).
 /// Multi-pad aliases: `A -> [1, 2]`, `B -> [3, 4]`.
 pub fn tact_switch(rules: &DesignRules) -> Component {
-    let body = RectNm::from_center_size(Pt::new(0, 0), 4_000_000, 3_000_000);
-    let pad_w = 1_200_000_i64;
-    let pad_h = 800_000_i64;
-    let hx = 2_100_000_i64; // 4.20 mm lead span
-    let hy = 800_000_i64; // 1.60 mm row pitch
+    let body = RectNm::from_center_size(Pt::new(0, 0), 5_100_000, 5_100_000);
+    let pad_w = 1_400_000_i64;
+    let pad_h = 1_000_000_i64;
+    let hx = 3_000_000_i64; // 6.00 mm lead span
+    let hy = 1_875_000_i64; // 3.75 mm row pitch
 
     let pads = vec![
         smd_pad("1", Pt::new(-hx, hy), pad_w, pad_h, false),
@@ -437,29 +461,40 @@ pub fn tact_switch(rules: &DesignRules) -> Component {
         smd_pad("4", Pt::new(hx, -hy), pad_w, pad_h, false),
     ];
 
-    // Top/bottom body lines at y = +/-1.500 mm (>= 0.175 mm clear of pad mask at +/-1.250 mm)
-    // Center actuator button ring (outer radius 0.825 mm vs nearest mask corner 1.492 mm)
+    // Top/bottom rails at y = +/-2.700 mm (>= 0.200 mm clear of pad mask at +/-2.425 mm),
+    // side rails at x = +/-2.550 mm, y in [-1.050, +1.050] mm (>= 0.200 mm clear of pad mask at +/-1.325 mm),
+    // and center actuator button ring (radius 1.100 mm).
     let silk = vec![
         SilkPrimitive::Line {
-            a: Pt::new(-2_000_000, 1_500_000),
-            b: Pt::new(2_000_000, 1_500_000),
+            a: Pt::new(-2_550_000, 2_700_000),
+            b: Pt::new(2_550_000, 2_700_000),
             width_nm: SILK_W,
         },
         SilkPrimitive::Line {
-            a: Pt::new(-2_000_000, -1_500_000),
-            b: Pt::new(2_000_000, -1_500_000),
+            a: Pt::new(-2_550_000, -2_700_000),
+            b: Pt::new(2_550_000, -2_700_000),
+            width_nm: SILK_W,
+        },
+        SilkPrimitive::Line {
+            a: Pt::new(-2_550_000, -1_050_000),
+            b: Pt::new(-2_550_000, 1_050_000),
+            width_nm: SILK_W,
+        },
+        SilkPrimitive::Line {
+            a: Pt::new(2_550_000, -1_050_000),
+            b: Pt::new(2_550_000, 1_050_000),
             width_nm: SILK_W,
         },
         SilkPrimitive::Circle {
             center: Pt::new(0, 0),
-            radius_nm: 750_000,
+            radius_nm: 1_100_000,
             width_nm: SILK_W,
             filled: false,
         },
     ];
 
     let mut comp = base_component(
-        "SW_Tactile_SMD_3x4mm",
+        "SW_Tactile_SMD_TS-1187A",
         "SW_TACT",
         MountType::Smd,
         body,
@@ -468,6 +503,7 @@ pub fn tact_switch(rules: &DesignRules) -> Component {
         rules,
     );
     comp.lcsc = Some("C318884".into());
+    comp.mpn = Some("TS-1187A".into());
     if let Some(sbb) = silk_bbox(&comp.silk) {
         comp.courtyard = comp.courtyard.union(&sbb);
     }
@@ -475,6 +511,10 @@ pub fn tact_switch(rules: &DesignRules) -> Component {
         .insert("A".into(), vec!["1".into(), "2".into()]);
     comp.pin_aliases
         .insert("B".into(), vec!["3".into(), "4".into()]);
+    comp.internal_groups = vec![
+        vec!["1".into(), "2".into()],
+        vec!["3".into(), "4".into()],
+    ];
     comp
 }
 
@@ -605,11 +645,55 @@ mod tests {
         assert_eq!(u.resolve_pad_indices("VBUS").len(), 2);
         assert_eq!(u.resolve_pad_indices("GND").len(), 2);
         assert_eq!(u.resolve_pad_indices("SHIELD").len(), 4);
+
+        // Exact KiCad USB_C_Receptacle_HRO_TYPE-C-31-M-12 pad coordinates:
+        let pad = |id: &str| u.pads.iter().find(|p| p.id == id).unwrap();
+        let pad_y = pad("A6").pos.y;
+        assert_eq!(pad("A8").pos.x, 1_250_000, "A8 (SBU1) must sit at x = +1.25 mm");
+        assert_eq!(pad("B5").pos.x, 1_750_000, "B5 (CC2) must sit at x = +1.75 mm");
+        assert_eq!(u.pin_aliases.get("SBU1").unwrap(), &vec!["A8".to_string()]);
+        assert_eq!(u.pin_aliases.get("CC2").unwrap(), &vec!["B5".to_string()]);
+
+        // Front (SH1/SH2) and rear (SH3/SH4) shield slot offsets & lengths
+        assert_eq!(pad_y - pad("SH1").pos.y, 5_095_000);
+        assert_eq!(pad_y - pad("SH2").pos.y, 5_095_000);
+        assert_eq!(pad("SH1").slot_nm, Some((600_000, 1_200_000)));
+        assert_eq!(pad("SH2").slot_nm, Some((600_000, 1_200_000)));
+        assert!(
+            pad("SH1").pos.y - pad("SH1").size.1 / 2 >= 350_000,
+            "SH1 bottom copper must clear y=0 edge datum by >= 0.35 mm"
+        );
+        assert_eq!(pad_y - pad("SH3").pos.y, 915_000);
+        assert_eq!(pad_y - pad("SH4").pos.y, 915_000);
+        assert_eq!(pad("SH3").slot_nm, Some((600_000, 1_700_000)));
+        assert_eq!(pad("SH4").slot_nm, Some((600_000, 1_700_000)));
+
+        // Alignment pegs (PEG1/PEG2): x = +/-2.89 mm, 1.25 mm toward mouth, 0.65 mm NPTH
+        assert_eq!(pad("PEG1").pos, Pt::new(-2_890_000, pad_y - 1_250_000));
+        assert_eq!(pad("PEG2").pos, Pt::new(2_890_000, pad_y - 1_250_000));
+        assert_eq!(pad("PEG1").drill_nm, 650_000);
+
+        // Internal shell/GND/VBUS groups
+        assert_eq!(
+            u.internal_groups,
+            vec![
+                vec!["A1B12".to_string(), "B1A12".to_string()],
+                vec!["A4B9".to_string(), "B4A9".to_string()],
+                vec![
+                    "SH1".to_string(),
+                    "SH2".to_string(),
+                    "SH3".to_string(),
+                    "SH4".to_string()
+                ],
+            ]
+        );
+
         // Check adaptive mask expansion on 0.50 mm pitch DP1 (A6) pad (0.28 mm width -> 0.22 mm gap)
-        let a6 = u.pads.iter().find(|p| p.id == "A6").unwrap();
+        let a6 = pad("A6");
         let exp = a6.mask_expansion_nm.unwrap_or(rules.mask_expansion_nm);
         let dam = 220_000 - 2 * exp;
         assert!(dam >= 120_000, "mask dam {} nm must be >= 0.120 mm", dam);
+        assert!(min_silk_to_mask_nm(&u, &rules) >= 155_000);
     }
 
     #[test]
@@ -619,13 +703,20 @@ mod tests {
         assert_eq!(c.lcsc.as_deref(), Some("C7519"));
         assert_eq!(c.value, "USBLC6-2SC6");
         assert_eq!(c.pads.len(), 6);
-        // Verify exact datasheet flow-through pinout: 1=IO1, 2=GND, 3=IO2, 4=IO3, 5=VBUS, 6=IO4
-        assert_eq!(c.resolve_pad_indices("IO1"), vec![0]);
+        // Verify exact 2-channel flow-through pinout: IO1=[1,6], GND=[2], IO2=[3,4], VBUS=[5]
+        assert_eq!(c.resolve_pad_indices("IO1"), vec![0, 5]);
         assert_eq!(c.resolve_pad_indices("GND"), vec![1]);
-        assert_eq!(c.resolve_pad_indices("IO2"), vec![2]);
-        assert_eq!(c.resolve_pad_indices("IO3"), vec![3]);
+        assert_eq!(c.resolve_pad_indices("IO2"), vec![2, 3]);
         assert_eq!(c.resolve_pad_indices("VBUS"), vec![4]);
-        assert_eq!(c.resolve_pad_indices("IO4"), vec![5]);
+        assert!(!c.pin_aliases.contains_key("IO3"));
+        assert!(!c.pin_aliases.contains_key("IO4"));
+        assert_eq!(
+            c.internal_groups,
+            vec![
+                vec!["1".to_string(), "6".to_string()],
+                vec!["3".to_string(), "4".to_string()],
+            ]
+        );
         // Flow-through pairs sit directly opposite across the SOT-23-6 body (same X, opposite Y)
         assert_eq!(c.pads[0].pos.x, c.pads[5].pos.x);
         assert_eq!(c.pads[2].pos.x, c.pads[3].pos.x);
@@ -654,10 +745,46 @@ mod tests {
         let c = tact_switch(&rules);
         assert_eq!(c.pads.len(), 4);
         assert_eq!(c.mount_type, MountType::Smd);
+        assert_eq!(c.lcsc.as_deref(), Some("C318884"));
+        assert_eq!(c.pads[0].pos, Pt::new(-3_000_000, 1_875_000));
+        assert_eq!(c.pads[1].pos, Pt::new(3_000_000, 1_875_000));
+        assert_eq!(c.pads[2].pos, Pt::new(-3_000_000, -1_875_000));
+        assert_eq!(c.pads[3].pos, Pt::new(3_000_000, -1_875_000));
         assert_eq!(c.resolve_pad_indices("A"), vec![0, 1]);
         assert_eq!(c.resolve_pad_indices("B"), vec![2, 3]);
+        assert_eq!(
+            c.internal_groups,
+            vec![
+                vec!["1".to_string(), "2".to_string()],
+                vec!["3".to_string(), "4".to_string()],
+            ]
+        );
         assert!(min_silk_to_mask_nm(&c, &rules) >= 155_000);
         assert!(min_mask_dam_nm(&c, &rules) >= 100_000);
+    }
+
+    #[test]
+    fn test_jst_sh_layout_and_dfm() {
+        let rules = DesignRules::jlcpcb_2l();
+        for pins in [2usize, 4, 8] {
+            let c = jst_sh(pins, &rules).unwrap();
+            assert_eq!(c.pads.len(), pins + 2);
+            let p1 = c.pads.iter().find(|p| p.id == "1").unwrap();
+            let mp1 = c.pads.iter().find(|p| p.id == "MP1").unwrap();
+            let mp2 = c.pads.iter().find(|p| p.id == "MP2").unwrap();
+            assert_eq!(
+                p1.pos.y - mp1.pos.y,
+                3_875_000,
+                "JST-SH MP1 must sit 3.875 mm from signal row"
+            );
+            assert_eq!(
+                p1.pos.y - mp2.pos.y,
+                3_875_000,
+                "JST-SH MP2 must sit 3.875 mm from signal row"
+            );
+            assert!(min_silk_to_mask_nm(&c, &rules) >= 155_000);
+            assert!(min_mask_dam_nm(&c, &rules) >= 100_000);
+        }
     }
 
     #[test]

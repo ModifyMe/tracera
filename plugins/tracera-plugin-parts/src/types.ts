@@ -94,6 +94,7 @@ export interface ComponentSpec {
   pads: PadSpec[];
   pin_aliases: Record<string, string[]>;
   nc_pads: string[];
+  internal_groups?: string[][];
   silk: SilkPrimitive[];
   thermal_vias: ThermalViaSpec[];
 }
@@ -384,6 +385,9 @@ export function makeComponentSpec(
     pads,
     pin_aliases: sortedAliases,
     nc_pads: ncPads,
+    ...(partial.internal_groups && partial.internal_groups.length > 0
+      ? { internal_groups: partial.internal_groups.map((g) => g.map((id) => truncStr(id))) }
+      : {}),
     silk: (partial.silk ?? []).slice(0, MAX_SPEC_SILK),
     thermal_vias: (partial.thermal_vias ?? []).slice(0, MAX_THERMAL_VIAS),
   };
@@ -536,6 +540,17 @@ export function validateComponentSpec(spec: ComponentSpec): void {
   }
   for (const nc of spec.nc_pads) {
     assertStrLen(nc, "nc_pads");
+  }
+
+  if (spec.internal_groups !== undefined) {
+    for (const grp of spec.internal_groups) {
+      if (!Array.isArray(grp)) {
+        throw new Error("internal_groups entry must be an array of pad IDs");
+      }
+      for (const id of grp) {
+        assertStrLen(id, "internal_groups");
+      }
+    }
   }
 
   if (spec.silk.length > MAX_SPEC_SILK) {

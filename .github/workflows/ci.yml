@@ -47,13 +47,20 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Check release binary size (< 3.0 MiB)
+      - name: Check CLI version flags & release binary size (< 5.0 MiB)
         run: |
+          VER_LONG=$(./target/release/tracera --version)
+          VER_SHORT=$(./target/release/tracera -V)
+          echo "CLI --version: ${VER_LONG} (-V: ${VER_SHORT})"
+          if [ "$VER_LONG" != "$VER_SHORT" ] || ! echo "$VER_LONG" | grep -Eq '^tracera [0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::Unexpected tracera --version output: '${VER_LONG}' vs '${VER_SHORT}'"
+            exit 1
+          fi
           BIN_BYTES=$(stat -c%s ./target/release/tracera)
-          MAX_BYTES=$((3072 * 1024))
-          echo "Release binary size: ${BIN_BYTES} bytes (budget < ${MAX_BYTES} bytes / 3.0 MiB)"
+          MAX_BYTES=$((5120 * 1024))
+          echo "Release binary size: ${BIN_BYTES} bytes (budget < ${MAX_BYTES} bytes / 5.0 MiB for opt-level=3 + panic=unwind)"
           if [ "$BIN_BYTES" -ge "$MAX_BYTES" ]; then
-            echo "::error::Release binary (${BIN_BYTES} B) exceeds 3.0 MiB budget (${MAX_BYTES} B)"
+            echo "::error::Release binary (${BIN_BYTES} B) exceeds 5.0 MiB budget (${MAX_BYTES} B)"
             exit 1
           fi
 
@@ -143,6 +150,29 @@ jobs:
       - name: Run fab, determinism, Gerber X2, Excellon, glTF/STEP, ngspice & KiCad 8 verification
         run: REQUIRE_EXTERNAL_TOOLS=1 bash scripts/verify_fab.sh --export-kicad-dir ci-kicad-artifacts
 
+      - name: Export KiCad footprint preset probe & stage footprint auditor
+        run: |
+          python3 scripts/verify_kicad_footprints.py --self-test
+          PROBE_TRC="$(mktemp --suffix=.trc)"
+          cat > "$PROBE_TRC" <<'EOF'
+          board(100, 60)
+          J1 = usb_c("16p_m12") | at(15, 6)
+          SW1 = tact_switch() | at(35, 15)
+          J2 = jst_sh(4) | at(55, 15)
+          U1 = sot223() | at(75, 15)
+          Q1 = sot23(3) | at(15, 35)
+          U2 = sot23(5) | at(30, 35)
+          U3 = sot23(6) | at(45, 35)
+          U4 = soic(8) | at(62, 35)
+          Q2 = dpak() | at(82, 35)
+          Y1 = xtal_3225() | at(18, 50)
+          R1 = res("0603", "10k") | at(35, 50)
+          C1 = cap("0402", "100nF") | at(48, 50)
+          EOF
+          ./target/release/tracera eval --kicad ci-kicad-artifacts/_preset_probe.kicad_pcb "$PROBE_TRC"
+          rm -f "$PROBE_TRC"
+          cp scripts/verify_kicad_footprints.py ci-kicad-artifacts/verify_kicad_footprints.py
+
       - name: Upload exported KiCad 8 boards for KiCad DRC job
         uses: actions/upload-artifact@v4
         with:
@@ -200,8 +230,11 @@ jobs:
 
           for f in ci-kicad-artifacts/*.kicad_pcb; do
             [ -f "$f" ] || continue
-            found_pcb=$((found_pcb + 1))
             base="$(basename "$f" .kicad_pcb)"
+            case "$base" in
+              _preset_probe) continue ;;
+            esac
+            found_pcb=$((found_pcb + 1))
             pro="${f%.kicad_pcb}.kicad_pro"
             if [ ! -f "$pro" ]; then
               echo "::error::Missing companion .kicad_pro for $f"
@@ -231,6 +264,12 @@ jobs:
             exit 1
           fi
           exit "$failed"
+
+      - name: Audit Tracera presets pad-by-pad against official KiCad footprint library
+        shell: sh
+        run: |
+          set -eu
+          python3 ci-kicad-artifacts/verify_kicad_footprints.py ci-kicad-artifacts/_preset_probe.kicad_pcb
 
       - name: Upload KiCad ERC/DRC reports on failure
         if: failure()

@@ -1080,6 +1080,17 @@ pub fn export_kicad_pcb(state: &BoardState) -> Result<String, CoreError> {
                         let _ = write!(extra, " (net {} \"{}\")", nid, kicad_escape(net_name));
                     }
                 }
+                if let Some((pf, _)) = comp
+                    .pin_aliases
+                    .iter()
+                    .find(|(alias, ids)| {
+                        matches!(alias.as_str(), "A" | "K")
+                            && ids.len() == 1
+                            && ids[0] == pad.id
+                    })
+                {
+                    let _ = write!(extra, " (pinfunction \"{}\")", kicad_escape(pf));
+                }
                 if pad.hole_type == HoleType::Pth && !pad.thermal_relief && pad.has_copper() {
                     if let (Some(ref td), Some(net_name)) =
                         (&td_clause, state.pad_net(&comp.refdes, &pad.id))
@@ -1620,6 +1631,8 @@ mod tests {
             pads,
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: vec![],
             courtyard_extra: Vec::new(),
             thermal_vias: vec![],
@@ -1877,6 +1890,8 @@ mod tests {
             pads: vec![bga_pad.clone()],
             pin_aliases: std::collections::BTreeMap::new(),
             nc_pads: std::collections::BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             body: tracera_core::RectNm::new(-2_000_000, -2_000_000, 2_000_000, 2_000_000),
             courtyard: tracera_core::RectNm::new(-2_250_000, -2_250_000, 2_250_000, 2_250_000),
             silk: vec![],

@@ -919,6 +919,8 @@ mod tests {
             ],
             pin_aliases: BTreeMap::new(),
             nc_pads: BTreeSet::new(),
+            internal_groups: Vec::new(),
+            waived_checks: std::collections::BTreeSet::new(),
             silk: vec![],
             courtyard_extra: vec![],
             thermal_vias: vec![],

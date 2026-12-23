@@ -1152,3 +1152,71 @@ describe("Round 4 adversarial hardening fixes (R4-D - parts)", () => {
     }
   });
 });
+
+describe("Hostile review hardening fixes (USB-C C165948 & USBLC6 C7519)", () => {
+  test("basic:conn:usbc:16p and lcsc:C165948 match KiCad USB_C_Receptacle_HRO_TYPE-C-31-M-12 geometry", () => {
+    const prevOffline = process.env.TRACERA_OFFLINE;
+    process.env.TRACERA_OFFLINE = "1";
+    try {
+      for (const uri of ["basic:conn:usbc:16p", "lcsc:C165948"]) {
+        const spec = resolvePartUri(uri);
+        validateComponentSpec(spec);
+        const pad = (id: string) => spec.pads.find((p) => p.id === id)!;
+        const padY = pad("A6").pos[1];
+        // A8 (SBU1) at +1.25 mm, B5 (CC2) at +1.75 mm (tolerance 15 um for 4-dec EasyEDA units)
+        expect(Math.abs(pad("A8").pos[0] - 1_250_000)).toBeLessThanOrEqual(15_000);
+        expect(Math.abs(pad("B5").pos[0] - 1_750_000)).toBeLessThanOrEqual(15_000);
+        expect(spec.pin_aliases.SBU1).toEqual(["A8"]);
+        expect(spec.pin_aliases.CC2).toEqual(["B5"]);
+        // Front shield slots SH1/SH2: 5.095 mm toward mouth, 0.60 x 1.20 mm
+        expect(Math.abs(padY - pad("SH1").pos[1] - 5_095_000)).toBeLessThanOrEqual(15_000);
+        expect(pad("SH1").slot_nm).toEqual([600_000, 1_200_000]);
+        expect(pad("SH2").slot_nm).toEqual([600_000, 1_200_000]);
+        // Rear shield slots SH3/SH4: 0.915 mm toward mouth, 0.60 x 1.70 mm
+        expect(Math.abs(padY - pad("SH3").pos[1] - 915_000)).toBeLessThanOrEqual(15_000);
+        expect(pad("SH3").slot_nm).toEqual([600_000, 1_700_000]);
+        expect(pad("SH4").slot_nm).toEqual([600_000, 1_700_000]);
+        // Alignment pegs: x = +/-2.89 mm, 1.25 mm toward mouth, 0.65 mm drill
+        const pegs = spec.pads.filter((p) => p.hole_type === "npth");
+        expect(pegs.length).toBe(2);
+        for (const peg of pegs) {
+          expect(Math.abs(Math.abs(peg.pos[0]) - 2_890_000)).toBeLessThanOrEqual(15_000);
+          expect(Math.abs(padY - peg.pos[1] - 1_250_000)).toBeLessThanOrEqual(15_000);
+          expect(peg.drill_nm).toBe(650_000);
+        }
+        expect(spec.internal_groups).toEqual([
+          ["A1B12", "B1A12"],
+          ["A4B9", "B4A9"],
+          ["SH1", "SH2", "SH3", "SH4"],
+        ]);
+      }
+    } finally {
+      if (prevOffline === undefined) delete process.env.TRACERA_OFFLINE;
+      else process.env.TRACERA_OFFLINE = prevOffline;
+    }
+  });
+
+  test("USBLC6-2SC6 exposes IO1=[1,6], IO2=[3,4], and internal_groups across basic:, pkg:, and lcsc:", () => {
+    const prevOffline = process.env.TRACERA_OFFLINE;
+    process.env.TRACERA_OFFLINE = "1";
+    try {
+      for (const uri of ["basic:ic:usblc6", "pkg:usblc6_2sc6", "lcsc:C7519"]) {
+        const spec = resolvePartUri(uri);
+        validateComponentSpec(spec);
+        expect([...spec.pin_aliases.IO1].sort()).toEqual(["1", "6"]);
+        expect([...spec.pin_aliases.IO2].sort()).toEqual(["3", "4"]);
+        expect(spec.pin_aliases.GND).toEqual(["2"]);
+        expect(spec.pin_aliases.VBUS).toEqual(["5"]);
+        expect(spec.pin_aliases.IO3).toBeUndefined();
+        expect(spec.pin_aliases.IO4).toBeUndefined();
+        expect(spec.internal_groups).toEqual([
+          ["1", "6"],
+          ["3", "4"],
+        ]);
+      }
+    } finally {
+      if (prevOffline === undefined) delete process.env.TRACERA_OFFLINE;
+      else process.env.TRACERA_OFFLINE = prevOffline;
+    }
+  });
+});

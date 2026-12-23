@@ -10,8 +10,8 @@ All Tracera measurements below are reproducible on your own machine via [`script
 
 | Scenario | Best Choice | Why |
 |---|---|---|
-| **LLM / coding-agent PCB generation & iteration** | **Tracera** | **37–53× fewer tokens** than KiCad S-expressions, unambiguous GBNF grammar, `15–175 ms` route+DRC turn latency, `Arc`-CoW rollback via 4-tool MCP server. |
-| **CI/CD headless fab verification, BOM/CPL/Gerber/iBOM generation** | **Tracera** (optionally gated by `kicad-cli`) | Single **`2.43 MiB`** zero-GPU binary (`~17 MiB` peak RSS) runs natively in Linux/macOS/Windows/WASM without Docker or X11. |
+| **LLM / coding-agent PCB generation & iteration** | **Tracera** | **37–53× fewer tokens** than KiCad S-expressions, unambiguous GBNF grammar, `15–175 ms` route+DRC turn latency on standard 2L–4L boards (`~0.5–6 s` on dense 50+ part 4L/6L flight controllers), `Arc`-CoW rollback via 4-tool MCP server. |
+| **CI/CD headless fab verification, BOM/CPL/Gerber/iBOM generation** | **Tracera** (optionally gated by `kicad-cli`) | Single **`< 5.0 MiB`** zero-GPU binary (`opt-level = 2`, `panic = "unwind"`, `~17 MiB` peak RSS) runs natively in Linux/macOS/Windows/WASM without Docker or X11. |
 | **Rapid 2L–8L breakout, sensor hub, power/DAQ, or MCU carrier boards** | **Tracera → KiCad 8/9** | Author & autoroute declaratively in Tracera, then inspect in KiCad 8/9 (`Alt+3` 3D viewer, `kicad-cli --schematic-parity`) or browser (`board_ibom.html`). |
 | **Manual high-density push-and-shove routing & ergonomic fine-tuning** | **KiCad** | KiCad's interactive PNS router, length-tuning drag tools, and live ratsnest manipulation have no headless substitute. |
 | **Multi-sheet hierarchical schematic authoring & SPICE waveform probing** | **KiCad** | Full interactive schematic editor, bus/hierarchical sheet UX, and ngspice GUI waveform plotting. |
@@ -110,7 +110,7 @@ Measured inside the official `kicad/kicad:8.0` container on Ubuntu 26.04 AWS `us
 
 ### Table 2D: Binary & Distribution Footprint
 
-Tracera release sizes are measured directly from GitHub Release `v2.0.0` assets and the current `v2.1` local stripped build (`opt-level = "z"`, LTO, `strip = true`, `panic = "abort"`, zero proc-macros, 9 pure-Rust crates in `Cargo.lock`).
+Tracera `v2.7.0` builds with `opt-level = 2`, LTO, `strip = true`, and `panic = "unwind"` (so MCP `catch_unwind` panic isolation works in release builds) under a **`< 5.00 MiB`** CI binary budget (zero proc-macros, 9 pure-Rust crates in `Cargo.lock`). Historical size baselines below were measured on GitHub Release `v2.0.0` / `v2.1` (`opt-level = "z"`, `panic = "abort"`):
 
 | Distribution Target | Download / Package Size | Installed / Raw Size | Runtime Dependencies |
 |---|---:|---:|---|
@@ -129,7 +129,7 @@ Tracera release sizes are measured directly from GitHub Release `v2.0.0` assets 
 
 ### Core Design Philosophy
 
-| Dimension | Tracera (`v2.1`) | KiCad (`8.x / 9.x`) |
+| Dimension | Tracera (`v2.7.0`) | KiCad (`8.x / 9.x`) |
 |---|---|---|
 | **Primary Data Model** | Declarative DSL (`.trc`) compiled to immutable `Arc`-CoW integer-nm `BoardState` (`i64`/`i128`, deterministic `BTreeMap`/`BTreeSet`) | Mutable C++ GUI document (`BOARD` / `SCHEMATIC`) serialized to verbose S-expressions |
 | **Execution Model** | Single-binary headless compiler + 4-tool stdio MCP server + browser WASM | Desktop C++ GUI app + `kicad-cli` headless subcommands |
@@ -143,7 +143,7 @@ Tracera release sizes are measured directly from GitHub Release `v2.0.0` assets 
 | **Tier 1 (Zero-process reuse)** | `.trc` modules (`import()` / `use()`) — composable subcircuits & custom footprints at native Rust speed | Hierarchical schematic sheets & footprint/symbol libraries (`.kicad_sym`, `.pretty`) |
 | **Tier 2 (Out-of-process plugins)** | **Language-agnostic JSON-RPC 2.0 over stdio** (`tracera-plugin-*` in TypeScript/Bun, Python, Rust, Go). 5 hooks: `part`, `drc`, `export`, `transform`, `model3d`. | **KiCad 8:** In-process Python `pcbnew` SWIG bindings (version-coupled, shares GUI memory space). **KiCad 9:** Protobuf IPC API (`kipy`) over local sockets (requires running KiCad process) + Plugin & Content Manager (PCM). |
 | **Warm Performance & Caching** | **`persistent: true` warm stdio workers** (`2.63 ms` uncached RPC) + in-memory **session `part_cache`** (`1.81 ms`, max 512 entries, zero IPC). | In-process Python is fast once loaded inside GUI; `kicad-cli` scripts pay per-process startup unless driven via KiCad 9 IPC socket. |
-| **Security & Isolation** | **Default-deny sandbox:** explicit `--allow-plugins <csv>`, `--trust-workspace-plugins` guard, explicit network opt-in (`--allow-plugin-net` + `--offline`), symlink-checked private `0700` cache dirs, **`-pgid` process-group `SIGKILL`** on timeout/drop (no orphan grandchildren), and **host-only atomic disk writes** (plugins return JSON payloads; host validates schemas and writes safely inside workspace root). | In-process Python plugins run with full user filesystem/network privileges and can crash or corrupt the KiCad GUI process; PCM vets community listings via repository curation rather than runtime sandboxing. |
+| **Security & Isolation** | **Opt-in trust model & protocol hardening (not an OS sandbox):** plugins are disabled by default and must be opted in by name (`--allow-plugins <csv>`, plus `--trust-workspace-plugins` for repo-local plugins). The host validates manifests against a strict executable allowlist, communicates over bounded JSON-RPC stdio, uses symlink-checked private `0700` cache dirs, enforces timeouts with **`-pgid` process-group `SIGKILL`**, and performs **host-controlled atomic output writes** inside the workspace root. Note that `--offline` sets an advisory environment flag (`TRACERA_OFFLINE=1`) rather than OS-level syscall/network containment — **allowed plugins run with the invoking user's OS process privileges**. | In-process Python plugins run with full user filesystem/network privileges and can crash or corrupt the KiCad GUI process; PCM vets community listings via repository curation rather than runtime sandboxing. |
 | **Tier 3 (Compiled-in)** | Zero-dependency Rust traits (`tracera-core/src/plugin.rs`) for embedding inside custom binaries. | C++ source patches / custom KiCad builds. |
 
 ### Tracera's 4 Official First-Party Plugins (`plugins/`, 0 bytes added to core binary)
@@ -160,7 +160,7 @@ Tracera release sizes are measured directly from GitHub Release `v2.0.0` assets 
 
 ## 4. Honest Side-by-Side Feature Matrix
 
-| Capability | Tracera (`v2.1`) | KiCad (`8.x / 9.x`) | Notes |
+| Capability | Tracera (`v2.7.0`) | KiCad (`8.x / 9.x`) | Notes |
 |---|---|---|---|
 | **Layer Stackups** | 2L, 4L, 6L, 8L (JLCPCB `7628`/`3313`/`2116` presets + microstrip/Wadell stripline `imp_width()`) | Up to 32 copper layers + custom stackup & dielectric editor | KiCad wins > 8L and exotic flex/rigid-flex stackups. |
 | **Autorouting** | Built-in 3-phase PathFinder + coupled diff-pair router + meander tuning + FreeRouting `.dsn`/`.ses` bridge | No built-in autorouter (relies on external FreeRouting plugin) | Tracera gives deterministic headless routing out of the box; KiCad wins interactive manual PNS routing. |
@@ -182,7 +182,7 @@ Engineers only trust benchmarks that are honest about limitations. **Use KiCad d
 1. **Interactive Push-and-Shove (PNS) Routing & High-Density Hand Tuning:** Automated routers — including Tracera's 3-phase PathFinder — are great for clean 2L–8L boards, but an experienced layout engineer shoving traces interactively around dense connectors, tight enclosures, or tricky analog guard rings will still beat any autorouter on aesthetics and space utilization.
 2. **15+ Years of Battle-Tested Libraries & Exact Vendor Mechanical STEP Models:** KiCad's official symbol, footprint, and 3D STEP/VRML libraries cover tens of thousands of real-world electromechanical parts (connectors, relays, enclosures, switches) with exact mechanical geometry. Tracera's procedural 3D models and 130-part curated basic library are deliberately lightweight; for tight mechanical interference checks against enclosures, KiCad + official/vendor STEP models remain the gold standard.
 3. **Hierarchical Schematic Authoring & Interactive SPICE Debugging:** Tracera's auto-schematic engine (direct Manhattan wiring + auto multi-sheet pagination) produces clean, ERC-clean documentation schematics automatically from `.trc` — great for code-first hardware and AI review. However, if your primary design thinking happens visually on a 10-sheet hierarchical schematic with live `ngspice` AC/transient waveform probing, KiCad's Eeschema GUI is vastly better.
-4. **Ultra-Complex High-Speed & Specialty Boards (12L–24L, DDR5, PCIe Gen5, Rigid-Flex):** Tracera deliberately caps its scope at 2L–8L rigid PCBs to stay `< 2.5 MiB` and deterministic. Multi-gigabit DDR/SerDes fly-by topologies, backdrilling, embedded passives, rigid-flex stackups, and 12L–32L boards belong in KiCad (or Altium/Cadence/Siemens).
+4. **Ultra-Complex High-Speed & Specialty Boards (12L–24L, DDR5, PCIe Gen5, Rigid-Flex):** Tracera deliberately caps its scope at 2L–8L rigid PCBs to stay `< 5.0 MiB` and deterministic. Multi-gigabit DDR/SerDes fly-by topologies, backdrilling, embedded passives, rigid-flex stackups, and 12L–32L boards belong in KiCad (or Altium/Cadence/Siemens).
 
 ---
 

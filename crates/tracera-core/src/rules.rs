@@ -788,6 +788,8 @@ mod tests {
                     pads: Vec::new(),
                     pin_aliases: BTreeMap::new(),
                     nc_pads: BTreeSet::new(),
+                    internal_groups: Vec::new(),
+                    waived_checks: std::collections::BTreeSet::new(),
                     silk: Vec::new(),
                     courtyard_extra: Vec::new(),
                     thermal_vias: Vec::new(),
