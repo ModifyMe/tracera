@@ -39,8 +39,17 @@ codegen-units = 1
 strip = true
 panic = "unwind"
 
-# Keep hot compute crates (router, DRC, pours, lang, core, fp, i_overlay) at full opt-level = 3,
-# while sizing cold I/O / formatting wrappers at "z" to stay comfortably under the 5.0 MiB budget.
+# Keep hot compute crates (tracera-route, tracera-drc, i_overlay) at full opt-level = 3,
+# while sizing cold I/O, parsing, footprint, and formatting crates at "z" for wide headroom < 5.0 MiB.
+[profile.release.package.tracera-core]
+opt-level = "z"
+
+[profile.release.package.tracera-fp]
+opt-level = "z"
+
+[profile.release.package.tracera-lang]
+opt-level = "z"
+
 [profile.release.package.tracera-export]
 opt-level = "z"
 
